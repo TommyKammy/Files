@@ -7,6 +7,7 @@ node_modules/
 # Build, Framework & TypeScript Caches
 .turbo/
 .next/
+.next-build/
 .next-e2e/
 .open-next/
 .vercel/

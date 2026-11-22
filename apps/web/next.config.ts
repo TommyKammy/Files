@@ -25,8 +25,11 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
-  // E2E runs use a dedicated Next build/dev directory so `next dev` on :3000
-  // (which holds .next/dev/lock) and the Playwright web server never collide.
+  // Allow both localhost and 127.0.0.1 in `next dev` so `/_next/hmr` and
+  // Turbopack React Flight debugChannel hydration never stall on 127.0.0.1.
+  allowedDevOrigins: ['127.0.0.1', 'localhost'],
+  // E2E runs and production builds use dedicated Next directories so `next dev`
+  // on :3000 (which holds .next/dev/lock) is never clobbered.
   distDir: process.env.NEXT_DIST_DIR?.trim() || '.next',
   async headers() {
     return [

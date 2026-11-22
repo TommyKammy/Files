@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev --port 3000",
-    "build": "next build",
+    "build": "NEXT_DIST_DIR=.next-build next build",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-unit-tests.mjs",
     "start": "next start",

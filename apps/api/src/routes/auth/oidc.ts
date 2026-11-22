@@ -38,6 +38,7 @@ import {
   getCallbackBaseOrigin,
   getClientSecretForProvider,
   issueSessionForUser,
+  pickRepresentativeDevAccount,
   recordAuthAudit,
   resolveProviderById,
   sanitizeReturnTo,
@@ -90,6 +91,30 @@ export function registerOidcRoutes(routes: Hono<OidcHonoEnv>) {
             },
             403
           );
+        }
+        const target =
+          (await pickRepresentativeDevAccount(
+            c.env.DB,
+            requestedTenantId,
+            'sys_admin'
+          )) ??
+          (await pickRepresentativeDevAccount(
+            c.env.DB,
+            requestedTenantId,
+            'member'
+          ));
+        if (target) {
+          await issueSessionForUser(c, {
+            tenantId: target.tenant_id,
+            userId: target.id,
+            email: target.email,
+            ipAddress: resolveClientIp(c),
+            auditAction: 'auth.dev_login',
+            auditMetadata: {
+              role: target.role,
+              mode: 'local_login_fallback',
+            },
+          });
         }
         return c.redirect(sanitizeReturnTo(c.req.query('returnTo')), 302);
       }
