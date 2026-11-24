@@ -30,9 +30,16 @@ export function useWorkspaceData({
   const authChecked = snapshot.authStatus !== 'unknown';
 
   const [directoryLoadingMore, setDirectoryLoadingMore] = useState(false);
+  const [bootstrapError, setBootstrapError] = useState<string | null>(null);
+  const [bootstrapRetryToken, setBootstrapRetryToken] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const trash = useWorkspaceTrash();
+
+  const retryBootstrap = useCallback(() => {
+    setBootstrapError(null);
+    setBootstrapRetryToken((token) => token + 1);
+  }, []);
 
   const nextCursor = isTrashView ? trash.nextCursor : directory.nextCursor;
   const loadingMore = isTrashView ? trash.loadingMore : directoryLoadingMore;
@@ -43,21 +50,32 @@ export function useWorkspaceData({
 
   useEffect(() => {
     let cancelled = false;
+    setBootstrapError(null);
     void (async () => {
-      const hydrated = await syncStore.hydrateFromScopeHint();
-      if (!cancelled && hydrated && !isTrashView) {
-        void syncStore
-          .ensureDirectoryLoaded(folderId, { sortBy, sortDir })
-          .catch(() => undefined);
+      try {
+        const hydrated = await syncStore.hydrateFromScopeHint();
+        if (!cancelled && hydrated && !isTrashView) {
+          void syncStore
+            .ensureDirectoryLoaded(folderId, { sortBy, sortDir })
+            .catch(() => undefined);
+        }
+        await syncStore.bootstrap({ force: bootstrapRetryToken > 0 });
+      } catch (err) {
+        if (!cancelled) {
+          setBootstrapError(
+            err instanceof ApiClientError
+              ? err.message
+              : 'API サーバーとの通信に失敗しました'
+          );
+        }
       }
-      await syncStore.bootstrap();
     })();
     return () => {
       cancelled = true;
     };
-    // Initial SWR hydration + bootstrap once on mount
+    // Initial SWR hydration + bootstrap on mount or explicit retry
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncStore]);
+  }, [syncStore, bootstrapRetryToken]);
 
   const loadActiveView = useCallback(
     async (options?: { force?: boolean }) => {
@@ -129,6 +147,8 @@ export function useWorkspaceData({
     pinnedFolders,
     user,
     authChecked,
+    bootstrapError,
+    retryBootstrap,
     trash,
     trashError: trash.error,
     error,

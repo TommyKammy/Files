@@ -94,6 +94,8 @@ export function WorkspaceFileBrowser() {
     pinnedFolders,
     user,
     authChecked,
+    bootstrapError,
+    retryBootstrap,
     trash,
     trashError,
     error,
@@ -727,6 +729,8 @@ export function WorkspaceFileBrowser() {
     return (
       <WorkspaceAuthGate
         authChecked={authChecked}
+        bootstrapError={bootstrapError}
+        onRetryBootstrap={retryBootstrap}
         user={user}
         sessionError={snapshot.sessionError}
         syncStore={syncStore}

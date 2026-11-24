@@ -1,6 +1,6 @@
 'use client';
 
-import { Loader2 } from 'lucide-react';
+import { AlertCircle, Loader2, RefreshCw } from 'lucide-react';
 import { AppShellRail } from '@/components/AppShellRail';
 import { SignInCard } from '@/components/SignInCard';
 import { WorkspaceFavoritesView } from '@/components/WorkspaceFavoritesView';
@@ -16,6 +16,8 @@ import type { AuthUser, SearchResultItem } from '@/types/files';
 
 export interface WorkspaceAuthGateProps {
   authChecked: boolean;
+  bootstrapError?: string | null;
+  onRetryBootstrap?: () => void;
   user: AuthUser | null;
   sessionError: {
     code?: string | null;
@@ -31,11 +33,48 @@ export interface WorkspaceAuthGateProps {
  */
 export function WorkspaceAuthGate({
   authChecked,
+  bootstrapError = null,
+  onRetryBootstrap,
   user,
   sessionError,
   syncStore,
 }: WorkspaceAuthGateProps) {
   if (!authChecked) {
+    if (bootstrapError) {
+      return (
+        <main className="flex min-h-screen items-center justify-center bg-[#efeff1] px-4 py-10">
+          <div
+            role="alert"
+            className="w-full max-w-md space-y-4 rounded-xl border border-red-200 bg-white p-6 text-center shadow-xs"
+          >
+            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-red-50 text-red-600">
+              <AlertCircle className="h-5 w-5" />
+            </div>
+            <div className="space-y-1">
+              <h1 className="text-base font-semibold text-slate-900">
+                API サーバーに接続できません
+              </h1>
+              <p className="text-xs leading-relaxed text-slate-600">
+                {bootstrapError}
+              </p>
+              <p className="text-[0.6875rem] text-slate-400">
+                ローカル開発環境では API サーバー（ポート 8787）が起動しているか確認してください。
+              </p>
+            </div>
+            {onRetryBootstrap && (
+              <button
+                type="button"
+                onClick={onRetryBootstrap}
+                className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md bg-[#111214] px-4 text-xs font-medium text-white transition hover:bg-slate-800"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>再試行</span>
+              </button>
+            )}
+          </div>
+        </main>
+      );
+    }
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#efeff1] text-sm text-slate-500">
         <Loader2 className="mr-2 h-4 w-4 animate-spin text-blue-600" />
