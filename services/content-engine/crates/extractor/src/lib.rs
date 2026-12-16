@@ -492,6 +492,59 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ooxml_archives_missing_required_document_parts() {
+        let plain_zip = build_test_zip(
+            &[("readme.txt", b"not an office doc")],
+            ZipCompressionMode::Deflate,
+        );
+        for (mime, name) in [
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "fake.docx",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "fake.xlsx",
+            ),
+            (
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "fake.pptx",
+            ),
+        ] {
+            assert!(matches!(
+                extract_text(
+                    &plain_zip,
+                    mime,
+                    name,
+                    1000,
+                    &ExtractLimits::default(),
+                    None
+                ),
+                Err(ExtractError::MalformedInput(_))
+            ));
+        }
+
+        let shared_only_xlsx = build_test_zip(
+            &[(
+                "xl/sharedStrings.xml",
+                br#"<sst><si><t>Orphan</t></si></sst>"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        assert!(matches!(
+            extract_text(
+                &shared_only_xlsx,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "no-sheets.xlsx",
+                1000,
+                &ExtractLimits::default(),
+                None,
+            ),
+            Err(ExtractError::MalformedInput(_))
+        ));
+    }
+
+    #[test]
     fn extracts_cdata_from_docx_xlsx_and_pptx_without_unescaping_and_respects_budget() {
         let docx = build_test_zip(
             &[(

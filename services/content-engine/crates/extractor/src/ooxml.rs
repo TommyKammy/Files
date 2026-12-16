@@ -614,7 +614,9 @@ pub fn extract_ooxml_text(
 ) -> Result<String, ExtractError> {
     let entries = parse_central_directory(bytes_non_empty(input)?, kind, limits)?;
     if entries.is_empty() {
-        return Ok(String::new());
+        return Err(ExtractError::MalformedInput(
+            "OOXML archive is missing required document parts".to_string(),
+        ));
     }
 
     let mut total_decompressed = 0usize;
@@ -625,7 +627,9 @@ pub fn extract_ooxml_text(
     match kind {
         OoxmlKind::Docx => {
             let Some(doc) = by_name.get("word/document.xml") else {
-                return Ok(String::new());
+                return Err(ExtractError::MalformedInput(
+                    "DOCX archive is missing word/document.xml".to_string(),
+                ));
             };
             let xml = read_zip_entry_xml(input, doc, &mut total_decompressed, limits, cancel)?;
             extract_docx_xml(&xml, limits, &mut expanded_remaining, cancel)
@@ -646,6 +650,11 @@ pub fn extract_ooxml_text(
                 })
                 .collect();
             sheets.sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
+            if sheets.is_empty() {
+                return Err(ExtractError::MalformedInput(
+                    "XLSX archive is missing worksheet XML parts".to_string(),
+                ));
+            }
 
             let mut out = String::new();
             for (_, sheet) in sheets {
@@ -685,6 +694,11 @@ pub fn extract_ooxml_text(
                 })
                 .collect();
             slides.sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
+            if slides.is_empty() {
+                return Err(ExtractError::MalformedInput(
+                    "PPTX archive is missing slide XML parts".to_string(),
+                ));
+            }
 
             let mut out = String::new();
             for (_, slide) in slides {
