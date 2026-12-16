@@ -31,11 +31,12 @@ async function main(): Promise<void> {
   const dbHandle = createOltpDb(databaseUrl);
 
   const startWorker = process.env.OLTP_OUTBOX_WORKER_ENABLED !== 'false';
+  const supervise = process.env.OLTP_PG_BOSS_SUPERVISE !== 'false';
   const boss = new PgBoss({
     connectionString: databaseUrl,
     migrate: false,
     createSchema: false,
-    supervise: false,
+    supervise,
   });
 
   boss.on('error', (err) => {
@@ -47,26 +48,29 @@ async function main(): Promise<void> {
   let worker: OutboxWorker | null = null;
   if (startWorker) {
     const existingQueue = await boss.getQueue(OLTP_OUTBOX_QUEUE);
-    if (existingQueue) {
-      worker = new OutboxWorker({
-        db: dbHandle.db,
-        boss,
-        sinks: {
-          retraced: async (event) => {
-            // Phase 2 Issue 2.4 connects Retraced delivery here.
-            console.info(
-              JSON.stringify({
-                component: 'outbox-worker',
-                sink: event.sink,
-                eventType: event.event_type,
-                operationId: event.operation_id,
-              })
-            );
-          },
-        },
-      });
-      await worker.start();
+    if (!existingQueue) {
+      throw new Error(
+        `Required pg-boss queue "${OLTP_OUTBOX_QUEUE}" is not provisioned; run OLTP migrations before starting server`
+      );
     }
+    worker = new OutboxWorker({
+      db: dbHandle.db,
+      boss,
+      sinks: {
+        retraced: async (event) => {
+          // Phase 2 Issue 2.4 connects Retraced delivery here.
+          console.info(
+            JSON.stringify({
+              component: 'outbox-worker',
+              sink: event.sink,
+              eventType: event.event_type,
+              operationId: event.operation_id,
+            })
+          );
+        },
+      },
+    });
+    await worker.start();
   }
 
   const app = createOltpApp({ db: dbHandle.db, boss });

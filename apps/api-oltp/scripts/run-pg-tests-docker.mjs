@@ -65,15 +65,19 @@ async function main() {
     const port = match[1];
 
     let ready = false;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
+    for (let attempt = 0; attempt < 60; attempt += 1) {
       const probe = run('docker', [
         'exec',
         containerName,
-        'pg_isready',
+        'psql',
+        '-h',
+        '127.0.0.1',
         '-U',
         'postgres',
         '-d',
         dbName,
+        '-c',
+        'SELECT 1',
       ]);
       if (probe.status === 0) {
         ready = true;

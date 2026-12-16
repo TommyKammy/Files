@@ -95,7 +95,9 @@ export async function enqueueOutboxEvent(
       },
       {
         db: kyselyTxAsBossDb(tx),
-        singletonKey: outboxEventId,
+        singletonKey: `${outboxEventId}:attempt:0`,
+        retryLimit: 3,
+        expireInSeconds: 60,
       }
     );
   }
@@ -287,7 +289,12 @@ export async function redriveDeadLetterEvent(
         tenantId: input.tenantId,
         outboxEventId: input.eventId,
       },
-      { db: kyselyTxAsBossDb(tx) }
+      {
+        db: kyselyTxAsBossDb(tx),
+        singletonKey: `${input.eventId}:redrive:${crypto.randomUUID()}`,
+        retryLimit: 3,
+        expireInSeconds: 60,
+      }
     );
   }
 

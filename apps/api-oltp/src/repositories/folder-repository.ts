@@ -35,6 +35,23 @@ function isPgUniqueViolation(err: unknown): boolean {
   );
 }
 
+/**
+ * Transaction-scoped advisory lock per `(tenantId, idempotencyKey)` so concurrent
+ * overlapping retries reconcile instead of racing to `NAME_CONFLICT` / `VERSION_CONFLICT`.
+ */
+export async function lockIdempotencyKey(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  idempotencyKey: string
+): Promise<void> {
+  await sql`
+    SELECT pg_advisory_xact_lock(
+      hashtext('oltp_idempotency'),
+      hashtext(${`${tenantId}:${idempotencyKey}`})
+    )
+  `.execute(tx);
+}
+
 async function checkOrLockIdempotency<T>(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
@@ -43,12 +60,7 @@ async function checkOrLockIdempotency<T>(
   payloadHash: string
 ): Promise<{ replay: T } | null> {
   if (!idempotencyKey) return null;
-  await sql`
-    SELECT pg_advisory_xact_lock(
-      hashtext('oltp_idempotency'),
-      hashtext(${`${tenantId}:${idempotencyKey}`})
-    )
-  `.execute(tx);
+  await lockIdempotencyKey(tx, tenantId, idempotencyKey);
 
   const existing = await tx
     .selectFrom('operation_idempotency')
@@ -71,10 +83,10 @@ async function checkOrLockIdempotency<T>(
 /**
  * Serialize folder hierarchy mutations (`createFolder`, `moveFolderSubtree`) per
  * tenant so concurrent subtree moves and descendant creations never observe
- * stale closure ancestry. Always acquired AFTER any idempotency lock and BEFORE
- * folder row `FOR UPDATE` locks.
+ * stale closure ancestry, and authorization checks cannot be invalidated while waiting.
+ * Always acquired AFTER any idempotency lock and BEFORE folder row `FOR UPDATE` locks.
  */
-async function lockTenantFolderHierarchy(
+export async function lockTenantFolderHierarchy(
   tx: Transaction<OltpDatabase>,
   tenantId: string
 ): Promise<void> {

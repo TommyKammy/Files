@@ -69,15 +69,9 @@ describe.skipIf(!ADMIN_URL)(
       const firstMig = await runOltpMigrations(adminPool, { installPgBoss: true });
       expect(firstMig.appliedMigrations).toEqual(['0001_oltp_core_and_rls']);
 
-      // Re-run migration to confirm idempotency under advisory lock.
+      // Re-run migration to confirm idempotency under advisory lock (also provisions OLTP_OUTBOX_QUEUE).
       const secondMig = await runOltpMigrations(adminPool, { installPgBoss: true });
       expect(secondMig.appliedMigrations).toEqual([]);
-
-      // Ensure pg-boss queue metadata is provisioned by migrator role before locking down runtime role.
-      const bossAdmin = new PgBoss({ connectionString: ADMIN_URL!, migrate: true });
-      await bossAdmin.start();
-      await bossAdmin.createQueue(OLTP_OUTBOX_QUEUE, { retryLimit: 2, retryDelay: 1 });
-      await bossAdmin.stop({ graceful: true, timeout: 5_000 });
 
       await provisionAppRuntimeRole(adminPool, {
         roleName: APP_ROLE,
@@ -1195,10 +1189,10 @@ describe.skipIf(!ADMIN_URL)(
           sinks: {},
         });
 
-        // First attempt fails -> throws so pg-boss reschedules instead of silently completing.
+        // First attempt schedules durable retry dispatch cleanly inside tx -> returns 'retried'.
         await expect(
           relayWorker.processSingleDispatch({ tenantId, outboxEventId: missingEventId })
-        ).rejects.toThrow('No registered sink handler for sink=unregistered_sink');
+        ).resolves.toBe('retried');
 
         // Second attempt exhausts maxAttempts=2 -> moves cleanly to dead_letter.
         const secondAttempt = await relayWorker.processSingleDispatch({
@@ -1209,6 +1203,257 @@ describe.skipIf(!ADMIN_URL)(
       } finally {
         await bossStub.stop({ graceful: true, timeout: 5_000 });
       }
+    });
+
+    it('PR #12 Codex round-2 regressions: runs supervision under files_app, honors 5-attempt outbox budget, revalidates move authz under lock, and paginates Unicode DB keys cleanly', async () => {
+      const tenantId = `tenant-codex2-${crypto.randomUUID().slice(0, 8)}`;
+      const adminId = 'u-c2-admin';
+      const memberId = 'u-c2-member';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Codex2 Tenant', slug: tenantId }).execute();
+        await tx
+          .insertInto('users')
+          .values([
+            { id: adminId, tenant_id: tenantId, email: 'admin@c2.test', display_name: 'Admin', role: 'sys_admin' },
+            { id: memberId, tenant_id: tenantId, email: 'member@c2.test', display_name: 'Member', role: 'member' },
+          ])
+          .execute();
+      });
+
+      // 1. Findings 4955032629 & 4955032636 & 4955032620:
+      //    Start PgBoss with supervise=true as non-superuser files_app, confirm runOltpMigrations
+      //    provisioned OLTP_OUTBOX_QUEUE, and drive a 5-attempt failing sink to dead_letter.
+      const supervisedBoss = new PgBoss({
+        connectionString: appUrl,
+        migrate: false,
+        createSchema: false,
+        supervise: true,
+      });
+      await supervisedBoss.start();
+      let handledAttempts = 0;
+      const supervisedWorker = new OutboxWorker({
+        db: appDbHandle.db,
+        boss: supervisedBoss,
+        retryBackoffMs: 0,
+        pollingIntervalSeconds: 0.5,
+        sinks: {
+          flaky_five: async () => {
+            handledAttempts += 1;
+            throw new Error(`boom attempt ${handledAttempts}`);
+          },
+        },
+      });
+      try {
+        const queueMeta = await supervisedBoss.getQueue(OLTP_OUTBOX_QUEUE);
+        expect(queueMeta?.name).toBe(OLTP_OUTBOX_QUEUE);
+        await supervisedWorker.start();
+
+        let fiveAttemptEventId = '';
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const enq = await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId,
+              operationId: crypto.randomUUID(),
+              eventType: 'audit.test',
+              sink: 'flaky_five',
+              payload: { k: 1 },
+              maxAttempts: 5,
+            },
+            supervisedBoss
+          );
+          fiveAttemptEventId = enq.outboxEventId;
+        });
+
+        let finalStatus: string | undefined;
+        let finalAttempts = 0;
+        for (let i = 0; i < 60; i += 1) {
+          await sleep(150);
+          const row = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+            tx
+              .selectFrom('outbox_events')
+              .select(['status', 'attempts'])
+              .where('id', '=', fiveAttemptEventId)
+              .executeTakeFirst()
+          );
+          if (row?.status === 'dead_letter') {
+            finalStatus = row.status;
+            finalAttempts = row.attempts;
+            break;
+          }
+        }
+        expect(finalStatus).toBe('dead_letter');
+        expect(finalAttempts).toBe(5);
+        expect(handledAttempts).toBe(5);
+      } finally {
+        await supervisedWorker.stop();
+        await supervisedBoss.stop({ graceful: true, timeout: 5_000 });
+      }
+
+      // 2. Finding 4955032610: Concurrent move losing inherited editor grant fails 403 after hierarchy lock wakeup.
+      const setupFolders = await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const grantedParent = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: null,
+          name: 'GrantedParent',
+        });
+        const isolatedDest = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: null,
+          name: 'IsolatedDest',
+        });
+        const memberDest = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: null,
+          name: 'MemberDest',
+        });
+        const childToMove = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: grantedParent.folderId,
+          name: 'ContestedChild',
+        });
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: grantedParent.folderId,
+              grantee_type: 'user',
+              grantee_id: memberId,
+              role: 'editor',
+              granted_by: adminId,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: memberDest.folderId,
+              grantee_type: 'user',
+              grantee_id: memberId,
+              role: 'editor',
+              granted_by: adminId,
+            },
+          ])
+          .execute();
+        return { grantedParent, isolatedDest, memberDest, childToMove };
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+      let httpMovePromise: Promise<Response> | null = null;
+      await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        moveFolderSubtree(tx, {
+          tenantId,
+          actorId: adminId,
+          folderId: setupFolders.childToMove.folderId,
+          targetParentId: setupFolders.isolatedDest.folderId,
+          beforeCommitHook: async () => {
+            // Fire concurrent HTTP move while admin holds the hierarchy lock.
+            httpMovePromise = Promise.resolve(
+              app.fetch(
+                new Request(`http://127.0.0.1/v1/oltp/folders/${setupFolders.childToMove.folderId}/move`, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-Oltp-Tenant-Id': tenantId,
+                    'X-Oltp-User-Id': memberId,
+                  },
+                  body: JSON.stringify({ targetParentId: setupFolders.memberDest.folderId }),
+                })
+              )
+            );
+            await sleep(120);
+          },
+        })
+      );
+      const concurrentHttpRes = await httpMovePromise!;
+      expect(concurrentHttpRes.status).toBe(403);
+
+      // Verify child stayed in IsolatedDest (not moved by revoked member).
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const row = await tx
+          .selectFrom('folders')
+          .select('parent_id')
+          .where('id', '=', setupFolders.childToMove.folderId)
+          .executeTakeFirst();
+        expect(row?.parent_id).toBe(setupFolders.isolatedDest.folderId);
+      });
+
+      // 3. Finding 4955032645: Keyset pagination uses DB lower(name) sort keys across Unicode casing (`ΟΣ`, `Ωmega`, `αβγ`).
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const uniRoot = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: null,
+          name: 'UnicodeRoot',
+        });
+        for (const name of ['ΟΣ', 'Ωmega', 'αβγ']) {
+          const sub = await createFolder(tx, {
+            tenantId,
+            actorId: adminId,
+            parentId: uniRoot.folderId,
+            name,
+          });
+          await tx
+            .insertInto('files')
+            .values({
+              id: `file-${sub.folderId}`,
+              tenant_id: tenantId,
+              folder_id: uniRoot.folderId,
+              name: `${name}.txt`,
+              mime_type: 'text/plain',
+              size_bytes: '10',
+              created_by: adminId,
+              updated_by: adminId,
+            })
+            .execute();
+        }
+
+        const adminUser: OltpAuthUser = {
+          id: adminId,
+          tenantId,
+          email: 'admin@c2.test',
+          role: 'sys_admin',
+          userType: 'member',
+          status: 'active',
+        };
+
+        const seenFolders: string[] = [];
+        let fCursor: string | null = null;
+        for (let guard = 0; guard < 10; guard += 1) {
+          const page = await listAuthorizedFolders(tx, adminUser, {
+            parentId: uniRoot.folderId,
+            limit: 1,
+            cursor: decodeKeysetCursor(fCursor),
+          });
+          seenFolders.push(...page.items.map((i) => i.name));
+          fCursor = page.nextCursor;
+          if (!fCursor) break;
+        }
+        expect(seenFolders).toHaveLength(3);
+        expect(new Set(seenFolders)).toEqual(new Set(['ΟΣ', 'Ωmega', 'αβγ']));
+
+        const seenFiles: string[] = [];
+        let flCursor: string | null = null;
+        for (let guard = 0; guard < 10; guard += 1) {
+          const page = await listAndSearchAuthorizedFiles(tx, adminUser, {
+            folderId: uniRoot.folderId,
+            limit: 1,
+            cursor: decodeKeysetCursor(flCursor),
+          });
+          seenFiles.push(...page.items.map((i) => i.name));
+          flCursor = page.nextCursor;
+          if (!flCursor) break;
+        }
+        expect(seenFiles).toHaveLength(3);
+        expect(new Set(seenFiles)).toEqual(new Set(['ΟΣ.txt', 'Ωmega.txt', 'αβγ.txt']));
+      });
     });
   }
 );

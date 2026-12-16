@@ -1,6 +1,6 @@
-import type { Kysely } from 'kysely';
+import type { Kysely, Transaction } from 'kysely';
 import type { Job, PgBoss } from 'pg-boss';
-import { withTenantTransaction } from '../db/connection.js';
+import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
 import type { OltpDatabase, OutboxEventRow } from '../db/types.js';
 import {
   claimOutboxEvent,
@@ -66,6 +66,30 @@ export class OutboxWorker {
     }
   }
 
+  private async scheduleRetryDispatchInTx(
+    tx: Transaction<OltpDatabase>,
+    event: Pick<OutboxEventRow, 'id' | 'tenant_id' | 'operation_id' | 'sink' | 'attempts'>,
+    retryDelayMs: number
+  ): Promise<void> {
+    const startAfterSeconds = Math.max(0, Math.ceil(retryDelayMs / 1000));
+    await this.boss.send(
+      OLTP_OUTBOX_QUEUE,
+      {
+        tenantId: event.tenant_id,
+        outboxEventId: event.id,
+        operationId: event.operation_id,
+        sink: event.sink,
+      },
+      {
+        db: kyselyTxAsBossDb(tx),
+        startAfter: startAfterSeconds,
+        singletonKey: `${event.id}:retry:${event.attempts}:${Date.now()}`,
+        retryLimit: 3,
+        expireInSeconds: 60,
+      }
+    );
+  }
+
   async processSingleDispatch(data: OutboxDispatchPayload): Promise<'delivered' | 'retried' | 'dead_letter' | 'empty'> {
     const claimed = await withTenantTransaction(this.db, data.tenantId, (tx) =>
       claimOutboxEvent(tx, {
@@ -77,18 +101,21 @@ export class OutboxWorker {
 
     if (!claimed) {
       if (data.outboxEventId) {
-        const pendingState = await withTenantTransaction(this.db, data.tenantId, (tx) =>
-          tx
+        const reschedule = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
+          const row = await tx
             .selectFrom('outbox_events')
-            .select('status')
+            .select(['id', 'tenant_id', 'operation_id', 'sink', 'attempts', 'status'])
             .where('tenant_id', '=', data.tenantId)
             .where('id', '=', data.outboxEventId!)
-            .executeTakeFirst()
-        );
-        if (pendingState && (pendingState.status === 'pending' || pendingState.status === 'processing')) {
-          throw new Error(
-            `Outbox event ${data.outboxEventId} is currently ${pendingState.status} and not yet claimable`
-          );
+            .executeTakeFirst();
+          if (row && (row.status === 'pending' || row.status === 'processing')) {
+            await this.scheduleRetryDispatchInTx(tx, row, Math.max(1_000, this.retryBackoffMs));
+            return true;
+          }
+          return false;
+        });
+        if (reschedule) {
+          return 'retried';
         }
       }
       return 'empty';
@@ -98,19 +125,20 @@ export class OutboxWorker {
     const handler = this.sinks[event.sink];
     if (!handler) {
       const errMessage = `No registered sink handler for sink=${event.sink}`;
-      const failOutcome = await withTenantTransaction(this.db, data.tenantId, (tx) =>
-        failOutboxEvent(tx, {
+      const failOutcome = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
+        const res = await failOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
           errorMessage: errMessage,
           retryBackoffMs: this.retryBackoffMs,
-        })
-      );
-      if (failOutcome.deadLettered) {
-        return 'dead_letter';
-      }
-      throw new Error(errMessage);
+        });
+        if (res.applied && !res.deadLettered) {
+          await this.scheduleRetryDispatchInTx(tx, event, this.retryBackoffMs);
+        }
+        return res;
+      });
+      return failOutcome.deadLettered ? 'dead_letter' : 'retried';
     }
 
     try {
@@ -125,20 +153,20 @@ export class OutboxWorker {
       return 'delivered';
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const failOutcome = await withTenantTransaction(this.db, data.tenantId, (tx) =>
-        failOutboxEvent(tx, {
+      const failOutcome = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
+        const res = await failOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
           errorMessage: message,
           retryBackoffMs: this.retryBackoffMs,
-        })
-      );
-      if (failOutcome.deadLettered) {
-        return 'dead_letter';
-      }
-      // Throw so pg-boss reschedules according to queue retry settings.
-      throw err;
+        });
+        if (res.applied && !res.deadLettered) {
+          await this.scheduleRetryDispatchInTx(tx, event, this.retryBackoffMs);
+        }
+        return res;
+      });
+      return failOutcome.deadLettered ? 'dead_letter' : 'retried';
     }
   }
 }

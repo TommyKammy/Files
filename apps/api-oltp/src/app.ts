@@ -18,6 +18,8 @@ import {
 } from './repositories/authorization-repository.js';
 import {
   createFolder,
+  lockIdempotencyKey,
+  lockTenantFolderHierarchy,
   moveFolderSubtree,
   OltpDomainError,
 } from './repositories/folder-repository.js';
@@ -212,6 +214,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
     try {
       const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        if (idempotencyKey) {
+          await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+        }
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+
         if (parentId !== null) {
           const access = await resolveTargetAccess(tx, user, 'folder', parentId);
           if (!access) {
@@ -319,6 +326,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
     try {
       const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        if (idempotencyKey) {
+          await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+        }
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+
         const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
         if (!srcAccess) {
           throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');

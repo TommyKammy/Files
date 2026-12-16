@@ -5,7 +5,8 @@ import {
   type MigrationProvider,
 } from 'kysely/migration';
 import { Pool } from 'pg';
-import { getConstructionPlans } from 'pg-boss';
+import { getConstructionPlans, PgBoss } from 'pg-boss';
+import { OLTP_OUTBOX_QUEUE } from '../outbox/outbox-service.js';
 import * as migration0001 from './migrations/0001_oltp_core_and_rls.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
@@ -64,6 +65,40 @@ export async function runOltpMigrations(
       if (!existsRes.rows[0]?.reg) {
         const ddl = getConstructionPlans(schema);
         await client.query(ddl);
+      }
+
+      // Ensure the outbox dispatch queue exists before runtime roles start.
+      const bossAdmin = new PgBoss({
+        db: {
+          async executeSql(text, values) {
+            const res = await adminPool.query(text, values ? [...values] : []);
+            if (Array.isArray(res)) {
+              return { rows: res.flatMap((r) => r.rows ?? []) };
+            }
+            return { rows: res.rows ?? [] };
+          },
+        },
+        schema,
+        migrate: true,
+        createSchema: false,
+        supervise: false,
+      });
+      const bossErrors: Error[] = [];
+      bossAdmin.on('error', (err) => {
+        bossErrors.push(err);
+      });
+      await bossAdmin.start();
+      try {
+        await bossAdmin.createQueue(OLTP_OUTBOX_QUEUE, {
+          retryLimit: 3,
+          retryDelay: 1,
+          expireInSeconds: 60,
+        });
+      } finally {
+        await bossAdmin.stop({ graceful: true, timeout: 5_000 });
+      }
+      if (bossErrors.length > 0) {
+        throw bossErrors[0];
       }
     }
 
@@ -127,6 +162,9 @@ export async function provisionAppRuntimeRole(
     );
     await adminPool.query(
       `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${pgBossSchema} TO ${roleIdent}`
+    );
+    await adminPool.query(
+      `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA ${pgBossSchema} TO ${roleIdent}`
     );
   }
 }

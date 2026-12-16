@@ -408,6 +408,7 @@ export async function listAuthorizedFolders(
     id: string;
     parent_id: string | null;
     name: string;
+    sort_key: string;
     depth: number;
     version: string;
     is_pinned: boolean;
@@ -417,6 +418,7 @@ export async function listAuthorizedFolders(
     SELECT f.id,
            f.parent_id,
            f.name,
+           lower(f.name) AS sort_key,
            f.depth,
            f.version::text AS version,
            f.is_pinned,
@@ -476,10 +478,10 @@ export async function listAuthorizedFolders(
     };
   });
 
-  const last = items[items.length - 1];
+  const lastRow = slice[slice.length - 1];
   const nextCursor =
-    hasMore && last
-      ? encodeKeysetCursor({ sortVal: last.name.toLowerCase(), id: last.id })
+    hasMore && lastRow
+      ? encodeKeysetCursor({ sortVal: lastRow.sort_key, id: lastRow.id })
       : null;
 
   return { items, totalCount, nextCursor };
@@ -551,6 +553,7 @@ export async function listAndSearchAuthorizedFiles(
     id: string;
     folder_id: string | null;
     name: string;
+    sort_key: string;
     extension: string | null;
     mime_type: string;
     size_bytes: string;
@@ -561,6 +564,7 @@ export async function listAndSearchAuthorizedFiles(
     SELECT fl.id,
            fl.folder_id,
            fl.name,
+           lower(fl.name) AS sort_key,
            fl.extension,
            fl.mime_type,
            fl.size_bytes::text AS size_bytes,
@@ -627,7 +631,7 @@ export async function listAndSearchAuthorizedFiles(
   const last = slice[slice.length - 1];
   const nextCursor =
     hasMore && last
-      ? encodeKeysetCursor({ sortVal: last.name.toLowerCase(), id: last.id })
+      ? encodeKeysetCursor({ sortVal: last.sort_key, id: last.id })
       : null;
 
   return { items, totalCount, nextCursor };
