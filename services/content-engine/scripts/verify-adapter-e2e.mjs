@@ -58,7 +58,7 @@ function startEngine(port, internalToken) {
       ...process.env,
       CONTENT_ENGINE_BIND_ADDR: `127.0.0.1:${port}`,
       CONTENT_ENGINE_INTERNAL_TOKEN: internalToken,
-      CONTENT_ENGINE_MAX_BODY_BYTES: '10485760',
+      CONTENT_ENGINE_MAX_BODY_BYTES: '150994944',
       CONTENT_ENGINE_REQUEST_TIMEOUT_MS: '5000',
       CONTENT_ENGINE_MAX_CONCURRENCY: '16',
     },

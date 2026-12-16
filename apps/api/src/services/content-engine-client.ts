@@ -51,6 +51,7 @@ export interface ContentEngineEnvLike {
   CONTENT_ENGINE_BASE_URL?: string;
   CONTENT_ENGINE_INTERNAL_TOKEN?: string;
   CONTENT_ENGINE_TIMEOUT_MS?: string;
+  CONTENT_ENGINE_MAX_BODY_BYTES?: string;
   CONTENT_ENGINE_MAX_CONCURRENCY?: string;
   CONTENT_ENGINE_CIRCUIT_FAILURE_THRESHOLD?: string;
   CONTENT_ENGINE_CIRCUIT_RESET_MS?: string;
@@ -62,6 +63,7 @@ export interface ContentEngineConfig {
   baseUrl: string;
   internalToken: string;
   timeoutMs: number;
+  maxBodyBytes: number;
   maxConcurrency: number;
   circuitFailureThreshold: number;
   circuitResetMs: number;
@@ -193,6 +195,8 @@ export interface ContentEngineClientDeps {
 const SCHEMA_VERSION = 1;
 const MIN_INTERNAL_TOKEN_BYTES = 32;
 const DEFAULT_TIMEOUT_MS = 5000;
+const DEFAULT_MAX_BODY_BYTES = 144 * 1024 * 1024;
+const HARD_MAX_BODY_BYTES = 160 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENCY = 8;
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3;
 const DEFAULT_CIRCUIT_RESET_MS = 15_000;
@@ -406,6 +410,13 @@ export function parseContentEngineConfig(env: ContentEngineEnvLike): ContentEngi
       100,
       300_000
     ),
+    maxBodyBytes: parseStrictBoundedInt(
+      env.CONTENT_ENGINE_MAX_BODY_BYTES,
+      'CONTENT_ENGINE_MAX_BODY_BYTES',
+      DEFAULT_MAX_BODY_BYTES,
+      1,
+      HARD_MAX_BODY_BYTES
+    ),
     maxConcurrency: parseStrictBoundedInt(
       env.CONTENT_ENGINE_MAX_CONCURRENCY,
       'CONTENT_ENGINE_MAX_CONCURRENCY',
@@ -428,6 +439,20 @@ export function parseContentEngineConfig(env: ContentEngineEnvLike): ContentEngi
       300_000
     ),
   };
+}
+
+export function estimateZipRequestBytes(
+  req: Pick<ZipBuildRequest, 'tenantId' | 'operationId' | 'entries'>
+): number {
+  const encoder = new TextEncoder();
+  let total =
+    256 + encoder.encode(req.tenantId).byteLength + encoder.encode(req.operationId).byteLength;
+  for (const entry of req.entries) {
+    const base64Len = Math.ceil(entry.data.byteLength / 3) * 4;
+    const pathLen = encoder.encode(entry.archivePath).byteLength;
+    total += 160 + pathLen * 2 + base64Len;
+  }
+  return total;
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {
@@ -508,6 +533,10 @@ export class ContentEngineClient {
 
   updateInternalToken(token: string): void {
     this.internalToken = token;
+  }
+
+  getMaxBodyBytes(): number {
+    return this.config.maxBodyBytes;
   }
 
   getDiagnostics(): ContentEngineDiagnostics {
@@ -819,6 +848,15 @@ export class ContentEngineClient {
 
   async buildZip(req: ZipBuildRequest): Promise<ZipBuildResult> {
     const corrId = sanitizeCorrelationId(req.correlationId);
+    const estimatedBytes = estimateZipRequestBytes(req);
+    if (estimatedBytes > this.config.maxBodyBytes) {
+      throw new ContentEngineError(
+        'LIMIT_EXCEEDED',
+        413,
+        `estimated ZIP request payload (${estimatedBytes} bytes) exceeds CONTENT_ENGINE_MAX_BODY_BYTES (${this.config.maxBodyBytes})`,
+        { retryable: false, correlationId: corrId }
+      );
+    }
     const fetchFn = this.getFetchFn();
 
     const wirePayload = {
@@ -1111,6 +1149,7 @@ export function getContentEngineClient(env: ContentEngineEnvLike): ContentEngine
   const cacheKey = [
     config.baseUrl,
     config.timeoutMs,
+    config.maxBodyBytes,
     config.maxConcurrency,
     config.circuitFailureThreshold,
     config.circuitResetMs,

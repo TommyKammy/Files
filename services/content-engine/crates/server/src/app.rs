@@ -652,11 +652,20 @@ fn attach_v1_layers(v1: Router<AppState>, state: AppState) -> Router<AppState> {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let extract_body_limit = state.config.max_body_bytes.min(32 * 1024 * 1024);
+    let dlp_body_limit = state.config.max_body_bytes.min(4 * 1024 * 1024);
+
     let v1_routes = attach_v1_layers(
         Router::new()
             .route("/zip", post(zip_build_handler))
-            .route("/extract", post(extract_handler))
-            .route("/dlp/scan", post(dlp_scan_handler)),
+            .route(
+                "/extract",
+                post(extract_handler).layer(DefaultBodyLimit::max(extract_body_limit)),
+            )
+            .route(
+                "/dlp/scan",
+                post(dlp_scan_handler).layer(DefaultBodyLimit::max(dlp_body_limit)),
+            ),
         state.clone(),
     );
 

@@ -43,7 +43,7 @@
 | `CONTENT_ENGINE_SOCKET_PATH` | 未設定 | 設定時は Unix Domain Socket（`0600`）で待ち受け |
 | `CONTENT_ENGINE_BIND_ADDR` | `127.0.0.1:8790` | `SOCKET_PATH` 未設定時の TCP バインド先 |
 | `CONTENT_ENGINE_ALLOW_NON_LOOPBACK` | `false` | 非 loopback TCP 許可フラグ（明示的設定なしは起動拒否） |
-| `CONTENT_ENGINE_MAX_BODY_BYTES` | `10485760` (10 MiB) | 最大リクエストボディ（上限 128 MiB） |
+| `CONTENT_ENGINE_MAX_BODY_BYTES` | `150994944` (144 MiB) | 最大リクエストボディ（上限 160 MiB。`/v1/extract` は 32 MiB、`/v1/dlp/scan` は 4 MiB で追加制限） |
 | `CONTENT_ENGINE_REQUEST_TIMEOUT_MS` | `15000` | リクエストタイムアウト（`100`〜`300000` ms） |
 | `CONTENT_ENGINE_MAX_CONCURRENCY` | `32` | 同時実行上限（`1`〜`1024`、超過時は `503 SERVICE_BUSY`） |
 

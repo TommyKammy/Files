@@ -88,6 +88,10 @@ export interface FileContentDeliveryInput {
   forceWatermark?: boolean;
   /** When explicitly false, previews use the single-use Worker stream. */
   canDownload?: boolean;
+  /** Fail closed before issuing a URL if DLP inspection escalates classification to `confidential`. */
+  blockIfConfidentialAfterDlp?: boolean;
+  /** Require watermarking when post-DLP effective classification is `confidential`. */
+  watermarkIfConfidential?: boolean;
 }
 
 export interface FileContentDeliveryBody {
@@ -101,7 +105,7 @@ export interface FileContentDeliveryBody {
 }
 
 export type FileContentDeliveryResult =
-  | { ok: true; body: FileContentDeliveryBody }
+  | { ok: true; body: FileContentDeliveryBody; effectiveClassification: ClassificationLabel }
   | {
       ok: false;
       status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
@@ -133,7 +137,7 @@ interface DeliveryDlpRuleRow {
   action: DlpAction;
 }
 
-const DELIVERY_EXTRACT_MAX_CHARS = 100_000;
+const DELIVERY_EXTRACT_MAX_CHARS = 1_000_000;
 const DELIVERY_EXTRACT_MAX_BYTES = 20 * 1024 * 1024;
 
 type DeliveryDlpOutcome =
@@ -212,30 +216,72 @@ async function inspectDeliveryContentWithDlp(input: {
       .bind(user.tenantId)
       .all<DeliveryDlpRuleRow>();
 
-    const obj = await env.BUCKET.get(objectKey);
-    if (!obj) {
-      if (profile === 'required') {
-        return { ok: false, status: 404, body: { error: 'File content object not found' } };
-      }
-      return {
-        ok: true,
-        classification,
-        dlpProfile: profile,
-        dlpDegraded: true,
-        dlpErrorCode: 'OBJECT_MISSING',
-      };
-    }
-
     let scanBody = '';
-    if (canContentEngineExtract(contentType, fileName)) {
-      const objBytes = new Uint8Array(await obj.arrayBuffer());
-      if (objBytes.byteLength > DELIVERY_EXTRACT_MAX_BYTES) {
+    let extractionDegradedCode: string | undefined;
+
+    if (!canContentEngineExtract(contentType, fileName)) {
+      if (profile === 'required') {
+        return await recordBlocked(
+          'UNSUPPORTED_FORMAT',
+          'unsupported_extract_format',
+          422,
+          'File format is not supported for required DLP content extraction'
+        );
+      }
+      extractionDegradedCode = 'UNSUPPORTED_FORMAT';
+    } else {
+      const head = await env.BUCKET.head(objectKey);
+      if (!head) {
+        if (profile === 'required') {
+          return { ok: false, status: 404, body: { error: 'File content object not found' } };
+        }
+        return {
+          ok: true,
+          classification,
+          dlpProfile: profile,
+          dlpDegraded: true,
+          dlpErrorCode: 'OBJECT_MISSING',
+        };
+      }
+
+      if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
         throw new ContentEngineError(
           'LIMIT_EXCEEDED',
           413,
           'file exceeds content engine extraction size limit'
         );
       }
+
+      let objBytes: Uint8Array;
+      if (head.size === 0) {
+        objBytes = new Uint8Array(0);
+      } else {
+        const obj = await env.BUCKET.get(objectKey, {
+          range: { offset: 0, length: DELIVERY_EXTRACT_MAX_BYTES + 1 },
+        });
+        if (!obj) {
+          if (profile === 'required') {
+            return { ok: false, status: 404, body: { error: 'File content object not found' } };
+          }
+          return {
+            ok: true,
+            classification,
+            dlpProfile: profile,
+            dlpDegraded: true,
+            dlpErrorCode: 'OBJECT_MISSING',
+          };
+        }
+
+        objBytes = new Uint8Array(await obj.arrayBuffer());
+        if (objBytes.byteLength > DELIVERY_EXTRACT_MAX_BYTES) {
+          throw new ContentEngineError(
+            'LIMIT_EXCEEDED',
+            413,
+            'file exceeds content engine extraction size limit'
+          );
+        }
+      }
+
       const extracted = await client.extractText({
         tenantId: user.tenantId,
         operationId: crypto.randomUUID(),
@@ -244,6 +290,16 @@ async function inspectDeliveryContentWithDlp(input: {
         maxOutputChars: DELIVERY_EXTRACT_MAX_CHARS,
         bytes: objBytes,
       });
+      if (extracted.truncated) {
+        if (profile === 'required') {
+          throw new ContentEngineError(
+            'LIMIT_EXCEEDED',
+            413,
+            'extracted text exceeds required DLP inspection character limit'
+          );
+        }
+        extractionDegradedCode = 'LIMIT_EXCEEDED';
+      }
       scanBody = extracted.excerpt;
     }
 
@@ -306,7 +362,8 @@ async function inspectDeliveryContentWithDlp(input: {
       ok: true,
       classification: effectiveClassification,
       dlpProfile: profile,
-      dlpDegraded: false,
+      dlpDegraded: Boolean(extractionDegradedCode),
+      ...(extractionDegradedCode ? { dlpErrorCode: extractionDegradedCode } : {}),
     };
   } catch (err) {
     const normalized =
@@ -346,6 +403,8 @@ export async function deliverFileContent(
     versionId,
     forceWatermark = false,
     canDownload = true,
+    blockIfConfidentialAfterDlp = false,
+    watermarkIfConfidential = false,
   } = input;
 
   const nowIso = new Date().toISOString();
@@ -425,13 +484,53 @@ export async function deliverFileContent(
     return dlpCheck;
   }
 
+  if (blockIfConfidentialAfterDlp && dlpCheck.classification === 'confidential') {
+    await env.DB.batch([
+      buildAuditLogStmt(env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: dlpCheck.classification,
+        status: 'blocked',
+        metadata: {
+          intent,
+          profile: dlpCheck.dlpProfile,
+          reason: 'post_dlp_confidential_blocked',
+          errorCode: 'CONFIDENTIAL_INSPECT_DISABLED',
+        },
+        nowIso,
+      }),
+    ]);
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        error: '機密区分のファイルは管理者検査ポリシーによりブロックされました',
+        code: 'CONFIDENTIAL_INSPECT_DISABLED',
+      },
+    };
+  }
+
   const disposition = resolveSafeDisposition(
     intent === 'download' ? 'attachment' : 'inline',
     row.name,
     contentType
   );
 
-  const previewStreamOnly = intent === 'preview' && (forceWatermark || !canDownload);
+  const requireWatermark =
+    forceWatermark ||
+    ((watermarkIfConfidential || row.require_wm === 1) &&
+      dlpCheck.classification === 'confidential');
+
+  const previewStreamOnly =
+    intent === 'preview' &&
+    (forceWatermark ||
+      (watermarkIfConfidential && dlpCheck.classification === 'confidential') ||
+      !canDownload);
   const signedGet = previewStreamOnly
     ? await issueSingleUsePreviewUrl(env, env.DB, {
         objectKey: row.r2_object_key,
@@ -449,10 +548,6 @@ export async function deliverFileContent(
         filename: row.name,
         contentType,
       });
-
-  const requireWatermark =
-    forceWatermark ||
-    (dlpCheck.classification === 'confidential' && row.require_wm === 1);
 
   await env.DB.batch([
     buildAuditLogStmt(env.DB, {
@@ -495,6 +590,7 @@ export async function deliverFileContent(
 
   return {
     ok: true,
+    effectiveClassification: dlpCheck.classification,
     body: {
       url: signedGet.url,
       expiresAt: signedGet.expiresAt,

@@ -278,8 +278,22 @@ export async function inspectAdminContentFile(
     versionId: null,
     forceWatermark: watermarkRequired,
     canDownload: false,
+    blockIfConfidentialAfterDlp: policyApplied === 'deny_confidential',
+    watermarkIfConfidential: policyApplied === 'watermark_confidential',
   });
   if (!delivered.ok) {
+    if (delivered.body.code === 'CONFIDENTIAL_INSPECT_DISABLED') {
+      await recordInspectAudit(
+        env.DB,
+        actor,
+        { ...file, classification: 'confidential' },
+        reason,
+        policyApplied,
+        'blocked',
+        false,
+        { blockedReason: 'CONFIDENTIAL_INSPECT_DISABLED' }
+      );
+    }
     throw new AdminContentError(
       delivered.status,
       delivered.body.code ?? 'FILE_CONTENT_NOT_FOUND',
@@ -287,10 +301,15 @@ export async function inspectAdminContentFile(
     );
   }
 
+  const effectiveFile = {
+    ...file,
+    classification: delivered.effectiveClassification,
+  };
+
   await recordInspectAudit(
     env.DB,
     actor,
-    file,
+    effectiveFile,
     reason,
     policyApplied,
     'allowed',
@@ -301,7 +320,7 @@ export async function inspectAdminContentFile(
     ok: true,
     fileId,
     fileName: file.name,
-    classification: file.classification,
+    classification: effectiveFile.classification,
     policyApplied,
     watermarkRequired: delivered.body.requireWatermark,
     url: delivered.body.url,

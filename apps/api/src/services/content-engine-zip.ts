@@ -1,4 +1,6 @@
 import {
+  ContentEngineError,
+  estimateZipRequestBytes,
   getContentEngineClient,
   resolveContentEngineZipMode,
   type ContentEngineEnvLike,
@@ -47,10 +49,10 @@ export async function buildZipArchiveWithAdapter(
   }
 
   const client = getContentEngineClient(env);
-  const res = await client.buildZip({
+  const zipRequest = {
     tenantId: input.tenantId,
     operationId: input.operationId,
-    compression: 'deflate',
+    compression: 'deflate' as const,
     maxTotalBytes: input.maxTotalBytes,
     entries: input.entries.map((entry) => ({
       archivePath: entry.path,
@@ -58,7 +60,26 @@ export async function buildZipArchiveWithAdapter(
       modifiedAt: entry.lastModified,
     })),
     correlationId: input.correlationId,
-  });
+  };
+
+  const estimatedBytes = estimateZipRequestBytes(zipRequest);
+  if (estimatedBytes > client.getMaxBodyBytes()) {
+    if (mode === 'auto') {
+      return {
+        archiveBytes: buildZipArchive(input.entries),
+        archiveSha256: null,
+        usedEngine: false,
+      };
+    }
+    throw new ContentEngineError(
+      'LIMIT_EXCEEDED',
+      413,
+      `estimated ZIP request payload (${estimatedBytes} bytes) exceeds CONTENT_ENGINE_MAX_BODY_BYTES (${client.getMaxBodyBytes()})`,
+      { retryable: false, correlationId: zipRequest.correlationId }
+    );
+  }
+
+  const res = await client.buildZip(zipRequest);
 
   return {
     archiveBytes: res.archiveBytes,
