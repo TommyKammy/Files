@@ -681,7 +681,8 @@ pub fn extract_pdf_text(
 
     while let Some(stream_kw) = find_subslice(input, b"stream", pos) {
         check_cancelled(cancel)?;
-        let before_ok = stream_kw == 0 || input[stream_kw - 1].is_ascii_whitespace();
+        let before_ok =
+            stream_kw == 0 || is_pdf_ws(input[stream_kw - 1]) || is_pdf_delim(input[stream_kw - 1]);
         let after_kw = stream_kw + b"stream".len();
         if !before_ok {
             pos = after_kw;
@@ -698,13 +699,41 @@ pub fn extract_pdf_text(
             continue;
         };
 
-        let Some(endstream) = find_subslice(input, b"endstream", data_start) else {
-            if !dict_slice.is_empty() {
-                return Err(ExtractError::MalformedInput(
-                    "unterminated PDF stream".to_string(),
-                ));
+        let declared_match = parse_direct_stream_length(dict_slice).and_then(|len| {
+            let declared_end = data_start.checked_add(len)?;
+            if declared_end > input.len() {
+                return None;
             }
-            break;
+            let check = skip_pdf_ws_and_comments(input, declared_end);
+            let after_end = check + b"endstream".len();
+            if input.get(check..after_end) == Some(b"endstream")
+                && input
+                    .get(after_end)
+                    .is_none_or(|&b| is_pdf_ws(b) || is_pdf_delim(b))
+            {
+                Some((&input[data_start..declared_end], after_end))
+            } else {
+                None
+            }
+        });
+
+        let (raw_stream, next_pos) = if let Some(found) = declared_match {
+            found
+        } else {
+            let Some(endstream) = find_subslice(input, b"endstream", data_start) else {
+                if !dict_slice.is_empty() {
+                    return Err(ExtractError::MalformedInput(
+                        "unterminated PDF stream".to_string(),
+                    ));
+                }
+                break;
+            };
+            let span = &input[data_start..endstream];
+            let raw = match parse_direct_stream_length(dict_slice) {
+                Some(len) if len <= span.len() => &span[..len],
+                _ => strip_single_trailing_eol(span),
+            };
+            (raw, endstream + b"endstream".len())
         };
 
         streams_seen += 1;
@@ -721,15 +750,9 @@ pub fn extract_pdf_text(
         let is_xref = find_top_level_dict_value(dict_slice, b"Type").and_then(parse_pdf_name_token)
             == Some(b"/XRef");
         if is_image || is_xref {
-            pos = endstream + b"endstream".len();
+            pos = next_pos;
             continue;
         }
-
-        let span = &input[data_start..endstream];
-        let raw_stream = match parse_direct_stream_length(dict_slice) {
-            Some(len) if len <= span.len() => &span[..len],
-            _ => strip_single_trailing_eol(span),
-        };
 
         match parse_stream_filter(dict_slice)? {
             PdfStreamFilter::FlateOnly => {
@@ -755,7 +778,7 @@ pub fn extract_pdf_text(
             }
         }
 
-        pos = endstream + b"endstream".len();
+        pos = next_pos;
     }
 
     Ok(out)
@@ -873,5 +896,44 @@ mod tests {
             extract_pdf_text(corrupt_flate, &ExtractLimits::default(), None),
             Err(ExtractError::MalformedInput(_))
         ));
+    }
+
+    #[test]
+    fn handles_delimiter_before_stream_and_endstream_inside_string_using_length() {
+        // 1. Dictionary delimiter `>>` immediately before `stream` without whitespace
+        let stream1 = b"BT (VISIBLE) Tj ET";
+        let pdf_no_ws = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Length {} >>stream\n{}\nendstream\nendobj\n",
+            stream1.len(),
+            std::str::from_utf8(stream1).unwrap()
+        );
+        let res1 = crate::extract_text(
+            pdf_no_ws.as_bytes(),
+            "application/pdf",
+            "delim.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res1.excerpt, "VISIBLE");
+
+        // 2. Literal `(endstream)` inside uncompressed stream resolved cleanly via declared `/Length`
+        let stream2 = b"BT (endstream) Tj (VISIBLE) Tj ET";
+        let pdf_literal_endstream = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n",
+            stream2.len(),
+            std::str::from_utf8(stream2).unwrap()
+        );
+        let res2 = crate::extract_text(
+            pdf_literal_endstream.as_bytes(),
+            "application/pdf",
+            "literal-endstream.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res2.excerpt, "endstreamVISIBLE");
     }
 }
