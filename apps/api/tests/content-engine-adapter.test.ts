@@ -6,6 +6,7 @@ import { app } from '../src/index';
 import { inspectAdminContentFile } from '../src/services/admin-content/actions';
 import { AdminContentError } from '../src/services/admin-content/shared';
 import {
+  canContentEngineExtract,
   ContentEngineClient,
   ContentEngineError,
   estimateZipRequestBytes,
@@ -2623,5 +2624,18 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
         ).bind(TENANT_ID),
       ]);
     }
+  });
+
+  it('PR #10 regression (4953807892): aligns .env, .rs, SVG/CSV/JS/TS MIME, and legacy .doc/.xls/.ppt extraction support with Rust extractor', () => {
+    expect(canContentEngineExtract('application/octet-stream', '.env')).toBe(true);
+    expect(canContentEngineExtract('application/octet-stream', 'prod.env')).toBe(true);
+    expect(canContentEngineExtract('application/octet-stream', 'main.rs')).toBe(true);
+    expect(canContentEngineExtract('image/svg+xml', 'diagram')).toBe(true);
+    expect(canContentEngineExtract('application/csv', 'export')).toBe(true);
+    expect(canContentEngineExtract('application/javascript', 'bundle')).toBe(true);
+    expect(canContentEngineExtract('application/typescript', 'module')).toBe(true);
+    expect(canContentEngineExtract('text/plain', 'legacy.doc')).toBe(false);
+    expect(canContentEngineExtract('text/plain', 'legacy.xls')).toBe(false);
+    expect(canContentEngineExtract('text/plain', 'legacy.ppt')).toBe(false);
   });
 });

@@ -244,6 +244,7 @@ const EXTRACTABLE_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
   'js',
   'ts',
   'py',
+  'rs',
 ]);
 
 const EXTRACTABLE_OOXML_EXTENSIONS: ReadonlySet<string> = new Set(['docx', 'xlsx', 'pptx']);
@@ -272,6 +273,9 @@ const BINARY_NON_EXTRACTABLE_EXTENSIONS: ReadonlySet<string> = new Set([
   'wav',
   'exe',
   'bin',
+  'doc',
+  'xls',
+  'ppt',
 ]);
 
 let globalTestFetchOverride: typeof fetch | null = null;
@@ -528,6 +532,9 @@ export function canContentEngineExtract(mimeType: string, fileName: string): boo
     normalizedMime === 'application/xml' ||
     normalizedMime === 'application/yaml' ||
     normalizedMime === 'application/x-yaml' ||
+    normalizedMime === 'application/csv' ||
+    normalizedMime === 'application/javascript' ||
+    normalizedMime === 'application/typescript' ||
     normalizedMime === 'application/sql' ||
     normalizedMime === 'image/svg+xml'
   ) {
