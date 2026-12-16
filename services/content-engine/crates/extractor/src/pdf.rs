@@ -243,7 +243,16 @@ fn extract_text_operators_with_state(
             }
             continue;
         }
-        if b == b'<' && (i + 1 >= stream_bytes.len() || stream_bytes[i + 1] != b'<') {
+        if stream_bytes.get(i..i + 2) == Some(b"<<") {
+            let dict_end = parse_pdf_dict_end(stream_bytes, i).ok_or_else(|| {
+                ExtractError::MalformedInput(
+                    "unterminated inline PDF dictionary in content stream".to_string(),
+                )
+            })?;
+            i = dict_end;
+            continue;
+        }
+        if b == b'<' {
             if state.in_text_object {
                 let (s, next) = parse_pdf_hex_string(stream_bytes, i);
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
@@ -272,6 +281,14 @@ fn extract_text_operators_with_state(
                     }
                     continue;
                 }
+                if stream_bytes.get(i..i + 2) == Some(b"<<") {
+                    i = parse_pdf_dict_end(stream_bytes, i).ok_or_else(|| {
+                        ExtractError::MalformedInput(
+                            "unterminated inline PDF dictionary in text array".to_string(),
+                        )
+                    })?;
+                    continue;
+                }
                 if stream_bytes[i] == b'(' {
                     if state.in_text_object {
                         let (s, next) = parse_pdf_literal_string(stream_bytes, i);
@@ -280,9 +297,7 @@ fn extract_text_operators_with_state(
                     } else {
                         i = skip_pdf_literal_string(stream_bytes, i);
                     }
-                } else if stream_bytes[i] == b'<'
-                    && (i + 1 >= stream_bytes.len() || stream_bytes[i + 1] != b'<')
-                {
+                } else if stream_bytes[i] == b'<' {
                     if state.in_text_object {
                         let (s, next) = parse_pdf_hex_string(stream_bytes, i);
                         push_checked_pdf(&mut arr_text, &s, arr_budget)?;
@@ -290,6 +305,8 @@ fn extract_text_operators_with_state(
                     } else {
                         i = skip_pdf_hex_string(stream_bytes, i);
                     }
+                } else if stream_bytes[i] == b'/' {
+                    i = skip_pdf_name(stream_bytes, i);
                 } else {
                     i += 1;
                 }
@@ -302,17 +319,13 @@ fn extract_text_operators_with_state(
             }
             continue;
         }
+        if b == b'/' {
+            i = skip_pdf_name(stream_bytes, i);
+            continue;
+        }
 
         let tok_start = i;
-        while i < stream_bytes.len()
-            && !stream_bytes[i].is_ascii_whitespace()
-            && !matches!(
-                stream_bytes[i],
-                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%'
-            )
-        {
-            i += 1;
-        }
+        i = read_pdf_word_end(stream_bytes, i);
         if i == tok_start {
             i += 1;
             continue;
@@ -890,12 +903,6 @@ pub fn extract_pdf_text(
     if find_subslice(header_window, b"%PDF-", 0).is_none() {
         return Err(ExtractError::MalformedInput(
             "missing %PDF- header".to_string(),
-        ));
-    }
-
-    if find_subslice(input, b"/Encrypt", 0).is_some() {
-        return Err(ExtractError::UnsupportedFormat(
-            "encrypted PDFs are not supported".to_string(),
         ));
     }
 
@@ -1521,5 +1528,59 @@ mod tests {
         let extracted =
             extract_pdf_text(&escaped_flate_pdf, &ExtractLimits::default(), None).unwrap();
         assert_eq!(extracted, "Escaped Flate OK\n");
+    }
+
+    #[test]
+    fn handles_compact_name_delimiters_inline_marked_content_dicts_and_encrypt_text_mentions() {
+        // 1. Compact operators without whitespace before/after name and string delimiters
+        let s1 = "BT/F1 12 Tf(Hello)Tj ET";
+        let compact_pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n",
+            s1.len()
+        );
+        let res_compact = crate::extract_text(
+            compact_pdf.as_bytes(),
+            "application/pdf",
+            "compact.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_compact.excerpt, "Hello");
+
+        // 2. Inline marked-content property dictionary `<< ... >>` inside BT...ET must be skipped
+        let s2 = "BT /F1 12 Tf /Span << /Lang (en-US) >> BDC (Hello) Tj EMC ET";
+        let marked_pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n",
+            s2.len()
+        );
+        let res_marked = crate::extract_text(
+            marked_pdf.as_bytes(),
+            "application/pdf",
+            "marked.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_marked.excerpt, "Hello");
+
+        // 3. Literal `/Encrypt` mentioned in visible text or comments is NOT treated as encryption
+        let s3 = "BT (Use /Encrypt to encrypt a PDF) Tj ET";
+        let mentions_encrypt_pdf = format!(
+            "%PDF-1.4\n% comment mentions /Encrypt\n1 0 obj\n<< /Length {} >>\nstream\n{s3}\nendstream\nendobj\n",
+            s3.len()
+        );
+        let res_mentions = crate::extract_text(
+            mentions_encrypt_pdf.as_bytes(),
+            "application/pdf",
+            "docs.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_mentions.excerpt, "Use /Encrypt to encrypt a PDF");
     }
 }
