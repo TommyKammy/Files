@@ -206,15 +206,29 @@ impl PdfTextState {
     }
 }
 
+struct PdfExecutionContext<'a> {
+    parsed_streams: &'a [ParsedStream<'a>],
+    stream_index_by_id: &'a HashMap<(u32, u32), usize>,
+    image_ids: &'a HashSet<(u32, u32)>,
+    dict_slices_by_id: &'a HashMap<(u32, u32), &'a [u8]>,
+    max_expanded_bytes: usize,
+    max_executions: usize,
+    executed_count: usize,
+    active_forms: Vec<(u32, u32)>,
+}
+
 fn extract_text_operators_with_state(
     stream_bytes: &[u8],
     state: &mut PdfTextState,
+    xobjects: &HashMap<Vec<u8>, (u32, u32)>,
+    ctx: &mut PdfExecutionContext<'_>,
     out: &mut String,
-    max_expanded_bytes: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), ExtractError> {
     let mut i = 0usize;
     let mut iter_count = 0usize;
+    let mut last_operand_name: Option<Vec<u8>> = None;
+    let max_expanded_bytes = ctx.max_expanded_bytes;
 
     while i < stream_bytes.len() {
         iter_count += 1;
@@ -234,6 +248,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'(' {
+            last_operand_name = None;
             if state.in_text_object {
                 let (s, next) = parse_pdf_literal_string(stream_bytes, i);
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
@@ -244,6 +259,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if stream_bytes.get(i..i + 2) == Some(b"<<") {
+            last_operand_name = None;
             let dict_end = parse_pdf_dict_end(stream_bytes, i).ok_or_else(|| {
                 ExtractError::MalformedInput(
                     "unterminated inline PDF dictionary in content stream".to_string(),
@@ -253,6 +269,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'<' {
+            last_operand_name = None;
             if state.in_text_object {
                 let (s, next) = parse_pdf_hex_string(stream_bytes, i);
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
@@ -263,6 +280,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'[' {
+            last_operand_name = None;
             let mut arr_text = String::new();
             let arr_budget =
                 max_expanded_bytes.saturating_sub(out.len().saturating_add(state.pending_bytes));
@@ -320,17 +338,26 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'/' {
-            i = skip_pdf_name(stream_bytes, i);
+            let name_end = skip_pdf_name(stream_bytes, i);
+            last_operand_name = Some(decode_pdf_name(&stream_bytes[i + 1..name_end])?.into_owned());
+            i = name_end;
             continue;
         }
 
         let tok_start = i;
         i = read_pdf_word_end(stream_bytes, i);
         if i == tok_start {
+            last_operand_name = None;
             i += 1;
             continue;
         }
         let tok = &stream_bytes[tok_start..i];
+        let op_name = if tok == b"Do" {
+            last_operand_name.take()
+        } else {
+            last_operand_name = None;
+            None
+        };
         match tok {
             b"BT" if !state.in_text_object => {
                 state.in_text_object = true;
@@ -368,6 +395,67 @@ fn extract_text_operators_with_state(
             }
             b"BI" => {
                 i = skip_inline_image(stream_bytes, i, cancel)?;
+            }
+            b"Do" => {
+                if let Some(xobj_name) = op_name {
+                    if let Some(&target_id) = xobjects.get(&xobj_name) {
+                        if ctx.image_ids.contains(&target_id) {
+                            continue;
+                        }
+                        if let Some(&idx) = ctx.stream_index_by_id.get(&target_id) {
+                            if ctx.parsed_streams[idx].is_form {
+                                if ctx.active_forms.contains(&target_id) {
+                                    return Err(ExtractError::MalformedInput(
+                                        "cycle in PDF Form XObject /Do invocation".to_string(),
+                                    ));
+                                }
+                                if ctx.active_forms.len() >= 16 {
+                                    return Err(ExtractError::LimitExceeded(
+                                        "PDF Form XObject nesting depth exceeded limit".to_string(),
+                                    ));
+                                }
+                                ctx.executed_count += 1;
+                                if ctx.executed_count > ctx.max_executions {
+                                    return Err(ExtractError::LimitExceeded(format!(
+                                        "PDF content stream execution count exceeds limit ({})",
+                                        ctx.max_executions
+                                    )));
+                                }
+                                let form_xobjects = match ctx.parsed_streams[idx].resources {
+                                    Some(res_slice) => {
+                                        let resolved = resolve_xobject_map(
+                                            Some(res_slice),
+                                            ctx.dict_slices_by_id,
+                                        )?;
+                                        if resolved.is_empty() {
+                                            xobjects.clone()
+                                        } else {
+                                            resolved
+                                        }
+                                    }
+                                    None => xobjects.clone(),
+                                };
+                                ctx.active_forms.push(target_id);
+                                let mut form_state = PdfTextState::default();
+                                let res = extract_text_operators_with_state(
+                                    &ctx.parsed_streams[idx].data,
+                                    &mut form_state,
+                                    &form_xobjects,
+                                    ctx,
+                                    out,
+                                    cancel,
+                                );
+                                ctx.active_forms.pop();
+                                res?;
+                                if form_state.in_text_object {
+                                    return Err(ExtractError::MalformedInput(
+                                        "unclosed PDF text object in Form stream".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             _ => {
                 if state.pending_strings.len() > 32 {
@@ -1111,9 +1199,62 @@ enum PdfContentsSpec {
     Array(Vec<(u32, u32)>),
 }
 
-struct PdfPagesNode {
+struct PdfPagesNode<'a> {
     kids: PdfContentsSpec,
     has_parent: bool,
+    resources: Option<&'a [u8]>,
+}
+
+struct PdfPageRecord<'a> {
+    contents: Option<PdfContentsSpec>,
+    resources: Option<&'a [u8]>,
+}
+
+struct ParsedStream<'a> {
+    is_form: bool,
+    resources: Option<&'a [u8]>,
+    data: Cow<'a, [u8]>,
+}
+
+fn resolve_dict_slice<'a>(
+    val: &'a [u8],
+    dict_slices_by_id: &HashMap<(u32, u32), &'a [u8]>,
+) -> Option<&'a [u8]> {
+    let s = skip_pdf_ws_and_comments(val, 0);
+    if val.get(s..s + 2) == Some(b"<<") {
+        Some(&val[s..])
+    } else if let Some(id) = parse_indirect_ref(&val[s..]) {
+        dict_slices_by_id.get(&id).copied()
+    } else {
+        None
+    }
+}
+
+fn resolve_xobject_map<'a>(
+    resources_val: Option<&'a [u8]>,
+    dict_slices_by_id: &HashMap<(u32, u32), &'a [u8]>,
+) -> Result<HashMap<Vec<u8>, (u32, u32)>, ExtractError> {
+    let mut map = HashMap::new();
+    let Some(res_val) = resources_val else {
+        return Ok(map);
+    };
+    let Some(res_slice) = resolve_dict_slice(res_val, dict_slices_by_id) else {
+        return Ok(map);
+    };
+    let res_entries = parse_top_level_dict(res_slice)?;
+    let Some(xobj_val) = dict_entry(&res_entries, b"XObject") else {
+        return Ok(map);
+    };
+    let Some(xobj_slice) = resolve_dict_slice(xobj_val, dict_slices_by_id) else {
+        return Ok(map);
+    };
+    let xobj_entries = parse_top_level_dict(xobj_slice)?;
+    for (name, val) in xobj_entries {
+        if let Some(target_id) = parse_indirect_ref(val) {
+            map.insert(name.into_owned(), target_id);
+        }
+    }
+    Ok(map)
 }
 
 fn parse_ref_or_array(val: &[u8], kind_label: &str) -> Result<PdfContentsSpec, ExtractError> {
@@ -1160,11 +1301,6 @@ fn strip_single_trailing_eol(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-struct ParsedStream<'a> {
-    is_form: bool,
-    data: Cow<'a, [u8]>,
-}
-
 pub fn extract_pdf_text(
     input: &[u8],
     limits: &ExtractLimits,
@@ -1181,11 +1317,12 @@ pub fn extract_pdf_text(
     let mut streams_seen = 0usize;
     let mut parsed_streams: Vec<ParsedStream<'_>> = Vec::new();
     let mut stream_index_by_id: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut image_ids: HashSet<(u32, u32)> = HashSet::new();
+    let mut dict_slices_by_id: HashMap<(u32, u32), &[u8]> = HashMap::new();
     let mut arrays_by_id: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
-    let mut page_contents_fallback: Vec<PdfContentsSpec> = Vec::new();
-    let mut page_contents_by_id: HashMap<(u32, u32), PdfContentsSpec> = HashMap::new();
-    let mut page_ids_seen: HashSet<(u32, u32)> = HashSet::new();
-    let mut pages_nodes_by_id: HashMap<(u32, u32), PdfPagesNode> = HashMap::new();
+    let mut page_contents_fallback: Vec<PdfPageRecord<'_>> = Vec::new();
+    let mut page_records_by_id: HashMap<(u32, u32), PdfPageRecord<'_>> = HashMap::new();
+    let mut pages_nodes_by_id: HashMap<(u32, u32), PdfPagesNode<'_>> = HashMap::new();
     let mut pages_node_order: Vec<(u32, u32)> = Vec::new();
     let mut catalog_pages_by_id: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
     let mut fallback_catalog_pages: Option<(u32, u32)> = None;
@@ -1199,7 +1336,7 @@ pub fn extract_pdf_text(
     let mut iter_count = 0usize;
 
     // Phase 1: forward lexical scan to associate every stream with its exact preceding dictionary,
-    // indirect object ID, and catalog/page-tree/page metadata without misreading string literals.
+    // indirect object ID, and catalog/page-tree/page/resources metadata without misreading string literals.
     while pos < input.len() {
         iter_count += 1;
         if iter_count % 1024 == 0 {
@@ -1217,6 +1354,9 @@ pub fn extract_pdf_text(
             })?;
             last_dict = Some((pos, end));
             dict_immediately_preceded = true;
+            if let Some(obj_id) = current_obj {
+                dict_slices_by_id.insert(obj_id, &input[pos..end]);
+            }
             let entries = parse_top_level_dict(&input[pos..end])?;
             if dict_entry(&entries, b"Encrypt").is_some() {
                 return Err(ExtractError::UnsupportedFormat(
@@ -1250,20 +1390,36 @@ pub fn extract_pdf_text(
                     };
                     let kids = parse_ref_or_array(kids_val, "/Pages /Kids")?;
                     let has_parent = dict_entry(&entries, b"Parent").is_some();
+                    let resources = dict_entry(&entries, b"Resources");
                     if !pages_nodes_by_id.contains_key(&obj_id) {
                         pages_node_order.push(obj_id);
                     }
-                    pages_nodes_by_id.insert(obj_id, PdfPagesNode { kids, has_parent });
+                    pages_nodes_by_id.insert(
+                        obj_id,
+                        PdfPagesNode {
+                            kids,
+                            has_parent,
+                            resources,
+                        },
+                    );
                 }
             } else if type_name.as_deref() == Some(b"Page") {
+                let contents = parse_page_contents_spec(&entries)?;
+                let resources = dict_entry(&entries, b"Resources");
                 if let Some(obj_id) = current_obj {
-                    page_ids_seen.insert(obj_id);
-                    if let Some(spec) = parse_page_contents_spec(&entries)? {
-                        page_contents_by_id.insert(obj_id, spec.clone());
-                        page_contents_fallback.push(spec);
-                    }
-                } else if let Some(spec) = parse_page_contents_spec(&entries)? {
-                    page_contents_fallback.push(spec);
+                    page_records_by_id.insert(
+                        obj_id,
+                        PdfPageRecord {
+                            contents: contents.clone(),
+                            resources,
+                        },
+                    );
+                }
+                if contents.is_some() {
+                    page_contents_fallback.push(PdfPageRecord {
+                        contents,
+                        resources,
+                    });
                 }
             }
             prev_word_trailer = false;
@@ -1417,6 +1573,11 @@ pub fn extract_pdf_text(
                         .as_deref()
                         == Some(b"XRef");
                     if is_image || is_xref {
+                        if is_image {
+                            if let Some(obj_id) = current_obj {
+                                image_ids.insert(obj_id);
+                            }
+                        }
                         pos = next_pos;
                         last_dict = None;
                         dict_immediately_preceded = false;
@@ -1451,8 +1612,17 @@ pub fn extract_pdf_text(
                         .transpose()?
                         .as_deref()
                         == Some(b"Form");
+                    let resources = if is_form {
+                        dict_entry(&entries, b"Resources")
+                    } else {
+                        None
+                    };
                     let idx = parsed_streams.len();
-                    parsed_streams.push(ParsedStream { is_form, data });
+                    parsed_streams.push(ParsedStream {
+                        is_form,
+                        resources,
+                        data,
+                    });
                     if let Some(obj_id) = current_obj {
                         stream_index_by_id.insert(obj_id, idx);
                     }
@@ -1499,13 +1669,15 @@ pub fn extract_pdf_text(
     };
 
     let has_page_tree = !tree_roots.is_empty();
-    let ordered_page_contents = if has_page_tree {
+    let ordered_pages: Vec<PdfPageRecord<'_>> = if has_page_tree {
         let mut ordered = Vec::new();
         let mut visited_pages_nodes = HashSet::new();
         let max_tree_visits = limits.max_pdf_streams.saturating_mul(4).max(1024);
         let mut tree_visits = 0usize;
-        let mut stack: Vec<(u32, u32)> = tree_roots.into_iter().rev().collect();
-        while let Some(node_id) = stack.pop() {
+        type PdfTreeFrame<'a> = ((u32, u32), Option<&'a [u8]>);
+        let mut stack: Vec<PdfTreeFrame<'_>> =
+            tree_roots.into_iter().rev().map(|id| (id, None)).collect();
+        while let Some((node_id, inherited_res)) = stack.pop() {
             tree_visits += 1;
             if tree_visits > max_tree_visits {
                 return Err(ExtractError::LimitExceeded(
@@ -1518,6 +1690,7 @@ pub fn extract_pdf_text(
                         "cycle in PDF page tree".to_string(),
                     ));
                 }
+                let node_res = pages_node.resources.or(inherited_res);
                 let kids = match &pages_node.kids {
                     PdfContentsSpec::Array(refs) => refs,
                     PdfContentsSpec::Single(arr_id) => {
@@ -1529,11 +1702,14 @@ pub fn extract_pdf_text(
                     }
                 };
                 for &kid in kids.iter().rev() {
-                    stack.push(kid);
+                    stack.push((kid, node_res));
                 }
-            } else if page_ids_seen.contains(&node_id) {
-                if let Some(spec) = page_contents_by_id.get(&node_id) {
-                    ordered.push(spec.clone());
+            } else if let Some(page) = page_records_by_id.get(&node_id) {
+                if page.contents.is_some() {
+                    ordered.push(PdfPageRecord {
+                        contents: page.contents.clone(),
+                        resources: page.resources.or(inherited_res),
+                    });
                 }
             } else {
                 return Err(ExtractError::UnsupportedFormat(
@@ -1547,12 +1723,25 @@ pub fn extract_pdf_text(
     };
 
     // Phase 2: execute content streams in document order, preserving text state across each
-    // `/Type /Page`'s `/Contents` stream sequence.
+    // `/Type /Page`'s `/Contents` stream sequence and invoking Form XObjects only at `Do` sites.
     let mut out = String::new();
-    let mut executed_streams = 0usize;
-    if has_page_tree || !ordered_page_contents.is_empty() {
-        let mut consumed = HashSet::new();
-        for spec in &ordered_page_contents {
+    let mut ctx = PdfExecutionContext {
+        parsed_streams: &parsed_streams,
+        stream_index_by_id: &stream_index_by_id,
+        image_ids: &image_ids,
+        dict_slices_by_id: &dict_slices_by_id,
+        max_expanded_bytes: limits.max_expanded_text_bytes,
+        max_executions: limits.max_pdf_streams,
+        executed_count: 0,
+        active_forms: Vec::new(),
+    };
+    let empty_xobjects: HashMap<Vec<u8>, (u32, u32)> = HashMap::new();
+
+    if has_page_tree || !ordered_pages.is_empty() {
+        for page in &ordered_pages {
+            let Some(spec) = &page.contents else {
+                continue;
+            };
             let refs = match spec {
                 PdfContentsSpec::Array(refs) => refs.clone(),
                 PdfContentsSpec::Single(id) => {
@@ -1567,13 +1756,14 @@ pub fn extract_pdf_text(
                     }
                 }
             };
+            let page_xobjects = resolve_xobject_map(page.resources, &dict_slices_by_id)?;
             let mut state = PdfTextState::default();
             for stream_id in refs {
-                executed_streams += 1;
-                if executed_streams > limits.max_pdf_streams {
+                ctx.executed_count += 1;
+                if ctx.executed_count > ctx.max_executions {
                     return Err(ExtractError::LimitExceeded(format!(
                         "PDF content stream execution count exceeds limit ({})",
-                        limits.max_pdf_streams
+                        ctx.max_executions
                     )));
                 }
                 let Some(&idx) = stream_index_by_id.get(&stream_id) else {
@@ -1581,12 +1771,12 @@ pub fn extract_pdf_text(
                         "unresolved PDF /Contents stream reference".to_string(),
                     ));
                 };
-                consumed.insert(idx);
                 extract_text_operators_with_state(
                     &parsed_streams[idx].data,
                     &mut state,
+                    &page_xobjects,
+                    &mut ctx,
                     &mut out,
-                    limits.max_expanded_text_bytes,
                     cancel,
                 )?;
             }
@@ -1596,38 +1786,15 @@ pub fn extract_pdf_text(
                 ));
             }
         }
-        for (idx, stream) in parsed_streams.iter().enumerate() {
-            if !consumed.contains(&idx) && stream.is_form {
-                executed_streams += 1;
-                if executed_streams > limits.max_pdf_streams {
-                    return Err(ExtractError::LimitExceeded(format!(
-                        "PDF content stream execution count exceeds limit ({})",
-                        limits.max_pdf_streams
-                    )));
-                }
-                let mut state = PdfTextState::default();
-                extract_text_operators_with_state(
-                    &stream.data,
-                    &mut state,
-                    &mut out,
-                    limits.max_expanded_text_bytes,
-                    cancel,
-                )?;
-                if state.in_text_object {
-                    return Err(ExtractError::MalformedInput(
-                        "unclosed PDF text object in Form stream".to_string(),
-                    ));
-                }
-            }
-        }
     } else {
         for stream in &parsed_streams {
             let mut state = PdfTextState::default();
             extract_text_operators_with_state(
                 &stream.data,
                 &mut state,
+                &empty_xobjects,
+                &mut ctx,
                 &mut out,
-                limits.max_expanded_text_bytes,
                 cancel,
             )?;
             if state.in_text_object {
@@ -2081,5 +2248,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res_inline.excerpt, "Hello");
+    }
+
+    #[test]
+    fn extracts_form_xobjects_only_at_invocation_sites_and_rejects_cycles() {
+        // 1. Unused Form XObject must NOT be emitted; invoked Form must run at each `Do` site
+        let form_pdf = b"%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /UsedFm 6 0 R /UnusedFm 7 0 R >> >> /Contents 4 0 R >>\nendobj\n\
+            4 0 obj\n<< /Length 36 >>\nstream\n/UsedFm Do\nBT (MID) Tj ET\n/UsedFm Do\nendstream\nendobj\n\
+            6 0 obj\n<< /Subtype /Form /Length 15 >>\nstream\nBT (FORM) Tj ET\nendstream\nendobj\n\
+            7 0 obj\n<< /Subtype /Form /Length 17 >>\nstream\nBT (UNUSED) Tj ET\nendstream\nendobj\n\
+            trailer\n<< /Root 1 0 R >>\n";
+        let res_form = crate::extract_text(
+            form_pdf,
+            "application/pdf",
+            "form.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_form.excerpt, "FORM\nMID\nFORM");
+
+        // 2. Self-referential / cyclic Form XObject `Do` must fail closed
+        let cyclic_form_pdf = b"%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Loop 5 0 R >> >> /Contents 4 0 R >>\nendobj\n\
+            4 0 obj\n<< /Length 8 >>\nstream\n/Loop Do\nendstream\nendobj\n\
+            5 0 obj\n<< /Subtype /Form /Resources << /XObject << /Loop 5 0 R >> >> /Length 8 >>\nstream\n/Loop Do\nendstream\nendobj\n\
+            trailer\n<< /Root 1 0 R >>\n";
+        assert!(matches!(
+            extract_pdf_text(cyclic_form_pdf, &ExtractLimits::default(), None),
+            Err(ExtractError::MalformedInput(_))
+        ));
     }
 }
