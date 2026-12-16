@@ -148,34 +148,123 @@ export function validateCustomPattern(pattern: unknown): string | null {
   return null;
 }
 
-function hasJsAsciiClassOrBoundary(pattern: string): boolean {
-  // JS RegExp without `/u` treats \b/\B/\w/\W/\d/\D as ASCII, whereas Rust `regex`
-  // enables Unicode properties by default (e.g. `\bSECRET\b` around Japanese text).
-  return /(^|[^\\])(?:\\\\)*\\[bBwWdD]/.test(pattern);
-}
+const RUST_COMPAT_ESCAPES_OUTSIDE_CLASS = new Set([
+  '\\',
+  '.',
+  '*',
+  '+',
+  '?',
+  '(',
+  ')',
+  '[',
+  ']',
+  '{',
+  '}',
+  '|',
+  '^',
+  '$',
+  '/',
+  'n',
+  'r',
+  't',
+]);
 
-function requiresJsRegexCompatForText(pattern: string, text?: string): boolean {
-  if (
-    hasJsAsciiClassOrBoundary(pattern) ||
-    /\\u[dD][89a-fA-F][0-9a-fA-F]{2}/.test(pattern)
-  ) {
-    return true;
-  }
-  if (text === undefined) {
+const RUST_COMPAT_MAX_QUANTIFIER = 256;
+
+function isStrictlyRustEquivalentCustomPattern(pattern: string, text?: string): boolean {
+  if (/[\uD800-\uDFFF]/.test(pattern)) {
     return false;
   }
-  // Supplementary Unicode characters (surrogate pairs) diverge between JS UTF-16 `.` / range semantics and Rust char semantics.
-  if (/[\uD800-\uDFFF]/.test(text)) {
-    return true;
+  if (text !== undefined && /[\uD800-\uDFFF]/.test(text)) {
+    return false;
   }
-  // JS `\s`/`\S` matches BOM (`\uFEFF`), whereas Rust `regex` excludes it; JS `.` excludes `\r`/`\u2028`/`\u2029`.
-  if (text.includes('\uFEFF') && /(^|[^\\])(?:\\\\)*\\[sS]/.test(pattern)) {
-    return true;
+  // Compiling with `/u` rejects Annex B syntax accepted by legacy non-`/u` RegExp
+  // (e.g. identity escapes like `\q`, octal escapes, lone quantifiers, `\-` outside `[...]`).
+  try {
+    new RegExp(pattern, 'gu');
+  } catch {
+    return false;
   }
-  if (/[\r\u2028\u2029]/.test(text) && /(^|[^\\])(?:\\\\)*\./.test(pattern)) {
-    return true;
+
+  let inCharClass = false;
+  let charClassStart = -1;
+  let hasDot = false;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      if (i + 1 >= pattern.length) {
+        return false;
+      }
+      const esc = pattern[i + 1];
+      if (!RUST_COMPAT_ESCAPES_OUTSIDE_CLASS.has(esc) && !(inCharClass && esc === '-')) {
+        return false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') {
+        if (i === charClassStart || (i === charClassStart + 1 && pattern[charClassStart] === '^')) {
+          return false;
+        }
+        inCharClass = false;
+        continue;
+      }
+      if (ch === '[') {
+        return false;
+      }
+      if ((ch === '-' || ch === '&' || ch === '~') && pattern[i + 1] === ch) {
+        return false;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      charClassStart = i + 1;
+      continue;
+    }
+    if (ch === '(' && pattern[i + 1] === '?') {
+      if (pattern[i + 2] !== ':') {
+        return false;
+      }
+      continue;
+    }
+    if (ch === '.') {
+      hasDot = true;
+      continue;
+    }
+    if (ch === '{') {
+      const closeIdx = pattern.indexOf('}', i + 1);
+      if (closeIdx === -1) {
+        return false;
+      }
+      const quantMatch = /^(\d+)(?:,(\d*))?$/.exec(pattern.slice(i + 1, closeIdx));
+      if (!quantMatch) {
+        return false;
+      }
+      const min = Number(quantMatch[1]);
+      const max = quantMatch[2] ? Number(quantMatch[2]) : null;
+      if (
+        !Number.isSafeInteger(min) ||
+        min > RUST_COMPAT_MAX_QUANTIFIER ||
+        (max !== null && (!Number.isSafeInteger(max) || max > RUST_COMPAT_MAX_QUANTIFIER))
+      ) {
+        return false;
+      }
+      i = closeIdx;
+    }
   }
-  return false;
+
+  if (inCharClass) {
+    return false;
+  }
+  if (hasDot && (text === undefined || /[\r\u2028\u2029]/.test(text))) {
+    return false;
+  }
+  return true;
 }
 
 export function partitionDlpRulesForEngine(
@@ -194,7 +283,7 @@ export function partitionDlpRulesForEngine(
     }
     if (
       validateCustomPattern(rule.customPattern) === null &&
-      !requiresJsRegexCompatForText(rule.customPattern ?? '', text)
+      isStrictlyRustEquivalentCustomPattern(rule.customPattern ?? '', text)
     ) {
       engineRules.push(rule);
     } else if (validateCustomPatternSafety(rule.customPattern) === null) {

@@ -2457,4 +2457,171 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       ]);
     }
   });
+
+  it('PR #10 regression (4953405998): routes JS-only escapes and dialect differences through compatibility evaluator without failing Rust scan', async () => {
+    expect(scanText('custom_regex', '\\qSECRET', 'qSECRET')).toEqual({
+      matched: true,
+      matchCount: 1,
+    });
+
+    const partition = partitionDlpRulesForEngine(
+      [
+        {
+          ruleId: 'js-escape-q',
+          ruleName: 'JS Escape q',
+          patternType: 'custom_regex',
+          customPattern: '\\qSECRET',
+          action: 'escalate_confidential',
+        },
+        {
+          ruleId: 'nested-class',
+          ruleName: 'Nested Class',
+          patternType: 'custom_regex',
+          customPattern: '[a[b]]',
+          action: 'alert',
+        },
+        {
+          ruleId: 'huge-quantifier',
+          ruleName: 'Huge Quantifier',
+          patternType: 'custom_regex',
+          customPattern: 'a{100000}',
+          action: 'alert',
+        },
+        {
+          ruleId: 'js-named-group',
+          ruleName: 'JS Named Group',
+          patternType: 'custom_regex',
+          customPattern: '(?<tag>SECRET)',
+          action: 'alert',
+        },
+        {
+          ruleId: 'rust-ok-token',
+          ruleName: 'Rust Compatible Token',
+          patternType: 'custom_regex',
+          customPattern: 'TOK-[0-9]{6}',
+          action: 'alert',
+        },
+        {
+          ruleId: 'rust-ok-group',
+          ruleName: 'Rust Compatible Group',
+          patternType: 'custom_regex',
+          customPattern: '(?:CONFIDENTIAL|SECRET)-[A-Z]{2,8}',
+          action: 'alert',
+        },
+      ],
+      'a.txt\nqSECRET TOK-123456'
+    );
+    expect(partition.engineRules.map((r) => r.ruleId)).toEqual([
+      'rust-ok-token',
+      'rust-ok-group',
+    ]);
+    expect(partition.legacyZeroLengthRules.map((r) => r.ruleId)).toEqual([
+      'js-escape-q',
+      'nested-class',
+      'huge-quantifier',
+      'js-named-group',
+    ]);
+
+    const ruleId = 'ce-rule-js-identity-escape';
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, 'JS Identity Escape', 'custom_regex', '\\qSECRET', 'escalate_confidential', 1, ?, ?, ?)`
+    )
+      .bind(ruleId, TENANT_ID, OWNER_ID, nowIso, nowIso)
+      .run();
+
+    try {
+      setContentEngineFetchForTests(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId?: string;
+          rules?: unknown[];
+        };
+        if (url.endsWith('/v1/extract')) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              extractor: 'plain_text',
+              charCount: 7,
+              truncated: false,
+              inputSha256: '0'.repeat(64),
+              excerpt: 'qSECRET',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        // Routed to JS compat evaluator because `\q` is a JS-only Annex B escape
+        expect(reqBody.rules).toHaveLength(0);
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            profile: 'required',
+            outcome: 'allow',
+            inputSha256: 'a'.repeat(64),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      });
+
+      const reqEnv = buildTestEnv({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_DLP_PROFILE: 'required',
+      });
+
+      const deliveryResult = await inspectBufferedDeliveryContentWithDlp({
+        env: reqEnv,
+        tenantId: TENANT_ID,
+        actor: { id: OWNER_ID, email: 'ce-owner@ce.example.com', ipAddress: '127.0.0.1' },
+        fileId: 'ce-file-1',
+        intent: 'download',
+        fileName: 'a.txt',
+        contentType: 'text/plain',
+        classification: 'internal',
+        profile: 'required',
+        nowIso,
+        bytes: new TextEncoder().encode('qSECRET'),
+        knownByteLength: 7,
+      });
+      expect(deliveryResult.ok).toBe(true);
+      if (deliveryResult.ok) {
+        expect(deliveryResult.classification).toBe('confidential');
+      }
+
+      await env.DB.prepare(
+        "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .run();
+
+      const evalResult = await evaluateDlpRulesForFile(
+        env.DB,
+        TENANT_ID,
+        {
+          fileId: 'ce-file-1',
+          fileName: 'a.txt',
+          excerpt: 'qSECRET',
+          actorId: OWNER_ID,
+        },
+        { env: reqEnv, profile: 'required', classification: 'internal' }
+      );
+      expect(evalResult.matchedRuleIds).toContain(ruleId);
+      expect(evalResult.escalated).toBe(true);
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM dlp_rules WHERE tenant_id = ? AND id = ?').bind(
+          TENANT_ID,
+          ruleId
+        ),
+        env.DB.prepare(
+          "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+        ).bind(TENANT_ID),
+      ]);
+    }
+  });
 });
