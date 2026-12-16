@@ -15,23 +15,322 @@ fn find_subslice(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> 
         .map(|pos| start + pos)
 }
 
-fn decode_pdf_bytes(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
-        let mut i = 2;
-        while i + 1 < bytes.len() {
-            units.push(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-            i += 2;
-        }
-        return String::from_utf16_lossy(&units);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PdfFontEncoding {
+    /// No `/Font` map entry resolved (e.g., catalog-less stream snippet without `/Resources`);
+    /// keeps UTF-16BE BOM -> UTF-8 -> Latin-1 byte decoding.
+    #[default]
+    Unset,
+    WinAnsi,
+    MacRoman,
+    Standard,
+    Unsupported,
+}
+
+const WIN_ANSI_80_9F: [Option<char>; 32] = [
+    Some('\u{20AC}'), // 0x80 Euro
+    None,             // 0x81 undefined
+    Some('\u{201A}'), // 0x82 quotesinglbase
+    Some('\u{0192}'), // 0x83 florin
+    Some('\u{201E}'), // 0x84 quotedblbase
+    Some('\u{2026}'), // 0x85 ellipsis
+    Some('\u{2020}'), // 0x86 dagger
+    Some('\u{2021}'), // 0x87 daggerdbl
+    Some('\u{02C6}'), // 0x88 circumflex
+    Some('\u{2030}'), // 0x89 perthousand
+    Some('\u{0160}'), // 0x8A Scaron
+    Some('\u{2039}'), // 0x8B guilsinglleft
+    Some('\u{0152}'), // 0x8C OE
+    None,             // 0x8D undefined
+    Some('\u{017D}'), // 0x8E Zcaron
+    None,             // 0x8F undefined
+    None,             // 0x90 undefined
+    Some('\u{2018}'), // 0x91 quoteleft
+    Some('\u{2019}'), // 0x92 quoteright
+    Some('\u{201C}'), // 0x93 quotedblleft
+    Some('\u{201D}'), // 0x94 quotedblright
+    Some('\u{2022}'), // 0x95 bullet
+    Some('\u{2013}'), // 0x96 endash
+    Some('\u{2014}'), // 0x97 emdash
+    Some('\u{02DC}'), // 0x98 tilde
+    Some('\u{2122}'), // 0x99 trademark
+    Some('\u{0161}'), // 0x9A scaron
+    Some('\u{203A}'), // 0x9B guilsinglright
+    Some('\u{0153}'), // 0x9C oe
+    None,             // 0x9D undefined
+    Some('\u{017E}'), // 0x9E zcaron
+    Some('\u{0178}'), // 0x9F Ydieresis
+];
+
+const MAC_ROMAN_80_FF: [Option<char>; 128] = [
+    Some('Ä'),
+    Some('Å'),
+    Some('Ç'),
+    Some('É'),
+    Some('Ñ'),
+    Some('Ö'),
+    Some('Ü'),
+    Some('á'),
+    Some('à'),
+    Some('â'),
+    Some('ä'),
+    Some('ã'),
+    Some('å'),
+    Some('ç'),
+    Some('é'),
+    Some('è'),
+    Some('ê'),
+    Some('ë'),
+    Some('í'),
+    Some('ì'),
+    Some('î'),
+    Some('ï'),
+    Some('ñ'),
+    Some('ó'),
+    Some('ò'),
+    Some('ô'),
+    Some('ö'),
+    Some('õ'),
+    Some('ú'),
+    Some('ù'),
+    Some('û'),
+    Some('ü'),
+    Some('†'),
+    Some('°'),
+    Some('¢'),
+    Some('£'),
+    Some('§'),
+    Some('•'),
+    Some('¶'),
+    Some('ß'),
+    Some('®'),
+    Some('©'),
+    Some('™'),
+    Some('´'),
+    Some('¨'),
+    Some('≠'),
+    Some('Æ'),
+    Some('Ø'),
+    Some('∞'),
+    Some('±'),
+    Some('≤'),
+    Some('≥'),
+    Some('¥'),
+    Some('µ'),
+    Some('∂'),
+    Some('∑'),
+    Some('∏'),
+    Some('π'),
+    Some('∫'),
+    Some('ª'),
+    Some('º'),
+    Some('Ω'),
+    Some('æ'),
+    Some('ø'),
+    Some('¿'),
+    Some('¡'),
+    Some('¬'),
+    Some('√'),
+    Some('ƒ'),
+    Some('≈'),
+    Some('∆'),
+    Some('«'),
+    Some('»'),
+    Some('…'),
+    Some('\u{00A0}'),
+    Some('À'),
+    Some('Ã'),
+    Some('Õ'),
+    Some('Œ'),
+    Some('œ'),
+    Some('–'),
+    Some('—'),
+    Some('“'),
+    Some('”'),
+    Some('‘'),
+    Some('’'),
+    Some('÷'),
+    Some('◊'),
+    Some('ÿ'),
+    Some('Ÿ'),
+    Some('\u{2044}'),
+    Some('¤'),
+    Some('‹'),
+    Some('›'),
+    Some('ﬁ'),
+    Some('ﬂ'),
+    Some('‡'),
+    Some('·'),
+    Some('‚'),
+    Some('„'),
+    Some('‰'),
+    Some('Â'),
+    Some('Ê'),
+    Some('Á'),
+    Some('Ë'),
+    Some('È'),
+    Some('Í'),
+    Some('Î'),
+    Some('Ï'),
+    Some('Ì'),
+    Some('Ó'),
+    Some('Ô'),
+    None, // 0xF0 undefined in PDF MacRomanEncoding
+    Some('Ò'),
+    Some('Ú'),
+    Some('Û'),
+    Some('Ù'),
+    Some('ı'),
+    Some('ˆ'),
+    Some('˜'),
+    Some('¯'),
+    Some('˘'),
+    Some('˙'),
+    Some('˚'),
+    Some('¸'),
+    Some('˝'),
+    Some('˛'),
+    Some('ˇ'),
+];
+
+fn decode_standard_encoding_byte(b: u8) -> Option<char> {
+    if b < 0x80 {
+        return Some(b as char);
     }
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    match b {
+        0xA1 => Some('¡'),
+        0xA2 => Some('¢'),
+        0xA3 => Some('£'),
+        0xA4 => Some('\u{2044}'),
+        0xA5 => Some('¥'),
+        0xA6 => Some('ƒ'),
+        0xA7 => Some('§'),
+        0xA8 => Some('¤'),
+        0xA9 => Some('\''),
+        0xAA => Some('“'),
+        0xAB => Some('«'),
+        0xAC => Some('‹'),
+        0xAD => Some('›'),
+        0xAE => Some('ﬁ'),
+        0xAF => Some('ﬂ'),
+        0xB1 => Some('–'),
+        0xB2 => Some('†'),
+        0xB3 => Some('‡'),
+        0xB4 => Some('·'),
+        0xB6 => Some('¶'),
+        0xB7 => Some('•'),
+        0xB8 => Some('‚'),
+        0xB9 => Some('„'),
+        0xBA => Some('”'),
+        0xBB => Some('»'),
+        0xBC => Some('…'),
+        0xBD => Some('‰'),
+        0xBF => Some('¿'),
+        0xC1 => Some('`'),
+        0xC2 => Some('´'),
+        0xC3 => Some('ˆ'),
+        0xC4 => Some('˜'),
+        0xC5 => Some('¯'),
+        0xC6 => Some('˘'),
+        0xC7 => Some('˙'),
+        0xC8 => Some('¨'),
+        0xCA => Some('˚'),
+        0xCB => Some('¸'),
+        0xCD => Some('˝'),
+        0xCE => Some('˛'),
+        0xCF => Some('ˇ'),
+        0xD0 => Some('—'),
+        0xE1 => Some('Æ'),
+        0xE3 => Some('ª'),
+        0xE8 => Some('Ł'),
+        0xE9 => Some('Ø'),
+        0xEA => Some('Œ'),
+        0xEB => Some('º'),
+        0xF1 => Some('æ'),
+        0xF5 => Some('ı'),
+        0xF8 => Some('ł'),
+        0xF9 => Some('ø'),
+        0xFA => Some('œ'),
+        0xFB => Some('ß'),
+        _ => None,
     }
 }
 
-fn parse_pdf_literal_string(data: &[u8], start: usize) -> (String, usize) {
+fn decode_pdf_bytes_with_encoding(
+    bytes: &[u8],
+    encoding: PdfFontEncoding,
+) -> Result<String, ExtractError> {
+    match encoding {
+        PdfFontEncoding::Unset => {
+            if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+                let mut units = Vec::with_capacity((bytes.len() - 2) / 2);
+                let mut i = 2;
+                while i + 1 < bytes.len() {
+                    units.push(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+                    i += 2;
+                }
+                return Ok(String::from_utf16_lossy(&units));
+            }
+            Ok(match std::str::from_utf8(bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => bytes.iter().map(|&b| b as char).collect(),
+            })
+        }
+        PdfFontEncoding::WinAnsi => {
+            let mut out = String::with_capacity(bytes.len());
+            for &b in bytes {
+                if !(0x80..0xA0).contains(&b) {
+                    out.push(b as char);
+                } else {
+                    let ch = WIN_ANSI_80_9F[(b - 0x80) as usize].ok_or_else(|| {
+                        ExtractError::UnsupportedFormat(
+                            "unsupported byte in PDF WinAnsiEncoding text".to_string(),
+                        )
+                    })?;
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        }
+        PdfFontEncoding::MacRoman => {
+            let mut out = String::with_capacity(bytes.len());
+            for &b in bytes {
+                if b < 0x80 {
+                    out.push(b as char);
+                } else {
+                    let ch = MAC_ROMAN_80_FF[(b - 0x80) as usize].ok_or_else(|| {
+                        ExtractError::UnsupportedFormat(
+                            "unsupported byte in PDF MacRomanEncoding text".to_string(),
+                        )
+                    })?;
+                    out.push(ch);
+                }
+            }
+            Ok(out)
+        }
+        PdfFontEncoding::Standard => {
+            let mut out = String::with_capacity(bytes.len());
+            for &b in bytes {
+                let ch = decode_standard_encoding_byte(b).ok_or_else(|| {
+                    ExtractError::UnsupportedFormat(
+                        "unsupported byte in PDF StandardEncoding text".to_string(),
+                    )
+                })?;
+                out.push(ch);
+            }
+            Ok(out)
+        }
+        PdfFontEncoding::Unsupported => Err(ExtractError::UnsupportedFormat(
+            "unsupported PDF font encoding".to_string(),
+        )),
+    }
+}
+
+fn parse_pdf_literal_string(
+    data: &[u8],
+    start: usize,
+    encoding: PdfFontEncoding,
+) -> Result<(String, usize), ExtractError> {
     let mut out = Vec::new();
     let mut i = start + 1;
     let mut depth = 1usize;
@@ -92,7 +391,7 @@ fn parse_pdf_literal_string(data: &[u8], start: usize) -> (String, usize) {
         }
     }
 
-    (decode_pdf_bytes(&out), i)
+    Ok((decode_pdf_bytes_with_encoding(&out, encoding)?, i))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -140,7 +439,11 @@ fn decode_pdf_name(raw_no_slash: &[u8]) -> Result<Cow<'_, [u8]>, ExtractError> {
     Ok(Cow::Owned(out))
 }
 
-fn parse_pdf_hex_string(data: &[u8], start: usize) -> (String, usize) {
+fn parse_pdf_hex_string(
+    data: &[u8],
+    start: usize,
+    encoding: PdfFontEncoding,
+) -> Result<(String, usize), ExtractError> {
     let mut nibbles = Vec::new();
     let mut i = start + 1;
 
@@ -163,7 +466,17 @@ fn parse_pdf_hex_string(data: &[u8], start: usize) -> (String, usize) {
     for pair in nibbles.chunks_exact(2) {
         raw.push((pair[0] << 4) | pair[1]);
     }
-    (decode_pdf_bytes(&raw), i)
+    Ok((decode_pdf_bytes_with_encoding(&raw, encoding)?, i))
+}
+
+fn is_pdf_number_token(tok: &[u8]) -> bool {
+    let body = tok
+        .strip_prefix(b"+")
+        .or_else(|| tok.strip_prefix(b"-"))
+        .unwrap_or(tok);
+    !body.is_empty()
+        && body.iter().any(|b| b.is_ascii_digit())
+        && body.iter().all(|b| b.is_ascii_digit() || *b == b'.')
 }
 
 #[derive(Default)]
@@ -172,6 +485,9 @@ struct PdfTextState {
     pending_strings: Vec<String>,
     pending_bytes: usize,
     last_operand_name: Option<Vec<u8>>,
+    last_font_candidate: Option<Vec<u8>>,
+    active_encoding: PdfFontEncoding,
+    encoding_stack: Vec<PdfFontEncoding>,
 }
 
 impl PdfTextState {
@@ -212,6 +528,7 @@ struct PdfExecutionContext<'a> {
     stream_index_by_id: &'a HashMap<(u32, u32), usize>,
     image_ids: &'a HashSet<(u32, u32)>,
     dict_slices_by_id: &'a HashMap<(u32, u32), &'a [u8]>,
+    object_names_by_id: &'a HashMap<(u32, u32), Vec<u8>>,
     max_expanded_bytes: usize,
     max_executions: usize,
     executed_count: usize,
@@ -222,6 +539,7 @@ fn extract_text_operators_with_state(
     stream_bytes: &[u8],
     state: &mut PdfTextState,
     xobjects: &HashMap<Vec<u8>, (u32, u32)>,
+    fonts: &HashMap<Vec<u8>, PdfFontEncoding>,
     ctx: &mut PdfExecutionContext<'_>,
     out: &mut String,
     cancel: Option<&AtomicBool>,
@@ -249,8 +567,9 @@ fn extract_text_operators_with_state(
         }
         if b == b'(' {
             state.last_operand_name = None;
+            state.last_font_candidate = None;
             if state.in_text_object {
-                let (s, next) = parse_pdf_literal_string(stream_bytes, i);
+                let (s, next) = parse_pdf_literal_string(stream_bytes, i, state.active_encoding)?;
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
                 i = next;
             } else {
@@ -260,6 +579,7 @@ fn extract_text_operators_with_state(
         }
         if stream_bytes.get(i..i + 2) == Some(b"<<") {
             state.last_operand_name = None;
+            state.last_font_candidate = None;
             let dict_end = parse_pdf_dict_end(stream_bytes, i).ok_or_else(|| {
                 ExtractError::MalformedInput(
                     "unterminated inline PDF dictionary in content stream".to_string(),
@@ -270,8 +590,9 @@ fn extract_text_operators_with_state(
         }
         if b == b'<' {
             state.last_operand_name = None;
+            state.last_font_candidate = None;
             if state.in_text_object {
-                let (s, next) = parse_pdf_hex_string(stream_bytes, i);
+                let (s, next) = parse_pdf_hex_string(stream_bytes, i, state.active_encoding)?;
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
                 i = next;
             } else {
@@ -281,6 +602,7 @@ fn extract_text_operators_with_state(
         }
         if b == b'[' {
             state.last_operand_name = None;
+            state.last_font_candidate = None;
             let mut arr_text = String::new();
             let arr_budget =
                 max_expanded_bytes.saturating_sub(out.len().saturating_add(state.pending_bytes));
@@ -309,7 +631,8 @@ fn extract_text_operators_with_state(
                 }
                 if stream_bytes[i] == b'(' {
                     if state.in_text_object {
-                        let (s, next) = parse_pdf_literal_string(stream_bytes, i);
+                        let (s, next) =
+                            parse_pdf_literal_string(stream_bytes, i, state.active_encoding)?;
                         push_checked_pdf(&mut arr_text, &s, arr_budget)?;
                         i = next;
                     } else {
@@ -317,7 +640,8 @@ fn extract_text_operators_with_state(
                     }
                 } else if stream_bytes[i] == b'<' {
                     if state.in_text_object {
-                        let (s, next) = parse_pdf_hex_string(stream_bytes, i);
+                        let (s, next) =
+                            parse_pdf_hex_string(stream_bytes, i, state.active_encoding)?;
                         push_checked_pdf(&mut arr_text, &s, arr_budget)?;
                         i = next;
                     } else {
@@ -339,8 +663,9 @@ fn extract_text_operators_with_state(
         }
         if b == b'/' {
             let name_end = skip_pdf_name(stream_bytes, i);
-            state.last_operand_name =
-                Some(decode_pdf_name(&stream_bytes[i + 1..name_end])?.into_owned());
+            let decoded = decode_pdf_name(&stream_bytes[i + 1..name_end])?.into_owned();
+            state.last_operand_name = Some(decoded.clone());
+            state.last_font_candidate = Some(decoded);
             i = name_end;
             continue;
         }
@@ -349,17 +674,48 @@ fn extract_text_operators_with_state(
         i = read_pdf_word_end(stream_bytes, i);
         if i == tok_start {
             state.last_operand_name = None;
+            state.last_font_candidate = None;
             i += 1;
             continue;
         }
         let tok = &stream_bytes[tok_start..i];
+        if is_pdf_number_token(tok) {
+            state.last_operand_name = None;
+            continue;
+        }
         let op_name = if tok == b"Do" {
             state.last_operand_name.take()
         } else {
             state.last_operand_name = None;
             None
         };
+        let font_name = if tok == b"Tf" {
+            state.last_font_candidate.take()
+        } else {
+            state.last_font_candidate = None;
+            None
+        };
         match tok {
+            b"q" => {
+                if state.encoding_stack.len() < 256 {
+                    state.encoding_stack.push(state.active_encoding);
+                }
+            }
+            b"Q" => {
+                if let Some(prev) = state.encoding_stack.pop() {
+                    state.active_encoding = prev;
+                }
+            }
+            b"Tf" => {
+                if let Some(name) = font_name {
+                    if !fonts.is_empty() {
+                        state.active_encoding = fonts
+                            .get(&name)
+                            .copied()
+                            .unwrap_or(PdfFontEncoding::Unsupported);
+                    }
+                }
+            }
             b"BT" if !state.in_text_object => {
                 state.in_text_object = true;
                 state.clear_pending();
@@ -372,12 +728,22 @@ fn extract_text_operators_with_state(
                 }
             }
             b"Tj" | b"TJ" if state.in_text_object => {
+                if state.active_encoding == PdfFontEncoding::Unsupported {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported PDF font encoding".to_string(),
+                    ));
+                }
                 for s in state.pending_strings.drain(..) {
                     push_checked_pdf(out, &s, max_expanded_bytes)?;
                 }
                 state.pending_bytes = 0;
             }
             b"'" | b"\"" if state.in_text_object => {
+                if state.active_encoding == PdfFontEncoding::Unsupported {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported PDF font encoding".to_string(),
+                    ));
+                }
                 push_checked_pdf(out, "\n", max_expanded_bytes)?;
                 for s in state.pending_strings.drain(..) {
                     push_checked_pdf(out, &s, max_expanded_bytes)?;
@@ -436,12 +802,25 @@ fn extract_text_operators_with_state(
                                     }
                                     None => xobjects.clone(),
                                 };
+                                let mut form_fonts = fonts.clone();
+                                if let Some(res_slice) = ctx.parsed_streams[idx].resources {
+                                    let resolved_fonts = resolve_font_map(
+                                        Some(res_slice),
+                                        ctx.dict_slices_by_id,
+                                        ctx.object_names_by_id,
+                                    )?;
+                                    form_fonts.extend(resolved_fonts);
+                                }
                                 ctx.active_forms.push(target_id);
-                                let mut form_state = PdfTextState::default();
+                                let mut form_state = PdfTextState {
+                                    active_encoding: state.active_encoding,
+                                    ..PdfTextState::default()
+                                };
                                 let res = extract_text_operators_with_state(
                                     &ctx.parsed_streams[idx].data,
                                     &mut form_state,
                                     &form_xobjects,
+                                    &form_fonts,
                                     ctx,
                                     out,
                                     cancel,
@@ -1216,7 +1595,7 @@ struct PdfPagesNode<'a> {
 
 struct PdfPageRecord<'a> {
     contents: Option<PdfContentsSpec>,
-    resources: Option<&'a [u8]>,
+    resources_chain: Vec<&'a [u8]>,
 }
 
 struct ParsedStream<'a> {
@@ -1264,6 +1643,153 @@ fn resolve_xobject_map<'a>(
         }
     }
     Ok(map)
+}
+
+fn map_standard_encoding_name(name: &[u8]) -> PdfFontEncoding {
+    match name {
+        b"WinAnsiEncoding" => PdfFontEncoding::WinAnsi,
+        b"MacRomanEncoding" => PdfFontEncoding::MacRoman,
+        b"StandardEncoding" => PdfFontEncoding::Standard,
+        _ => PdfFontEncoding::Unsupported,
+    }
+}
+
+fn resolve_encoding_name_token<'a>(
+    val: &'a [u8],
+    object_names_by_id: &'a HashMap<(u32, u32), Vec<u8>>,
+) -> Result<Option<Cow<'a, [u8]>>, ExtractError> {
+    if let Some(name) = decode_pdf_name_token(val)? {
+        return Ok(Some(name));
+    }
+    if let Some(id) = parse_indirect_ref(val) {
+        if let Some(name) = object_names_by_id.get(&id) {
+            return Ok(Some(Cow::Borrowed(name.as_slice())));
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_single_font_encoding(
+    font_val: &[u8],
+    dict_slices_by_id: &HashMap<(u32, u32), &[u8]>,
+    object_names_by_id: &HashMap<(u32, u32), Vec<u8>>,
+) -> Result<PdfFontEncoding, ExtractError> {
+    let Some(font_slice) = resolve_dict_slice(font_val, dict_slices_by_id) else {
+        return Ok(PdfFontEncoding::Unsupported);
+    };
+    let font_entries = parse_top_level_dict(font_slice)?;
+    if dict_entry(&font_entries, b"ToUnicode").is_some_and(|v| !is_pdf_null_value(v)) {
+        return Ok(PdfFontEncoding::Unsupported);
+    }
+    let subtype = dict_entry(&font_entries, b"Subtype")
+        .filter(|v| !is_pdf_null_value(v))
+        .and_then(|v| decode_pdf_name_token(v).transpose())
+        .transpose()?;
+    if matches!(subtype.as_deref(), Some(b"Type0") | Some(b"Type3")) {
+        return Ok(PdfFontEncoding::Unsupported);
+    }
+
+    let base_font = dict_entry(&font_entries, b"BaseFont")
+        .filter(|v| !is_pdf_null_value(v))
+        .and_then(|v| decode_pdf_name_token(v).transpose())
+        .transpose()?;
+    let symbolic_default = matches!(
+        base_font.as_deref(),
+        Some(b"Symbol") | Some(b"ZapfDingbats")
+    );
+
+    let Some(enc_val) = dict_entry(&font_entries, b"Encoding").filter(|v| !is_pdf_null_value(v))
+    else {
+        return Ok(if symbolic_default {
+            PdfFontEncoding::Unsupported
+        } else {
+            PdfFontEncoding::Standard
+        });
+    };
+
+    if let Some(enc_name) = resolve_encoding_name_token(enc_val, object_names_by_id)? {
+        return Ok(map_standard_encoding_name(enc_name.as_ref()));
+    }
+
+    if let Some(enc_slice) = resolve_dict_slice(enc_val, dict_slices_by_id) {
+        let enc_entries = parse_top_level_dict(enc_slice)?;
+        if dict_entry(&enc_entries, b"Differences")
+            .is_some_and(|v| !is_pdf_null_value(v) && !is_empty_pdf_array(v))
+        {
+            return Ok(PdfFontEncoding::Unsupported);
+        }
+        let Some(base_val) =
+            dict_entry(&enc_entries, b"BaseEncoding").filter(|v| !is_pdf_null_value(v))
+        else {
+            return Ok(if symbolic_default {
+                PdfFontEncoding::Unsupported
+            } else {
+                PdfFontEncoding::Standard
+            });
+        };
+        if let Some(base_name) = resolve_encoding_name_token(base_val, object_names_by_id)? {
+            return Ok(map_standard_encoding_name(base_name.as_ref()));
+        }
+    }
+
+    Ok(PdfFontEncoding::Unsupported)
+}
+
+fn resolve_font_map(
+    resources_val: Option<&[u8]>,
+    dict_slices_by_id: &HashMap<(u32, u32), &[u8]>,
+    object_names_by_id: &HashMap<(u32, u32), Vec<u8>>,
+) -> Result<HashMap<Vec<u8>, PdfFontEncoding>, ExtractError> {
+    let mut map = HashMap::new();
+    let Some(res_val) = resources_val else {
+        return Ok(map);
+    };
+    let Some(res_slice) = resolve_dict_slice(res_val, dict_slices_by_id) else {
+        return Ok(map);
+    };
+    let res_entries = parse_top_level_dict(res_slice)?;
+    let Some(font_val) = dict_entry(&res_entries, b"Font").filter(|v| !is_pdf_null_value(v)) else {
+        return Ok(map);
+    };
+    let Some(font_slice) = resolve_dict_slice(font_val, dict_slices_by_id) else {
+        return Ok(map);
+    };
+    let font_entries = parse_top_level_dict(font_slice)?;
+    for (name, val) in font_entries {
+        if is_pdf_null_value(val) {
+            continue;
+        }
+        let encoding = resolve_single_font_encoding(val, dict_slices_by_id, object_names_by_id)?;
+        map.insert(name.into_owned(), encoding);
+    }
+    Ok(map)
+}
+
+fn resolve_xobject_map_chain<'a>(
+    resources_chain: &[&'a [u8]],
+    dict_slices_by_id: &HashMap<(u32, u32), &'a [u8]>,
+) -> Result<HashMap<Vec<u8>, (u32, u32)>, ExtractError> {
+    let mut merged = HashMap::new();
+    for &res_val in resources_chain {
+        merged.extend(resolve_xobject_map(Some(res_val), dict_slices_by_id)?);
+    }
+    Ok(merged)
+}
+
+fn resolve_font_map_chain(
+    resources_chain: &[&[u8]],
+    dict_slices_by_id: &HashMap<(u32, u32), &[u8]>,
+    object_names_by_id: &HashMap<(u32, u32), Vec<u8>>,
+) -> Result<HashMap<Vec<u8>, PdfFontEncoding>, ExtractError> {
+    let mut merged = HashMap::new();
+    for &res_val in resources_chain {
+        merged.extend(resolve_font_map(
+            Some(res_val),
+            dict_slices_by_id,
+            object_names_by_id,
+        )?);
+    }
+    Ok(merged)
 }
 
 fn parse_ref_or_array(val: &[u8], kind_label: &str) -> Result<PdfContentsSpec, ExtractError> {
@@ -1328,6 +1854,7 @@ pub fn extract_pdf_text(
     let mut stream_index_by_id: HashMap<(u32, u32), usize> = HashMap::new();
     let mut image_ids: HashSet<(u32, u32)> = HashSet::new();
     let mut dict_slices_by_id: HashMap<(u32, u32), &[u8]> = HashMap::new();
+    let mut object_names_by_id: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
     let mut arrays_by_id: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
     let mut page_contents_fallback: Vec<PdfPageRecord<'_>> = Vec::new();
     let mut page_records_by_id: HashMap<(u32, u32), PdfPageRecord<'_>> = HashMap::new();
@@ -1414,20 +1941,21 @@ pub fn extract_pdf_text(
                 }
             } else if type_name.as_deref() == Some(b"Page") {
                 let contents = parse_page_contents_spec(&entries)?;
-                let resources = dict_entry(&entries, b"Resources");
+                let resources_chain: Vec<&[u8]> =
+                    dict_entry(&entries, b"Resources").into_iter().collect();
                 if let Some(obj_id) = current_obj {
                     page_records_by_id.insert(
                         obj_id,
                         PdfPageRecord {
                             contents: contents.clone(),
-                            resources,
+                            resources_chain: resources_chain.clone(),
                         },
                     );
                 }
                 if contents.is_some() {
                     page_contents_fallback.push(PdfPageRecord {
                         contents,
-                        resources,
+                        resources_chain,
                     });
                 }
             }
@@ -1461,7 +1989,14 @@ pub fn extract_pdf_text(
                 prev_word_trailer = false;
             }
             b'/' => {
-                pos = skip_pdf_name(input, pos);
+                let end = skip_pdf_name(input, pos);
+                if let Some(obj_id) = current_obj {
+                    if last_dict.is_none() {
+                        object_names_by_id
+                            .insert(obj_id, decode_pdf_name(&input[pos + 1..end])?.into_owned());
+                    }
+                }
+                pos = end;
                 dict_immediately_preceded = false;
                 prev_word_trailer = false;
             }
@@ -1685,10 +2220,13 @@ pub fn extract_pdf_text(
         let mut visited_pages_nodes = HashSet::new();
         let max_tree_visits = limits.max_pdf_streams.saturating_mul(4).max(1024);
         let mut tree_visits = 0usize;
-        type PdfTreeFrame<'a> = ((u32, u32), Option<&'a [u8]>);
-        let mut stack: Vec<PdfTreeFrame<'_>> =
-            tree_roots.into_iter().rev().map(|id| (id, None)).collect();
-        while let Some((node_id, inherited_res)) = stack.pop() {
+        type PdfTreeFrame<'a> = ((u32, u32), Vec<&'a [u8]>);
+        let mut stack: Vec<PdfTreeFrame<'_>> = tree_roots
+            .into_iter()
+            .rev()
+            .map(|id| (id, Vec::new()))
+            .collect();
+        while let Some((node_id, mut inherited_res)) = stack.pop() {
             tree_visits += 1;
             if tree_visits > max_tree_visits {
                 return Err(ExtractError::LimitExceeded(
@@ -1701,7 +2239,9 @@ pub fn extract_pdf_text(
                         "cycle in PDF page tree".to_string(),
                     ));
                 }
-                let node_res = pages_node.resources.or(inherited_res);
+                if let Some(res) = pages_node.resources {
+                    inherited_res.push(res);
+                }
                 let kids = match &pages_node.kids {
                     PdfContentsSpec::Array(refs) => refs,
                     PdfContentsSpec::Single(arr_id) => {
@@ -1713,13 +2253,14 @@ pub fn extract_pdf_text(
                     }
                 };
                 for &kid in kids.iter().rev() {
-                    stack.push((kid, node_res));
+                    stack.push((kid, inherited_res.clone()));
                 }
             } else if let Some(page) = page_records_by_id.get(&node_id) {
                 if page.contents.is_some() {
+                    inherited_res.extend(page.resources_chain.iter().copied());
                     ordered.push(PdfPageRecord {
                         contents: page.contents.clone(),
-                        resources: page.resources.or(inherited_res),
+                        resources_chain: inherited_res,
                     });
                 }
             } else {
@@ -1741,12 +2282,14 @@ pub fn extract_pdf_text(
         stream_index_by_id: &stream_index_by_id,
         image_ids: &image_ids,
         dict_slices_by_id: &dict_slices_by_id,
+        object_names_by_id: &object_names_by_id,
         max_expanded_bytes: limits.max_expanded_text_bytes,
         max_executions: limits.max_pdf_streams,
         executed_count: 0,
         active_forms: Vec::new(),
     };
     let empty_xobjects: HashMap<Vec<u8>, (u32, u32)> = HashMap::new();
+    let empty_fonts: HashMap<Vec<u8>, PdfFontEncoding> = HashMap::new();
 
     if has_page_tree || !page_records_by_id.is_empty() || !ordered_pages.is_empty() {
         for page in &ordered_pages {
@@ -1767,7 +2310,13 @@ pub fn extract_pdf_text(
                     }
                 }
             };
-            let page_xobjects = resolve_xobject_map(page.resources, &dict_slices_by_id)?;
+            let page_xobjects =
+                resolve_xobject_map_chain(&page.resources_chain, &dict_slices_by_id)?;
+            let page_fonts = resolve_font_map_chain(
+                &page.resources_chain,
+                &dict_slices_by_id,
+                &object_names_by_id,
+            )?;
             let mut state = PdfTextState::default();
             for stream_id in refs {
                 ctx.executed_count += 1;
@@ -1786,6 +2335,7 @@ pub fn extract_pdf_text(
                     &parsed_streams[idx].data,
                     &mut state,
                     &page_xobjects,
+                    &page_fonts,
                     &mut ctx,
                     &mut out,
                     cancel,
@@ -1804,6 +2354,7 @@ pub fn extract_pdf_text(
                 &stream.data,
                 &mut state,
                 &empty_xobjects,
+                &empty_fonts,
                 &mut ctx,
                 &mut out,
                 cancel,
@@ -2361,5 +2912,64 @@ mod tests {
         let blank_text =
             extract_pdf_text(blank_catalogless_pdf, &ExtractLimits::default(), None).unwrap();
         assert_eq!(blank_text, "");
+    }
+
+    #[test]
+    fn honors_active_font_encoding_for_winansi_macroman_and_rejects_unsupported_encodings() {
+        // 1. /WinAnsiEncoding decodes 0x80 as Euro (€), 0x93/0x94 quotes, and C3 A9 as Ã©
+        // (both literal and hex operands across Tf switches and q/Q save-restore).
+        let winansi_stream =
+            "BT\n/F1 12 Tf\n(\\200 \\223Hi\\224 \\303\\251) Tj <802096> Tj\nq /F2 10 Tf (\\216) Tj Q\n(\\200) Tj\nET\n";
+        let winansi_pdf = format!(
+            "%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>\nendobj\n\
+            4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n\
+            5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>\nendobj\n\
+            6 0 obj\n<< /Length {} >>\nstream\n{winansi_stream}\nendstream\nendobj\n\
+            trailer\n<< /Root 1 0 R >>\n",
+            winansi_stream.len()
+        );
+        let extracted =
+            extract_pdf_text(winansi_pdf.as_bytes(), &ExtractLimits::default(), None).unwrap();
+        assert_eq!(extracted, "€ “Hi” Ã©€ –é€\n");
+
+        // Verify hex strings also honor WinAnsiEncoding when inside TJ array
+        let winansi_hex_pdf = b"%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n\
+            4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n\
+            5 0 obj\n<< /Length 42 >>\nstream\nBT /F1 12 Tf [<80> -10 <934F4B94>] TJ ET\nendstream\nendobj\n\
+            trailer\n<< /Root 1 0 R >>\n";
+        let hex_extracted =
+            extract_pdf_text(winansi_hex_pdf, &ExtractLimits::default(), None).unwrap();
+        assert_eq!(hex_extracted, "€\u{201C}OK\u{201D}\n");
+
+        // 2. Unsupported font encodings (/Type0 Identity-H, /ToUnicode, /Differences, /Symbol) fail closed
+        for font_obj in [
+            "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>",
+            "<< /Type /Font /Subtype /Type1 /Encoding /WinAnsiEncoding /ToUnicode 9 0 R >>",
+            "<< /Type /Font /Subtype /Type1 /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [128 /Euro] >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+        ] {
+            let bad_pdf = format!(
+                "%PDF-1.4\n\
+                1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+                2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+                3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n\
+                4 0 obj\n{font_obj}\nendobj\n\
+                5 0 obj\n<< /Length 26 >>\nstream\nBT /F1 12 Tf <0041> Tj ET\nendstream\nendobj\n\
+                trailer\n<< /Root 1 0 R >>\n"
+            );
+            assert!(
+                matches!(
+                    extract_pdf_text(bad_pdf.as_bytes(), &ExtractLimits::default(), None),
+                    Err(ExtractError::UnsupportedFormat(_))
+                ),
+                "font {font_obj} must fail closed as UnsupportedFormat"
+            );
+        }
     }
 }
