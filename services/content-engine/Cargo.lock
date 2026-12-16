@@ -168,12 +168,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "files-content-engine-dlp"
+version = "0.1.0"
+dependencies = [
+ "files-content-engine-contracts",
+ "regex",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "files-content-engine-extractor"
+version = "0.1.0"
+dependencies = [
+ "files-content-engine-contracts",
+ "files-content-engine-zip",
+ "flate2",
+ "quick-xml",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "files-content-engine-server"
 version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
  "files-content-engine-contracts",
+ "files-content-engine-dlp",
+ "files-content-engine-extractor",
  "files-content-engine-zip",
  "http-body-util",
  "serde",
@@ -449,6 +474,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.37.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -462,6 +496,18 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
 
 [[package]]
 name = "regex-automata"

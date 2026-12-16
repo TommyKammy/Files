@@ -1,0 +1,16 @@
+[package]
+name = "files-content-engine-dlp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+files-content-engine-contracts = { path = "../contracts" }
+regex.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

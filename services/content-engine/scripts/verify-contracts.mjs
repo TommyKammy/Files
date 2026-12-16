@@ -102,7 +102,7 @@ function matchesSchema(value, schema, label = '$') {
 }
 
 const files = fs.readdirSync(schemaDir).filter((f) => f.endsWith('.schema.json')).sort();
-assert(files.length >= 6, 'Expected at least 6 schema files');
+assert(files.length >= 7, 'Expected at least 7 schema files');
 
 for (const f of files) {
   const schema = JSON.parse(fs.readFileSync(path.join(schemaDir, f), 'utf8'));
@@ -431,4 +431,67 @@ assert(
 
 console.log(
   `Verified ${files.length} JSON schemas, extract.request, dlp-scan.request, and zip.request constraints.`
+);
+
+// Response schemas (extract.response & dlp-scan.response)
+const extractRespSchema = JSON.parse(
+  fs.readFileSync(path.join(schemaDir, 'extract.response.schema.json'), 'utf8')
+);
+assert.deepEqual(
+  matchesSchema(
+    {
+      schemaVersion: 1,
+      operationId: 'op-ext-1',
+      extractor: 'ooxml_docx',
+      charCount: 5,
+      truncated: false,
+      inputSha256: 'a'.repeat(64),
+      excerpt: 'hello',
+    },
+    extractRespSchema
+  ),
+  []
+);
+assert(
+  matchesSchema(
+    {
+      schemaVersion: 1,
+      operationId: 'op-ext-1',
+      extractor: 'unknown',
+      charCount: 5,
+      truncated: false,
+      inputSha256: 'a'.repeat(64),
+      excerpt: 'hello',
+    },
+    extractRespSchema
+  ).length > 0,
+  'unknown extractor enum must fail'
+);
+
+const dlpRespSchema = JSON.parse(
+  fs.readFileSync(path.join(schemaDir, 'dlp-scan.response.schema.json'), 'utf8')
+);
+assert(
+  matchesSchema(
+    {
+      schemaVersion: 1,
+      operationId: 'op-dlp-1',
+      profile: 'required',
+      outcome: 'alert',
+      inputSha256: 'b'.repeat(64),
+      matched: true,
+      findings: [
+        {
+          ruleId: 'r1',
+          ruleName: 'CC',
+          patternType: 'builtin_credit_card',
+          action: 'alert',
+          matchCount: 1,
+          rawValue: '4111-1111-1111-1111',
+        },
+      ],
+    },
+    dlpRespSchema
+  ).length > 0,
+  'dlp-scan.response must reject rawValue field in findings'
 );

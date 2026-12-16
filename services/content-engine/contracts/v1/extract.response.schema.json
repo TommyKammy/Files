@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://files.example.invalid/schemas/content-engine/v1/extract.response.schema.json",
+  "title": "ExtractTextResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "operationId",
+    "extractor",
+    "charCount",
+    "truncated",
+    "inputSha256",
+    "excerpt"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "operationId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "extractor": {
+      "type": "string",
+      "enum": ["plain_text", "ooxml_docx", "ooxml_xlsx", "ooxml_pptx", "pdf"]
+    },
+    "charCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "inputSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "excerpt": {
+      "type": "string"
+    }
+  }
+}

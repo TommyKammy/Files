@@ -17,17 +17,23 @@
 
 - `crates/contracts` (`files-content-engine-contracts`): 純粋契約 DTO・バリデーション・サニタイズ。HTTP / Tokio / I/O 依存ゼロ。
 - `crates/zip-engine` (`files-content-engine-zip`): 単一パス・ストリーミング PKZIP ビルダー（`STORE` / `DEFLATE`、Zip-Slip 防止、サイズ/エントリ上限、SHA-256 計算）。HTTP / Tokio 依存ゼロ。
+- `crates/extractor` (`files-content-engine-extractor`): プレーンテキスト・OOXML（`.docx`/`.xlsx`/`.pptx`）・PDF（非暗号化、`/FlateDecode`・`BT/ET` テキスト演算子）の有界抽出、Zip Bomb / XML ネスト深さ防御。HTTP / Tokio 依存ゼロ。
+- `crates/dlp-engine` (`files-content-engine-dlp`): 線形時間決定論的 DLP スキャナ（Luhn クレジットカード、Mod-11 マイナンバー、メール大量送信、`regex` 線形時間カスタムルール、生 PII 非返却）。HTTP / Tokio 依存ゼロ。
 - `crates/server` (`files-content-engine-server` / バイナリ `files-content-engine`): Axum ベースの HTTP / UDS サーバー。
 - `contracts/v1/*.schema.json`: Draft 2020-12 JSON Schema 定義。
 
-## エンドポイント（Issue 1.2 時点）
+## エンドポイント（Issue 1.3 時点）
 
 | Method & Path | 認証 | 現行動作 |
 |---|---|---|
-| `GET /health` | 不要 | `200 OK`（`schemaVersion`, `capabilities: { zip: true, extract: false, dlp: false }`, `limits`） |
+| `GET /health` | 不要 | `200 OK`（`schemaVersion`, `capabilities: { zip: true, extract: true, dlp: true }`, `limits`） |
 | `POST /v1/zip` | Bearer 必須 | `payloadBase64` 入力に対し `200 OK`（`application/zip`、`x-content-sha256` 封印ヘッダ付き）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Issue 1.4 予定） |
-| `POST /v1/extract` | Bearer 必須 | 閉じた JSON 検証後 `501 NOT_IMPLEMENTED`（Issue 1.3 で実装予定） |
-| `POST /v1/dlp/scan` | Bearer 必須 | 閉じた JSON 検証後 `501 NOT_IMPLEMENTED`（fail-closed、Issue 1.3 で実装予定） |
+| `POST /v1/extract` | Bearer 必須 | `payloadBase64` 入力（プレーンテキスト / `.docx` / `.xlsx` / `.pptx` / 非暗号化 PDF）に対し `200 OK`（`ExtractTextResponse`）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Issue 1.4 予定） |
+| `POST /v1/dlp/scan` | Bearer 必須 | `not-required | advisory | required` プロファイルと線形時間 DLP 評価を実行し `200 OK`（`DlpScanResponse`、生 PII 非含有）。`required` 上限超過・不正パターンは fail-closed（`413` / `400`） |
+
+### 抽出・DLP の運用上限・非対応範囲（`ARC-08`）
+- **テキスト抽出 (`ExtractLimits`)**: 最大入力 20 MiB、OOXML 最大エントリ数 500・単体展開 4 MiB・合計展開 16 MiB・圧縮比上限 100 倍（64 KiB 超で検査）・XML ネスト深さ 64、PDF 最大ストリーム数 256。暗号化 PDF（`/Encrypt`）および未対応バイナリ形式は `422 UNSUPPORTED_FORMAT` で fail-closed 拒否（カスタムフォント CMap 等の高度 PDF レイアウト復元は非対象）。
+- **DLP (`DlpLimits`)**: 最大スキャン 1 MiB、カスタム正規表現コンパイル上限 256 KiB、ルールあたり最大 1,000 件、メール大量検出閾値 5 件（重複排除後）。`not-required` は検査を行わず `outcome: "uninspected"` を返却し、`required` は上限超過・不正正規表現でも自動格下げせずエラー返却する。
 
 ## 環境変数
 
@@ -73,6 +79,21 @@ node services/content-engine/scripts/generate-sbom.mjs --check
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | ストリーミング DEFLATE 圧縮（pure Rust `rust_backend`） |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | アーカイブ SHA-256 ダイジェスト計算 |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | ZIP エラー型 |
+
+### `files-content-engine-extractor`
+| クレート | 解決版 | ライセンス | 用途 |
+|---|---|---|---|
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | OOXML `DEFLATE`・PDF `/FlateDecode` 展開 |
+| `quick-xml` | `0.37.5` | `MIT` | ストリーミング XML 解析（XXE なし・深さ上限付き） |
+| `sha2` | `0.10.9` | `MIT OR Apache-2.0` | 入力バイト SHA-256 算出 |
+| `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | 抽出エラー型 |
+
+### `files-content-engine-dlp`
+| クレート | 解決版 | ライセンス | 用途 |
+|---|---|---|---|
+| `regex` | `1.13.2` | `MIT OR Apache-2.0` | 線形時間正規表現（ReDoS 防止） |
+| `sha2` | `0.10.9` | `MIT OR Apache-2.0` | 入力テキスト SHA-256 算出 |
+| `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | DLP エラー型 |
 
 ### `files-content-engine-server`
 | クレート | 解決版 | ライセンス | 用途 |
