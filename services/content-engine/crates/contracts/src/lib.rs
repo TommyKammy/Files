@@ -129,10 +129,13 @@ pub struct HealthResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ZipEntrySpec {
     pub archive_path: String,
-    pub object_key: String,
     pub size_bytes: u64,
     #[serde(default)]
     pub modified_at: Option<String>,
+    #[serde(default)]
+    pub payload_base64: Option<String>,
+    #[serde(default)]
+    pub object_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,7 +272,7 @@ fn validate_identifier(
     Ok(())
 }
 
-fn validate_archive_path(path: &str) -> Result<(), ValidationError> {
+pub fn validate_archive_path(path: &str) -> Result<(), ValidationError> {
     if path.trim().is_empty() {
         return Err(ValidationError::EmptyField {
             field: "entries[].archivePath",
@@ -289,6 +292,12 @@ fn validate_archive_path(path: &str) -> Result<(), ValidationError> {
     if path.starts_with('/') || path.starts_with('\\') {
         return Err(ValidationError::InvalidValue(
             "entries[].archivePath must be relative".to_string(),
+        ));
+    }
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ValidationError::InvalidValue(
+            "entries[].archivePath must not include drive prefix".to_string(),
         ));
     }
     let normalized = path.replace('\\', "/");
@@ -328,11 +337,50 @@ impl ZipBuildRequest {
                 "entries count exceeds maximum ({MAX_ZIP_ENTRIES_LIMIT})"
             )));
         }
+
+        let mut declared_total: u64 = 0;
         for entry in &self.entries {
             validate_archive_path(&entry.archive_path)?;
-            validate_identifier("entries[].objectKey", &entry.object_key, MAX_OBJECT_KEY_LEN)?;
             if let Some(ref modified) = entry.modified_at {
                 validate_identifier("entries[].modifiedAt", modified, MAX_ID_LEN)?;
+            }
+            match (&entry.payload_base64, &entry.object_key) {
+                (Some(b64), None) => {
+                    if b64.trim().is_empty() {
+                        return Err(ValidationError::EmptyField {
+                            field: "entries[].payloadBase64",
+                        });
+                    }
+                    if has_control_chars(b64) {
+                        return Err(ValidationError::ControlCharacters {
+                            field: "entries[].payloadBase64",
+                        });
+                    }
+                }
+                (None, Some(key)) => {
+                    validate_identifier("entries[].objectKey", key, MAX_OBJECT_KEY_LEN)?;
+                }
+                (Some(_), Some(_)) => {
+                    return Err(ValidationError::InvalidValue(
+                        "entries[] must specify exactly one of payloadBase64 or objectKey, not both"
+                            .to_string(),
+                    ));
+                }
+                (None, None) => {
+                    return Err(ValidationError::InvalidValue(
+                        "entries[] requires one of payloadBase64 or objectKey".to_string(),
+                    ));
+                }
+            }
+            declared_total = declared_total
+                .checked_add(entry.size_bytes)
+                .ok_or_else(|| {
+                    ValidationError::InvalidValue("declared entry sizes overflow u64".to_string())
+                })?;
+            if declared_total > self.max_total_bytes {
+                return Err(ValidationError::InvalidValue(
+                    "declared entry sizes exceed maxTotalBytes".to_string(),
+                ));
             }
         }
         Ok(())
@@ -558,6 +606,36 @@ mod tests {
         abs_path.entries[0].archive_path = "/etc/passwd".to_string();
         assert!(abs_path.validate().is_err());
 
+        let mut drive_path = req.clone();
+        drive_path.entries[0].archive_path = "C:secret.txt".to_string();
+        assert!(drive_path.validate().is_err());
+
+        let mut drive_win = req.clone();
+        drive_win.entries[0].archive_path = "C:\\evil.txt".to_string();
+        assert!(drive_win.validate().is_err());
+
+        let mut with_payload = req.clone();
+        with_payload.entries[0].object_key = None;
+        with_payload.entries[0].payload_base64 = Some("aGVsbG8=".to_string());
+        assert!(with_payload.validate().is_ok());
+
+        let mut both_sources = req.clone();
+        both_sources.entries[0].payload_base64 = Some("aGVsbG8=".to_string());
+        assert!(both_sources.validate().is_err());
+
+        let mut neither_source = req.clone();
+        neither_source.entries[0].object_key = None;
+        assert!(neither_source.validate().is_err());
+
+        let mut empty_b64 = req.clone();
+        empty_b64.entries[0].object_key = None;
+        empty_b64.entries[0].payload_base64 = Some("   ".to_string());
+        assert!(empty_b64.validate().is_err());
+
+        let mut exceeds_total = req.clone();
+        exceeds_total.entries[0].size_bytes = 2048;
+        assert!(exceeds_total.validate().is_err());
+
         let mut ctrl = req;
         ctrl.entries[0].archive_path = "a\x00b.txt".to_string();
         assert!(matches!(
@@ -690,7 +768,7 @@ mod tests {
 
         let mut zip: ZipBuildRequest = serde_json::from_value(valid_zip_request_json()).unwrap();
         zip.entries[0].archive_path = "書".repeat(MAX_PATH_LEN);
-        zip.entries[0].object_key = "鍵".repeat(MAX_OBJECT_KEY_LEN);
+        zip.entries[0].object_key = Some("鍵".repeat(MAX_OBJECT_KEY_LEN));
         assert!(zip.validate().is_ok());
 
         zip.entries[0].archive_path = "書".repeat(MAX_PATH_LEN + 1);
@@ -703,7 +781,7 @@ mod tests {
         ));
 
         zip.entries[0].archive_path = "docs/ok.txt".to_string();
-        zip.entries[0].object_key = "鍵".repeat(MAX_OBJECT_KEY_LEN + 1);
+        zip.entries[0].object_key = Some("鍵".repeat(MAX_OBJECT_KEY_LEN + 1));
         assert!(matches!(
             zip.validate(),
             Err(ValidationError::FieldTooLong {

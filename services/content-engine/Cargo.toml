@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/contracts",
+  "crates/zip-engine",
   "crates/server",
 ]
 
@@ -13,8 +14,12 @@ publish = false
 
 [workspace.dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

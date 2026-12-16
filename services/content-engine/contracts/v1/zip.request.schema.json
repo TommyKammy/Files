@@ -42,17 +42,13 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["archivePath", "objectKey", "sizeBytes"],
+        "required": ["archivePath", "sizeBytes"],
         "properties": {
           "archivePath": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512
-          },
-          "objectKey": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 1024
+            "maxLength": 512,
+            "pattern": "\\S"
           },
           "sizeBytes": {
             "type": "integer",
@@ -61,8 +57,44 @@
           "modifiedAt": {
             "type": ["string", "null"],
             "maxLength": 128
+          },
+          "payloadBase64": {
+            "type": ["string", "null"]
+          },
+          "objectKey": {
+            "type": ["string", "null"],
+            "maxLength": 1024
           }
-        }
+        },
+        "oneOf": [
+          {
+            "required": ["payloadBase64"],
+            "properties": {
+              "payloadBase64": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S"
+              },
+              "objectKey": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "required": ["objectKey"],
+            "properties": {
+              "objectKey": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "pattern": "\\S"
+              },
+              "payloadBase64": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       }
     }
   }

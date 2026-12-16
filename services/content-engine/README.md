@@ -16,15 +16,16 @@
 ## クレート構成（ARC-03）
 
 - `crates/contracts` (`files-content-engine-contracts`): 純粋契約 DTO・バリデーション・サニタイズ。HTTP / Tokio / I/O 依存ゼロ。
+- `crates/zip-engine` (`files-content-engine-zip`): 単一パス・ストリーミング PKZIP ビルダー（`STORE` / `DEFLATE`、Zip-Slip 防止、サイズ/エントリ上限、SHA-256 計算）。HTTP / Tokio 依存ゼロ。
 - `crates/server` (`files-content-engine-server` / バイナリ `files-content-engine`): Axum ベースの HTTP / UDS サーバー。
 - `contracts/v1/*.schema.json`: Draft 2020-12 JSON Schema 定義。
 
-## エンドポイント（Issue 1.1 スケルトン）
+## エンドポイント（Issue 1.2 時点）
 
 | Method & Path | 認証 | 現行動作 |
 |---|---|---|
-| `GET /health` | 不要 | `200 OK`（`schemaVersion`, `capabilities: { zip: false, extract: false, dlp: false }`, `limits`） |
-| `POST /v1/zip` | Bearer 必須 | 閉じた JSON 検証後 `501 NOT_IMPLEMENTED`（Issue 1.2 で実装予定） |
+| `GET /health` | 不要 | `200 OK`（`schemaVersion`, `capabilities: { zip: true, extract: false, dlp: false }`, `limits`） |
+| `POST /v1/zip` | Bearer 必須 | `payloadBase64` 入力に対し `200 OK`（`application/zip`、`x-content-sha256` 封印ヘッダ付き）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Issue 1.4 予定） |
 | `POST /v1/extract` | Bearer 必須 | 閉じた JSON 検証後 `501 NOT_IMPLEMENTED`（Issue 1.3 で実装予定） |
 | `POST /v1/dlp/scan` | Bearer 必須 | 閉じた JSON 検証後 `501 NOT_IMPLEMENTED`（fail-closed、Issue 1.3 で実装予定） |
 
@@ -65,10 +66,19 @@ node services/content-engine/scripts/generate-sbom.mjs --check
 | `serde_json` | `1.0.157` | `MIT OR Apache-2.0` | JSON 契約テスト |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | バリデーションエラー型 |
 
+### `files-content-engine-zip`
+| クレート | 解決版 | ライセンス | 用途 |
+|---|---|---|---|
+| `crc32fast` | `1.5.6` | `MIT OR Apache-2.0` | 高速 IEEE 802.3 CRC-32 計算 |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | ストリーミング DEFLATE 圧縮（pure Rust `rust_backend`） |
+| `sha2` | `0.10.9` | `MIT OR Apache-2.0` | アーカイブ SHA-256 ダイジェスト計算 |
+| `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | ZIP エラー型 |
+
 ### `files-content-engine-server`
 | クレート | 解決版 | ライセンス | 用途 |
 |---|---|---|---|
 | `axum` | `0.8.9` | `MIT` | HTTP ルーティング / HTTP/1.1 サーバー |
+| `base64` | `0.22.1` | `MIT OR Apache-2.0` | インライン `payloadBase64` デコード |
 | `subtle` | `2.6.1` | `BSD-3-Clause` | 定数時間 Bearer トークン比較 |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | 設定エラー型 |
 | `tokio` | `1.54.2` | `MIT` | 非同期ランタイム / TCP・UDS / シグナル |
@@ -77,4 +87,20 @@ node services/content-engine/scripts/generate-sbom.mjs --check
 | `tracing` | `0.1.45` | `MIT` | 構造化ログ |
 | `tracing-subscriber` | `0.3.24` | `MIT` | JSON ロガー / env filter |
 | `http-body-util` (dev) | `0.1.5` | `MIT` | 統合テストでのボディ収集 |
+| `sha2` (dev) | `0.10.9` | `MIT OR Apache-2.0` | HTTP 応答 SHA-256 検証 |
 | `tempfile` (dev) | `3.27.0` | `MIT OR Apache-2.0` | 一時 UDS ソケット試験 |
+
+## ZIP ベンチマーク比較実測（Issue 1.2、`AC-41`）
+
+`node services/content-engine/scripts/bench-zip-compare.mjs` による合成データ比較（Apple Silicon Mac Studio `darwin/arm64`、Node `v26.13.0`、`rustc 1.97.1`、`--release` ビルド、2/3 可圧縮 JSONL + 1/3 非圧縮擬似乱数）：
+
+| データセット | 実装 / モード | 所要時間 | スループット | 出力サイズ（圧縮率） |
+|---|---|---|---|---|
+| 50 files × 512 KiB (25 MiB) | TypeScript (`zip-builder.ts`, STORE のみ) | 58.1 ms | 430.3 MiB/s | 26,220,558 bytes (100.0%) |
+| 50 files × 512 KiB (25 MiB) | Rust (`zip-engine`, STORE + SHA-256) | 71.08 ms | 351.73 MiB/s | 26,221,358 bytes (100.0%) |
+| 50 files × 512 KiB (25 MiB) | Rust (`zip-engine`, **DEFLATE + SHA-256**) | 180.67 ms | 138.37 MiB/s | **8,461,793 bytes (32.3%)** |
+| 200 files × 64 KiB (12.5 MiB) | TypeScript (`zip-builder.ts`, STORE のみ) | 27.47 ms | 455.11 MiB/s | 13,131,958 bytes (100.2%) |
+| 200 files × 64 KiB (12.5 MiB) | Rust (`zip-engine`, STORE + SHA-256) | 26.72 ms | 467.76 MiB/s | 13,135,158 bytes (100.2%) |
+| 200 files × 64 KiB (12.5 MiB) | Rust (`zip-engine`, **DEFLATE + SHA-256**) | 63.78 ms | 196 MiB/s | **4,401,602 bytes (33.6%)** |
+
+- **観測・限界**: Rust `zip-engine` は STORE 相当に加えてアーカイブ全体の SHA-256 算出と `DEFLATE` 圧縮（約 1/3 サイズへの削減）を提供。本計測はローカル Mac Studio 上のオンメモリ単発実行であり、ネットワーク/R2 I/O および本番コンテナ資源下での持続負荷保証ではない。

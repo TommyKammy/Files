@@ -1,22 +1,29 @@
 use crate::config::ServerConfig;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
-use axum::http::{header, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use files_content_engine_contracts::{
     sanitize_correlation_id, ApiErrorResponse, DlpScanRequest, EngineCapabilities, EngineLimits,
-    ExtractTextRequest, HealthResponse, ZipBuildRequest, CONTRACT_VERSION, SCHEMA_VERSION,
-    SERVICE_NAME,
+    ExtractTextRequest, HealthResponse, ZipBuildRequest, ZipCompressionMode, CONTRACT_VERSION,
+    MAX_ZIP_ENTRIES_LIMIT, SCHEMA_VERSION, SERVICE_NAME,
 };
+use files_content_engine_zip::{StreamingZipWriter, ZipError, ZipLimits};
 use serde::de::DeserializeOwned;
+use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
+
+const MAX_ZIP_SERVER_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_ZIP_SERVER_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 
 pub const CORRELATION_ID_HEADER: &str = "x-correlation-id";
 static CORR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -218,7 +225,7 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         contract_version: CONTRACT_VERSION.to_string(),
         status: "ok".to_string(),
         capabilities: EngineCapabilities {
-            zip: false,
+            zip: true,
             extract: false,
             dlp: false,
         },
@@ -230,25 +237,154 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     })
 }
 
-async fn zip_stub_handler(
+enum ZipBuildTaskError {
+    BadRequest(String),
+    LimitExceeded(String),
+    Internal(String),
+}
+
+async fn zip_build_handler(
     req_ext: axum::Extension<CorrelationId>,
     StrictJson(payload): StrictJson<ZipBuildRequest>,
 ) -> Response {
+    let corr_id = req_ext.0 .0;
+
     if let Err(err) = payload.validate() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "INVALID_REQUEST",
             err.to_string(),
-            req_ext.0 .0,
+            corr_id,
         );
     }
 
-    error_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "NOT_IMPLEMENTED",
-        "zip endpoint skeleton is reserved for Phase 1 Issue 1.2",
-        req_ext.0 .0,
-    )
+    if payload.entries.iter().any(|e| e.object_key.is_some()) {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "NOT_IMPLEMENTED",
+            "objectKey storage fetch is reserved for Phase 1 Issue 1.4",
+            corr_id,
+        );
+    }
+
+    if payload.max_total_bytes > MAX_ZIP_SERVER_UNCOMPRESSED_BYTES {
+        return error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "LIMIT_EXCEEDED",
+            format!("maxTotalBytes exceeds server ceiling ({MAX_ZIP_SERVER_UNCOMPRESSED_BYTES})"),
+            corr_id,
+        );
+    }
+
+    let compression = payload.compression;
+    let operation_id = payload.operation_id.clone();
+
+    let build_result = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, files_content_engine_zip::ZipBuildSummary), ZipBuildTaskError> {
+        let limits = ZipLimits {
+            max_entries: MAX_ZIP_ENTRIES_LIMIT,
+            max_total_uncompressed_bytes: payload.max_total_bytes,
+            max_entry_uncompressed_bytes: payload.max_total_bytes,
+            max_archive_bytes: MAX_ZIP_SERVER_ARCHIVE_BYTES,
+        };
+
+        let mut writer = StreamingZipWriter::new(Vec::new(), compression, limits)
+            .map_err(|err| ZipBuildTaskError::Internal(err.to_string()))?;
+
+        for entry in payload.entries {
+            let b64 = entry.payload_base64.ok_or_else(|| {
+                ZipBuildTaskError::BadRequest("missing payloadBase64 for inline zip entry".to_string())
+            })?;
+            let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                ZipBuildTaskError::BadRequest("invalid base64 payload in entries[]".to_string())
+            })?;
+
+            writer
+                .add_entry(
+                    &entry.archive_path,
+                    Cursor::new(decoded),
+                    Some(entry.size_bytes),
+                    entry.modified_at.as_deref(),
+                )
+                .map_err(map_zip_error)?;
+        }
+
+        writer.finish().map_err(map_zip_error)
+    })
+    .await;
+
+    let (archive_bytes, summary) = match build_result {
+        Ok(Ok(res)) => res,
+        Ok(Err(ZipBuildTaskError::BadRequest(msg))) => {
+            return error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg, corr_id);
+        }
+        Ok(Err(ZipBuildTaskError::LimitExceeded(msg))) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "LIMIT_EXCEEDED",
+                msg,
+                corr_id,
+            );
+        }
+        Ok(Err(ZipBuildTaskError::Internal(msg))) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ZIP_BUILD_FAILED",
+                msg,
+                corr_id,
+            );
+        }
+        Err(_) => {
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ZIP_BUILD_FAILED",
+                "zip worker execution failed",
+                corr_id,
+            );
+        }
+    };
+
+    let compression_label = match compression {
+        ZipCompressionMode::Store => "store",
+        ZipCompressionMode::Deflate => "deflate",
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&summary.archive_sha256) {
+        headers.insert(HeaderName::from_static("x-content-sha256"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&summary.entry_count.to_string()) {
+        headers.insert(HeaderName::from_static("x-zip-entry-count"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&summary.uncompressed_bytes.to_string()) {
+        headers.insert(HeaderName::from_static("x-zip-uncompressed-bytes"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&summary.archive_bytes.to_string()) {
+        headers.insert(HeaderName::from_static("x-zip-archive-bytes"), v);
+    }
+    headers.insert(
+        HeaderName::from_static("x-zip-compression"),
+        HeaderValue::from_static(compression_label),
+    );
+    if let Ok(v) = HeaderValue::from_str(&operation_id) {
+        headers.insert(HeaderName::from_static("x-operation-id"), v);
+    }
+
+    (StatusCode::OK, headers, Bytes::from(archive_bytes)).into_response()
+}
+
+fn map_zip_error(err: ZipError) -> ZipBuildTaskError {
+    match err {
+        ZipError::InvalidPath(_)
+        | ZipError::InvalidTimestamp(_)
+        | ZipError::SizeMismatch { .. } => ZipBuildTaskError::BadRequest(err.to_string()),
+        ZipError::LimitExceeded(_) => ZipBuildTaskError::LimitExceeded(err.to_string()),
+        ZipError::Io(_) | ZipError::InvalidState(_) => ZipBuildTaskError::Internal(err.to_string()),
+    }
 }
 
 async fn extract_stub_handler(
@@ -322,7 +458,7 @@ fn attach_v1_layers(v1: Router<AppState>, state: AppState) -> Router<AppState> {
 pub fn build_router(state: AppState) -> Router {
     let v1_routes = attach_v1_layers(
         Router::new()
-            .route("/zip", post(zip_stub_handler))
+            .route("/zip", post(zip_build_handler))
             .route("/extract", post(extract_stub_handler))
             .route("/dlp/scan", post(dlp_scan_stub_handler)),
         state.clone(),
