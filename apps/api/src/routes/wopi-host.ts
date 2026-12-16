@@ -2,6 +2,16 @@ import { Hono } from 'hono';
 import { buildAuditLogStmt } from '../services/audit';
 import { resolveTargetAccess } from '../services/authorization';
 import { can, type Capability } from '../services/capabilities';
+import {
+  canContentEngineExtract,
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../services/content-engine-client';
+import {
+  DELIVERY_EXTRACT_MAX_BYTES,
+  inspectBufferedDeliveryContentWithDlp,
+} from '../services/file-content-access';
 import type { FileRow } from '../services/file-upload-common';
 import {
   finalizeWopiDraft,
@@ -40,7 +50,7 @@ interface WopiRequestContext {
 }
 
 function wopiError(
-  status: 400 | 401 | 403 | 404 | 409 | 413 | 501 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 413 | 422 | 500 | 501 | 502 | 503 | 504,
   code: string,
   message: string,
   lock?: string
@@ -247,6 +257,36 @@ wopiHostRoutes.get('/files/:fileId/contents', async (c) => {
   const context = await authenticateWopi(c, fileId);
   if (context instanceof Response) return context;
 
+  const nowIso = new Date().toISOString();
+  let dlpProfile: InspectionProfile;
+  try {
+    dlpProfile = resolveContentEngineDlpProfile(
+      c.env.CONTENT_ENGINE_DLP_PROFILE,
+      'not-required'
+    );
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+    await c.env.DB.batch([
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: context.payload.tenantId,
+        actorId: context.user.id,
+        actorEmail: context.user.email,
+        actorIp: c.req.header('CF-Connecting-IP') ?? 'wopi-client',
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: context.file.classification,
+        status: 'blocked',
+        metadata: { intent: 'preview', reason: 'wopi_dlp_invalid_config', errorCode: normalized.code },
+        nowIso,
+      }),
+    ]);
+    return wopiError(normalized.status, normalized.code, normalized.message);
+  }
+
   const draft = await getActiveWopiDraft(
     c.env.DB,
     context.payload.tenantId,
@@ -279,12 +319,122 @@ wopiHostRoutes.get('/files/:fileId/contents', async (c) => {
     version = currentVersion.id;
   }
 
+  const wopiActor = {
+    id: context.user.id,
+    email: context.user.email,
+    ipAddress: c.req.header('CF-Connecting-IP') ?? 'wopi-client',
+  };
+
+  if (dlpProfile === 'required') {
+    if (!canContentEngineExtract(mimeType, context.file.name)) {
+      const formatBlocked = await inspectBufferedDeliveryContentWithDlp({
+        env: c.env,
+        tenantId: context.payload.tenantId,
+        actor: wopiActor,
+        fileId,
+        intent: 'preview',
+        fileName: context.file.name,
+        contentType: mimeType,
+        classification: context.file.classification,
+        profile: dlpProfile,
+        nowIso,
+      });
+      if (!formatBlocked.ok) {
+        return wopiError(
+          formatBlocked.status,
+          formatBlocked.body.code ?? 'UNSUPPORTED_FORMAT',
+          formatBlocked.body.error
+        );
+      }
+    } else {
+      const head = await c.env.BUCKET.head(objectKey);
+      if (!head) {
+        return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
+      }
+      if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
+        const sizeBlocked = await inspectBufferedDeliveryContentWithDlp({
+          env: c.env,
+          tenantId: context.payload.tenantId,
+          actor: wopiActor,
+          fileId,
+          intent: 'preview',
+          fileName: context.file.name,
+          contentType: mimeType,
+          classification: context.file.classification,
+          profile: dlpProfile,
+          nowIso,
+          knownByteLength: head.size,
+        });
+        if (!sizeBlocked.ok) {
+          return wopiError(
+            sizeBlocked.status,
+            sizeBlocked.body.code ?? 'LIMIT_EXCEEDED',
+            sizeBlocked.body.error
+          );
+        }
+      }
+    }
+  }
+
   const object = await c.env.BUCKET.get(objectKey);
   if (!object) {
     return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
   }
 
-  const nowIso = new Date().toISOString();
+  if (dlpProfile !== 'not-required') {
+    const objBytes = new Uint8Array(await object.arrayBuffer());
+    const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
+      env: c.env,
+      tenantId: context.payload.tenantId,
+      actor: wopiActor,
+      fileId,
+      intent: 'preview',
+      fileName: context.file.name,
+      contentType: mimeType,
+      classification: context.file.classification,
+      profile: dlpProfile,
+      nowIso,
+      bytes: objBytes,
+      knownByteLength: objBytes.byteLength,
+    });
+    if (!dlpCheck.ok) {
+      return wopiError(
+        dlpCheck.status,
+        dlpCheck.body.code ?? 'DLP_BLOCKED',
+        dlpCheck.body.error
+      );
+    }
+
+    const effectiveContext: WopiRequestContext = {
+      ...context,
+      file: {
+        ...context.file,
+        classification: dlpCheck.classification,
+      },
+    };
+    await auditWopi(
+      c,
+      effectiveContext,
+      'wopi.read',
+      {
+        sizeBytes: objBytes.byteLength,
+        version,
+        dlpProfile: dlpCheck.dlpProfile,
+        dlpDegraded: dlpCheck.dlpDegraded,
+        ...(dlpCheck.dlpErrorCode ? { dlpErrorCode: dlpCheck.dlpErrorCode } : {}),
+      },
+      nowIso
+    );
+
+    const headers = new Headers();
+    headers.set('Content-Type', mimeType);
+    headers.set('Content-Length', String(objBytes.byteLength));
+    headers.set('X-WOPI-ItemVersion', version);
+    headers.set('Cache-Control', 'no-store');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    return new Response(objBytes as Uint8Array<ArrayBuffer>, { status: 200, headers });
+  }
+
   await auditWopi(c, context, 'wopi.read', { sizeBytes, version }, nowIso);
 
   const headers = new Headers();

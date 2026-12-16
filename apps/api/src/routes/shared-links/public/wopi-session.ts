@@ -1,6 +1,13 @@
 import { Hono } from 'hono';
 import { resolveTargetAccess } from '../../../services/authorization';
 import { can } from '../../../services/capabilities';
+import {
+  canContentEngineExtract,
+  ContentEngineError,
+  getContentEngineClient,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../../../services/content-engine-client';
 import type { FileRow } from '../../../services/file-upload-common';
 import { getFileLockState } from '../../../services/file-lock';
 import {
@@ -128,11 +135,11 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
     const [currentVersion, activeDraft] = await Promise.all([
       file.current_version_id
         ? c.env.DB.prepare(
-            `SELECT id, r2_object_key FROM file_versions
+            `SELECT id, r2_object_key, mime_type FROM file_versions
               WHERE tenant_id = ? AND id = ? LIMIT 1`
           )
             .bind(link.tenant_id, file.current_version_id)
-            .first<{ id: string; r2_object_key: string }>()
+            .first<{ id: string; r2_object_key: string; mime_type?: string }>()
         : null,
       getActiveWopiDraft(c.env.DB, link.tenant_id, file.id),
     ]);
@@ -180,6 +187,36 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
           409
         );
       }
+    }
+
+    let dlpProfile: InspectionProfile;
+    try {
+      dlpProfile = resolveContentEngineDlpProfile(
+        c.env.CONTENT_ENGINE_DLP_PROFILE,
+        'not-required'
+      );
+      if (dlpProfile === 'required') {
+        getContentEngineClient(c.env);
+        const targetMimeType =
+          effectiveActiveDraft?.mime_type ??
+          effectiveCurrentVersion?.mime_type ??
+          file.mime_type;
+        if (!canContentEngineExtract(targetMimeType, file.name)) {
+          return c.json(
+            {
+              error: 'File format is not supported for required DLP content extraction',
+              code: 'UNSUPPORTED_FORMAT',
+            },
+            422
+          );
+        }
+      }
+    } catch (err) {
+      const normalized =
+        err instanceof ContentEngineError
+          ? err
+          : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+      return c.json({ error: normalized.message, code: normalized.code }, normalized.status);
     }
 
     const sessionId = crypto.randomUUID();

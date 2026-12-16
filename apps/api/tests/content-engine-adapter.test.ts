@@ -170,6 +170,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       env.DB.prepare('DELETE FROM security_alerts WHERE tenant_id = ?').bind(TENANT_ID),
       env.DB.prepare('DELETE FROM audit_logs WHERE tenant_id = ?').bind(TENANT_ID),
       env.DB.prepare('DELETE FROM shared_links WHERE tenant_id = ?').bind(TENANT_ID),
+      env.DB.prepare('DELETE FROM wopi_sessions WHERE tenant_id = ?').bind(TENANT_ID),
       env.DB.prepare("UPDATE files SET classification = 'unset' WHERE id = 'ce-file-unset'"),
       env.DB.prepare("UPDATE files SET classification = 'internal' WHERE id = 'ce-file-1'"),
       env.DB.prepare(
@@ -1892,5 +1893,97 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
         new TextEncoder().encode('Normal internal specification text')
       );
     }
+  });
+
+  it('PR #10 regression: WOPI GetFile and session creation enforce required DLP inspection', async () => {
+    // 1. Session creation rejects uninspectable image/png under required DLP
+    let engineCalled = false;
+    setContentEngineFetchForTests(async () => {
+      engineCalled = true;
+      return new Response('{}', { status: 500 });
+    });
+
+    const wopiRequiredEnv = buildTestEnv({
+      WOPI_TOKEN_SECRET: 'ce-adapter-wopi-token-secret-32b',
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    const binSessionRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-bin/wopi-session', {
+        method: 'POST',
+        headers: authHeaders(VIEWER_ID),
+      }),
+      wopiRequiredEnv
+    );
+    expect(binSessionRes.status).toBe(422);
+    expect(((await binSessionRes.json()) as { code?: string }).code).toBe('UNSUPPORTED_FORMAT');
+    expect(engineCalled).toBe(false);
+
+    // 2. Session creation succeeds for extractable text file, but GetFile fails closed 503 when engine is down
+    const txtSessionRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/wopi-session', {
+        method: 'POST',
+        headers: authHeaders(VIEWER_ID),
+      }),
+      wopiRequiredEnv
+    );
+    expect(txtSessionRes.status).toBe(201);
+    const { accessToken } = (await txtSessionRes.json()) as { accessToken: string };
+
+    setContentEngineFetchForTests(async () => {
+      throw new Error('engine unreachable during WOPI read');
+    });
+    const wopiDownRes = await app.fetch(
+      new Request(
+        `http://127.0.0.1:8787/wopi/files/ce-file-1/contents?access_token=${encodeURIComponent(accessToken)}`
+      ),
+      wopiRequiredEnv
+    );
+    expect(wopiDownRes.status).toBe(503);
+    expect(((await wopiDownRes.json()) as { code?: string }).code).toBe('UNAVAILABLE');
+
+    // 3. Clean extract + DLP scan allows WOPI GetFile and streams exact inspected bytes
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 34,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'Normal internal specification text',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'allow',
+          inputSha256: 'a'.repeat(64),
+          matched: false,
+          findings: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const wopiOkRes = await app.fetch(
+      new Request(
+        `http://127.0.0.1:8787/wopi/files/ce-file-1/contents?access_token=${encodeURIComponent(accessToken)}`
+      ),
+      wopiRequiredEnv
+    );
+    expect(wopiOkRes.status).toBe(200);
+    expect(await wopiOkRes.text()).toBe('Normal internal specification text');
   });
 });
