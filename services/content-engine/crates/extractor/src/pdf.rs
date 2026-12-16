@@ -127,122 +127,199 @@ fn parse_pdf_hex_string(data: &[u8], start: usize) -> (String, usize) {
 fn extract_text_operators(
     stream_bytes: &[u8],
     out: &mut String,
+    max_expanded_bytes: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), ExtractError> {
-    let mut pos = 0usize;
-    while let Some(bt) = find_subslice(stream_bytes, b"BT", pos) {
-        check_cancelled(cancel)?;
-        let before_ok = bt == 0 || stream_bytes[bt - 1].is_ascii_whitespace();
-        let after_ok = bt + 2 >= stream_bytes.len() || stream_bytes[bt + 2].is_ascii_whitespace();
-        if !before_ok || !after_ok {
-            pos = bt + 2;
+    let mut i = 0usize;
+    let mut in_text_object = false;
+    let mut pending_strings: Vec<String> = Vec::new();
+    let mut iter_count = 0usize;
+
+    while i < stream_bytes.len() {
+        iter_count += 1;
+        if iter_count % 1024 == 0 {
+            check_cancelled(cancel)?;
+        }
+
+        let b = stream_bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < stream_bytes.len() && stream_bytes[i] != b'\n' && stream_bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let (s, next) = parse_pdf_literal_string(stream_bytes, i);
+            if in_text_object {
+                pending_strings.push(s);
+            }
+            i = next;
+            continue;
+        }
+        if b == b'<' && (i + 1 >= stream_bytes.len() || stream_bytes[i + 1] != b'<') {
+            let (s, next) = parse_pdf_hex_string(stream_bytes, i);
+            if in_text_object {
+                pending_strings.push(s);
+            }
+            i = next;
+            continue;
+        }
+        if b == b'[' {
+            let mut arr_text = String::new();
+            i += 1;
+            while i < stream_bytes.len() && stream_bytes[i] != b']' {
+                if stream_bytes[i] == b'(' {
+                    let (s, next) = parse_pdf_literal_string(stream_bytes, i);
+                    if in_text_object {
+                        arr_text.push_str(&s);
+                    }
+                    i = next;
+                } else if stream_bytes[i] == b'<'
+                    && (i + 1 >= stream_bytes.len() || stream_bytes[i + 1] != b'<')
+                {
+                    let (s, next) = parse_pdf_hex_string(stream_bytes, i);
+                    if in_text_object {
+                        arr_text.push_str(&s);
+                    }
+                    i = next;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < stream_bytes.len() && stream_bytes[i] == b']' {
+                i += 1;
+            }
+            if in_text_object {
+                pending_strings.push(arr_text);
+            }
             continue;
         }
 
-        let Some(et) = find_subslice(stream_bytes, b"ET", bt + 2) else {
-            break;
-        };
-        let block = &stream_bytes[bt + 2..et];
-        let mut i = 0usize;
-        let mut pending_strings: Vec<String> = Vec::new();
-
-        while i < block.len() {
-            let b = block[i];
-            if b.is_ascii_whitespace() {
-                i += 1;
-                continue;
+        let tok_start = i;
+        while i < stream_bytes.len()
+            && !stream_bytes[i].is_ascii_whitespace()
+            && !matches!(
+                stream_bytes[i],
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%'
+            )
+        {
+            i += 1;
+        }
+        if i == tok_start {
+            i += 1;
+            continue;
+        }
+        let tok = &stream_bytes[tok_start..i];
+        match tok {
+            b"BT" if !in_text_object => {
+                in_text_object = true;
+                pending_strings.clear();
             }
-            if b == b'%' {
-                while i < block.len() && block[i] != b'\n' && block[i] != b'\r' {
-                    i += 1;
+            b"ET" if in_text_object => {
+                in_text_object = false;
+                pending_strings.clear();
+                if !out.is_empty() && !out.ends_with('\n') {
+                    push_checked_pdf(out, "\n", max_expanded_bytes)?;
                 }
-                continue;
             }
-            if b == b'(' {
-                let (s, next) = parse_pdf_literal_string(block, i);
-                pending_strings.push(s);
-                i = next;
-                continue;
-            }
-            if b == b'<' && (i + 1 >= block.len() || block[i + 1] != b'<') {
-                let (s, next) = parse_pdf_hex_string(block, i);
-                pending_strings.push(s);
-                i = next;
-                continue;
-            }
-            if b == b'[' {
-                let mut arr_text = String::new();
-                i += 1;
-                while i < block.len() && block[i] != b']' {
-                    if block[i] == b'(' {
-                        let (s, next) = parse_pdf_literal_string(block, i);
-                        arr_text.push_str(&s);
-                        i = next;
-                    } else if block[i] == b'<' && (i + 1 >= block.len() || block[i + 1] != b'<') {
-                        let (s, next) = parse_pdf_hex_string(block, i);
-                        arr_text.push_str(&s);
-                        i = next;
-                    } else {
-                        i += 1;
-                    }
+            b"Tj" | b"TJ" if in_text_object => {
+                for s in pending_strings.drain(..) {
+                    push_checked_pdf(out, &s, max_expanded_bytes)?;
                 }
-                if i < block.len() && block[i] == b']' {
-                    i += 1;
-                }
-                pending_strings.push(arr_text);
-                continue;
             }
-
-            // Read operator/token
-            let tok_start = i;
-            while i < block.len()
-                && !block[i].is_ascii_whitespace()
-                && !matches!(block[i], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
-            {
-                i += 1;
-            }
-            if i == tok_start {
-                i += 1;
-                continue;
-            }
-            let tok = &block[tok_start..i];
-            match tok {
-                b"Tj" | b"TJ" => {
-                    for s in pending_strings.drain(..) {
-                        out.push_str(&s);
-                    }
+            b"'" | b"\"" if in_text_object => {
+                push_checked_pdf(out, "\n", max_expanded_bytes)?;
+                for s in pending_strings.drain(..) {
+                    push_checked_pdf(out, &s, max_expanded_bytes)?;
                 }
-                b"'" | b"\"" => {
-                    out.push('\n');
-                    for s in pending_strings.drain(..) {
-                        out.push_str(&s);
-                    }
+            }
+            b"T*" if in_text_object => {
+                pending_strings.clear();
+                push_checked_pdf(out, "\n", max_expanded_bytes)?;
+            }
+            b"Td" | b"TD" | b"Tm" if in_text_object => {
+                pending_strings.clear();
+                if !out.ends_with('\n') && !out.ends_with(' ') && !out.is_empty() {
+                    push_checked_pdf(out, " ", max_expanded_bytes)?;
                 }
-                b"T*" => {
+            }
+            _ => {
+                if pending_strings.len() > 32 {
                     pending_strings.clear();
-                    out.push('\n');
-                }
-                b"Td" | b"TD" | b"Tm" => {
-                    pending_strings.clear();
-                    if !out.ends_with('\n') && !out.ends_with(' ') && !out.is_empty() {
-                        out.push(' ');
-                    }
-                }
-                _ => {
-                    if pending_strings.len() > 32 {
-                        pending_strings.clear();
-                    }
                 }
             }
         }
-
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        pos = et + 2;
     }
 
     Ok(())
+}
+
+fn push_checked_pdf(
+    out: &mut String,
+    s: &str,
+    max_expanded_bytes: usize,
+) -> Result<(), ExtractError> {
+    let next = out
+        .len()
+        .checked_add(s.len())
+        .ok_or_else(|| ExtractError::LimitExceeded("expanded PDF text overflow".to_string()))?;
+    if next > max_expanded_bytes {
+        return Err(ExtractError::LimitExceeded(
+            "expanded PDF text exceeded limit".to_string(),
+        ));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+/// Locates the dictionary `<< ... >>` belonging solely to the stream keyword at `stream_kw`,
+/// bounded below by `min_bound` and any intervening `endobj` / `endstream` markers.
+fn current_stream_dictionary(input: &[u8], stream_kw: usize, min_bound: usize) -> &[u8] {
+    let window_start = min_bound.max(stream_kw.saturating_sub(4096));
+    let mut obj_start = window_start;
+
+    if let Some(off) = rfind_subslice(&input[window_start..stream_kw], b"endobj") {
+        obj_start = obj_start.max(window_start + off + b"endobj".len());
+    }
+    if let Some(off) = rfind_subslice(&input[window_start..stream_kw], b"endstream") {
+        obj_start = obj_start.max(window_start + off + b"endstream".len());
+    }
+
+    let region = &input[obj_start..stream_kw];
+    // Walk from the end of `region` backwards to match the `<< ... >>` immediately before `stream`.
+    let Some(close_rel) = rfind_subslice(region, b">>") else {
+        return &[];
+    };
+
+    let mut depth = 0usize;
+    let mut idx = close_rel + 2;
+    while idx >= 2 {
+        if &region[idx - 2..idx] == b">>" {
+            depth += 1;
+            idx -= 2;
+        } else if &region[idx - 2..idx] == b"<<" {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return &region[idx - 2..close_rel + 2];
+            }
+            idx -= 2;
+        } else {
+            idx -= 1;
+        }
+    }
+
+    &region[..=close_rel + 1]
+}
+
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).rposition(|w| w == needle)
 }
 
 pub fn extract_pdf_text(
@@ -270,10 +347,14 @@ pub fn extract_pdf_text(
 
     while let Some(stream_kw) = find_subslice(input, b"stream", pos) {
         check_cancelled(cancel)?;
-        let dict_start = stream_kw.saturating_sub(2048);
-        let dict_slice = &input[dict_start..stream_kw];
-
+        let before_ok = stream_kw == 0 || input[stream_kw - 1].is_ascii_whitespace();
         let after_kw = stream_kw + b"stream".len();
+        if !before_ok {
+            pos = after_kw;
+            continue;
+        }
+
+        let dict_slice = current_stream_dictionary(input, stream_kw, pos);
         let data_start = if input.get(after_kw..after_kw + 2) == Some(b"\r\n") {
             after_kw + 2
         } else if input.get(after_kw) == Some(&b'\n') {
@@ -320,7 +401,12 @@ pub fn extract_pdf_text(
                 cancel,
             ) {
                 Ok(decoded) => {
-                    extract_text_operators(&decoded, &mut out, cancel)?;
+                    extract_text_operators(
+                        &decoded,
+                        &mut out,
+                        limits.max_expanded_text_bytes,
+                        cancel,
+                    )?;
                 }
                 Err(err @ ExtractError::LimitExceeded(_)) | Err(err @ ExtractError::Cancelled) => {
                     return Err(err)
@@ -330,7 +416,7 @@ pub fn extract_pdf_text(
                 }
             }
         } else {
-            extract_text_operators(raw_stream, &mut out, cancel)?;
+            extract_text_operators(raw_stream, &mut out, limits.max_expanded_text_bytes, cancel)?;
         }
 
         pos = endstream + b"endstream".len();
@@ -372,6 +458,24 @@ mod tests {
         .unwrap();
         assert_eq!(res.extractor, "pdf");
         assert_eq!(res.excerpt, "Hello (PDF) World\n日本語");
+    }
+
+    #[test]
+    fn handles_et_inside_strings_and_image_stream_immediately_before_text_stream() {
+        let pdf = b"%PDF-1.4\n\
+            1 0 obj\n<< /Subtype /Image /Filter /FlateDecode /Length 4 >>\nstream\n\x00\x01\x02\x03\nendstream\nendobj\n\
+            2 0 obj\n<< /Length 56 >>\nstream\nBT (SECRET ET VALUE) Tj % ET comment\n (REAL) Tj ET\nendstream\nendobj\n";
+
+        let res = crate::extract_text(
+            pdf,
+            "application/pdf",
+            "mixed.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res.excerpt, "SECRET ET VALUEREAL");
     }
 
     #[test]

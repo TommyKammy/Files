@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
 use thiserror::Error;
 
-static CREDIT_CARD_CANDIDATE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\d(?:[ -]?\d){12,18}").expect("valid builtin credit card regex"));
+static CREDIT_CARD_RUN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\d(?:[ -]?\d)*").expect("valid builtin credit card run regex"));
 static MYNUMBER_CANDIDATE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\d{4}[ -]?\d{4}[ -]?\d{4}").expect("valid builtin mynumber regex")
 });
@@ -96,24 +96,65 @@ pub fn my_number_valid(digits: &[u8]) -> bool {
 }
 
 fn scan_credit_cards(text: &str, max_matches: usize) -> usize {
-    let bytes = text.as_bytes();
     let mut count = 0usize;
 
-    for m in CREDIT_CARD_CANDIDATE_RE.find_iter(text) {
-        let start = m.start();
-        let end = m.end();
-        if start > 0 && bytes[start - 1].is_ascii_digit() {
-            continue;
-        }
-        if end < bytes.len() && bytes[end].is_ascii_digit() {
-            continue;
-        }
-        let digits: Vec<u8> = m.as_str().bytes().filter(|b| b.is_ascii_digit()).collect();
-        if luhn_valid(&digits) {
-            count += 1;
-            if count >= max_matches {
-                break;
+    for m in CREDIT_CARD_RUN_RE.find_iter(text) {
+        let run = m.as_str().as_bytes();
+        // Collect contiguous digit groups inside this run; boundaries between groups
+        // are spaces/hyphens, so a valid 13..=19 digit card must start at the start
+        // of a group and end at the end of a group (never splitting inside a group).
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < run.len() {
+            if run[i].is_ascii_digit() {
+                let g_start = i;
+                while i < run.len() && run[i].is_ascii_digit() {
+                    i += 1;
+                }
+                groups.push((g_start, i));
+            } else {
+                i += 1;
             }
+        }
+
+        let mut g_idx = 0usize;
+        while g_idx < groups.len() && count < max_matches {
+            let mut total_digits = 0usize;
+            let mut end_candidates: Vec<usize> = Vec::new();
+
+            for (end_g, &(gs, ge)) in groups.iter().enumerate().skip(g_idx) {
+                total_digits += ge - gs;
+                if (13..=19).contains(&total_digits) {
+                    end_candidates.push(end_g);
+                } else if total_digits > 19 {
+                    break;
+                }
+            }
+
+            let mut matched_end: Option<usize> = None;
+            for &end_g in end_candidates.iter().rev() {
+                let slice = &run[groups[g_idx].0..groups[end_g].1];
+                let digits: Vec<u8> = slice
+                    .iter()
+                    .copied()
+                    .filter(|b| b.is_ascii_digit())
+                    .collect();
+                if luhn_valid(&digits) {
+                    matched_end = Some(end_g);
+                    break;
+                }
+            }
+
+            if let Some(end_g) = matched_end {
+                count += 1;
+                g_idx = end_g + 1;
+            } else {
+                g_idx += 1;
+            }
+        }
+
+        if count >= max_matches {
+            break;
         }
     }
     count
@@ -338,7 +379,7 @@ mod tests {
         );
 
         let text = format!(
-            "Card: 4111-1111-1111-1111 BadCard: 4111-1111-1111-1112 TooLong: 94111111111111111111 MyNum: {valid_my_str} Adjacent: 1-{valid_my_str}"
+            "Card: 4111-1111-1111-1111 BadCard: 4111-1111-1111-1112 TooLong: 94111111111111111111 AdjacentCards: 4111111111111111 4111111111111111 GroupedCards: 4111 1111 1111 1111 4111 1111 1111 1111 MyNum: {valid_my_str} Adjacent: 1-{valid_my_str}"
         );
         let req = make_req(
             InspectionProfile::Required,
@@ -365,7 +406,7 @@ mod tests {
         assert!(resp.matched);
         assert_eq!(resp.outcome, DlpOutcome::Escalate);
         assert_eq!(resp.findings.len(), 2);
-        assert_eq!(resp.findings[0].match_count, 1);
+        assert_eq!(resp.findings[0].match_count, 5);
         assert_eq!(resp.findings[1].match_count, 1);
 
         // Verify raw PII values never appear in serialized response JSON

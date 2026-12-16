@@ -21,6 +21,7 @@ pub struct ExtractLimits {
     pub max_compression_ratio: usize,
     pub max_xml_depth: usize,
     pub max_pdf_streams: usize,
+    pub max_expanded_text_bytes: usize,
 }
 
 impl Default for ExtractLimits {
@@ -33,6 +34,7 @@ impl Default for ExtractLimits {
             max_compression_ratio: 100,
             max_xml_depth: 64,
             max_pdf_streams: 256,
+            max_expanded_text_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -522,6 +524,30 @@ mod tests {
                 &deep_docx,
                 "application/octet-stream",
                 "deep.docx",
+                1000,
+                &ExtractLimits::default(),
+                None
+            ),
+            Err(ExtractError::LimitExceeded(_))
+        ));
+
+        // XLSX billion-laughs-style shared string expansion (> max_expanded_text_bytes)
+        let big_shared = "A".repeat(200_000);
+        let shared_xml = format!("<sst><si><t>{big_shared}</t></si></sst>");
+        let rows = "<row><c t=\"s\"><v>0</v></c></row>".repeat(60); // 12 MB expanded (> 8 MiB limit)
+        let sheet_xml = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+        let bomb_xlsx = build_test_zip(
+            &[
+                ("xl/sharedStrings.xml", shared_xml.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+            ],
+            ZipCompressionMode::Deflate,
+        );
+        assert!(matches!(
+            extract_text(
+                &bomb_xlsx,
+                "application/octet-stream",
+                "expand-bomb.xlsx",
                 1000,
                 &ExtractLimits::default(),
                 None

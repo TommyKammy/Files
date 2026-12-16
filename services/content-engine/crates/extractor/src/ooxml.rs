@@ -244,20 +244,32 @@ fn read_zip_entry_xml(
     String::from_utf8(raw_bytes).map_err(|_| ExtractError::InvalidUtf8)
 }
 
+fn push_checked_str(out: &mut String, s: &str, remaining: &mut usize) -> Result<(), ExtractError> {
+    if s.len() > *remaining {
+        return Err(ExtractError::LimitExceeded(
+            "OOXML expanded text exceeded limit".to_string(),
+        ));
+    }
+    *remaining -= s.len();
+    out.push_str(s);
+    Ok(())
+}
+
 fn push_unescaped_text(
     out: &mut String,
     text_event: &quick_xml::events::BytesText<'_>,
+    remaining: &mut usize,
 ) -> Result<(), ExtractError> {
     let decoded = text_event
         .unescape()
         .map_err(|err| ExtractError::MalformedInput(format!("invalid XML text/entity: {err}")))?;
-    out.push_str(decoded.as_ref());
-    Ok(())
+    push_checked_str(out, decoded.as_ref(), remaining)
 }
 
 fn extract_docx_xml(
     xml: &str,
     limits: &ExtractLimits,
+    remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, ExtractError> {
     let mut reader = Reader::from_str(xml);
@@ -277,8 +289,8 @@ fn extract_docx_xml(
                 }
                 match e.name().as_ref() {
                     b"w:t" | b"t" => in_w_t = true,
-                    b"w:tab" | b"tab" => out.push(' '),
-                    b"w:br" | b"br" => out.push('\n'),
+                    b"w:tab" | b"tab" => push_checked_str(&mut out, " ", remaining)?,
+                    b"w:br" | b"br" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
             }
@@ -289,21 +301,21 @@ fn extract_docx_xml(
                     ));
                 }
                 match e.name().as_ref() {
-                    b"w:tab" | b"tab" => out.push(' '),
-                    b"w:br" | b"br" => out.push('\n'),
+                    b"w:tab" | b"tab" => push_checked_str(&mut out, " ", remaining)?,
+                    b"w:br" | b"br" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
             }
             Ok(Event::End(e)) => {
                 match e.name().as_ref() {
                     b"w:t" | b"t" => in_w_t = false,
-                    b"w:p" | b"p" | b"w:tr" | b"tr" => out.push('\n'),
+                    b"w:p" | b"p" | b"w:tr" | b"tr" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
                 depth = depth.saturating_sub(1);
             }
             Ok(Event::Text(e)) if in_w_t => {
-                push_unescaped_text(&mut out, &e)?;
+                push_unescaped_text(&mut out, &e, remaining)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -321,6 +333,7 @@ fn extract_docx_xml(
 fn extract_pptx_slide_xml(
     xml: &str,
     limits: &ExtractLimits,
+    remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, ExtractError> {
     let mut reader = Reader::from_str(xml);
@@ -340,7 +353,7 @@ fn extract_pptx_slide_xml(
                 }
                 match e.name().as_ref() {
                     b"a:t" => in_a_t = true,
-                    b"a:br" => out.push('\n'),
+                    b"a:br" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
             }
@@ -351,19 +364,19 @@ fn extract_pptx_slide_xml(
                     ));
                 }
                 if e.name().as_ref() == b"a:br" {
-                    out.push('\n');
+                    push_checked_str(&mut out, "\n", remaining)?;
                 }
             }
             Ok(Event::End(e)) => {
                 match e.name().as_ref() {
                     b"a:t" => in_a_t = false,
-                    b"a:p" => out.push('\n'),
+                    b"a:p" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
                 depth = depth.saturating_sub(1);
             }
             Ok(Event::Text(e)) if in_a_t => {
-                push_unescaped_text(&mut out, &e)?;
+                push_unescaped_text(&mut out, &e, remaining)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -389,6 +402,7 @@ fn parse_shared_strings(
     let mut in_si = false;
     let mut in_t = false;
     let mut current_si = String::new();
+    let mut remaining = limits.max_expanded_text_bytes;
 
     loop {
         check_cancelled(cancel)?;
@@ -431,7 +445,7 @@ fn parse_shared_strings(
                 depth = depth.saturating_sub(1);
             }
             Ok(Event::Text(e)) if in_si && in_t => {
-                push_unescaped_text(&mut current_si, &e)?;
+                push_unescaped_text(&mut current_si, &e, &mut remaining)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -450,18 +464,20 @@ fn extract_xlsx_sheet_xml(
     xml: &str,
     shared_strings: &[String],
     limits: &ExtractLimits,
+    remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, ExtractError> {
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
     let mut in_row = false;
-    let mut row_values: Vec<String> = Vec::new();
+    let mut row_buf = String::new();
     let mut cell_type = String::new();
     let mut in_cell = false;
     let mut in_v = false;
     let mut in_t = false;
     let mut cell_buf = String::new();
+    let mut cell_budget = limits.max_expanded_text_bytes;
 
     loop {
         check_cancelled(cancel)?;
@@ -476,7 +492,7 @@ fn extract_xlsx_sheet_xml(
                 match e.name().as_ref() {
                     b"row" => {
                         in_row = true;
-                        row_values.clear();
+                        row_buf.clear();
                     }
                     b"c" if in_row => {
                         in_cell = true;
@@ -489,6 +505,11 @@ fn extract_xlsx_sheet_xml(
                                 }
                             }
                         }
+                        cell_budget = if cell_type == "inlineStr" || cell_type == "str" {
+                            *remaining
+                        } else {
+                            limits.max_expanded_text_bytes
+                        };
                     }
                     b"v" if in_cell => {
                         in_v = true;
@@ -518,22 +539,30 @@ fn extract_xlsx_sheet_xml(
                                 if let Ok(idx) = cell_buf.trim().parse::<usize>() {
                                     if let Some(val) = shared_strings.get(idx) {
                                         if !val.is_empty() {
-                                            row_values.push(val.clone());
+                                            if !row_buf.is_empty() {
+                                                push_checked_str(&mut row_buf, " ", remaining)?;
+                                            }
+                                            push_checked_str(&mut row_buf, val, remaining)?;
                                         }
                                     }
                                 }
                             }
                             "inlineStr" | "str" if !cell_buf.is_empty() => {
-                                row_values.push(std::mem::take(&mut cell_buf));
+                                if !row_buf.is_empty() {
+                                    push_checked_str(&mut row_buf, " ", remaining)?;
+                                }
+                                push_checked_str(&mut row_buf, &cell_buf, remaining)?;
+                                cell_buf.clear();
                             }
                             _ => {}
                         }
                     }
                     b"row" if in_row => {
                         in_row = false;
-                        if !row_values.is_empty() {
-                            out.push_str(&row_values.join(" "));
-                            out.push('\n');
+                        if !row_buf.is_empty() {
+                            push_checked_str(&mut row_buf, "\n", remaining)?;
+                            out.push_str(&row_buf);
+                            row_buf.clear();
                         }
                     }
                     _ => {}
@@ -541,7 +570,7 @@ fn extract_xlsx_sheet_xml(
                 depth = depth.saturating_sub(1);
             }
             Ok(Event::Text(e)) if in_cell && (in_v || in_t) => {
-                push_unescaped_text(&mut cell_buf, &e)?;
+                push_unescaped_text(&mut cell_buf, &e, &mut cell_budget)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -568,6 +597,7 @@ pub fn extract_ooxml_text(
     }
 
     let mut total_decompressed = 0usize;
+    let mut expanded_remaining = limits.max_expanded_text_bytes;
     let by_name: HashMap<&str, &ZipEntryMeta> =
         entries.iter().map(|e| (e.name.as_str(), e)).collect();
 
@@ -577,7 +607,7 @@ pub fn extract_ooxml_text(
                 return Ok(String::new());
             };
             let xml = read_zip_entry_xml(input, doc, &mut total_decompressed, limits, cancel)?;
-            extract_docx_xml(&xml, limits, cancel)
+            extract_docx_xml(&xml, limits, &mut expanded_remaining, cancel)
         }
         OoxmlKind::Xlsx => {
             let shared_strings = if let Some(shared) = by_name.get("xl/sharedStrings.xml") {
@@ -600,7 +630,13 @@ pub fn extract_ooxml_text(
             for (_, sheet) in sheets {
                 let xml =
                     read_zip_entry_xml(input, sheet, &mut total_decompressed, limits, cancel)?;
-                let text = extract_xlsx_sheet_xml(&xml, &shared_strings, limits, cancel)?;
+                let text = extract_xlsx_sheet_xml(
+                    &xml,
+                    &shared_strings,
+                    limits,
+                    &mut expanded_remaining,
+                    cancel,
+                )?;
                 if !text.trim().is_empty() {
                     out.push_str(text.trim());
                     out.push('\n');
@@ -608,7 +644,15 @@ pub fn extract_ooxml_text(
             }
 
             if out.is_empty() && !shared_strings.is_empty() {
-                return Ok(shared_strings.join("\n"));
+                let mut fallback_remaining = limits.max_expanded_text_bytes;
+                let mut fallback = String::new();
+                for s in &shared_strings {
+                    if !fallback.is_empty() {
+                        push_checked_str(&mut fallback, "\n", &mut fallback_remaining)?;
+                    }
+                    push_checked_str(&mut fallback, s, &mut fallback_remaining)?;
+                }
+                return Ok(fallback);
             }
             Ok(out)
         }
@@ -625,7 +669,7 @@ pub fn extract_ooxml_text(
             for (_, slide) in slides {
                 let xml =
                     read_zip_entry_xml(input, slide, &mut total_decompressed, limits, cancel)?;
-                let text = extract_pptx_slide_xml(&xml, limits, cancel)?;
+                let text = extract_pptx_slide_xml(&xml, limits, &mut expanded_remaining, cancel)?;
                 if !text.trim().is_empty() {
                     out.push_str(text.trim());
                     out.push('\n');
