@@ -364,6 +364,42 @@ assert(
   ).length > 0,
   'zip entry with both sources must fail'
 );
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [
+        {
+          archivePath: '設計書/empty.txt',
+          sizeBytes: 0,
+          payloadBase64: '',
+        },
+      ],
+    },
+    zipSchema
+  ),
+  []
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: 'docs/a.txt', sizeBytes: 5, payloadBase64: '' }],
+    },
+    zipSchema
+  ).length > 0,
+  'non-zero sizeBytes with empty payloadBase64 must fail'
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: 'docs/a.txt', sizeBytes: 0, payloadBase64: '   ' }],
+    },
+    zipSchema
+  ).length > 0,
+  'zero-byte entry with whitespace payloadBase64 must fail'
+);
 assert(
   matchesSchema(
     {
@@ -375,7 +411,7 @@ assert(
   'zip entry with whitespace payloadBase64 must fail'
 );
 assert(
-  matchesSchema({ ...baseZip, maxTotalBytes: 0, entries: [{ archivePath: 'a.txt', sizeBytes: 0, payloadBase64: 'x' }] }, zipSchema).length > 0,
+  matchesSchema({ ...baseZip, maxTotalBytes: 0, entries: [{ archivePath: 'a.txt', sizeBytes: 1, payloadBase64: 'YQ==' }] }, zipSchema).length > 0,
   'maxTotalBytes=0 must fail'
 );
 assert(

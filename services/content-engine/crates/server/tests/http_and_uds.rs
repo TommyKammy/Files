@@ -489,6 +489,11 @@ async fn v1_zip_builds_deflate_and_store_archives_with_sha256_seal() {
                     "archivePath": "設計書/メモ.txt",
                     "sizeBytes": text_b.len(),
                     "payloadBase64": B64.encode(text_b.as_bytes())
+                },
+                {
+                    "archivePath": "empty.txt",
+                    "sizeBytes": 0,
+                    "payloadBase64": ""
                 }
             ]
         });
@@ -517,7 +522,7 @@ async fn v1_zip_builds_deflate_and_store_archives_with_sha256_seal() {
             resp.headers().get(header::CACHE_CONTROL).unwrap(),
             "no-store"
         );
-        assert_eq!(resp.headers().get("x-zip-entry-count").unwrap(), "2");
+        assert_eq!(resp.headers().get("x-zip-entry-count").unwrap(), "3");
         assert_eq!(
             resp.headers().get("x-zip-compression").unwrap(),
             compression
@@ -593,6 +598,19 @@ async fn v1_zip_rejects_invalid_base64_size_mismatch_zip_slip_and_bad_timestamp(
                 "archivePath": "a.txt",
                 "sizeBytes": 3,
                 "modifiedAt": "not-an-iso-timestamp",
+                "payloadBase64": B64.encode(b"abc")
+            }]
+        }),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "t1",
+            "operationId": "op-non-ascii-ts",
+            "compression": "store",
+            "maxTotalBytes": 1024,
+            "entries": [{
+                "archivePath": "a.txt",
+                "sizeBytes": 3,
+                "modifiedAt": "2026-01-01T00:00:0éZ",
                 "payloadBase64": B64.encode(b"abc")
             }]
         }),

@@ -9,6 +9,8 @@ use flate2::Compression;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
@@ -73,6 +75,8 @@ pub enum ZipError {
     },
     #[error("ZIP limit exceeded: {0}")]
     LimitExceeded(String),
+    #[error("ZIP build cancelled")]
+    Cancelled,
     #[error("invalid ZIP writer state: {0}")]
     InvalidState(&'static str),
 }
@@ -125,6 +129,11 @@ pub fn parse_iso_to_dos_time_date(raw: Option<&str>) -> Result<(u16, u16), ZipEr
         return Ok((DEFAULT_DOS_TIME, DEFAULT_DOS_DATE));
     };
     let s = input.trim();
+    if !s.is_ascii() {
+        return Err(ZipError::InvalidTimestamp(
+            "timestamp must be ASCII".to_string(),
+        ));
+    }
     if s.len() < 20 {
         return Err(ZipError::InvalidTimestamp(
             "timestamp too short; expected YYYY-MM-DDTHH:MM:SSZ".to_string(),
@@ -383,6 +392,7 @@ pub struct StreamingZipWriter<W: Write> {
     used_paths_lower: HashSet<String>,
     entries: Vec<CentralDirEntry>,
     total_uncompressed_bytes: u64,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl<W: Write> StreamingZipWriter<W> {
@@ -401,7 +411,24 @@ impl<W: Write> StreamingZipWriter<W> {
             used_paths_lower: HashSet::new(),
             entries: Vec::new(),
             total_uncompressed_bytes: 0,
+            cancel_flag: None,
         })
+    }
+
+    pub fn with_cancel(mut self, cancel_flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(cancel_flag);
+        self
+    }
+
+    fn check_cancelled(&self) -> Result<(), ZipError> {
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return Err(ZipError::Cancelled);
+        }
+        Ok(())
     }
 
     pub fn add_entry<R: Read>(
@@ -411,6 +438,8 @@ impl<W: Write> StreamingZipWriter<W> {
         expected_size: Option<u64>,
         modified_at: Option<&str>,
     ) -> Result<(), ZipError> {
+        self.check_cancelled()?;
+
         if self.entries.len() >= self.limits.max_entries {
             return Err(ZipError::LimitExceeded(format!(
                 "entry count exceeds max_entries ({})",
@@ -460,6 +489,7 @@ impl<W: Write> StreamingZipWriter<W> {
         let mut entry_uncompressed: u64 = 0;
         let mut chunk = [0u8; STREAM_CHUNK_BYTES];
 
+        let cancel_flag = self.cancel_flag.clone();
         let entry_compressed = match self.mode {
             ZipCompressionMode::Store => {
                 let mut counter = EntryWriteCounter {
@@ -468,6 +498,12 @@ impl<W: Write> StreamingZipWriter<W> {
                     limit_error: None,
                 };
                 loop {
+                    if cancel_flag
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        return Err(ZipError::Cancelled);
+                    }
                     let read_len = reader.read(&mut chunk)?;
                     if read_len == 0 {
                         break;
@@ -494,6 +530,12 @@ impl<W: Write> StreamingZipWriter<W> {
                 };
                 let mut encoder = DeflateEncoder::new(counter, Compression::default());
                 loop {
+                    if cancel_flag
+                        .as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                    {
+                        return Err(ZipError::Cancelled);
+                    }
                     let read_len = reader.read(&mut chunk)?;
                     if read_len == 0 {
                         break;
@@ -599,6 +641,7 @@ fn record_uncompressed_bytes(
 
 impl<W: Write> StreamingZipWriter<W> {
     pub fn finish(mut self) -> Result<(W, ZipBuildSummary), ZipError> {
+        self.check_cancelled()?;
         if self.entries.len() > u16::MAX as usize {
             return Err(ZipError::LimitExceeded(
                 "entry count exceeds 16-bit PKZIP EOCD limit".to_string(),
@@ -1017,6 +1060,29 @@ mod tests {
         assert!(matches!(
             parse_iso_to_dos_time_date(Some("2026-01-01T00:00:00")),
             Err(ZipError::InvalidTimestamp(_))
+        ));
+        // Non-ASCII bytes at/before byte slice boundary must return InvalidTimestamp, never panic
+        assert!(matches!(
+            parse_iso_to_dos_time_date(Some("2026-01-01T00:00:0éZ")),
+            Err(ZipError::InvalidTimestamp(_))
+        ));
+        assert!(matches!(
+            parse_iso_to_dos_time_date(Some("2026-01-01T00:00:00+0é:00")),
+            Err(ZipError::InvalidTimestamp(_))
+        ));
+
+        // 7. Cooperative cancellation aborts mid-stream
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let mut w7 = StreamingZipWriter::new(
+            Vec::new(),
+            ZipCompressionMode::Deflate,
+            ZipLimits::default(),
+        )
+        .unwrap()
+        .with_cancel(cancel_flag);
+        assert!(matches!(
+            w7.add_entry("a.txt", Cursor::new(b"abc"), Some(3), None),
+            Err(ZipError::Cancelled)
         ));
     }
 }

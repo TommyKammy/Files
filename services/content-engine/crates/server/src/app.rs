@@ -16,11 +16,11 @@ use files_content_engine_contracts::{
 use files_content_engine_zip::{StreamingZipWriter, ZipError, ZipLimits};
 use serde::de::DeserializeOwned;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_ZIP_SERVER_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_ZIP_SERVER_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -46,6 +46,17 @@ impl AppState {
 
 #[derive(Clone, Debug)]
 pub struct CorrelationId(pub String);
+
+#[derive(Clone, Debug)]
+pub struct RequestPermit(pub Arc<OwnedSemaphorePermit>);
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 fn generate_correlation_id() -> String {
     let seq = CORR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -120,11 +131,11 @@ pub async fn bearer_auth_middleware(
 
 pub async fn concurrency_guard_middleware(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let corr_id = correlation_id_from_request(&req);
-    let Ok(_permit) = state.concurrency.clone().try_acquire_owned() else {
+    let Ok(permit) = state.concurrency.clone().try_acquire_owned() else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "SERVICE_BUSY",
@@ -133,7 +144,12 @@ pub async fn concurrency_guard_middleware(
         );
     };
 
-    next.run(req).await
+    let permit_arc = Arc::new(permit);
+    req.extensions_mut()
+        .insert(RequestPermit(Arc::clone(&permit_arc)));
+    let resp = next.run(req).await;
+    drop(permit_arc);
+    resp
 }
 
 pub async fn timeout_middleware(
@@ -240,11 +256,13 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
 enum ZipBuildTaskError {
     BadRequest(String),
     LimitExceeded(String),
+    Cancelled,
     Internal(String),
 }
 
 async fn zip_build_handler(
     req_ext: axum::Extension<CorrelationId>,
+    req_permit: Option<axum::Extension<RequestPermit>>,
     StrictJson(payload): StrictJson<ZipBuildRequest>,
 ) -> Response {
     let corr_id = req_ext.0 .0;
@@ -278,38 +296,47 @@ async fn zip_build_handler(
 
     let compression = payload.compression;
     let operation_id = payload.operation_id.clone();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let blocking_permit = req_permit.map(|ext| ext.0);
 
-    let build_result = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, files_content_engine_zip::ZipBuildSummary), ZipBuildTaskError> {
-        let limits = ZipLimits {
-            max_entries: MAX_ZIP_ENTRIES_LIMIT,
-            max_total_uncompressed_bytes: payload.max_total_bytes,
-            max_entry_uncompressed_bytes: payload.max_total_bytes,
-            max_archive_bytes: MAX_ZIP_SERVER_ARCHIVE_BYTES,
-        };
+    let build_result = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, files_content_engine_zip::ZipBuildSummary), ZipBuildTaskError> {
+            let _held_permit = blocking_permit;
+            let limits = ZipLimits {
+                max_entries: MAX_ZIP_ENTRIES_LIMIT,
+                max_total_uncompressed_bytes: payload.max_total_bytes,
+                max_entry_uncompressed_bytes: payload.max_total_bytes,
+                max_archive_bytes: MAX_ZIP_SERVER_ARCHIVE_BYTES,
+            };
 
-        let mut writer = StreamingZipWriter::new(Vec::new(), compression, limits)
-            .map_err(|err| ZipBuildTaskError::Internal(err.to_string()))?;
+            let mut writer = StreamingZipWriter::new(Vec::new(), compression, limits)
+                .map_err(|err| ZipBuildTaskError::Internal(err.to_string()))?
+                .with_cancel(cancel_flag);
 
-        for entry in payload.entries {
-            let b64 = entry.payload_base64.ok_or_else(|| {
-                ZipBuildTaskError::BadRequest("missing payloadBase64 for inline zip entry".to_string())
-            })?;
-            let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
-                ZipBuildTaskError::BadRequest("invalid base64 payload in entries[]".to_string())
-            })?;
+            for entry in payload.entries {
+                let b64 = entry.payload_base64.ok_or_else(|| {
+                    ZipBuildTaskError::BadRequest(
+                        "missing payloadBase64 for inline zip entry".to_string(),
+                    )
+                })?;
+                let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                    ZipBuildTaskError::BadRequest("invalid base64 payload in entries[]".to_string())
+                })?;
 
-            writer
-                .add_entry(
-                    &entry.archive_path,
-                    Cursor::new(decoded),
-                    Some(entry.size_bytes),
-                    entry.modified_at.as_deref(),
-                )
-                .map_err(map_zip_error)?;
-        }
+                writer
+                    .add_entry(
+                        &entry.archive_path,
+                        Cursor::new(decoded),
+                        Some(entry.size_bytes),
+                        entry.modified_at.as_deref(),
+                    )
+                    .map_err(map_zip_error)?;
+            }
 
-        writer.finish().map_err(map_zip_error)
-    })
+            writer.finish().map_err(map_zip_error)
+        },
+    )
     .await;
 
     let (archive_bytes, summary) = match build_result {
@@ -322,6 +349,14 @@ async fn zip_build_handler(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "LIMIT_EXCEEDED",
                 msg,
+                corr_id,
+            );
+        }
+        Ok(Err(ZipBuildTaskError::Cancelled)) => {
+            return error_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "REQUEST_TIMEOUT",
+                "content engine request timed out",
                 corr_id,
             );
         }
@@ -383,6 +418,7 @@ fn map_zip_error(err: ZipError) -> ZipBuildTaskError {
         | ZipError::InvalidTimestamp(_)
         | ZipError::SizeMismatch { .. } => ZipBuildTaskError::BadRequest(err.to_string()),
         ZipError::LimitExceeded(_) => ZipBuildTaskError::LimitExceeded(err.to_string()),
+        ZipError::Cancelled => ZipBuildTaskError::Cancelled,
         ZipError::Io(_) | ZipError::InvalidState(_) => ZipBuildTaskError::Internal(err.to_string()),
     }
 }
@@ -535,5 +571,85 @@ mod tests {
         let err: ApiErrorResponse = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(err.code, "REQUEST_TIMEOUT");
         assert_eq!(err.correlation_id, "timeout-corr-1");
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_blocking_permit_held_until_blocking_task_exits() {
+        let mut cfg = test_config();
+        cfg.max_concurrency = 1;
+        cfg.request_timeout_ms = 100;
+        let token = cfg.internal_token.clone();
+        let state = AppState::new(cfg);
+
+        let v1 = attach_v1_layers(
+            Router::new()
+                .route(
+                    "/slow-blocking",
+                    post(
+                        |req_permit: Option<axum::Extension<RequestPermit>>| async move {
+                            let held = req_permit.map(|ext| ext.0);
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _permit = held;
+                                std::thread::sleep(Duration::from_millis(250));
+                            })
+                            .await;
+                            StatusCode::OK
+                        },
+                    ),
+                )
+                .route("/fast", post(|| async { StatusCode::OK })),
+            state.clone(),
+        );
+        let app = Router::new()
+            .nest("/v1", v1)
+            .layer(middleware::from_fn(correlation_middleware))
+            .with_state(state.clone());
+
+        // 1. Trigger blocking work that exceeds 100ms timeout
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/slow-blocking")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::GATEWAY_TIMEOUT);
+
+        // 2. While blocking thread is still running (~150ms remaining), permit must stay held -> 503
+        assert_eq!(state.concurrency.available_permits(), 0);
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/fast")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 3. Once the blocking thread finishes, permit is released and fast request succeeds
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(state.concurrency.available_permits(), 1);
+        let resp3 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/fast")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
     }
 }

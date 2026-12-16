@@ -346,7 +346,13 @@ impl ZipBuildRequest {
             }
             match (&entry.payload_base64, &entry.object_key) {
                 (Some(b64), None) => {
-                    if b64.trim().is_empty() {
+                    if b64.is_empty() {
+                        if entry.size_bytes != 0 {
+                            return Err(ValidationError::EmptyField {
+                                field: "entries[].payloadBase64",
+                            });
+                        }
+                    } else if b64.trim().is_empty() {
                         return Err(ValidationError::EmptyField {
                             field: "entries[].payloadBase64",
                         });
@@ -627,8 +633,21 @@ mod tests {
         neither_source.entries[0].object_key = None;
         assert!(neither_source.validate().is_err());
 
+        let mut empty_file_ok = req.clone();
+        empty_file_ok.entries[0].object_key = None;
+        empty_file_ok.entries[0].size_bytes = 0;
+        empty_file_ok.entries[0].payload_base64 = Some(String::new());
+        assert!(empty_file_ok.validate().is_ok());
+
+        let mut empty_b64_nonzero = req.clone();
+        empty_b64_nonzero.entries[0].object_key = None;
+        empty_b64_nonzero.entries[0].size_bytes = 5;
+        empty_b64_nonzero.entries[0].payload_base64 = Some(String::new());
+        assert!(empty_b64_nonzero.validate().is_err());
+
         let mut empty_b64 = req.clone();
         empty_b64.entries[0].object_key = None;
+        empty_b64.entries[0].size_bytes = 0;
         empty_b64.entries[0].payload_base64 = Some("   ".to_string());
         assert!(empty_b64.validate().is_err());
 

@@ -70,6 +70,26 @@
           {
             "required": ["payloadBase64"],
             "properties": {
+              "sizeBytes": {
+                "type": "integer",
+                "const": 0
+              },
+              "payloadBase64": {
+                "type": "string",
+                "const": ""
+              },
+              "objectKey": {
+                "type": "null"
+              }
+            }
+          },
+          {
+            "required": ["payloadBase64"],
+            "properties": {
+              "sizeBytes": {
+                "type": "integer",
+                "minimum": 1
+              },
               "payloadBase64": {
                 "type": "string",
                 "minLength": 1,
