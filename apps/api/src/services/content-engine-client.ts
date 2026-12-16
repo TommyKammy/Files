@@ -1008,6 +1008,7 @@ export class ContentEngineClient {
     const corrId = sanitizeCorrelationId(req.correlationId);
     const fetchFn = this.getFetchFn();
 
+    const expectedInputSha = await sha256Hex(req.bytes);
     const wirePayload = {
       schemaVersion: SCHEMA_VERSION,
       tenantId: req.tenantId,
@@ -1054,6 +1055,14 @@ export class ContentEngineClient {
           { retryable: false, correlationId: corrId }
         );
       }
+      if (body.inputSha256 !== expectedInputSha) {
+        throw new ContentEngineError(
+          'INVALID_RESPONSE',
+          502,
+          'content engine extract response inputSha256 mismatch',
+          { retryable: false, correlationId: corrId }
+        );
+      }
 
       return {
         result: {
@@ -1071,6 +1080,7 @@ export class ContentEngineClient {
 
   private async scanDlpBatch(req: DlpScanRequest, corrId: string): Promise<DlpScanResponse> {
     const fetchFn = this.getFetchFn();
+    const expectedInputSha = await sha256Hex(new TextEncoder().encode(req.text));
     const wirePayload = {
       schemaVersion: SCHEMA_VERSION,
       tenantId: req.tenantId,
@@ -1121,6 +1131,14 @@ export class ContentEngineClient {
           'INVALID_RESPONSE',
           502,
           'content engine DLP response failed contract validation or downgraded profile',
+          { retryable: false, correlationId: corrId }
+        );
+      }
+      if (body.inputSha256 !== expectedInputSha) {
+        throw new ContentEngineError(
+          'INVALID_RESPONSE',
+          502,
+          'content engine DLP response inputSha256 mismatch',
           { retryable: false, correlationId: corrId }
         );
       }

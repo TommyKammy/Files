@@ -282,7 +282,7 @@ async fn zip_build_handler(
         return error_response(
             StatusCode::NOT_IMPLEMENTED,
             "NOT_IMPLEMENTED",
-            "objectKey storage fetch is reserved for Phase 1 Issue 1.4",
+            "objectKey storage fetch is planned for Phase 2 (Enterprise OLTP storage integration)",
             corr_id,
         );
     }
@@ -463,7 +463,7 @@ async fn extract_handler(
         return error_response(
             StatusCode::NOT_IMPLEMENTED,
             "NOT_IMPLEMENTED",
-            "objectKey storage fetch is reserved for Phase 1 Issue 1.4",
+            "objectKey storage fetch is planned for Phase 2 (Enterprise OLTP storage integration)",
             corr_id,
         );
     }
@@ -653,7 +653,7 @@ fn attach_v1_layers(v1: Router<AppState>, state: AppState) -> Router<AppState> {
 
 pub fn build_router(state: AppState) -> Router {
     let extract_body_limit = state.config.max_body_bytes.min(32 * 1024 * 1024);
-    let dlp_body_limit = state.config.max_body_bytes.min(4 * 1024 * 1024);
+    let dlp_body_limit = state.config.max_body_bytes.min(8 * 1024 * 1024);
 
     let v1_routes = attach_v1_layers(
         Router::new()

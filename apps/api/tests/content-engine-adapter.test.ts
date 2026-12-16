@@ -22,10 +22,12 @@ import {
   CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN,
 } from '../src/services/content-engine-zip';
 import {
+  DLP_MAX_SCAN_UTF8_BYTES,
   evaluateDlpRulesForFile,
   partitionDlpRulesForEngine,
   scanLegacyCustomPattern,
   scanText,
+  truncateUtf8ToMaxBytes,
   validateCustomPattern,
 } from '../src/services/dlp-scanner';
 import { inspectBufferedDeliveryContentWithDlp } from '../src/services/file-content-access';
@@ -73,6 +75,19 @@ async function sha256Hex(bytes: Uint8Array): Promise<string> {
       : bytes.slice();
   const digest = await crypto.subtle.digest('SHA-256', input);
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function sha256Utf8(text: string): Promise<string> {
+  return sha256Hex(new TextEncoder().encode(text));
+}
+
+async function sha256Base64Payload(b64: string): Promise<string> {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return sha256Hex(bytes);
 }
 
 async function createFolderSharedLink(testEnv: OidcEnv, maxDownloads = 1): Promise<string> {
@@ -279,17 +294,21 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
 
     // 3. Upstream silent downgrade (returns profile: "advisory" when "required" requested) -> 502 INVALID_RESPONSE
     resetContentEngineClientsForTests();
-    setContentEngineFetchForTests(async (input) => {
+    setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
             schemaVersion: 1,
-            operationId: 'extract-downgrade-test',
+            operationId: reqBody.operationId,
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'Normal internal specification text',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -578,17 +597,21 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       .run();
 
     // 1. Required DLP failure returns 'retry' in handleClassifyFile and throws in evaluateDlpRulesForFile
-    setContentEngineFetchForTests(async (input) => {
+    setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith('/v1/extract')) {
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId?: string;
+          payloadBase64?: string;
+        };
         return new Response(
           JSON.stringify({
             schemaVersion: 1,
-            operationId: 'noop',
+            operationId: reqBody.operationId,
             extractor: 'plain_text',
             charCount: 10,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'sample',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -630,14 +653,17 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     // 2. When Rust returns escalate findings, D1 alert/audit contains no raw PII and file escalates
     resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async (_input, init) => {
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        text?: string;
+      };
       return new Response(
         JSON.stringify({
           schemaVersion: 1,
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'escalate',
-          inputSha256: 'a'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: true,
           findings: [
             {
@@ -700,14 +726,17 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     // Non-extractable format under advisory scans filename and records dlpDegraded + UNSUPPORTED_FORMAT
     resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async (_input, init) => {
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        text?: string;
+      };
       return new Response(
         JSON.stringify({
           schemaVersion: 1,
           operationId: reqBody.operationId,
           profile: 'advisory',
           outcome: 'allow',
-          inputSha256: '0'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -742,6 +771,8 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
         operationId?: string;
         maxOutputChars?: number;
         profile?: string;
+        payloadBase64?: string;
+        text?: string;
       };
       if (url.endsWith('/v1/extract')) {
         seenMaxOutputChars = reqBody.maxOutputChars ?? 0;
@@ -752,7 +783,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 1_000_000,
             truncated: true,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'partial content',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -764,7 +795,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: reqBody.profile ?? 'advisory',
           outcome: 'allow',
-          inputSha256: '0'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -914,7 +945,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
 
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
@@ -923,7 +958,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'card 4111-1111-1111-1111',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -935,7 +970,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'escalate',
-          inputSha256: 'b'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: true,
           findings: [
             {
@@ -1209,7 +1244,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
@@ -1218,7 +1257,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'card 4111-1111-1111-1111',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -1230,7 +1269,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'escalate',
-          inputSha256: 'c'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: true,
           findings: [
             {
@@ -1266,7 +1305,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     expect(MAX_DLP_RULES_PER_BATCH).toBe(50);
 
     const seenBatches: Array<{ ruleCount: number; operationId: string }> = [];
-    const sha = 'd'.repeat(64);
+    const sha = await sha256Utf8('4111-1111-1111-1111');
     const client = new ContentEngineClient(
       parseContentEngineConfig({
         CONTENT_ENGINE_BASE_URL: ENGINE_URL,
@@ -1482,7 +1521,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
@@ -1491,7 +1534,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'card 4111-1111-1111-1111',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -1503,7 +1546,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'escalate',
-          inputSha256: 'e'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: true,
           findings: [
             {
@@ -1584,25 +1627,27 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     const forwardedRuleIds: string[] = [];
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+        rules?: Array<{ ruleId: string }>;
+      };
       if (url.endsWith('/v1/extract')) {
         extractCalled = true;
         return new Response(
           JSON.stringify({
             schemaVersion: 1,
-            operationId: 'extract-for-legacy',
+            operationId: reqBody.operationId,
             extractor: 'plain_text',
             charCount: 15,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'spec 12345 body',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
         );
       }
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
-        operationId?: string;
-        rules?: Array<{ ruleId: string }>;
-      };
       for (const r of reqBody.rules ?? []) {
         forwardedRuleIds.push(r.ruleId);
       }
@@ -1612,7 +1657,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'allow',
-          inputSha256: 'f'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -1691,6 +1736,8 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
       const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
         operationId?: string;
+        payloadBase64?: string;
+        text?: string;
         rules?: Array<{ ruleId: string }>;
       };
       if (url.endsWith('/v1/extract')) {
@@ -1701,7 +1748,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 15,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: '顧客SECRET情報',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -1716,7 +1763,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'allow',
-          inputSha256: 'a'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -1788,7 +1835,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
@@ -1797,7 +1848,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'Normal internal specification text',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -1809,7 +1860,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'allow',
-          inputSha256: 'a'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -1928,7 +1979,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     // 2. Session creation succeeds when inspectable & clean, then GetFile fails closed 503 if engine goes down
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
@@ -1937,7 +1992,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'Normal internal specification text',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -1949,7 +2004,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'allow',
-          inputSha256: 'a'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -1983,7 +2038,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async (input, init) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
       if (url.endsWith('/v1/extract')) {
         return new Response(
           JSON.stringify({
@@ -1992,7 +2051,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             extractor: 'plain_text',
             charCount: 34,
             truncated: false,
-            inputSha256: '0'.repeat(64),
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
             excerpt: 'Normal internal specification text',
           }),
           { status: 200, headers: { 'content-type': 'application/json' } }
@@ -2004,7 +2063,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
           operationId: reqBody.operationId,
           profile: 'required',
           outcome: 'allow',
-          inputSha256: 'a'.repeat(64),
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
           matched: false,
           findings: [],
         }),
@@ -2040,7 +2099,12 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       const longExcerpt = `${'x'.repeat(999_993)} SECRET`;
       setContentEngineFetchForTests(async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string; rules?: unknown[] };
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId?: string;
+          payloadBase64?: string;
+          text?: string;
+          rules?: unknown[];
+        };
         if (url.endsWith('/v1/extract')) {
           return new Response(
             JSON.stringify({
@@ -2049,7 +2113,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
               extractor: 'plain_text',
               charCount: longExcerpt.length,
               truncated: false,
-              inputSha256: '0'.repeat(64),
+              inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
               excerpt: longExcerpt,
             }),
             { status: 200, headers: { 'content-type': 'application/json' } }
@@ -2063,7 +2127,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             operationId: reqBody.operationId,
             profile: 'required',
             outcome: 'allow',
-            inputSha256: 'a'.repeat(64),
+            inputSha256: await sha256Utf8(reqBody.text ?? ''),
             matched: false,
             findings: [],
           }),
@@ -2115,7 +2179,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       // Create WOPI session while initial inspect is clean
       setContentEngineFetchForTests(async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId?: string;
+          payloadBase64?: string;
+          text?: string;
+        };
         if (url.endsWith('/v1/extract')) {
           return new Response(
             JSON.stringify({
@@ -2124,7 +2192,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
               extractor: 'plain_text',
               charCount: 34,
               truncated: false,
-              inputSha256: '0'.repeat(64),
+              inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
               excerpt: 'Normal internal specification text',
             }),
             { status: 200, headers: { 'content-type': 'application/json' } }
@@ -2136,7 +2204,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             operationId: reqBody.operationId,
             profile: 'required',
             outcome: 'allow',
-            inputSha256: 'a'.repeat(64),
+            inputSha256: await sha256Utf8(reqBody.text ?? ''),
             matched: false,
             findings: [],
           }),
@@ -2158,7 +2226,11 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       resetContentEngineClientsForTests();
       setContentEngineFetchForTests(async (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-        const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId?: string;
+          payloadBase64?: string;
+          text?: string;
+        };
         if (url.endsWith('/v1/extract')) {
           return new Response(
             JSON.stringify({
@@ -2167,7 +2239,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
               extractor: 'plain_text',
               charCount: 34,
               truncated: false,
-              inputSha256: '0'.repeat(64),
+              inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
               excerpt: 'Normal internal specification text',
             }),
             { status: 200, headers: { 'content-type': 'application/json' } }
@@ -2179,7 +2251,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             operationId: reqBody.operationId,
             profile: 'required',
             outcome: 'escalate',
-            inputSha256: 'a'.repeat(64),
+            inputSha256: await sha256Utf8(reqBody.text ?? ''),
             matched: true,
             findings: [
               {
@@ -2370,6 +2442,8 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
           operationId?: string;
+          payloadBase64?: string;
+          text?: string;
           rules?: unknown[];
         };
         if (url.endsWith('/v1/extract')) {
@@ -2380,7 +2454,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
               extractor: 'plain_text',
               charCount: 8,
               truncated: false,
-              inputSha256: '0'.repeat(64),
+              inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
               excerpt: 'S😀CRET',
             }),
             { status: 200, headers: { 'content-type': 'application/json' } }
@@ -2394,7 +2468,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             operationId: reqBody.operationId,
             profile: 'required',
             outcome: 'allow',
-            inputSha256: 'a'.repeat(64),
+            inputSha256: await sha256Utf8(reqBody.text ?? ''),
             matched: false,
             findings: [],
           }),
@@ -2537,6 +2611,8 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
           operationId?: string;
+          payloadBase64?: string;
+          text?: string;
           rules?: unknown[];
         };
         if (url.endsWith('/v1/extract')) {
@@ -2547,7 +2623,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
               extractor: 'plain_text',
               charCount: 7,
               truncated: false,
-              inputSha256: '0'.repeat(64),
+              inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
               excerpt: 'qSECRET',
             }),
             { status: 200, headers: { 'content-type': 'application/json' } }
@@ -2561,7 +2637,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
             operationId: reqBody.operationId,
             profile: 'required',
             outcome: 'allow',
-            inputSha256: 'a'.repeat(64),
+            inputSha256: await sha256Utf8(reqBody.text ?? ''),
             matched: false,
             findings: [],
           }),
@@ -2637,5 +2713,240 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     expect(canContentEngineExtract('text/plain', 'legacy.doc')).toBe(false);
     expect(canContentEngineExtract('text/plain', 'legacy.xls')).toBe(false);
     expect(canContentEngineExtract('text/plain', 'legacy.ppt')).toBe(false);
+  });
+
+  it('Phase 1 hardening (H-1): rejects nested-paren and adjacent polynomial ReDoS patterns while preserving safe patterns', () => {
+    for (const dangerous of [
+      '(a+)+$',
+      '((a+))+',
+      '((a|aa))+',
+      '(.*)*x',
+      '(a+){2}',
+      '\\w+\\w+\\w+\\w+!',
+      '\\d+\\d+\\d+X',
+      'a+a+b',
+      '.*a.*b',
+    ]) {
+      expect(validateCustomPattern(dangerous), `expected ReDoS rejection for ${dangerous}`).not.toBeNull();
+    }
+
+    for (const safe of [
+      'PROJ-\\d{4}',
+      '\\bSECRET\\b',
+      'S..CRET',
+      'spec\\.txt',
+      '\\qSECRET',
+      'TOK-[0-9]{6}',
+      '(?:CONFIDENTIAL|SECRET)-[A-Z]{2,8}',
+      '[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}',
+      'SECRET.*CONFIDENTIAL',
+    ]) {
+      expect(validateCustomPattern(safe), `expected valid pattern for ${safe}`).toBeNull();
+    }
+
+    // Legacy DB rules containing ReDoS syntax must stay on Rust linear-time DFA, never JS V8 compat
+    const partitioned = partitionDlpRulesForEngine(
+      [
+        {
+          ruleId: 'legacy-poly-redos',
+          ruleName: 'Legacy Poly ReDoS',
+          patternType: 'custom_regex',
+          customPattern: '\\w+\\w+\\w+\\w+!',
+          action: 'alert',
+        },
+        {
+          ruleId: 'legacy-nested-redos',
+          ruleName: 'Legacy Nested ReDoS',
+          patternType: 'custom_regex',
+          customPattern: '((a+))+',
+          action: 'alert',
+        },
+      ],
+      'aaaaaaaaaaaaaaaaaaaa'
+    );
+    expect(partitioned.legacyZeroLengthRules).toHaveLength(0);
+    expect(partitioned.engineRules.map((r) => r.ruleId)).toEqual([
+      'legacy-poly-redos',
+      'legacy-nested-redos',
+    ]);
+  });
+
+  it('Phase 1 hardening (H-2): truncateUtf8ToMaxBytes preserves surrogate pairs and advisory mode scans 4 MiB prefix when oversized', async () => {
+    const emojiStr = `A😀B😀C`;
+    const bounded = truncateUtf8ToMaxBytes(emojiStr, 5); // "A" (1B) + "😀" (4B) = 5B
+    expect(bounded.truncated).toBe(true);
+    expect(bounded.text).toBe('A😀');
+    expect(truncateUtf8ToMaxBytes(emojiStr, 6).text).toBe('A😀B');
+
+    // >4 MiB UTF-8 excerpt under advisory is truncated to <=4 MiB and still scanned (catches tail/prefix match)
+    const oversizeBody = `TOP_SECRET_PREFIX ${'あ'.repeat(1_500_000)}`; // ~4.5 MB UTF-8
+    let scannedByteLen = 0;
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        payloadBase64?: string;
+        text?: string;
+      };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 1_000_000,
+            truncated: true,
+            inputSha256: await sha256Base64Payload(reqBody.payloadBase64 ?? ''),
+            excerpt: oversizeBody.slice(0, 1_450_000), // still >4.3 MiB UTF-8
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      scannedByteLen = new TextEncoder().encode(reqBody.text ?? '').byteLength;
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'advisory',
+          outcome: 'escalate',
+          inputSha256: await sha256Utf8(reqBody.text ?? ''),
+          matched: true,
+          findings: [
+            {
+              ruleId: 'prefix-match',
+              ruleName: 'Prefix Match',
+              patternType: 'custom_regex',
+              action: 'escalate_confidential',
+              matchCount: 1,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const advisoryEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'advisory',
+    });
+    try {
+      const result = await inspectBufferedDeliveryContentWithDlp({
+        env: advisoryEnv,
+        tenantId: TENANT_ID,
+        actor: { id: OWNER_ID, email: 'ce-owner@ce.example.com', ipAddress: '127.0.0.1' },
+        fileId: 'ce-file-1',
+        intent: 'download',
+        fileName: 'big-jp.txt',
+        contentType: 'text/plain',
+        classification: 'internal',
+        profile: 'advisory',
+        nowIso: new Date().toISOString(),
+        bytes: new TextEncoder().encode('placeholder'),
+        knownByteLength: 11,
+      });
+      expect(result.ok).toBe(true);
+      expect(scannedByteLen).toBeGreaterThan(0);
+      expect(scannedByteLen).toBeLessThanOrEqual(DLP_MAX_SCAN_UTF8_BYTES);
+      if (result.ok) {
+        expect(result.classification).toBe('confidential');
+        expect(result.dlpDegraded).toBe(true);
+        expect(result.dlpErrorCode).toBe('LIMIT_EXCEEDED');
+      }
+    } finally {
+      await env.DB.prepare(
+        "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .run();
+    }
+  });
+
+  it('Phase 1 hardening (M-3): verifies extract/dlp inputSha256 mismatch fails closed and workspace-zip checks head.size before buffering', async () => {
+    const client = new ContentEngineClient(
+      parseContentEngineConfig({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      })!,
+      {
+        fetchFn: async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+          if (url.endsWith('/v1/extract')) {
+            return new Response(
+              JSON.stringify({
+                schemaVersion: 1,
+                operationId: reqBody.operationId,
+                extractor: 'plain_text',
+                charCount: 3,
+                truncated: false,
+                inputSha256: 'f'.repeat(64), // tampered digest
+                excerpt: 'abc',
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              profile: 'required',
+              outcome: 'allow',
+              inputSha256: 'e'.repeat(64), // tampered digest
+              matched: false,
+              findings: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      }
+    );
+
+    await expect(
+      client.extractText({
+        tenantId: TENANT_ID,
+        operationId: 'op-sha-extract',
+        mimeType: 'text/plain',
+        fileName: 'a.txt',
+        maxOutputChars: 100,
+        bytes: new TextEncoder().encode('abc'),
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_RESPONSE', status: 502 });
+
+    await expect(
+      client.scanDlp({
+        tenantId: TENANT_ID,
+        operationId: 'op-sha-dlp',
+        classification: 'internal',
+        profile: 'required',
+        text: 'abc',
+        rules: [],
+      })
+    ).rejects.toMatchObject({ code: 'INVALID_RESPONSE', status: 502 });
+
+    // Workspace ZIP must reject oversized R2 object via head.size without buffering via BUCKET.get()
+    let getCalled = false;
+    const oversizedR2ZipEnv = buildTestEnv({
+      CONTENT_ENGINE_DLP_PROFILE: 'not-required',
+      BUCKET: {
+        head: async () => ({ size: 101 * 1024 * 1024, etag: 'too-big-zip-entry' }),
+        get: async () => {
+          getCalled = true;
+          throw new Error('BUCKET.get must not be called when head.size exceeds MAX_ZIP_BYTES');
+        },
+      } as unknown as R2Bucket,
+    });
+
+    const zipRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/workspace/download-zip', {
+        method: 'POST',
+        headers: authHeaders(OWNER_ID),
+        body: JSON.stringify({ items: [{ type: 'file', id: 'ce-file-1' }] }),
+      }),
+      oversizedR2ZipEnv
+    );
+    expect(zipRes.status).toBe(413);
+    expect(((await zipRes.json()) as { code?: string }).code).toBe('ZIP_LIMIT_EXCEEDED');
+    expect(getCalled).toBe(false);
   });
 });

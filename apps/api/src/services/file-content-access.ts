@@ -13,8 +13,10 @@ import {
 } from './content-engine-client';
 import {
   buildMatchedDlpStatements,
+  DLP_MAX_SCAN_UTF8_BYTES,
   partitionDlpRulesForEngine,
   scanLegacyCustomPattern,
+  truncateUtf8ToMaxBytes,
 } from './dlp-scanner';
 import { resolveTargetAccess, type TargetMetadata } from './authorization';
 import { can } from './capabilities';
@@ -341,7 +343,15 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
       }
     }
 
-    const scanText = scanBody ? `${fileName}\n${scanBody}` : fileName;
+    const rawScanText = scanBody ? `${fileName}\n${scanBody}` : fileName;
+    let scanText = rawScanText;
+    if (profile === 'advisory') {
+      const bounded = truncateUtf8ToMaxBytes(rawScanText, DLP_MAX_SCAN_UTF8_BYTES);
+      if (bounded.truncated) {
+        scanText = bounded.text;
+        extractionDegradedCode = 'LIMIT_EXCEEDED';
+      }
+    }
     const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs, scanText);
 
     const scanRes = await client.scanDlp({

@@ -834,7 +834,7 @@ async fn v1_extract_handles_plain_text_ooxml_pdf_and_negative_cases() {
 
 #[tokio::test]
 async fn v1_dlp_scan_enforces_profiles_redos_safety_and_pii_non_leakage() {
-    let app = build_router(AppState::new(make_config(4 * 1024 * 1024, 8)));
+    let app = build_router(AppState::new(make_config(8 * 1024 * 1024, 8)));
 
     // 1. Required profile escalates on credit card without echoing raw PAN
     let req_cc = serde_json::json!({
@@ -978,8 +978,8 @@ async fn v1_dlp_scan_enforces_profiles_redos_safety_and_pii_non_leakage() {
     .unwrap();
     assert!(!bad_pii_body.contains("4111"));
 
-    // 4. Oversized text under required profile fails closed with 413 LIMIT_EXCEEDED
-    let big_text = "a".repeat(1024 * 1024 + 1);
+    // 4. Oversized text under required profile (> 4 MiB) fails closed with 413 LIMIT_EXCEEDED
+    let big_text = "a".repeat(4 * 1024 * 1024 + 1);
     let req_big = serde_json::json!({
         "schemaVersion": 1,
         "tenantId": "tenant-1",
@@ -1005,12 +1005,12 @@ async fn v1_dlp_scan_enforces_profiles_redos_safety_and_pii_non_leakage() {
 }
 
 #[tokio::test]
-async fn dlp_route_enforces_tighter_4mib_body_limit_under_144mib_default_config() {
+async fn dlp_route_enforces_tighter_8mib_body_limit_under_144mib_default_config() {
     use files_content_engine_server::config::DEFAULT_MAX_BODY_BYTES;
     assert_eq!(DEFAULT_MAX_BODY_BYTES, 144 * 1024 * 1024);
 
     let app = build_router(AppState::new(make_config(DEFAULT_MAX_BODY_BYTES, 8)));
-    let oversized_for_dlp_route = "a".repeat(4 * 1024 * 1024 + 1024);
+    let oversized_for_dlp_route = "a".repeat(8 * 1024 * 1024 + 1024);
     let req_body = serde_json::json!({
         "schemaVersion": 1,
         "tenantId": "tenant-1",
