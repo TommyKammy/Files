@@ -219,13 +219,21 @@ fn scan_custom_regex(
             message: err.to_string(),
         })?;
 
+    if re.is_match("") {
+        return Err(DlpError::InvalidRulePattern {
+            rule_id: rule_id.to_string(),
+            message: "custom regex must not match empty string".to_string(),
+        });
+    }
+
     let mut count = 0usize;
-    for (idx, m) in re.find_iter(text).enumerate() {
-        if idx % 256 == 0 {
-            check_cancelled(cancel)?;
-        }
+    for m in re.find_iter(text) {
+        check_cancelled(cancel)?;
         if m.as_str().is_empty() {
-            continue;
+            return Err(DlpError::InvalidRulePattern {
+                rule_id: rule_id.to_string(),
+                message: "custom regex must not produce zero-length matches".to_string(),
+            });
         }
         count += 1;
         if count >= limits.max_matches_per_rule {
@@ -475,7 +483,7 @@ mod tests {
             );
         }
 
-        // Lookaround / invalid syntax must fail closed
+        // Lookaround / invalid syntax / zero-length matches must fail closed in linear time
         for bad_pat in ["(?=secret)abc", "(unclosed"] {
             let req = make_req(
                 InspectionProfile::Required,
@@ -492,6 +500,33 @@ mod tests {
                 scan_dlp(&req, &DlpLimits::default(), None),
                 Err(DlpError::InvalidRulePattern { .. })
             ));
+        }
+
+        let zero_len_cases = [
+            ("a.*b|", "a".repeat(100_000)),
+            (r"a.*b|\b", "a ".repeat(50_000)),
+        ];
+        for (bad_pat, input_text) in zero_len_cases {
+            let req = make_req(
+                InspectionProfile::Required,
+                &input_text,
+                vec![DlpRuleSpec {
+                    rule_id: "zero-len-rule".to_string(),
+                    rule_name: "ZeroLen".to_string(),
+                    pattern_type: DlpPatternType::CustomRegex,
+                    custom_pattern: Some(bad_pat.to_string()),
+                    action: DlpAction::Alert,
+                }],
+            );
+            let start = Instant::now();
+            let err = scan_dlp(&req, &DlpLimits::default(), None);
+            let elapsed = start.elapsed();
+            assert!(matches!(err, Err(DlpError::InvalidRulePattern { .. })));
+            assert!(
+                elapsed.as_millis() < 200,
+                "zero-length regex rejection must finish in <200ms (took {:?})",
+                elapsed
+            );
         }
     }
 

@@ -266,6 +266,15 @@ fn push_unescaped_text(
     push_checked_str(out, decoded.as_ref(), remaining)
 }
 
+fn push_cdata_text(
+    out: &mut String,
+    cdata_event: &quick_xml::events::BytesCData<'_>,
+    remaining: &mut usize,
+) -> Result<(), ExtractError> {
+    let raw = std::str::from_utf8(cdata_event.as_ref()).map_err(|_| ExtractError::InvalidUtf8)?;
+    push_checked_str(out, raw, remaining)
+}
+
 fn extract_docx_xml(
     xml: &str,
     limits: &ExtractLimits,
@@ -316,6 +325,9 @@ fn extract_docx_xml(
             }
             Ok(Event::Text(e)) if in_w_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
+            }
+            Ok(Event::CData(e)) if in_w_t => {
+                push_cdata_text(&mut out, &e, remaining)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -377,6 +389,9 @@ fn extract_pptx_slide_xml(
             }
             Ok(Event::Text(e)) if in_a_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
+            }
+            Ok(Event::CData(e)) if in_a_t => {
+                push_cdata_text(&mut out, &e, remaining)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -446,6 +461,9 @@ fn parse_shared_strings(
             }
             Ok(Event::Text(e)) if in_si && in_t => {
                 push_unescaped_text(&mut current_si, &e, &mut remaining)?;
+            }
+            Ok(Event::CData(e)) if in_si && in_t => {
+                push_cdata_text(&mut current_si, &e, &mut remaining)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -571,6 +589,9 @@ fn extract_xlsx_sheet_xml(
             }
             Ok(Event::Text(e)) if in_cell && (in_v || in_t) => {
                 push_unescaped_text(&mut cell_buf, &e, &mut cell_budget)?;
+            }
+            Ok(Event::CData(e)) if in_cell && (in_v || in_t) => {
+                push_cdata_text(&mut cell_buf, &e, &mut cell_budget)?;
             }
             Ok(Event::Eof) => break,
             Err(err) => {

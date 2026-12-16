@@ -492,6 +492,85 @@ mod tests {
     }
 
     #[test]
+    fn extracts_cdata_from_docx_xlsx_and_pptx_without_unescaping_and_respects_budget() {
+        let docx = build_test_zip(
+            &[(
+                "word/document.xml",
+                br#"<w:document><w:body><w:p><w:t><![CDATA[4111111111111111 &amp; literal]]></w:t></w:p></w:body></w:document>"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        let res_docx = extract_text(
+            &docx,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "cdata.docx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_docx.excerpt, "4111111111111111 &amp; literal");
+
+        let xlsx = build_test_zip(
+            &[
+                (
+                    "xl/sharedStrings.xml",
+                    br#"<sst><si><t><![CDATA[Shared &amp; CDATA]]></t></si></sst>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    br#"<worksheet><sheetData><row><c t="s"><v>0</v></c><c t="inlineStr"><is><t><![CDATA[Inline &lt;CDATA&gt;]]></t></is></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+            ZipCompressionMode::Deflate,
+        );
+        let res_xlsx = extract_text(
+            &xlsx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "cdata.xlsx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_xlsx.excerpt, "Shared &amp; CDATA Inline &lt;CDATA&gt;");
+
+        let pptx = build_test_zip(
+            &[(
+                "ppt/slides/slide1.xml",
+                br#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t><![CDATA[Slide &amp; CDATA]]></a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        let res_pptx = extract_text(
+            &pptx,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "cdata.pptx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_pptx.excerpt, "Slide &amp; CDATA");
+
+        let tight_limits = ExtractLimits {
+            max_expanded_text_bytes: 10,
+            ..ExtractLimits::default()
+        };
+        assert!(matches!(
+            extract_text(
+                &docx,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "cdata.docx",
+                1000,
+                &tight_limits,
+                None,
+            ),
+            Err(ExtractError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
     fn blocks_ooxml_zip_bomb_and_excessive_xml_nesting() {
         // 5 MiB of zeros compresses > 1000:1 -> triggers compression ratio or entry limit
         let bomb_payload = vec![b'0'; 5 * 1024 * 1024];

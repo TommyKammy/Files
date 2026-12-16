@@ -276,6 +276,340 @@ fn push_checked_pdf(
     Ok(())
 }
 
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x00 | 0x0C)
+}
+
+fn is_pdf_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn skip_pdf_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if is_pdf_ws(bytes[i]) {
+            i += 1;
+        } else if bytes[i] == b'%' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn skip_pdf_name(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start) != Some(&b'/') {
+        return start;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() && !is_pdf_ws(bytes[i]) && !is_pdf_delim(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_pdf_literal_string(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start) != Some(&b'(') {
+        return start;
+    }
+    let mut i = start + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i = (i + 2).min(bytes.len());
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_pdf_hex_string(bytes: &[u8], start: usize) -> usize {
+    if bytes.get(start) != Some(&b'<') {
+        return start;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'>' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn read_pdf_word_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && !is_pdf_ws(bytes[i]) && !is_pdf_delim(bytes[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_pdf_value(bytes: &[u8], start: usize) -> usize {
+    let start = skip_pdf_ws_and_comments(bytes, start);
+    if start >= bytes.len() {
+        return bytes.len();
+    }
+    match bytes[start] {
+        b'/' => skip_pdf_name(bytes, start),
+        b'(' => skip_pdf_literal_string(bytes, start),
+        b'<' if bytes.get(start + 1) != Some(&b'<') => skip_pdf_hex_string(bytes, start),
+        b'[' | b'<' => {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum Container {
+                Array,
+                Dict,
+            }
+            let mut stack: Vec<Container> = Vec::new();
+            let mut i = start;
+            if bytes.get(i..i + 2) == Some(b"<<") {
+                stack.push(Container::Dict);
+                i += 2;
+            } else if bytes[i] == b'[' {
+                stack.push(Container::Array);
+                i += 1;
+            } else {
+                return i + 1;
+            }
+            while i < bytes.len() {
+                i = skip_pdf_ws_and_comments(bytes, i);
+                if i >= bytes.len() {
+                    break;
+                }
+                if bytes.get(i..i + 2) == Some(b"<<") {
+                    stack.push(Container::Dict);
+                    i += 2;
+                } else if bytes[i] == b'[' {
+                    stack.push(Container::Array);
+                    i += 1;
+                } else if bytes.get(i..i + 2) == Some(b">>") {
+                    if stack.last() == Some(&Container::Dict) {
+                        stack.pop();
+                        i += 2;
+                        if stack.is_empty() {
+                            return i;
+                        }
+                    } else {
+                        i += 2;
+                    }
+                } else if bytes[i] == b']' {
+                    if stack.last() == Some(&Container::Array) {
+                        stack.pop();
+                        i += 1;
+                        if stack.is_empty() {
+                            return i;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if bytes[i] == b'(' {
+                    i = skip_pdf_literal_string(bytes, i);
+                } else if bytes[i] == b'<' {
+                    i = skip_pdf_hex_string(bytes, i);
+                } else if bytes[i] == b'/' {
+                    i = skip_pdf_name(bytes, i);
+                } else {
+                    let word_end = read_pdf_word_end(bytes, i);
+                    i = if word_end > i { word_end } else { i + 1 };
+                }
+            }
+            bytes.len()
+        }
+        _ => {
+            let w1_end = read_pdf_word_end(bytes, start);
+            let w1 = &bytes[start..w1_end];
+            if !w1.is_empty() && w1.iter().all(|b| b.is_ascii_digit()) {
+                let w2_start = skip_pdf_ws_and_comments(bytes, w1_end);
+                let w2_end = read_pdf_word_end(bytes, w2_start);
+                let w2 = &bytes[w2_start..w2_end];
+                if !w2.is_empty() && w2.iter().all(|b| b.is_ascii_digit()) {
+                    let w3_start = skip_pdf_ws_and_comments(bytes, w2_end);
+                    let w3_end = read_pdf_word_end(bytes, w3_start);
+                    if &bytes[w3_start..w3_end] == b"R" {
+                        return w3_end;
+                    }
+                }
+            }
+            if w1_end > start {
+                w1_end
+            } else {
+                start + 1
+            }
+        }
+    }
+}
+
+/// Scans only top-level entries inside a PDF dictionary `<< ... >>` and returns the
+/// raw slice of the value associated with `key` (key passed without leading `/`).
+fn find_top_level_dict_value<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let mut start = 0usize;
+    while start < dict.len() && is_pdf_ws(dict[start]) {
+        start += 1;
+    }
+    let mut end = dict.len();
+    while end > start && is_pdf_ws(dict[end - 1]) {
+        end -= 1;
+    }
+    let trimmed = &dict[start..end];
+    if !trimmed.starts_with(b"<<") || !trimmed.ends_with(b">>") || trimmed.len() < 4 {
+        return None;
+    }
+    let inner = &trimmed[2..trimmed.len() - 2];
+
+    let mut i = 0usize;
+    while i < inner.len() {
+        i = skip_pdf_ws_and_comments(inner, i);
+        if i >= inner.len() {
+            break;
+        }
+        if inner[i] != b'/' {
+            break;
+        }
+        let key_end = skip_pdf_name(inner, i);
+        let name = &inner[i + 1..key_end];
+        let val_start = skip_pdf_ws_and_comments(inner, key_end);
+        if val_start >= inner.len() {
+            break;
+        }
+        let val_end = skip_pdf_value(inner, val_start);
+        if name == key {
+            return Some(&inner[val_start..val_end]);
+        }
+        i = val_end;
+    }
+    None
+}
+
+fn parse_pdf_name_token(slice: &[u8]) -> Option<&[u8]> {
+    let s = skip_pdf_ws_and_comments(slice, 0);
+    if slice.get(s) != Some(&b'/') {
+        return None;
+    }
+    let end = skip_pdf_name(slice, s);
+    Some(&slice[s..end])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfStreamFilter {
+    None,
+    FlateOnly,
+}
+
+fn parse_stream_filter(dict: &[u8]) -> Result<PdfStreamFilter, ExtractError> {
+    let Some(val) = find_top_level_dict_value(dict, b"Filter") else {
+        return Ok(PdfStreamFilter::None);
+    };
+    let s = skip_pdf_ws_and_comments(val, 0);
+    if s >= val.len() {
+        return Err(ExtractError::MalformedInput(
+            "empty PDF /Filter value".to_string(),
+        ));
+    }
+
+    if val[s] == b'/' {
+        let end = skip_pdf_name(val, s);
+        let name = &val[s..end];
+        let rest = skip_pdf_ws_and_comments(val, end);
+        if rest != val.len() {
+            return Err(ExtractError::MalformedInput(
+                "unexpected trailing tokens in PDF /Filter".to_string(),
+            ));
+        }
+        if name == b"/FlateDecode" {
+            return Ok(PdfStreamFilter::FlateOnly);
+        }
+        return Err(ExtractError::UnsupportedFormat(format!(
+            "unsupported PDF stream filter: {}",
+            String::from_utf8_lossy(name)
+        )));
+    }
+
+    if val[s] == b'[' {
+        let mut i = s + 1;
+        let mut filters: Vec<&[u8]> = Vec::new();
+        let mut closed = false;
+        while i < val.len() {
+            i = skip_pdf_ws_and_comments(val, i);
+            if i >= val.len() {
+                return Err(ExtractError::MalformedInput(
+                    "unterminated PDF /Filter array".to_string(),
+                ));
+            }
+            if val[i] == b']' {
+                closed = true;
+                break;
+            }
+            if val[i] != b'/' {
+                return Err(ExtractError::UnsupportedFormat(
+                    "unsupported non-name entry in PDF /Filter array".to_string(),
+                ));
+            }
+            let end = skip_pdf_name(val, i);
+            filters.push(&val[i..end]);
+            i = end;
+        }
+        if !closed {
+            return Err(ExtractError::MalformedInput(
+                "unterminated PDF /Filter array".to_string(),
+            ));
+        }
+        return match filters.as_slice() {
+            [] => Ok(PdfStreamFilter::None),
+            [f] if *f == b"/FlateDecode" => Ok(PdfStreamFilter::FlateOnly),
+            _ => Err(ExtractError::UnsupportedFormat(
+                "unsupported PDF stream filter chain".to_string(),
+            )),
+        };
+    }
+
+    Err(ExtractError::UnsupportedFormat(
+        "unsupported indirect or non-name PDF stream /Filter".to_string(),
+    ))
+}
+
+fn parse_direct_stream_length(dict: &[u8]) -> Option<usize> {
+    let val = find_top_level_dict_value(dict, b"Length")?;
+    let s = skip_pdf_ws_and_comments(val, 0);
+    let end = read_pdf_word_end(val, s);
+    let token = &val[s..end];
+    if token.is_empty() || !token.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after = skip_pdf_ws_and_comments(val, end);
+    if after != val.len() {
+        return None;
+    }
+    std::str::from_utf8(token).ok()?.parse::<usize>().ok()
+}
+
+fn strip_single_trailing_eol(mut bytes: &[u8]) -> &[u8] {
+    if bytes.ends_with(b"\r\n") {
+        bytes = &bytes[..bytes.len() - 2];
+    } else if bytes.ends_with(b"\n") || bytes.ends_with(b"\r") {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
 /// Locates the dictionary `<< ... >>` belonging solely to the stream keyword at `stream_kw`,
 /// bounded below by `min_bound` and any intervening `endobj` / `endstream` markers.
 fn current_stream_dictionary(input: &[u8], stream_kw: usize, min_bound: usize) -> &[u8] {
@@ -365,6 +699,11 @@ pub fn extract_pdf_text(
         };
 
         let Some(endstream) = find_subslice(input, b"endstream", data_start) else {
+            if !dict_slice.is_empty() {
+                return Err(ExtractError::MalformedInput(
+                    "unterminated PDF stream".to_string(),
+                ));
+            }
             break;
         };
 
@@ -376,47 +715,44 @@ pub fn extract_pdf_text(
             )));
         }
 
-        let is_image = find_subslice(dict_slice, b"/Subtype /Image", 0).is_some()
-            || find_subslice(dict_slice, b"/Subtype/Image", 0).is_some();
-        if is_image {
+        let is_image = find_top_level_dict_value(dict_slice, b"Subtype")
+            .and_then(parse_pdf_name_token)
+            == Some(b"/Image");
+        let is_xref = find_top_level_dict_value(dict_slice, b"Type").and_then(parse_pdf_name_token)
+            == Some(b"/XRef");
+        if is_image || is_xref {
             pos = endstream + b"endstream".len();
             continue;
         }
 
-        let mut raw_stream = &input[data_start..endstream];
-        while raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
-            raw_stream = &raw_stream[..raw_stream.len() - 1];
-        }
+        let span = &input[data_start..endstream];
+        let raw_stream = match parse_direct_stream_length(dict_slice) {
+            Some(len) if len <= span.len() => &span[..len],
+            _ => strip_single_trailing_eol(span),
+        };
 
-        let is_flate = find_subslice(dict_slice, b"/FlateDecode", 0).is_some();
-        if is_flate {
-            let decoder = ZlibDecoder::new(Cursor::new(raw_stream));
-            match read_bounded(
-                decoder,
-                raw_stream.len().max(1),
-                limits.max_entry_decompressed_bytes,
-                &mut total_decompressed,
-                limits.max_total_decompressed_bytes,
-                limits.max_compression_ratio,
-                cancel,
-            ) {
-                Ok(decoded) => {
-                    extract_text_operators(
-                        &decoded,
-                        &mut out,
-                        limits.max_expanded_text_bytes,
-                        cancel,
-                    )?;
-                }
-                Err(err @ ExtractError::LimitExceeded(_)) | Err(err @ ExtractError::Cancelled) => {
-                    return Err(err)
-                }
-                Err(_) => {
-                    // Ignore non-text / unsupported filter streams cleanly
-                }
+        match parse_stream_filter(dict_slice)? {
+            PdfStreamFilter::FlateOnly => {
+                let decoder = ZlibDecoder::new(Cursor::new(raw_stream));
+                let decoded = read_bounded(
+                    decoder,
+                    raw_stream.len().max(1),
+                    limits.max_entry_decompressed_bytes,
+                    &mut total_decompressed,
+                    limits.max_total_decompressed_bytes,
+                    limits.max_compression_ratio,
+                    cancel,
+                )?;
+                extract_text_operators(&decoded, &mut out, limits.max_expanded_text_bytes, cancel)?;
             }
-        } else {
-            extract_text_operators(raw_stream, &mut out, limits.max_expanded_text_bytes, cancel)?;
+            PdfStreamFilter::None => {
+                extract_text_operators(
+                    raw_stream,
+                    &mut out,
+                    limits.max_expanded_text_bytes,
+                    cancel,
+                )?;
+            }
         }
 
         pos = endstream + b"endstream".len();
@@ -503,6 +839,39 @@ mod tests {
         assert!(matches!(
             extract_pdf_text(&bomb_pdf, &ExtractLimits::default(), None),
             Err(ExtractError::LimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn validates_filter_chains_and_fails_closed_on_corrupt_flate() {
+        // 1. Multi-filter chain [/ASCII85Decode /FlateDecode] must fail closed as UnsupportedFormat
+        let multi_filter = b"%PDF-1.4\n1 0 obj\n<< /Filter [/ASCII85Decode /FlateDecode] >>\nstream\n~>\nendstream\nendobj\n";
+        assert!(matches!(
+            extract_pdf_text(multi_filter, &ExtractLimits::default(), None),
+            Err(ExtractError::UnsupportedFormat(_))
+        ));
+
+        // 2. Single-element array [/FlateDecode] is supported and extracts text
+        let content_stream = b"BT (Array Flate OK) Tj ET";
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(content_stream).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut single_array_pdf = Vec::new();
+        single_array_pdf
+            .extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Filter [/FlateDecode] /Length ");
+        single_array_pdf.extend_from_slice(compressed.len().to_string().as_bytes());
+        single_array_pdf.extend_from_slice(b" >>\nstream\n");
+        single_array_pdf.extend_from_slice(&compressed);
+        single_array_pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let extracted =
+            extract_pdf_text(&single_array_pdf, &ExtractLimits::default(), None).unwrap();
+        assert_eq!(extracted, "Array Flate OK\n");
+
+        // 3. Corrupt /FlateDecode payload must propagate decoding error instead of returning Ok
+        let corrupt_flate = b"%PDF-1.4\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\nnot-valid-zlib\nendstream\nendobj\n";
+        assert!(matches!(
+            extract_pdf_text(corrupt_flate, &ExtractLimits::default(), None),
+            Err(ExtractError::MalformedInput(_))
         ));
     }
 }
