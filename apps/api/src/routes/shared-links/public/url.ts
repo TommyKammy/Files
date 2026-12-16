@@ -1,6 +1,12 @@
 import { Hono } from 'hono';
 import { buildAuditLogStmt } from '../../../services/audit';
-import { getShareUnlockSecret, isActiveWebContent, maskViewerIp, verifyShareUnlockToken } from '../../../services/shared-link-security';
+import {
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../../../services/content-engine-client';
+import { inspectStorageObjectForDeliveryDlp } from '../../../services/file-content-access';
+import { getShareUnlockSecret, isActiveWebContent, verifyShareUnlockToken, maskViewerIp } from '../../../services/shared-link-security';
 import {
   issueSignedStorageUrl,
   issueSingleUsePreviewUrl,
@@ -24,6 +30,34 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
     const { link, tokenHash } = auth;
     const clientIp = getClientIp(c.req, user);
     const nowIso = new Date().toISOString();
+
+    let dlpProfile: InspectionProfile;
+    try {
+      dlpProfile = resolveContentEngineDlpProfile(
+        c.env.CONTENT_ENGINE_DLP_PROFILE,
+        'not-required'
+      );
+    } catch (err) {
+      const normalized =
+        err instanceof ContentEngineError
+          ? err
+          : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_blocked',
+          targetType: 'shared_link',
+          targetId: link.id,
+          status: 'blocked',
+          metadata: { linkId: link.id, reason: 'dlp_invalid_config', errorCode: normalized.code },
+          nowIso,
+        }),
+      ]);
+      return c.json({ error: normalized.message, code: normalized.code }, normalized.status);
+    }
 
     const body = (await c.req.json().catch(() => null)) as {
       intent?: unknown;
@@ -140,6 +174,87 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
       );
     }
 
+    const dlpCheck = await inspectStorageObjectForDeliveryDlp({
+      env: c.env,
+      tenantId: link.tenant_id,
+      actor: {
+        id: user?.id ?? null,
+        email: user?.email ?? null,
+        ipAddress: clientIp,
+      },
+      fileId: fileRow.id,
+      intent,
+      objectKey: fileRow.r2_object_key,
+      fileName: fileRow.name,
+      contentType: fileRow.mime_type ?? 'application/octet-stream',
+      classification: fileRow.classification,
+      profile: dlpProfile,
+      nowIso,
+    });
+    if (!dlpCheck.ok) {
+      return c.json(dlpCheck.body, dlpCheck.status);
+    }
+    const effectiveClassification = dlpCheck.classification;
+    const escalatedToConfidential =
+      fileRow.classification !== 'confidential' &&
+      effectiveClassification === 'confidential';
+    if (escalatedToConfidential && link.access_scope === 'public') {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_blocked',
+          targetType: 'file',
+          targetId: fileRow.id,
+          classificationSnapshot: effectiveClassification,
+          status: 'blocked',
+          metadata: {
+            linkId: link.id,
+            reason: 'post_dlp_public_link_revoked',
+            dlpProfile,
+          },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        {
+          error: 'Public shared link access was revoked after confidential classification',
+          code: 'LINK_REVOKED',
+        },
+        410
+      );
+    }
+
+    const effectivePreviewOnly = previewOnly || effectiveClassification === 'confidential';
+    if (intent === 'download' && effectivePreviewOnly) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_blocked',
+          targetType: 'file',
+          targetId: fileRow.id,
+          classificationSnapshot: effectiveClassification,
+          status: 'blocked',
+          metadata: {
+            linkId: link.id,
+            permissionLevel,
+            reason: 'post_dlp_confidential_download_disabled',
+            dlpProfile,
+          },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        { error: 'Downloads are disabled for confidential shared content', code: 'DOWNLOAD_DISABLED' },
+        403
+      );
+    }
+
     // Atomic download count check & increment
     let updatedDownloadCount = link.download_count;
     if (intent === 'download') {
@@ -193,7 +308,7 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
         : fileRow.mime_type ?? 'application/octet-stream';
 
     const signed =
-      intent === 'preview' && previewOnly
+      intent === 'preview' && effectivePreviewOnly
         ? await issueSingleUsePreviewUrl(c.env, c.env.DB, {
             objectKey: fileRow.r2_object_key,
             tenantId: link.tenant_id,
@@ -213,8 +328,8 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
 
     const requireWatermark =
       link.require_watermark === 1 ||
-      fileRow.classification === 'confidential' ||
-      previewOnly;
+      effectiveClassification === 'confidential' ||
+      effectivePreviewOnly;
     const viewerIdentifier = user?.email ?? `anon:${maskViewerIp(clientIp)}`;
     const watermarkText = requireWatermark ? `${viewerIdentifier} • ${nowIso}` : null;
 
@@ -227,7 +342,7 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
         action: intent === 'download' ? 'shared_link.download' : 'shared_link.preview',
         targetType: 'file',
         targetId: fileRow.id,
-        classificationSnapshot: fileRow.classification,
+        classificationSnapshot: effectiveClassification,
         status: 'allowed',
         metadata: {
           linkId: link.id,
@@ -235,7 +350,14 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
           disposition: safeDisposition,
           requireWatermark,
           downloadCount: updatedDownloadCount,
-          previewStream: intent === 'preview' && previewOnly,
+          previewStream: intent === 'preview' && effectivePreviewOnly,
+          ...(dlpProfile !== 'not-required'
+            ? {
+                dlpProfile: dlpCheck.dlpProfile,
+                dlpDegraded: dlpCheck.dlpDegraded,
+                ...(dlpCheck.dlpErrorCode ? { dlpErrorCode: dlpCheck.dlpErrorCode } : {}),
+              }
+            : {}),
         },
         nowIso,
       }),
@@ -257,7 +379,7 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
         name: fileRow.name,
         mimeType: fileRow.mime_type,
         sizeBytes: fileRow.size_bytes,
-        classification: fileRow.classification,
+        classification: effectiveClassification,
       },
     });
   });

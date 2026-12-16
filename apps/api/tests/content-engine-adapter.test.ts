@@ -20,7 +20,10 @@ import {
   buildZipArchiveWithAdapter,
   CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN,
 } from '../src/services/content-engine-zip';
-import { evaluateDlpRulesForFile } from '../src/services/dlp-scanner';
+import {
+  evaluateDlpRulesForFile,
+  validateCustomPattern,
+} from '../src/services/dlp-scanner';
 import type { OidcEnv } from '../src/types/oidc';
 
 const TENANT_ID = 'tenant-ce-adapter';
@@ -1374,5 +1377,296 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     );
     expect(hugeFallback.usedEngine).toBe(false);
     expect(hugeFallback.archiveBytes.byteLength).toBeGreaterThan(0);
+  });
+
+  it('PR #10 regression: single-file shared-link delivery enforces required DLP before quota consumption and URL issuance', async () => {
+    const createFileShare = async (
+      fileId: string,
+      accessScope: 'public' | 'company_only' = 'public'
+    ): Promise<string> => {
+      const res = await app.fetch(
+        new Request('http://127.0.0.1:8787/api/shared-links', {
+          method: 'POST',
+          headers: authHeaders(OWNER_ID),
+          body: JSON.stringify({
+            targetType: 'file',
+            targetId: fileId,
+            accessScope,
+            permissionLevel: 'download',
+            maxDownloads: 1,
+          }),
+        }),
+        buildTestEnv()
+      );
+      expect(res.status).toBe(201);
+      return ((await res.json()) as { token: string }).token;
+    };
+
+    const binToken = await createFileShare('ce-file-bin', 'public');
+    const txtToken = await createFileShare('ce-file-1', 'public');
+    const companyToken = await createFileShare('ce-file-1', 'company_only');
+
+    // 1. Uninspectable file fails closed 422 without calling engine or consuming quota
+    let engineCalled = false;
+    setContentEngineFetchForTests(async () => {
+      engineCalled = true;
+      return new Response('{}', { status: 500 });
+    });
+    const reqEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+      LLM_PROVIDER: 'workers_ai',
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            suggestedLabel: 'internal',
+            confidence: 0.9,
+            reason: 'empty file clean scan',
+          }),
+        }),
+      } as unknown as Ai,
+    });
+
+    const binUrlRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${binToken}/url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ intent: 'download' }),
+      }),
+      reqEnv
+    );
+    expect(binUrlRes.status).toBe(422);
+    expect(((await binUrlRes.json()) as { code?: string }).code).toBe('UNSUPPORTED_FORMAT');
+    expect(engineCalled).toBe(false);
+
+    // 2. Engine outage blocks single-file share download & preview with 503 and preserves download_count = 0
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async () => {
+      throw new Error('engine unreachable');
+    });
+    const downRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${txtToken}/url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ intent: 'download' }),
+      }),
+      reqEnv
+    );
+    expect(downRes.status).toBe(503);
+    const downBody = (await downRes.json()) as { code?: string; url?: string };
+    expect(downBody.code).toBe('UNAVAILABLE');
+    expect(downBody.url).toBeUndefined();
+
+    const shareAfterFail = await env.DB.prepare(
+      "SELECT download_count FROM shared_links WHERE tenant_id = ? AND target_id = 'ce-file-1'"
+    )
+      .bind(TENANT_ID)
+      .first<{ download_count: number }>();
+    expect(shareAfterFail?.download_count).toBe(0);
+
+    // 3. Clean scan escalating classification updates requireWatermark & effective file.classification
+    await env.DB.prepare(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, action, enabled, created_by)
+       VALUES ('ce-rule-share-esc', ?, 'Card Rule', 'builtin_credit_card', 'escalate_confidential', 1, ?)`
+    )
+      .bind(TENANT_ID, OWNER_ID)
+      .run();
+
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 34,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'card 4111-1111-1111-1111',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'escalate',
+          inputSha256: 'e'.repeat(64),
+          matched: true,
+          findings: [
+            {
+              ruleId: 'ce-rule-share-esc',
+              ruleName: 'Card Rule',
+              patternType: 'builtin_credit_card',
+              action: 'escalate_confidential',
+              matchCount: 1,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    // 3. Escalation to confidential revokes public link (410, 0 URL), while company_only preview gets watermarked stream
+    const publicEscRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${txtToken}/url`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ intent: 'download' }),
+      }),
+      reqEnv
+    );
+    expect(publicEscRes.status).toBe(410);
+    const publicEscBody = (await publicEscRes.json()) as { code?: string; url?: string };
+    expect(publicEscBody.code).toBe('LINK_REVOKED');
+    expect(publicEscBody.url).toBeUndefined();
+
+    // company_only preview succeeds with requireWatermark: true and confidential classification
+    const companyPreviewRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${companyToken}/url`, {
+        method: 'POST',
+        headers: authHeaders(VIEWER_ID),
+        body: JSON.stringify({ intent: 'preview' }),
+      }),
+      reqEnv
+    );
+    expect(companyPreviewRes.status).toBe(200);
+    const companyPreviewBody = (await companyPreviewRes.json()) as {
+      url?: string;
+      requireWatermark?: boolean;
+      downloadCount?: number;
+      file?: { classification?: string };
+    };
+    expect(companyPreviewBody.url).toBeTruthy();
+    expect(companyPreviewBody.requireWatermark).toBe(true);
+    expect(companyPreviewBody.downloadCount).toBe(0);
+    expect(companyPreviewBody.file?.classification).toBe('confidential');
+  });
+
+  it('PR #10 regression: zero-byte extractable files skip /v1/extract while still running DLP filename scan, and legacy zero-length custom regexes are safely partitioned', async () => {
+    // 1. validateCustomPattern rejects zero-length-matching custom patterns on admission/test
+    expect(validateCustomPattern('\\d*')).not.toBeNull();
+    expect(validateCustomPattern('a.*b|\\b')).not.toBeNull();
+    expect(validateCustomPattern('PROJ-\\d{4}')).toBeNull();
+
+    // Seed a zero-byte R2 object + file
+    await env.BUCKET.put(`tenants/${TENANT_ID}/ce/empty.txt`, new Uint8Array(0));
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, created_by, updated_by, current_version_id)
+         VALUES ('ce-file-empty', ?, 'ce-folder-root', 'empty.txt', 'txt', 'text/plain', 0, 'active', 'unset', ?, ?, 'ce-fv-empty')`
+      ).bind(TENANT_ID, OWNER_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO file_versions (id, tenant_id, file_id, version_num, size_bytes, mime_type, r2_object_key, upload_status, uploaded_by)
+         VALUES ('ce-fv-empty', ?, 'ce-file-empty', 1, 0, 'text/plain', ?, 'completed', ?)`
+      ).bind(TENANT_ID, `tenants/${TENANT_ID}/ce/empty.txt`, OWNER_ID),
+      env.DB.prepare(
+        `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by)
+         VALUES
+           ('ce-rule-legacy-zero', ?, 'LegacyZeroLen', 'custom_regex', '\\d*', 'alert', 1, ?),
+           ('ce-rule-strict-prefix', ?, 'StrictPrefix', 'custom_regex', 'spec\\.txt', 'alert', 1, ?)`
+      ).bind(TENANT_ID, OWNER_ID, TENANT_ID, OWNER_ID),
+    ]);
+
+    let extractCalled = false;
+    const forwardedRuleIds: string[] = [];
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/extract')) {
+        extractCalled = true;
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: 'extract-for-legacy',
+            extractor: 'plain_text',
+            charCount: 15,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'spec 12345 body',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        rules?: Array<{ ruleId: string }>;
+      };
+      for (const r of reqBody.rules ?? []) {
+        forwardedRuleIds.push(r.ruleId);
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'allow',
+          inputSha256: 'f'.repeat(64),
+          matched: false,
+          findings: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const reqEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+      LLM_PROVIDER: 'workers_ai',
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            suggestedLabel: 'internal',
+            confidence: 0.9,
+            reason: 'empty file clean scan',
+          }),
+        }),
+      } as unknown as Ai,
+    });
+
+    // Zero-byte file download must succeed under required without calling /v1/extract
+    const emptyRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-empty/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      reqEnv
+    );
+    expect(emptyRes.status).toBe(200);
+    expect(((await emptyRes.json()) as { url?: string }).url).toBeTruthy();
+    expect(extractCalled).toBe(false);
+    expect(forwardedRuleIds).toEqual(['ce-rule-strict-prefix']);
+
+    // Classification consumer also skips /v1/extract on zero-byte file
+    const classifyEmptyRes = await handleClassifyFile(
+      {
+        type: 'classify_file',
+        tenantId: TENANT_ID,
+        fileId: 'ce-file-empty',
+        versionId: 'ce-fv-empty',
+        r2ObjectKey: `tenants/${TENANT_ID}/ce/empty.txt`,
+        mimeType: 'text/plain',
+        fileName: 'empty.txt',
+        extension: 'txt',
+      },
+      reqEnv
+    );
+    expect(classifyEmptyRes).toBe('ack');
+    expect(extractCalled).toBe(false);
+
+    // Non-empty file evaluates both compatible engine rules and legacy zero-length rules safely
+    const evalMixed = await evaluateDlpRulesForFile(
+      env.DB,
+      TENANT_ID,
+      { fileId: 'ce-file-1', fileName: 'spec.txt', excerpt: 'order 12345', actorId: OWNER_ID },
+      { env: reqEnv, profile: 'required' }
+    );
+    expect(evalMixed.matchedRuleIds).toContain('ce-rule-legacy-zero');
+    expect(forwardedRuleIds.filter((id) => id === 'ce-rule-legacy-zero')).toEqual([]);
   });
 });

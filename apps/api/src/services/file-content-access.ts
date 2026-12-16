@@ -11,7 +11,11 @@ import {
   type DlpRuleSpec,
   type InspectionProfile,
 } from './content-engine-client';
-import { buildMatchedDlpStatements } from './dlp-scanner';
+import {
+  buildMatchedDlpStatements,
+  partitionDlpRulesForEngine,
+  scanLegacyCustomPattern,
+} from './dlp-scanner';
 import { resolveTargetAccess, type TargetMetadata } from './authorization';
 import { can } from './capabilities';
 import {
@@ -311,34 +315,41 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
         );
       }
 
-      const extracted = await client.extractText({
-        tenantId,
-        operationId: crypto.randomUUID(),
-        mimeType: contentType,
-        fileName,
-        maxOutputChars: DELIVERY_EXTRACT_MAX_CHARS,
-        bytes,
-      });
-      if (extracted.truncated) {
-        if (profile === 'required') {
-          throw new ContentEngineError(
-            'LIMIT_EXCEEDED',
-            413,
-            'extracted text exceeds required DLP inspection character limit'
-          );
+      if (bytes.byteLength === 0) {
+        scanBody = '';
+      } else {
+        const extracted = await client.extractText({
+          tenantId,
+          operationId: crypto.randomUUID(),
+          mimeType: contentType,
+          fileName,
+          maxOutputChars: DELIVERY_EXTRACT_MAX_CHARS,
+          bytes,
+        });
+        if (extracted.truncated) {
+          if (profile === 'required') {
+            throw new ContentEngineError(
+              'LIMIT_EXCEEDED',
+              413,
+              'extracted text exceeds required DLP inspection character limit'
+            );
+          }
+          extractionDegradedCode = 'LIMIT_EXCEEDED';
         }
-        extractionDegradedCode = 'LIMIT_EXCEEDED';
+        scanBody = extracted.excerpt;
       }
-      scanBody = extracted.excerpt;
     }
+
+    const scanText = scanBody ? `${fileName}\n${scanBody}` : fileName;
+    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs);
 
     const scanRes = await client.scanDlp({
       tenantId,
       operationId: crypto.randomUUID(),
       classification,
       profile,
-      text: scanBody ? `${fileName}\n${scanBody}` : fileName,
-      rules: ruleSpecs,
+      text: scanText,
+      rules: engineRules,
     });
 
     if (
@@ -353,19 +364,34 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
       );
     }
 
+    const combinedFindings = scanRes.findings.map((f) => ({
+      ruleId: f.ruleId,
+      ruleName: f.ruleName,
+      patternType: f.patternType,
+      action: f.action,
+      matchCount: f.matchCount,
+    }));
+    for (const legacyRule of legacyZeroLengthRules) {
+      if (!legacyRule.customPattern) continue;
+      const matchCount = scanLegacyCustomPattern(legacyRule.customPattern, scanText);
+      if (matchCount > 0) {
+        combinedFindings.push({
+          ruleId: legacyRule.ruleId,
+          ruleName: legacyRule.ruleName,
+          patternType: legacyRule.patternType,
+          action: legacyRule.action,
+          matchCount,
+        });
+      }
+    }
+
     let effectiveClassification = classification;
-    if (scanRes.matched && scanRes.findings.length > 0) {
+    if (combinedFindings.length > 0) {
       const built = await buildMatchedDlpStatements(
         env.DB,
         tenantId,
         { fileId, actorId: actor.id },
-        scanRes.findings.map((f) => ({
-          ruleId: f.ruleId,
-          ruleName: f.ruleName,
-          patternType: f.patternType,
-          action: f.action,
-          matchCount: f.matchCount,
-        })),
+        combinedFindings,
         nowIso,
         actor.ipAddress
       );
@@ -375,6 +401,8 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
       if (scanRes.outcome === 'escalate' || built.escalated) {
         effectiveClassification = 'confidential';
       }
+    } else if (scanRes.outcome === 'escalate') {
+      effectiveClassification = 'confidential';
     }
 
     return {
@@ -411,9 +439,10 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
   }
 }
 
-async function inspectDeliveryContentWithDlp(input: {
+export async function inspectStorageObjectForDeliveryDlp(input: {
   env: OidcEnv;
-  user: AuthUser;
+  tenantId: string;
+  actor: DeliveryDlpActor;
   fileId: string;
   intent: ContentIntent;
   objectKey: string;
@@ -425,7 +454,8 @@ async function inspectDeliveryContentWithDlp(input: {
 }): Promise<DeliveryDlpOutcome> {
   const {
     env,
-    user,
+    tenantId,
+    actor,
     fileId,
     intent,
     objectKey,
@@ -486,8 +516,8 @@ async function inspectDeliveryContentWithDlp(input: {
 
   return inspectBufferedDeliveryContentWithDlp({
     env,
-    tenantId: user.tenantId,
-    actor: user,
+    tenantId,
+    actor,
     fileId,
     intent,
     fileName,
@@ -497,6 +527,25 @@ async function inspectDeliveryContentWithDlp(input: {
     nowIso,
     bytes: objBytes,
     knownByteLength,
+  });
+}
+
+async function inspectDeliveryContentWithDlp(input: {
+  env: OidcEnv;
+  user: AuthUser;
+  fileId: string;
+  intent: ContentIntent;
+  objectKey: string;
+  fileName: string;
+  contentType: string;
+  classification: ClassificationLabel;
+  profile: InspectionProfile;
+  nowIso: string;
+}): Promise<DeliveryDlpOutcome> {
+  return inspectStorageObjectForDeliveryDlp({
+    ...input,
+    tenantId: input.user.tenantId,
+    actor: input.user,
   });
 }
 

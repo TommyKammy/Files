@@ -168,6 +168,16 @@ async function extractSearchableExcerptDetailed(
       if (typeof sizeBytes === 'number' && sizeBytes > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
         return { excerpt: null, errorCode: 'LIMIT_EXCEEDED' };
       }
+      const head = await storage.head(r2Key);
+      if (!head) {
+        return { excerpt: null, errorCode: 'OBJECT_MISSING' };
+      }
+      if (head.size === 0) {
+        return { excerpt: null };
+      }
+      if (head.size > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
+        return { excerpt: null, errorCode: 'LIMIT_EXCEEDED' };
+      }
       const obj = await storage.get(r2Key, {
         range: { offset: 0, length: CONTENT_ENGINE_MAX_EXTRACT_BYTES + 1 },
       });
@@ -175,6 +185,9 @@ async function extractSearchableExcerptDetailed(
         return { excerpt: null, errorCode: 'OBJECT_MISSING' };
       }
       const buf = new Uint8Array(await obj.arrayBuffer());
+      if (buf.byteLength === 0) {
+        return { excerpt: null };
+      }
       if (buf.byteLength > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
         return { excerpt: null, errorCode: 'LIMIT_EXCEEDED' };
       }

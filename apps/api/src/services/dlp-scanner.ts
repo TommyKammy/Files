@@ -100,8 +100,7 @@ function scanDistinctEmails(text: string): number {
   return seen.size;
 }
 
-/** Returns an error message when the custom pattern is unsafe/invalid, else null. */
-export function validateCustomPattern(pattern: unknown): string | null {
+function validateCustomPatternSafety(pattern: unknown): string | null {
   if (typeof pattern !== 'string' || pattern.length === 0) {
     return 'customPattern is required for custom_regex';
   }
@@ -128,8 +127,57 @@ export function validateCustomPattern(pattern: unknown): string | null {
   return null;
 }
 
-function scanCustom(pattern: string, text: string): number {
-  if (validateCustomPattern(pattern) !== null) return 0;
+/** Returns an error message when the custom pattern is unsafe/invalid or matches empty text, else null. */
+export function validateCustomPattern(pattern: unknown): string | null {
+  const safetyErr = validateCustomPatternSafety(pattern);
+  if (safetyErr !== null) {
+    return safetyErr;
+  }
+  const str = pattern as string;
+  const emptyCheckRe = new RegExp(str, 'g');
+  if (emptyCheckRe.test('')) {
+    return 'customPattern must not match empty string';
+  }
+  for (const probe of ['a', 'a b 123', '\n']) {
+    for (const match of probe.matchAll(new RegExp(str, 'g'))) {
+      if (match[0].length === 0) {
+        return 'customPattern must not produce zero-length matches';
+      }
+    }
+  }
+  return null;
+}
+
+export function partitionDlpRulesForEngine(rules: readonly DlpRuleSpec[]): {
+  engineRules: DlpRuleSpec[];
+  legacyZeroLengthRules: DlpRuleSpec[];
+} {
+  const engineRules: DlpRuleSpec[] = [];
+  const legacyZeroLengthRules: DlpRuleSpec[] = [];
+  for (const rule of rules) {
+    if (rule.patternType !== 'custom_regex') {
+      engineRules.push(rule);
+      continue;
+    }
+    if (validateCustomPattern(rule.customPattern) === null) {
+      engineRules.push(rule);
+    } else if (validateCustomPatternSafety(rule.customPattern) === null) {
+      legacyZeroLengthRules.push(rule);
+    } else {
+      // Malformed / unsafe syntax stays on the fail-closed engine path rather than silently bypassed.
+      engineRules.push(rule);
+    }
+  }
+  return { engineRules, legacyZeroLengthRules };
+}
+
+export function scanLegacyCustomPattern(
+  pattern: string,
+  rawText: string,
+  maxScanChars = 1_000_000
+): number {
+  if (validateCustomPatternSafety(pattern) !== null) return 0;
+  const text = rawText.slice(0, maxScanChars);
   const re = new RegExp(pattern, 'g');
   let count = 0;
   for (const m of text.matchAll(re)) {
@@ -140,6 +188,10 @@ function scanCustom(pattern: string, text: string): number {
     if (count >= 1000) break;
   }
   return count;
+}
+
+function scanCustom(pattern: string, text: string): number {
+  return scanLegacyCustomPattern(pattern, text, DLP_MAX_SCAN_CHARS);
 }
 
 export function scanText(
@@ -332,6 +384,8 @@ export async function evaluateDlpRulesForFile(
       action: r.action,
     }));
 
+    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs);
+
     let scanRes;
     try {
       scanRes = await scanDlpWithProfile(options?.env ?? {}, {
@@ -340,7 +394,7 @@ export async function evaluateDlpRulesForFile(
         classification: options?.classification ?? 'unset',
         profile: effectiveProfile,
         text,
-        rules: ruleSpecs,
+        rules: engineRules,
       });
     } catch (err) {
       if (effectiveProfile === 'required' && err instanceof ContentEngineError) {
@@ -366,10 +420,6 @@ export async function evaluateDlpRulesForFile(
       return result;
     }
 
-    if (!scanRes.response.matched || scanRes.response.findings.length === 0) {
-      return result;
-    }
-
     const matches: DlpMatchedRuleRecord[] = scanRes.response.findings.map((f) => ({
       ruleId: f.ruleId,
       ruleName: f.ruleName,
@@ -377,6 +427,24 @@ export async function evaluateDlpRulesForFile(
       action: f.action,
       matchCount: f.matchCount,
     }));
+    for (const legacyRule of legacyZeroLengthRules) {
+      if (!legacyRule.customPattern) continue;
+      const matchCount = scanLegacyCustomPattern(legacyRule.customPattern, text);
+      if (matchCount > 0) {
+        matches.push({
+          ruleId: legacyRule.ruleId,
+          ruleName: legacyRule.ruleName,
+          patternType: legacyRule.patternType,
+          action: legacyRule.action,
+          matchCount,
+        });
+      }
+    }
+
+    if (matches.length === 0) {
+      return result;
+    }
+
     result.matchedRuleIds = matches.map((m) => m.ruleId);
 
     const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
