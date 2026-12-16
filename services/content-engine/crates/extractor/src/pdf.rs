@@ -960,10 +960,19 @@ enum PdfStreamFilter {
     FlateOnly,
 }
 
+fn is_pdf_null_value(val: &[u8]) -> bool {
+    let s = skip_pdf_ws_and_comments(val, 0);
+    if s >= val.len() {
+        return false;
+    }
+    let word_end = read_pdf_word_end(val, s);
+    &val[s..word_end] == b"null" && skip_pdf_ws_and_comments(val, word_end) == val.len()
+}
+
 fn parse_stream_filter_entries(
     entries: &[PdfDictEntry<'_>],
 ) -> Result<PdfStreamFilter, ExtractError> {
-    let Some(val) = dict_entry(entries, b"Filter") else {
+    let Some(val) = dict_entry(entries, b"Filter").filter(|v| !is_pdf_null_value(v)) else {
         return Ok(PdfStreamFilter::None);
     };
     let s = skip_pdf_ws_and_comments(val, 0);
@@ -1041,8 +1050,7 @@ fn validate_single_flate_parms(val: &[u8]) -> Result<(), ExtractError> {
             "empty PDF /DecodeParms entry".to_string(),
         ));
     }
-    let word_end = read_pdf_word_end(val, s);
-    if &val[s..word_end] == b"null" && skip_pdf_ws_and_comments(val, word_end) == val.len() {
+    if is_pdf_null_value(val) {
         return Ok(());
     }
     if val.get(s..s + 2) == Some(b"<<") {
@@ -1287,7 +1295,7 @@ fn parse_page_contents_spec(
     {
         return Ok(None);
     }
-    let Some(val) = dict_entry(entries, b"Contents") else {
+    let Some(val) = dict_entry(entries, b"Contents").filter(|v| !is_pdf_null_value(v)) else {
         return Ok(None);
     };
     parse_ref_or_array(val, "/Page /Contents").map(Some)
@@ -1359,7 +1367,7 @@ pub fn extract_pdf_text(
                 dict_slices_by_id.insert(obj_id, &input[pos..end]);
             }
             let entries = parse_top_level_dict(&input[pos..end])?;
-            if dict_entry(&entries, b"Encrypt").is_some() {
+            if dict_entry(&entries, b"Encrypt").is_some_and(|v| !is_pdf_null_value(v)) {
                 return Err(ExtractError::UnsupportedFormat(
                     "encrypted PDFs are not supported".to_string(),
                 ));
@@ -1588,7 +1596,7 @@ pub fn extract_pdf_text(
                             "PDF object streams (/ObjStm) are not supported".to_string(),
                         ));
                     }
-                    if dict_entry(&entries, b"F").is_some() {
+                    if dict_entry(&entries, b"F").is_some_and(|v| !is_pdf_null_value(v)) {
                         return Err(ExtractError::UnsupportedFormat(
                             "external PDF stream (/F) is not supported".to_string(),
                         ));
@@ -1740,7 +1748,7 @@ pub fn extract_pdf_text(
     };
     let empty_xobjects: HashMap<Vec<u8>, (u32, u32)> = HashMap::new();
 
-    if has_page_tree || !ordered_pages.is_empty() {
+    if has_page_tree || !page_records_by_id.is_empty() || !ordered_pages.is_empty() {
         for page in &ordered_pages {
             let Some(spec) = &page.contents else {
                 continue;
@@ -2330,5 +2338,28 @@ mod tests {
             extract_pdf_text(objstm_pdf, &ExtractLimits::default(), None),
             Err(ExtractError::UnsupportedFormat(_))
         ));
+    }
+
+    #[test]
+    fn treats_null_page_contents_and_null_dict_entries_as_absent() {
+        // 1. Multi-page PDF mixing `/Contents null` blank page and populated page
+        let mixed_pages_pdf = b"%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents null >>\nendobj\n\
+            4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>\nendobj\n\
+            5 0 obj\n<< /Filter null /F null /Length 19 >>\nstream\nBT (Page Two) Tj ET\nendstream\nendobj\n\
+            trailer\n<< /Root 1 0 R /Encrypt null >>\n";
+        let mixed_text =
+            extract_pdf_text(mixed_pages_pdf, &ExtractLimits::default(), None).unwrap();
+        assert_eq!(mixed_text, "Page Two\n");
+
+        // 2. Single blank `/Contents null` page without catalog must not fall back to unreferenced streams
+        let blank_catalogless_pdf = b"%PDF-1.4\n\
+            3 0 obj\n<< /Type /Page /Contents null >>\nendobj\n\
+            5 0 obj\n<< /Length 23 >>\nstream\nBT (Unreferenced) Tj ET\nendstream\nendobj\n";
+        let blank_text =
+            extract_pdf_text(blank_catalogless_pdf, &ExtractLimits::default(), None).unwrap();
+        assert_eq!(blank_text, "");
     }
 }

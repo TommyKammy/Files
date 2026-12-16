@@ -214,9 +214,16 @@ fn scan_custom_regex(
         .size_limit(limits.max_regex_size_bytes)
         .dfa_size_limit(limits.max_regex_size_bytes)
         .build()
-        .map_err(|err| DlpError::InvalidRulePattern {
-            rule_id: rule_id.to_string(),
-            message: err.to_string(),
+        .map_err(|err| {
+            let message = match err {
+                regex::Error::Syntax(_) => "invalid custom regex syntax",
+                regex::Error::CompiledTooBig(_) => "custom regex exceeds compiled size limit",
+                _ => "invalid custom regex pattern",
+            };
+            DlpError::InvalidRulePattern {
+                rule_id: rule_id.to_string(),
+                message: message.to_string(),
+            }
         })?;
 
     if re.is_match("") {
@@ -484,7 +491,8 @@ mod tests {
         }
 
         // Lookaround / invalid syntax / zero-length matches must fail closed in linear time
-        for bad_pat in ["(?=secret)abc", "(unclosed"] {
+        // without echoing raw regex syntax/literals into error messages
+        for bad_pat in ["(?=secret)abc", "(unclosed", "(4111-1111-1111-1111"] {
             let req = make_req(
                 InspectionProfile::Required,
                 "secret abc",
@@ -496,10 +504,13 @@ mod tests {
                     action: DlpAction::Alert,
                 }],
             );
-            assert!(matches!(
-                scan_dlp(&req, &DlpLimits::default(), None),
-                Err(DlpError::InvalidRulePattern { .. })
-            ));
+            let res = scan_dlp(&req, &DlpLimits::default(), None);
+            assert!(matches!(res, Err(DlpError::InvalidRulePattern { .. })));
+            let msg = res.unwrap_err().to_string();
+            assert!(
+                !msg.contains("4111") && !msg.contains("secret") && !msg.contains("(unclosed"),
+                "error message must not echo raw custom pattern: {msg}"
+            );
         }
 
         let zero_len_cases = [

@@ -924,6 +924,59 @@ async fn v1_dlp_scan_enforces_profiles_redos_safety_and_pii_non_leakage() {
         .await
         .unwrap();
     assert_eq!(resp_bad_re.status(), StatusCode::BAD_REQUEST);
+    let bad_re_body = String::from_utf8(
+        resp_bad_re
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!bad_re_body.contains("(?=abc)abc"));
+
+    // Invalid regex containing PII-like literal must not echo pattern in 400 response
+    let req_bad_pii_re = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-dlp-bad-pii-re",
+        "classification": "confidential",
+        "profile": "required",
+        "text": "abc",
+        "rules": [{
+            "ruleId": "r-bad-pii",
+            "ruleName": "BadPii",
+            "patternType": "custom_regex",
+            "customPattern": "(4111-1111-1111-1111",
+            "action": "alert"
+        }]
+    });
+    let resp_bad_pii_re = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&req_bad_pii_re).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_pii_re.status(), StatusCode::BAD_REQUEST);
+    let bad_pii_body = String::from_utf8(
+        resp_bad_pii_re
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!bad_pii_body.contains("4111"));
 
     // 4. Oversized text under required profile fails closed with 413 LIMIT_EXCEEDED
     let big_text = "a".repeat(1024 * 1024 + 1);
