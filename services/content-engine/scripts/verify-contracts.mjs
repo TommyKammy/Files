@@ -418,15 +418,25 @@ assert(
   matchesSchema({ ...baseZip, entries: [] }, zipSchema).length > 0,
   'empty entries must fail'
 );
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: '書'.repeat(8192), sizeBytes: 5, payloadBase64: 'aGVsbG8=' }],
+    },
+    zipSchema
+  ),
+  []
+);
 assert(
   matchesSchema(
     {
       ...baseZip,
-      entries: [{ archivePath: '書'.repeat(513), sizeBytes: 5, payloadBase64: 'aGVsbG8=' }],
+      entries: [{ archivePath: '書'.repeat(8193), sizeBytes: 5, payloadBase64: 'aGVsbG8=' }],
     },
     zipSchema
   ).length > 0,
-  '513-char archivePath must fail'
+  '8193-char archivePath must fail'
 );
 
 console.log(

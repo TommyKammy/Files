@@ -194,6 +194,7 @@ export interface ContentEngineClientDeps {
 
 const SCHEMA_VERSION = 1;
 const MIN_INTERNAL_TOKEN_BYTES = 32;
+export const MAX_DLP_RULES_PER_BATCH = 50;
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_BODY_BYTES = 144 * 1024 * 1024;
 const HARD_MAX_BODY_BYTES = 160 * 1024 * 1024;
@@ -1061,22 +1062,7 @@ export class ContentEngineClient {
     });
   }
 
-  async scanDlp(req: DlpScanRequest): Promise<DlpScanResponse> {
-    const corrId = sanitizeCorrelationId(req.correlationId);
-
-    if (req.profile === 'not-required') {
-      const inputSha256 = await sha256Hex(new TextEncoder().encode(req.text));
-      return {
-        schemaVersion: 1,
-        operationId: req.operationId,
-        profile: 'not-required',
-        outcome: 'uninspected',
-        inputSha256,
-        matched: false,
-        findings: [],
-      };
-    }
-
+  private async scanDlpBatch(req: DlpScanRequest, corrId: string): Promise<DlpScanResponse> {
     const fetchFn = this.getFetchFn();
     const wirePayload = {
       schemaVersion: SCHEMA_VERSION,
@@ -1185,6 +1171,80 @@ export class ContentEngineClient {
         },
       };
     });
+  }
+
+  async scanDlp(req: DlpScanRequest): Promise<DlpScanResponse> {
+    const corrId = sanitizeCorrelationId(req.correlationId);
+
+    if (req.profile === 'not-required') {
+      const inputSha256 = await sha256Hex(new TextEncoder().encode(req.text));
+      return {
+        schemaVersion: 1,
+        operationId: req.operationId,
+        profile: 'not-required',
+        outcome: 'uninspected',
+        inputSha256,
+        matched: false,
+        findings: [],
+      };
+    }
+
+    if (req.rules.length <= MAX_DLP_RULES_PER_BATCH) {
+      return this.scanDlpBatch(req, corrId);
+    }
+
+    const allFindings: DlpRuleMatchEvidence[] = [];
+    const outcomePriority: Record<DlpOutcome, number> = {
+      allow: 0,
+      uninspected: 1,
+      alert: 2,
+      escalate: 3,
+      blocked: 4,
+    };
+    let aggregateOutcome: DlpOutcome = 'allow';
+    let inputSha256: string | null = null;
+    let anyMatched = false;
+
+    for (let offset = 0, batchIdx = 0; offset < req.rules.length; offset += MAX_DLP_RULES_PER_BATCH, batchIdx += 1) {
+      const ruleBatch = req.rules.slice(offset, offset + MAX_DLP_RULES_PER_BATCH);
+      const suffix = `-b${batchIdx + 1}`;
+      const batchOperationId = `${req.operationId.slice(0, Math.max(1, 128 - suffix.length))}${suffix}`;
+      const res = await this.scanDlpBatch(
+        {
+          ...req,
+          operationId: batchOperationId,
+          rules: ruleBatch,
+        },
+        corrId
+      );
+      if (inputSha256 === null) {
+        inputSha256 = res.inputSha256;
+      } else if (res.inputSha256 !== inputSha256) {
+        throw new ContentEngineError(
+          'INVALID_RESPONSE',
+          502,
+          'content engine DLP batch responses reported inconsistent inputSha256',
+          { retryable: false, correlationId: corrId }
+        );
+      }
+      if (res.matched) {
+        anyMatched = true;
+      }
+      allFindings.push(...res.findings);
+      if (outcomePriority[res.outcome] > outcomePriority[aggregateOutcome]) {
+        aggregateOutcome = res.outcome;
+      }
+    }
+
+    return {
+      schemaVersion: 1,
+      operationId: req.operationId,
+      profile: req.profile,
+      outcome: aggregateOutcome,
+      inputSha256: inputSha256 ?? (await sha256Hex(new TextEncoder().encode(req.text))),
+      matched: anyMatched || allFindings.length > 0,
+      findings: allFindings,
+    };
   }
 }
 

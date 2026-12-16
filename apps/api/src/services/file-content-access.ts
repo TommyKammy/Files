@@ -137,10 +137,16 @@ interface DeliveryDlpRuleRow {
   action: DlpAction;
 }
 
-const DELIVERY_EXTRACT_MAX_CHARS = 1_000_000;
-const DELIVERY_EXTRACT_MAX_BYTES = 20 * 1024 * 1024;
+export const DELIVERY_EXTRACT_MAX_CHARS = 1_000_000;
+export const DELIVERY_EXTRACT_MAX_BYTES = 20 * 1024 * 1024;
 
-type DeliveryDlpOutcome =
+export interface DeliveryDlpActor {
+  id: string | null;
+  email: string | null;
+  ipAddress: string;
+}
+
+export type DeliveryDlpOutcome =
   | {
       ok: true;
       classification: ClassificationLabel;
@@ -154,67 +160,126 @@ type DeliveryDlpOutcome =
       body: { error: string; code?: string };
     };
 
-async function inspectDeliveryContentWithDlp(input: {
+export async function loadEnabledDlpRulesForTenant(
+  db: D1Database,
+  tenantId: string
+): Promise<DlpRuleSpec[]> {
+  const rulesRes = await db
+    .prepare(
+      `SELECT id, name, pattern_type, custom_pattern, action
+         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
+    )
+    .bind(tenantId)
+    .all<DeliveryDlpRuleRow>();
+
+  return rulesRes.results.map((r) => ({
+    ruleId: r.id,
+    ruleName: r.name,
+    patternType: r.pattern_type,
+    ...(r.pattern_type === 'custom_regex' && r.custom_pattern
+      ? { customPattern: r.custom_pattern }
+      : {}),
+    action: r.action,
+  }));
+}
+
+async function recordDeliveryDlpBlocked(input: {
   env: OidcEnv;
-  user: AuthUser;
+  tenantId: string;
+  actor: DeliveryDlpActor;
   fileId: string;
-  intent: ContentIntent;
-  objectKey: string;
+  intent: ContentIntent | 'zip';
+  profile: InspectionProfile;
+  classification: ClassificationLabel;
+  errorCode: string;
+  reason: string;
+  status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
+  message: string;
+  nowIso: string;
+}): Promise<DeliveryDlpOutcome> {
+  const { env, tenantId, actor, fileId, intent, profile, classification, errorCode, reason, status, message, nowIso } =
+    input;
+  await env.DB.batch([
+    buildAuditLogStmt(env.DB, {
+      tenantId,
+      actorId: actor.id,
+      actorEmail: actor.email,
+      actorIp: actor.ipAddress,
+      action: 'file.content_delivery_blocked',
+      targetType: 'file',
+      targetId: fileId,
+      classificationSnapshot: classification,
+      status: 'blocked',
+      metadata: { intent, profile, reason, errorCode },
+      nowIso,
+    }),
+  ]);
+  return { ok: false, status, body: { error: message, code: errorCode } };
+}
+
+/**
+ * Inspect already-buffered file bytes (or enforce format/size limits prior to reading R2)
+ * using the same fail-closed required DLP semantics across single-file and ZIP delivery paths.
+ */
+export async function inspectBufferedDeliveryContentWithDlp(input: {
+  env: OidcEnv;
+  tenantId: string;
+  actor: DeliveryDlpActor;
+  fileId: string;
+  intent: ContentIntent | 'zip';
   fileName: string;
   contentType: string;
   classification: ClassificationLabel;
   profile: InspectionProfile;
   nowIso: string;
+  bytes?: Uint8Array | null;
+  knownByteLength?: number | null;
+  rules?: DlpRuleSpec[];
 }): Promise<DeliveryDlpOutcome> {
   const {
     env,
-    user,
+    tenantId,
+    actor,
     fileId,
     intent,
-    objectKey,
     fileName,
     contentType,
     classification,
     profile,
     nowIso,
+    bytes,
+    knownByteLength,
+    rules,
   } = input;
 
   if (profile === 'not-required') {
     return { ok: true, classification, dlpProfile: profile, dlpDegraded: false };
   }
 
-  const recordBlocked = async (
+  const recordBlocked = (
     errorCode: string,
     reason: string,
     status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504,
     message: string
-  ): Promise<DeliveryDlpOutcome> => {
-    await env.DB.batch([
-      buildAuditLogStmt(env.DB, {
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorIp: user.ipAddress,
-        action: 'file.content_delivery_blocked',
-        targetType: 'file',
-        targetId: fileId,
-        classificationSnapshot: classification,
-        status: 'blocked',
-        metadata: { intent, profile, reason, errorCode },
-        nowIso,
-      }),
-    ]);
-    return { ok: false, status, body: { error: message, code: errorCode } };
-  };
+  ) =>
+    recordDeliveryDlpBlocked({
+      env,
+      tenantId,
+      actor,
+      fileId,
+      intent,
+      profile,
+      classification,
+      errorCode,
+      reason,
+      status,
+      message,
+      nowIso,
+    });
 
   try {
     const client = getContentEngineClient(env);
-    const rulesRes = await env.DB.prepare(
-      `SELECT id, name, pattern_type, custom_pattern, action
-         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
-    )
-      .bind(user.tenantId)
-      .all<DeliveryDlpRuleRow>();
+    const ruleSpecs = rules ?? (await loadEnabledDlpRulesForTenant(env.DB, tenantId));
 
     let scanBody = '';
     let extractionDegradedCode: string | undefined;
@@ -230,65 +295,29 @@ async function inspectDeliveryContentWithDlp(input: {
       }
       extractionDegradedCode = 'UNSUPPORTED_FORMAT';
     } else {
-      const head = await env.BUCKET.head(objectKey);
-      if (!head) {
-        if (profile === 'required') {
-          return { ok: false, status: 404, body: { error: 'File content object not found' } };
-        }
-        return {
-          ok: true,
-          classification,
-          dlpProfile: profile,
-          dlpDegraded: true,
-          dlpErrorCode: 'OBJECT_MISSING',
-        };
-      }
-
-      if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
+      const effectiveSize = bytes ? bytes.byteLength : knownByteLength ?? 0;
+      if (effectiveSize > DELIVERY_EXTRACT_MAX_BYTES) {
         throw new ContentEngineError(
           'LIMIT_EXCEEDED',
           413,
           'file exceeds content engine extraction size limit'
         );
       }
-
-      let objBytes: Uint8Array;
-      if (head.size === 0) {
-        objBytes = new Uint8Array(0);
-      } else {
-        const obj = await env.BUCKET.get(objectKey, {
-          range: { offset: 0, length: DELIVERY_EXTRACT_MAX_BYTES + 1 },
-        });
-        if (!obj) {
-          if (profile === 'required') {
-            return { ok: false, status: 404, body: { error: 'File content object not found' } };
-          }
-          return {
-            ok: true,
-            classification,
-            dlpProfile: profile,
-            dlpDegraded: true,
-            dlpErrorCode: 'OBJECT_MISSING',
-          };
-        }
-
-        objBytes = new Uint8Array(await obj.arrayBuffer());
-        if (objBytes.byteLength > DELIVERY_EXTRACT_MAX_BYTES) {
-          throw new ContentEngineError(
-            'LIMIT_EXCEEDED',
-            413,
-            'file exceeds content engine extraction size limit'
-          );
-        }
+      if (!bytes) {
+        throw new ContentEngineError(
+          'UNAVAILABLE',
+          503,
+          'file bytes were not available for extraction'
+        );
       }
 
       const extracted = await client.extractText({
-        tenantId: user.tenantId,
+        tenantId,
         operationId: crypto.randomUUID(),
         mimeType: contentType,
         fileName,
         maxOutputChars: DELIVERY_EXTRACT_MAX_CHARS,
-        bytes: objBytes,
+        bytes,
       });
       if (extracted.truncated) {
         if (profile === 'required') {
@@ -303,18 +332,8 @@ async function inspectDeliveryContentWithDlp(input: {
       scanBody = extracted.excerpt;
     }
 
-    const ruleSpecs: DlpRuleSpec[] = rulesRes.results.map((r) => ({
-      ruleId: r.id,
-      ruleName: r.name,
-      patternType: r.pattern_type,
-      ...(r.pattern_type === 'custom_regex' && r.custom_pattern
-        ? { customPattern: r.custom_pattern }
-        : {}),
-      action: r.action,
-    }));
-
     const scanRes = await client.scanDlp({
-      tenantId: user.tenantId,
+      tenantId,
       operationId: crypto.randomUUID(),
       classification,
       profile,
@@ -338,8 +357,8 @@ async function inspectDeliveryContentWithDlp(input: {
     if (scanRes.matched && scanRes.findings.length > 0) {
       const built = await buildMatchedDlpStatements(
         env.DB,
-        user.tenantId,
-        { fileId, actorId: user.id },
+        tenantId,
+        { fileId, actorId: actor.id },
         scanRes.findings.map((f) => ({
           ruleId: f.ruleId,
           ruleName: f.ruleName,
@@ -348,7 +367,7 @@ async function inspectDeliveryContentWithDlp(input: {
           matchCount: f.matchCount,
         })),
         nowIso,
-        user.ipAddress
+        actor.ipAddress
       );
       if (built.stmts.length > 0) {
         await env.DB.batch(built.stmts);
@@ -390,6 +409,95 @@ async function inspectDeliveryContentWithDlp(input: {
       dlpErrorCode: normalized.code,
     };
   }
+}
+
+async function inspectDeliveryContentWithDlp(input: {
+  env: OidcEnv;
+  user: AuthUser;
+  fileId: string;
+  intent: ContentIntent;
+  objectKey: string;
+  fileName: string;
+  contentType: string;
+  classification: ClassificationLabel;
+  profile: InspectionProfile;
+  nowIso: string;
+}): Promise<DeliveryDlpOutcome> {
+  const {
+    env,
+    user,
+    fileId,
+    intent,
+    objectKey,
+    fileName,
+    contentType,
+    classification,
+    profile,
+    nowIso,
+  } = input;
+
+  if (profile === 'not-required') {
+    return { ok: true, classification, dlpProfile: profile, dlpDegraded: false };
+  }
+
+  let objBytes: Uint8Array | null = null;
+  let knownByteLength: number | null = null;
+
+  if (canContentEngineExtract(contentType, fileName)) {
+    const head = await env.BUCKET.head(objectKey);
+    if (!head) {
+      if (profile === 'required') {
+        return { ok: false, status: 404, body: { error: 'File content object not found' } };
+      }
+      return {
+        ok: true,
+        classification,
+        dlpProfile: profile,
+        dlpDegraded: true,
+        dlpErrorCode: 'OBJECT_MISSING',
+      };
+    }
+
+    knownByteLength = head.size;
+    if (head.size <= DELIVERY_EXTRACT_MAX_BYTES) {
+      if (head.size === 0) {
+        objBytes = new Uint8Array(0);
+      } else {
+        const obj = await env.BUCKET.get(objectKey, {
+          range: { offset: 0, length: DELIVERY_EXTRACT_MAX_BYTES + 1 },
+        });
+        if (!obj) {
+          if (profile === 'required') {
+            return { ok: false, status: 404, body: { error: 'File content object not found' } };
+          }
+          return {
+            ok: true,
+            classification,
+            dlpProfile: profile,
+            dlpDegraded: true,
+            dlpErrorCode: 'OBJECT_MISSING',
+          };
+        }
+        objBytes = new Uint8Array(await obj.arrayBuffer());
+        knownByteLength = objBytes.byteLength;
+      }
+    }
+  }
+
+  return inspectBufferedDeliveryContentWithDlp({
+    env,
+    tenantId: user.tenantId,
+    actor: user,
+    fileId,
+    intent,
+    fileName,
+    contentType,
+    classification,
+    profile,
+    nowIso,
+    bytes: objBytes,
+    knownByteLength,
+  });
 }
 
 export async function deliverFileContent(

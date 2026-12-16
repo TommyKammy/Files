@@ -10,12 +10,16 @@ import {
   ContentEngineError,
   estimateZipRequestBytes,
   isWorkersIsolateRuntime,
+  MAX_DLP_RULES_PER_BATCH,
   parseContentEngineConfig,
   resetContentEngineClientsForTests,
   setContentEngineFetchForTests,
   WORKERS_SAFE_ZIP_RAW_BYTES,
 } from '../src/services/content-engine-client';
-import { buildZipArchiveWithAdapter } from '../src/services/content-engine-zip';
+import {
+  buildZipArchiveWithAdapter,
+  CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN,
+} from '../src/services/content-engine-zip';
 import { evaluateDlpRulesForFile } from '../src/services/dlp-scanner';
 import type { OidcEnv } from '../src/types/oidc';
 
@@ -1093,5 +1097,282 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       )
     ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', status: 413 });
     expect(fetchCalled).toBe(false);
+  });
+
+  it('PR #10 regression: workspace and shared-link ZIP routes enforce required DLP before archive delivery (including disabled ZIP mode)', async () => {
+    const token = await createFolderSharedLink(buildTestEnv(), 1);
+
+    // 1. Workspace ZIP rejects uninspectable image/png with 422 even when CONTENT_ENGINE_ZIP_MODE=disabled
+    let engineCalledForPng = false;
+    setContentEngineFetchForTests(async () => {
+      engineCalledForPng = true;
+      return new Response('{}', { status: 500 });
+    });
+    const requiredLegacyZipEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+      CONTENT_ENGINE_ZIP_MODE: 'disabled',
+    });
+
+    const wsPngRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/workspace/download-zip', {
+        method: 'POST',
+        headers: authHeaders(OWNER_ID),
+        body: JSON.stringify({ items: [{ type: 'file', id: 'ce-file-bin' }] }),
+      }),
+      requiredLegacyZipEnv
+    );
+    expect(wsPngRes.status).toBe(422);
+    expect(((await wsPngRes.json()) as { code?: string }).code).toBe('UNSUPPORTED_FORMAT');
+    expect(engineCalledForPng).toBe(false);
+
+    // 2. Workspace ZIP rejects extractable file with 503 UNAVAILABLE when engine is down under required DLP
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async () => {
+      throw new Error('connect refused');
+    });
+    const wsDownRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/workspace/download-zip', {
+        method: 'POST',
+        headers: authHeaders(OWNER_ID),
+        body: JSON.stringify({ items: [{ type: 'file', id: 'ce-file-1' }] }),
+      }),
+      requiredLegacyZipEnv
+    );
+    expect(wsDownRes.status).toBe(503);
+    expect(((await wsDownRes.json()) as { code?: string }).code).toBe('UNAVAILABLE');
+
+    // 3. Shared-link folder ZIP rejects uninspectable logo.png (422), and a clean folder's post-DLP escalated confidential file blocks with 403 while preserving download_count = 0
+    const shareUnsupportedRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${token}/zip`),
+      requiredLegacyZipEnv
+    );
+    expect(shareUnsupportedRes.status).toBe(422);
+    expect(((await shareUnsupportedRes.json()) as { code?: string }).code).toBe(
+      'UNSUPPORTED_FORMAT'
+    );
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folders (id, tenant_id, parent_id, name, depth, version, classification, created_by)
+         VALUES ('ce-folder-esc', ?, NULL, 'CEEscFolder', 0, 1, 'internal', ?)`
+      ).bind(TENANT_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
+         VALUES (?, 'ce-folder-esc', 'ce-folder-esc', 0)`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES ('cep-esc-owner', ?, 'folder', 'ce-folder-esc', 'user', ?, 'owner', ?)`
+      ).bind(TENANT_ID, OWNER_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, created_by, updated_by, current_version_id)
+         VALUES ('ce-file-esc', ?, 'ce-folder-esc', 'escalate.txt', 'txt', 'text/plain', 34, 'active', 'internal', ?, ?, 'ce-fv-esc')`
+      ).bind(TENANT_ID, OWNER_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO file_versions (id, tenant_id, file_id, version_num, size_bytes, mime_type, r2_object_key, upload_status, uploaded_by)
+         VALUES ('ce-fv-esc', ?, 'ce-file-esc', 1, 34, 'text/plain', ?, 'completed', ?)`
+      ).bind(TENANT_ID, `tenants/${TENANT_ID}/ce/sample.txt`, OWNER_ID),
+      env.DB.prepare(
+        `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, action, enabled, created_by)
+         VALUES ('ce-rule-zip-esc', ?, 'Card Rule', 'builtin_credit_card', 'escalate_confidential', 1, ?)`
+      ).bind(TENANT_ID, OWNER_ID),
+    ]);
+
+    const escShareCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/shared-links', {
+        method: 'POST',
+        headers: authHeaders(OWNER_ID),
+        body: JSON.stringify({
+          targetType: 'folder',
+          targetId: 'ce-folder-esc',
+          accessScope: 'public',
+          permissionLevel: 'download',
+          maxDownloads: 1,
+        }),
+      }),
+      buildTestEnv()
+    );
+    expect(escShareCreate.status).toBe(201);
+    const { token: escToken } = (await escShareCreate.json()) as { token: string };
+
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 34,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'card 4111-1111-1111-1111',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'escalate',
+          inputSha256: 'c'.repeat(64),
+          matched: true,
+          findings: [
+            {
+              ruleId: 'ce-rule-zip-esc',
+              ruleName: 'Card Rule',
+              patternType: 'builtin_credit_card',
+              action: 'escalate_confidential',
+              matchCount: 1,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const shareEscRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${escToken}/zip`),
+      requiredLegacyZipEnv
+    );
+    expect(shareEscRes.status).toBe(403);
+    expect(((await shareEscRes.json()) as { code?: string }).code).toBe('DOWNLOAD_DISABLED');
+
+    const linkAfterBlock = await env.DB.prepare(
+      'SELECT download_count FROM shared_links WHERE tenant_id = ? AND target_id = ?'
+    )
+      .bind(TENANT_ID, 'ce-folder-esc')
+      .first<{ download_count: number }>();
+    expect(linkAfterBlock?.download_count).toBe(0);
+    await env.DB.prepare("UPDATE files SET classification = 'internal' WHERE id = 'ce-file-esc'").run();
+  });
+
+  it('PR #10 regression: scanDlp batches >50 rules without dropping rules and ZIP supports >512-char paths', async () => {
+    expect(MAX_DLP_RULES_PER_BATCH).toBe(50);
+
+    const seenBatches: Array<{ ruleCount: number; operationId: string }> = [];
+    const sha = 'd'.repeat(64);
+    const client = new ContentEngineClient(
+      parseContentEngineConfig({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      })!,
+      {
+        fetchFn: async (_input, init) => {
+          const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+            operationId: string;
+            rules: Array<{ ruleId: string; ruleName: string; patternType: string; action: string }>;
+          };
+          expect(reqBody.rules.length).toBeLessThanOrEqual(MAX_DLP_RULES_PER_BATCH);
+          expect(reqBody.operationId.length).toBeLessThanOrEqual(128);
+          seenBatches.push({ ruleCount: reqBody.rules.length, operationId: reqBody.operationId });
+
+          const batchNum = seenBatches.length;
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              profile: 'required',
+              outcome: batchNum === 1 ? 'alert' : 'escalate',
+              inputSha256: sha,
+              matched: true,
+              findings: [
+                {
+                  ruleId: reqBody.rules[0]!.ruleId,
+                  ruleName: reqBody.rules[0]!.ruleName,
+                  patternType: 'builtin_credit_card',
+                  action: batchNum === 1 ? 'alert' : 'escalate_confidential',
+                  matchCount: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      }
+    );
+
+    const rules = Array.from({ length: 65 }, (_, idx) => ({
+      ruleId: `rule-${idx + 1}`,
+      ruleName: `Rule ${idx + 1}`,
+      patternType: 'builtin_credit_card' as const,
+      action: idx < 50 ? ('alert' as const) : ('escalate_confidential' as const),
+    }));
+
+    const scanRes = await client.scanDlp({
+      tenantId: TENANT_ID,
+      operationId: 'op-long-'.padEnd(125, 'x'),
+      classification: 'internal',
+      profile: 'required',
+      text: '4111-1111-1111-1111',
+      rules,
+    });
+
+    expect(seenBatches.map((b) => b.ruleCount)).toEqual([50, 15]);
+    expect(scanRes.outcome).toBe('escalate');
+    expect(scanRes.matched).toBe(true);
+    expect(scanRes.findings.map((f) => f.ruleId)).toEqual(['rule-1', 'rule-51']);
+
+    // >512-char nested archive path succeeds via engine adapter; >8192-char path falls back cleanly in auto mode
+    const deepPath700 = `${'folder-segment/'.repeat(45)}report.txt`;
+    expect(deepPath700.length).toBeGreaterThan(512);
+    expect(deepPath700.length).toBeLessThan(CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN);
+
+    const fakeZip = new TextEncoder().encode('PK\x03\x04deep-path-zip');
+    const fakeZipSha = await sha256Hex(fakeZip);
+    let zipPathSent: string | null = null;
+    setContentEngineFetchForTests(async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        entries?: Array<{ archivePath: string }>;
+      };
+      zipPathSent = parsed.entries?.[0]?.archivePath ?? null;
+      return new Response(fakeZip, {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'x-content-sha256': fakeZipSha,
+        },
+      });
+    });
+
+    const deepZipRes = await buildZipArchiveWithAdapter(
+      {
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_ZIP_MODE: 'required',
+      },
+      {
+        tenantId: TENANT_ID,
+        operationId: 'zip-deep-700',
+        maxTotalBytes: 1024 * 1024,
+        entries: [{ path: deepPath700, data: new TextEncoder().encode('ok') }],
+      }
+    );
+    expect(deepZipRes.usedEngine).toBe(true);
+    expect(zipPathSent).toBe(deepPath700);
+
+    const hugePath = `${'d/'.repeat(4100)}file.txt`;
+    expect([...hugePath].length).toBeGreaterThan(CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN);
+    const hugeFallback = await buildZipArchiveWithAdapter(
+      {
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_ZIP_MODE: 'auto',
+      },
+      {
+        tenantId: TENANT_ID,
+        operationId: 'zip-huge-fallback',
+        maxTotalBytes: 1024 * 1024,
+        entries: [{ path: hugePath, data: new TextEncoder().encode('ok') }],
+      }
+    );
+    expect(hugeFallback.usedEngine).toBe(false);
+    expect(hugeFallback.archiveBytes.byteLength).toBeGreaterThan(0);
   });
 });

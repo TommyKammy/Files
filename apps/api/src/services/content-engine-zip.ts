@@ -8,6 +8,8 @@ import {
 } from './content-engine-client';
 import { buildZipArchive, type ZipEntryInput } from './zip-builder';
 
+export const CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN = 8192;
+
 export interface AdapterZipBuildInput {
   tenantId: string;
   operationId: string;
@@ -66,11 +68,14 @@ export async function buildZipArchiveWithAdapter(
   const limits = client.getZipTransportLimits();
   const rawBytes = estimateZipRawBytes(zipRequest.entries);
   const estimatedBytes = estimateZipRequestBytes(zipRequest);
+  const hasOversizedArchivePath = zipRequest.entries.some(
+    (entry) => [...entry.archivePath].length > CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN
+  );
   const exceedsLimit =
     (limits.maxRawBytes !== null && rawBytes > limits.maxRawBytes) ||
     estimatedBytes > limits.maxBodyBytes;
 
-  if (exceedsLimit) {
+  if (exceedsLimit || (mode === 'auto' && hasOversizedArchivePath)) {
     if (mode === 'auto') {
       return {
         archiveBytes: buildZipArchive(input.entries),
