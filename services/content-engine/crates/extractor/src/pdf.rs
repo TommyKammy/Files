@@ -1,5 +1,7 @@
 use crate::{check_cancelled, read_bounded, ExtractError, ExtractLimits};
 use flate2::read::ZlibDecoder;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 
@@ -124,15 +126,20 @@ fn parse_pdf_hex_string(data: &[u8], start: usize) -> (String, usize) {
     (decode_pdf_bytes(&raw), i)
 }
 
-fn extract_text_operators(
+#[derive(Default)]
+struct PdfTextState {
+    in_text_object: bool,
+    pending_strings: Vec<String>,
+}
+
+fn extract_text_operators_with_state(
     stream_bytes: &[u8],
+    state: &mut PdfTextState,
     out: &mut String,
     max_expanded_bytes: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), ExtractError> {
     let mut i = 0usize;
-    let mut in_text_object = false;
-    let mut pending_strings: Vec<String> = Vec::new();
     let mut iter_count = 0usize;
 
     while i < stream_bytes.len() {
@@ -154,16 +161,16 @@ fn extract_text_operators(
         }
         if b == b'(' {
             let (s, next) = parse_pdf_literal_string(stream_bytes, i);
-            if in_text_object {
-                pending_strings.push(s);
+            if state.in_text_object {
+                state.pending_strings.push(s);
             }
             i = next;
             continue;
         }
         if b == b'<' && (i + 1 >= stream_bytes.len() || stream_bytes[i + 1] != b'<') {
             let (s, next) = parse_pdf_hex_string(stream_bytes, i);
-            if in_text_object {
-                pending_strings.push(s);
+            if state.in_text_object {
+                state.pending_strings.push(s);
             }
             i = next;
             continue;
@@ -172,18 +179,31 @@ fn extract_text_operators(
             let mut arr_text = String::new();
             i += 1;
             while i < stream_bytes.len() && stream_bytes[i] != b']' {
+                iter_count += 1;
+                if iter_count % 1024 == 0 {
+                    check_cancelled(cancel)?;
+                }
+                if stream_bytes[i] == b'%' {
+                    while i < stream_bytes.len()
+                        && stream_bytes[i] != b'\n'
+                        && stream_bytes[i] != b'\r'
+                    {
+                        i += 1;
+                    }
+                    continue;
+                }
                 if stream_bytes[i] == b'(' {
                     let (s, next) = parse_pdf_literal_string(stream_bytes, i);
-                    if in_text_object {
-                        arr_text.push_str(&s);
+                    if state.in_text_object {
+                        push_checked_pdf(&mut arr_text, &s, max_expanded_bytes)?;
                     }
                     i = next;
                 } else if stream_bytes[i] == b'<'
                     && (i + 1 >= stream_bytes.len() || stream_bytes[i + 1] != b'<')
                 {
                     let (s, next) = parse_pdf_hex_string(stream_bytes, i);
-                    if in_text_object {
-                        arr_text.push_str(&s);
+                    if state.in_text_object {
+                        push_checked_pdf(&mut arr_text, &s, max_expanded_bytes)?;
                     }
                     i = next;
                 } else {
@@ -193,8 +213,8 @@ fn extract_text_operators(
             if i < stream_bytes.len() && stream_bytes[i] == b']' {
                 i += 1;
             }
-            if in_text_object {
-                pending_strings.push(arr_text);
+            if state.in_text_object {
+                state.pending_strings.push(arr_text);
             }
             continue;
         }
@@ -215,41 +235,41 @@ fn extract_text_operators(
         }
         let tok = &stream_bytes[tok_start..i];
         match tok {
-            b"BT" if !in_text_object => {
-                in_text_object = true;
-                pending_strings.clear();
+            b"BT" if !state.in_text_object => {
+                state.in_text_object = true;
+                state.pending_strings.clear();
             }
-            b"ET" if in_text_object => {
-                in_text_object = false;
-                pending_strings.clear();
+            b"ET" if state.in_text_object => {
+                state.in_text_object = false;
+                state.pending_strings.clear();
                 if !out.is_empty() && !out.ends_with('\n') {
                     push_checked_pdf(out, "\n", max_expanded_bytes)?;
                 }
             }
-            b"Tj" | b"TJ" if in_text_object => {
-                for s in pending_strings.drain(..) {
+            b"Tj" | b"TJ" if state.in_text_object => {
+                for s in state.pending_strings.drain(..) {
                     push_checked_pdf(out, &s, max_expanded_bytes)?;
                 }
             }
-            b"'" | b"\"" if in_text_object => {
+            b"'" | b"\"" if state.in_text_object => {
                 push_checked_pdf(out, "\n", max_expanded_bytes)?;
-                for s in pending_strings.drain(..) {
+                for s in state.pending_strings.drain(..) {
                     push_checked_pdf(out, &s, max_expanded_bytes)?;
                 }
             }
-            b"T*" if in_text_object => {
-                pending_strings.clear();
+            b"T*" if state.in_text_object => {
+                state.pending_strings.clear();
                 push_checked_pdf(out, "\n", max_expanded_bytes)?;
             }
-            b"Td" | b"TD" | b"Tm" if in_text_object => {
-                pending_strings.clear();
+            b"Td" | b"TD" | b"Tm" if state.in_text_object => {
+                state.pending_strings.clear();
                 if !out.ends_with('\n') && !out.ends_with(' ') && !out.is_empty() {
                     push_checked_pdf(out, " ", max_expanded_bytes)?;
                 }
             }
             _ => {
-                if pending_strings.len() > 32 {
-                    pending_strings.clear();
+                if state.pending_strings.len() > 32 {
+                    state.pending_strings.clear();
                 }
             }
         }
@@ -364,6 +384,75 @@ fn read_pdf_word_end(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+fn scan_pdf_container_end(bytes: &[u8], start: usize) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Container {
+        Array,
+        Dict,
+    }
+    let mut stack: Vec<Container> = Vec::new();
+    let mut i = start;
+    if bytes.get(i..i + 2) == Some(b"<<") {
+        stack.push(Container::Dict);
+        i += 2;
+    } else if bytes.get(i) == Some(&b'[') {
+        stack.push(Container::Array);
+        i += 1;
+    } else {
+        return None;
+    }
+    while i < bytes.len() {
+        i = skip_pdf_ws_and_comments(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes.get(i..i + 2) == Some(b"<<") {
+            stack.push(Container::Dict);
+            i += 2;
+        } else if bytes[i] == b'[' {
+            stack.push(Container::Array);
+            i += 1;
+        } else if bytes.get(i..i + 2) == Some(b">>") {
+            if stack.last() == Some(&Container::Dict) {
+                stack.pop();
+                i += 2;
+                if stack.is_empty() {
+                    return Some(i);
+                }
+            } else {
+                return None;
+            }
+        } else if bytes[i] == b']' {
+            if stack.last() == Some(&Container::Array) {
+                stack.pop();
+                i += 1;
+                if stack.is_empty() {
+                    return Some(i);
+                }
+            } else {
+                return None;
+            }
+        } else if bytes[i] == b'(' {
+            i = skip_pdf_literal_string(bytes, i);
+        } else if bytes[i] == b'<' {
+            i = skip_pdf_hex_string(bytes, i);
+        } else if bytes[i] == b'/' {
+            i = skip_pdf_name(bytes, i);
+        } else {
+            let word_end = read_pdf_word_end(bytes, i);
+            i = if word_end > i { word_end } else { i + 1 };
+        }
+    }
+    None
+}
+
+fn parse_pdf_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start..start + 2) != Some(b"<<") {
+        return None;
+    }
+    scan_pdf_container_end(bytes, start)
+}
+
 fn skip_pdf_value(bytes: &[u8], start: usize) -> usize {
     let start = skip_pdf_ws_and_comments(bytes, start);
     if start >= bytes.len() {
@@ -373,67 +462,7 @@ fn skip_pdf_value(bytes: &[u8], start: usize) -> usize {
         b'/' => skip_pdf_name(bytes, start),
         b'(' => skip_pdf_literal_string(bytes, start),
         b'<' if bytes.get(start + 1) != Some(&b'<') => skip_pdf_hex_string(bytes, start),
-        b'[' | b'<' => {
-            #[derive(Clone, Copy, PartialEq, Eq)]
-            enum Container {
-                Array,
-                Dict,
-            }
-            let mut stack: Vec<Container> = Vec::new();
-            let mut i = start;
-            if bytes.get(i..i + 2) == Some(b"<<") {
-                stack.push(Container::Dict);
-                i += 2;
-            } else if bytes[i] == b'[' {
-                stack.push(Container::Array);
-                i += 1;
-            } else {
-                return i + 1;
-            }
-            while i < bytes.len() {
-                i = skip_pdf_ws_and_comments(bytes, i);
-                if i >= bytes.len() {
-                    break;
-                }
-                if bytes.get(i..i + 2) == Some(b"<<") {
-                    stack.push(Container::Dict);
-                    i += 2;
-                } else if bytes[i] == b'[' {
-                    stack.push(Container::Array);
-                    i += 1;
-                } else if bytes.get(i..i + 2) == Some(b">>") {
-                    if stack.last() == Some(&Container::Dict) {
-                        stack.pop();
-                        i += 2;
-                        if stack.is_empty() {
-                            return i;
-                        }
-                    } else {
-                        i += 2;
-                    }
-                } else if bytes[i] == b']' {
-                    if stack.last() == Some(&Container::Array) {
-                        stack.pop();
-                        i += 1;
-                        if stack.is_empty() {
-                            return i;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                } else if bytes[i] == b'(' {
-                    i = skip_pdf_literal_string(bytes, i);
-                } else if bytes[i] == b'<' {
-                    i = skip_pdf_hex_string(bytes, i);
-                } else if bytes[i] == b'/' {
-                    i = skip_pdf_name(bytes, i);
-                } else {
-                    let word_end = read_pdf_word_end(bytes, i);
-                    i = if word_end > i { word_end } else { i + 1 };
-                }
-            }
-            bytes.len()
-        }
+        b'[' | b'<' => scan_pdf_container_end(bytes, start).unwrap_or(bytes.len()),
         _ => {
             let w1_end = read_pdf_word_end(bytes, start);
             let w1 = &bytes[start..w1_end];
@@ -458,9 +487,11 @@ fn skip_pdf_value(bytes: &[u8], start: usize) -> usize {
     }
 }
 
-/// Scans only top-level entries inside a PDF dictionary `<< ... >>` and returns the
-/// raw slice of the value associated with `key` (key passed without leading `/`).
-fn find_top_level_dict_value<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+type PdfDictEntry<'a> = (&'a [u8], &'a [u8]);
+
+/// Strictly parses top-level entries inside a PDF dictionary `<< ... >>`, failing closed if the
+/// dictionary is malformed or any nested container does not terminate cleanly.
+fn parse_top_level_dict(dict: &[u8]) -> Result<Vec<PdfDictEntry<'_>>, ExtractError> {
     let mut start = 0usize;
     while start < dict.len() && is_pdf_ws(dict[start]) {
         start += 1;
@@ -471,10 +502,18 @@ fn find_top_level_dict_value<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]>
     }
     let trimmed = &dict[start..end];
     if !trimmed.starts_with(b"<<") || !trimmed.ends_with(b">>") || trimmed.len() < 4 {
-        return None;
+        return Err(ExtractError::MalformedInput(
+            "malformed PDF dictionary".to_string(),
+        ));
+    }
+    if parse_pdf_dict_end(trimmed, 0) != Some(trimmed.len()) {
+        return Err(ExtractError::MalformedInput(
+            "unterminated or unbalanced PDF dictionary".to_string(),
+        ));
     }
     let inner = &trimmed[2..trimmed.len() - 2];
 
+    let mut entries = Vec::new();
     let mut i = 0usize;
     while i < inner.len() {
         i = skip_pdf_ws_and_comments(inner, i);
@@ -482,21 +521,35 @@ fn find_top_level_dict_value<'a>(dict: &'a [u8], key: &[u8]) -> Option<&'a [u8]>
             break;
         }
         if inner[i] != b'/' {
-            break;
+            return Err(ExtractError::MalformedInput(
+                "malformed PDF dictionary key".to_string(),
+            ));
         }
         let key_end = skip_pdf_name(inner, i);
         let name = &inner[i + 1..key_end];
         let val_start = skip_pdf_ws_and_comments(inner, key_end);
         if val_start >= inner.len() {
-            break;
+            return Err(ExtractError::MalformedInput(
+                "missing PDF dictionary value".to_string(),
+            ));
         }
-        let val_end = skip_pdf_value(inner, val_start);
-        if name == key {
-            return Some(&inner[val_start..val_end]);
-        }
+        let val_end = if inner.get(val_start..val_start + 2) == Some(b"<<")
+            || inner[val_start] == b'['
+        {
+            scan_pdf_container_end(inner, val_start).ok_or_else(|| {
+                ExtractError::MalformedInput("unterminated container in PDF dictionary".to_string())
+            })?
+        } else {
+            skip_pdf_value(inner, val_start)
+        };
+        entries.push((name, &inner[val_start..val_end]));
         i = val_end;
     }
-    None
+    Ok(entries)
+}
+
+fn dict_entry<'a>(entries: &[PdfDictEntry<'a>], key: &[u8]) -> Option<&'a [u8]> {
+    entries.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
 fn parse_pdf_name_token(slice: &[u8]) -> Option<&[u8]> {
@@ -514,8 +567,10 @@ enum PdfStreamFilter {
     FlateOnly,
 }
 
-fn parse_stream_filter(dict: &[u8]) -> Result<PdfStreamFilter, ExtractError> {
-    let Some(val) = find_top_level_dict_value(dict, b"Filter") else {
+fn parse_stream_filter_entries(
+    entries: &[(&[u8], &[u8])],
+) -> Result<PdfStreamFilter, ExtractError> {
+    let Some(val) = dict_entry(entries, b"Filter") else {
         return Ok(PdfStreamFilter::None);
     };
     let s = skip_pdf_ws_and_comments(val, 0);
@@ -586,8 +641,8 @@ fn parse_stream_filter(dict: &[u8]) -> Result<PdfStreamFilter, ExtractError> {
     ))
 }
 
-fn parse_direct_stream_length(dict: &[u8]) -> Option<usize> {
-    let val = find_top_level_dict_value(dict, b"Length")?;
+fn parse_direct_stream_length_entries(entries: &[(&[u8], &[u8])]) -> Option<usize> {
+    let val = dict_entry(entries, b"Length")?;
     let s = skip_pdf_ws_and_comments(val, 0);
     let end = read_pdf_word_end(val, s);
     let token = &val[s..end];
@@ -601,6 +656,123 @@ fn parse_direct_stream_length(dict: &[u8]) -> Option<usize> {
     std::str::from_utf8(token).ok()?.parse::<usize>().ok()
 }
 
+fn parse_indirect_ref(slice: &[u8]) -> Option<(u32, u32)> {
+    let w1_start = skip_pdf_ws_and_comments(slice, 0);
+    let w1_end = read_pdf_word_end(slice, w1_start);
+    let obj_num = std::str::from_utf8(&slice[w1_start..w1_end])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+
+    let w2_start = skip_pdf_ws_and_comments(slice, w1_end);
+    let w2_end = read_pdf_word_end(slice, w2_start);
+    let gen_num = std::str::from_utf8(&slice[w2_start..w2_end])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+
+    let w3_start = skip_pdf_ws_and_comments(slice, w2_end);
+    let w3_end = read_pdf_word_end(slice, w3_start);
+    if &slice[w3_start..w3_end] != b"R" {
+        return None;
+    }
+    if skip_pdf_ws_and_comments(slice, w3_end) != slice.len() {
+        return None;
+    }
+    Some((obj_num, gen_num))
+}
+
+fn parse_indirect_ref_array(slice: &[u8]) -> Result<Vec<(u32, u32)>, ExtractError> {
+    let s = skip_pdf_ws_and_comments(slice, 0);
+    if slice.get(s) != Some(&b'[') {
+        return Err(ExtractError::UnsupportedFormat(
+            "expected indirect reference array".to_string(),
+        ));
+    }
+    let Some(arr_end) = scan_pdf_container_end(slice, s) else {
+        return Err(ExtractError::MalformedInput(
+            "unterminated PDF reference array".to_string(),
+        ));
+    };
+    if skip_pdf_ws_and_comments(slice, arr_end) != slice.len() {
+        return Err(ExtractError::MalformedInput(
+            "unexpected trailing tokens after PDF reference array".to_string(),
+        ));
+    }
+    let inner = &slice[s + 1..arr_end - 1];
+    let mut refs = Vec::new();
+    let mut i = 0usize;
+    while i < inner.len() {
+        i = skip_pdf_ws_and_comments(inner, i);
+        if i >= inner.len() {
+            break;
+        }
+        let w1_end = read_pdf_word_end(inner, i);
+        let obj_num = std::str::from_utf8(&inner[i..w1_end])
+            .ok()
+            .and_then(|t| t.parse::<u32>().ok())
+            .ok_or_else(|| {
+                ExtractError::UnsupportedFormat(
+                    "unsupported non-reference entry in PDF /Contents array".to_string(),
+                )
+            })?;
+
+        let w2_start = skip_pdf_ws_and_comments(inner, w1_end);
+        let w2_end = read_pdf_word_end(inner, w2_start);
+        let gen_num = std::str::from_utf8(&inner[w2_start..w2_end])
+            .ok()
+            .and_then(|t| t.parse::<u32>().ok())
+            .ok_or_else(|| {
+                ExtractError::UnsupportedFormat(
+                    "unsupported non-reference entry in PDF /Contents array".to_string(),
+                )
+            })?;
+
+        let w3_start = skip_pdf_ws_and_comments(inner, w2_end);
+        let w3_end = read_pdf_word_end(inner, w3_start);
+        if &inner[w3_start..w3_end] != b"R" {
+            return Err(ExtractError::UnsupportedFormat(
+                "unsupported non-reference entry in PDF /Contents array".to_string(),
+            ));
+        }
+        refs.push((obj_num, gen_num));
+        i = w3_end;
+    }
+    Ok(refs)
+}
+
+#[derive(Debug, Clone)]
+enum PdfContentsSpec {
+    Single((u32, u32)),
+    Array(Vec<(u32, u32)>),
+}
+
+fn parse_page_contents_spec(
+    entries: &[(&[u8], &[u8])],
+) -> Result<Option<PdfContentsSpec>, ExtractError> {
+    if dict_entry(entries, b"Type").and_then(parse_pdf_name_token) != Some(b"/Page") {
+        return Ok(None);
+    }
+    let Some(val) = dict_entry(entries, b"Contents") else {
+        return Ok(None);
+    };
+    let s = skip_pdf_ws_and_comments(val, 0);
+    if s >= val.len() {
+        return Err(ExtractError::MalformedInput(
+            "empty PDF /Contents value".to_string(),
+        ));
+    }
+    if val[s] == b'[' {
+        return parse_indirect_ref_array(&val[s..]).map(|refs| Some(PdfContentsSpec::Array(refs)));
+    }
+    if let Some(id) = parse_indirect_ref(&val[s..]) {
+        return Ok(Some(PdfContentsSpec::Single(id)));
+    }
+    Err(ExtractError::UnsupportedFormat(
+        "unsupported PDF /Page /Contents value".to_string(),
+    ))
+}
+
 fn strip_single_trailing_eol(mut bytes: &[u8]) -> &[u8] {
     if bytes.ends_with(b"\r\n") {
         bytes = &bytes[..bytes.len() - 2];
@@ -610,50 +782,9 @@ fn strip_single_trailing_eol(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Locates the dictionary `<< ... >>` belonging solely to the stream keyword at `stream_kw`,
-/// bounded below by `min_bound` and any intervening `endobj` / `endstream` markers.
-fn current_stream_dictionary(input: &[u8], stream_kw: usize, min_bound: usize) -> &[u8] {
-    let window_start = min_bound.max(stream_kw.saturating_sub(4096));
-    let mut obj_start = window_start;
-
-    if let Some(off) = rfind_subslice(&input[window_start..stream_kw], b"endobj") {
-        obj_start = obj_start.max(window_start + off + b"endobj".len());
-    }
-    if let Some(off) = rfind_subslice(&input[window_start..stream_kw], b"endstream") {
-        obj_start = obj_start.max(window_start + off + b"endstream".len());
-    }
-
-    let region = &input[obj_start..stream_kw];
-    // Walk from the end of `region` backwards to match the `<< ... >>` immediately before `stream`.
-    let Some(close_rel) = rfind_subslice(region, b">>") else {
-        return &[];
-    };
-
-    let mut depth = 0usize;
-    let mut idx = close_rel + 2;
-    while idx >= 2 {
-        if &region[idx - 2..idx] == b">>" {
-            depth += 1;
-            idx -= 2;
-        } else if &region[idx - 2..idx] == b"<<" {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return &region[idx - 2..close_rel + 2];
-            }
-            idx -= 2;
-        } else {
-            idx -= 1;
-        }
-    }
-
-    &region[..=close_rel + 1]
-}
-
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
+struct ParsedStream<'a> {
+    is_form: bool,
+    data: Cow<'a, [u8]>,
 }
 
 pub fn extract_pdf_text(
@@ -674,111 +805,287 @@ pub fn extract_pdf_text(
         ));
     }
 
-    let mut out = String::new();
     let mut total_decompressed = 0usize;
     let mut streams_seen = 0usize;
+    let mut parsed_streams: Vec<ParsedStream<'_>> = Vec::new();
+    let mut stream_index_by_id: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut arrays_by_id: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+    let mut page_contents: Vec<PdfContentsSpec> = Vec::new();
+
+    let mut current_obj: Option<(u32, u32)> = None;
+    let mut last_dict: Option<(usize, usize)> = None;
+    let mut dict_immediately_preceded = false;
     let mut pos = 0usize;
+    let mut iter_count = 0usize;
 
-    while let Some(stream_kw) = find_subslice(input, b"stream", pos) {
-        check_cancelled(cancel)?;
-        let before_ok =
-            stream_kw == 0 || is_pdf_ws(input[stream_kw - 1]) || is_pdf_delim(input[stream_kw - 1]);
-        let after_kw = stream_kw + b"stream".len();
-        if !before_ok {
-            pos = after_kw;
-            continue;
+    // Phase 1: forward lexical scan to associate every stream with its exact preceding dictionary,
+    // indirect object ID, and any `/Type /Page` `/Contents` sequences without misreading string literals.
+    while pos < input.len() {
+        iter_count += 1;
+        if iter_count % 1024 == 0 {
+            check_cancelled(cancel)?;
         }
 
-        let dict_slice = current_stream_dictionary(input, stream_kw, pos);
-        let data_start = if input.get(after_kw..after_kw + 2) == Some(b"\r\n") {
-            after_kw + 2
-        } else if input.get(after_kw) == Some(&b'\n') {
-            after_kw + 1
-        } else {
-            pos = after_kw;
-            continue;
-        };
+        pos = skip_pdf_ws_and_comments(input, pos);
+        if pos >= input.len() {
+            break;
+        }
 
-        let declared_match = parse_direct_stream_length(dict_slice).and_then(|len| {
-            let declared_end = data_start.checked_add(len)?;
-            if declared_end > input.len() {
-                return None;
-            }
-            let check = skip_pdf_ws_and_comments(input, declared_end);
-            let after_end = check + b"endstream".len();
-            if input.get(check..after_end) == Some(b"endstream")
-                && input
-                    .get(after_end)
-                    .is_none_or(|&b| is_pdf_ws(b) || is_pdf_delim(b))
-            {
-                Some((&input[data_start..declared_end], after_end))
-            } else {
-                None
-            }
-        });
-
-        let (raw_stream, next_pos) = if let Some(found) = declared_match {
-            found
-        } else {
-            let Some(endstream) = find_subslice(input, b"endstream", data_start) else {
-                if !dict_slice.is_empty() {
-                    return Err(ExtractError::MalformedInput(
-                        "unterminated PDF stream".to_string(),
-                    ));
+        if input.get(pos..pos + 2) == Some(b"<<") {
+            let end = parse_pdf_dict_end(input, pos).ok_or_else(|| {
+                ExtractError::MalformedInput("unterminated PDF dictionary".to_string())
+            })?;
+            last_dict = Some((pos, end));
+            dict_immediately_preceded = true;
+            if let Ok(entries) = parse_top_level_dict(&input[pos..end]) {
+                if let Some(spec) = parse_page_contents_spec(&entries)? {
+                    page_contents.push(spec);
                 }
-                break;
-            };
-            let span = &input[data_start..endstream];
-            let raw = match parse_direct_stream_length(dict_slice) {
-                Some(len) if len <= span.len() => &span[..len],
-                _ => strip_single_trailing_eol(span),
-            };
-            (raw, endstream + b"endstream".len())
-        };
-
-        streams_seen += 1;
-        if streams_seen > limits.max_pdf_streams {
-            return Err(ExtractError::LimitExceeded(format!(
-                "PDF stream count exceeds limit ({})",
-                limits.max_pdf_streams
-            )));
-        }
-
-        let is_image = find_top_level_dict_value(dict_slice, b"Subtype")
-            .and_then(parse_pdf_name_token)
-            == Some(b"/Image");
-        let is_xref = find_top_level_dict_value(dict_slice, b"Type").and_then(parse_pdf_name_token)
-            == Some(b"/XRef");
-        if is_image || is_xref {
-            pos = next_pos;
+            }
+            pos = end;
             continue;
         }
 
-        match parse_stream_filter(dict_slice)? {
-            PdfStreamFilter::FlateOnly => {
-                let decoder = ZlibDecoder::new(Cursor::new(raw_stream));
-                let decoded = read_bounded(
-                    decoder,
-                    raw_stream.len().max(1),
-                    limits.max_entry_decompressed_bytes,
-                    &mut total_decompressed,
-                    limits.max_total_decompressed_bytes,
-                    limits.max_compression_ratio,
-                    cancel,
-                )?;
-                extract_text_operators(&decoded, &mut out, limits.max_expanded_text_bytes, cancel)?;
+        match input[pos] {
+            b'(' => {
+                pos = skip_pdf_literal_string(input, pos);
+                dict_immediately_preceded = false;
             }
-            PdfStreamFilter::None => {
-                extract_text_operators(
-                    raw_stream,
+            b'<' => {
+                pos = skip_pdf_hex_string(input, pos);
+                dict_immediately_preceded = false;
+            }
+            b'[' => {
+                let end = skip_pdf_value(input, pos);
+                if let Some(obj_id) = current_obj {
+                    if last_dict.is_none() {
+                        if let Ok(refs) = parse_indirect_ref_array(&input[pos..end]) {
+                            arrays_by_id.insert(obj_id, refs);
+                        }
+                    }
+                }
+                pos = end;
+                dict_immediately_preceded = false;
+            }
+            b'/' => {
+                pos = skip_pdf_name(input, pos);
+                dict_immediately_preceded = false;
+            }
+            _ => {
+                let w1_end = read_pdf_word_end(input, pos);
+                if w1_end == pos {
+                    pos += 1;
+                    dict_immediately_preceded = false;
+                    continue;
+                }
+                let tok = &input[pos..w1_end];
+
+                if tok.iter().all(|b| b.is_ascii_digit()) {
+                    let w2_start = skip_pdf_ws_and_comments(input, w1_end);
+                    let w2_end = read_pdf_word_end(input, w2_start);
+                    let w2 = &input[w2_start..w2_end];
+                    if !w2.is_empty() && w2.iter().all(|b| b.is_ascii_digit()) {
+                        let w3_start = skip_pdf_ws_and_comments(input, w2_end);
+                        let w3_end = read_pdf_word_end(input, w3_start);
+                        if &input[w3_start..w3_end] == b"obj" {
+                            if let (Ok(obj_num), Ok(gen_num)) = (
+                                std::str::from_utf8(tok).unwrap_or("").parse::<u32>(),
+                                std::str::from_utf8(w2).unwrap_or("").parse::<u32>(),
+                            ) {
+                                current_obj = Some((obj_num, gen_num));
+                                last_dict = None;
+                                dict_immediately_preceded = false;
+                                pos = w3_end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                if tok == b"endobj" {
+                    current_obj = None;
+                    last_dict = None;
+                    dict_immediately_preceded = false;
+                    pos = w1_end;
+                    continue;
+                }
+
+                if tok == b"stream" {
+                    let data_start = if input.get(w1_end..w1_end + 2) == Some(b"\r\n") {
+                        w1_end + 2
+                    } else if input.get(w1_end) == Some(&b'\n') {
+                        w1_end + 1
+                    } else {
+                        return Err(ExtractError::MalformedInput(
+                            "malformed PDF stream keyword without EOL".to_string(),
+                        ));
+                    };
+
+                    let (d_start, d_end) = last_dict
+                        .filter(|_| dict_immediately_preceded)
+                        .ok_or_else(|| {
+                            ExtractError::MalformedInput(
+                                "PDF stream missing preceding dictionary".to_string(),
+                            )
+                        })?;
+                    let entries = parse_top_level_dict(&input[d_start..d_end])?;
+
+                    let declared_match =
+                        parse_direct_stream_length_entries(&entries).and_then(|len| {
+                            let declared_end = data_start.checked_add(len)?;
+                            if declared_end > input.len() {
+                                return None;
+                            }
+                            let check = skip_pdf_ws_and_comments(input, declared_end);
+                            let after_end = check + b"endstream".len();
+                            if input.get(check..after_end) == Some(b"endstream")
+                                && input
+                                    .get(after_end)
+                                    .is_none_or(|&b| is_pdf_ws(b) || is_pdf_delim(b))
+                            {
+                                Some((&input[data_start..declared_end], after_end))
+                            } else {
+                                None
+                            }
+                        });
+
+                    let (raw_stream, next_pos) = if let Some(found) = declared_match {
+                        found
+                    } else {
+                        let Some(endstream) = find_subslice(input, b"endstream", data_start) else {
+                            return Err(ExtractError::MalformedInput(
+                                "unterminated PDF stream".to_string(),
+                            ));
+                        };
+                        let span = &input[data_start..endstream];
+                        let raw = match parse_direct_stream_length_entries(&entries) {
+                            Some(len) if len <= span.len() => &span[..len],
+                            _ => strip_single_trailing_eol(span),
+                        };
+                        (raw, endstream + b"endstream".len())
+                    };
+
+                    streams_seen += 1;
+                    if streams_seen > limits.max_pdf_streams {
+                        return Err(ExtractError::LimitExceeded(format!(
+                            "PDF stream count exceeds limit ({})",
+                            limits.max_pdf_streams
+                        )));
+                    }
+
+                    let is_image = dict_entry(&entries, b"Subtype").and_then(parse_pdf_name_token)
+                        == Some(b"/Image");
+                    let is_xref = dict_entry(&entries, b"Type").and_then(parse_pdf_name_token)
+                        == Some(b"/XRef");
+                    if is_image || is_xref {
+                        pos = next_pos;
+                        last_dict = None;
+                        dict_immediately_preceded = false;
+                        continue;
+                    }
+
+                    let data = match parse_stream_filter_entries(&entries)? {
+                        PdfStreamFilter::FlateOnly => {
+                            let decoder = ZlibDecoder::new(Cursor::new(raw_stream));
+                            let decoded = read_bounded(
+                                decoder,
+                                raw_stream.len().max(1),
+                                limits.max_entry_decompressed_bytes,
+                                &mut total_decompressed,
+                                limits.max_total_decompressed_bytes,
+                                limits.max_compression_ratio,
+                                cancel,
+                            )?;
+                            Cow::Owned(decoded)
+                        }
+                        PdfStreamFilter::None => Cow::Borrowed(raw_stream),
+                    };
+
+                    let is_form = dict_entry(&entries, b"Subtype").and_then(parse_pdf_name_token)
+                        == Some(b"/Form");
+                    let idx = parsed_streams.len();
+                    parsed_streams.push(ParsedStream { is_form, data });
+                    if let Some(obj_id) = current_obj {
+                        stream_index_by_id.insert(obj_id, idx);
+                    }
+
+                    pos = next_pos;
+                    last_dict = None;
+                    dict_immediately_preceded = false;
+                    continue;
+                }
+
+                pos = w1_end;
+                dict_immediately_preceded = false;
+            }
+        }
+    }
+
+    // Phase 2: execute content streams, preserving text state across each `/Type /Page`'s
+    // `/Contents` stream sequence.
+    let mut out = String::new();
+    if !page_contents.is_empty() {
+        let mut consumed = HashSet::new();
+        for spec in &page_contents {
+            let refs = match spec {
+                PdfContentsSpec::Array(refs) => refs.clone(),
+                PdfContentsSpec::Single(id) => {
+                    if stream_index_by_id.contains_key(id) {
+                        vec![*id]
+                    } else if let Some(arr) = arrays_by_id.get(id) {
+                        arr.clone()
+                    } else {
+                        return Err(ExtractError::UnsupportedFormat(
+                            "unresolved PDF /Contents stream reference".to_string(),
+                        ));
+                    }
+                }
+            };
+            let mut state = PdfTextState::default();
+            for stream_id in refs {
+                let Some(&idx) = stream_index_by_id.get(&stream_id) else {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unresolved PDF /Contents stream reference".to_string(),
+                    ));
+                };
+                consumed.insert(idx);
+                extract_text_operators_with_state(
+                    &parsed_streams[idx].data,
+                    &mut state,
                     &mut out,
                     limits.max_expanded_text_bytes,
                     cancel,
                 )?;
             }
         }
-
-        pos = next_pos;
+        for (idx, stream) in parsed_streams.iter().enumerate() {
+            if !consumed.contains(&idx) && stream.is_form {
+                let mut state = PdfTextState::default();
+                extract_text_operators_with_state(
+                    &stream.data,
+                    &mut state,
+                    &mut out,
+                    limits.max_expanded_text_bytes,
+                    cancel,
+                )?;
+            }
+        }
+    } else {
+        for stream in &parsed_streams {
+            let mut state = PdfTextState::default();
+            extract_text_operators_with_state(
+                &stream.data,
+                &mut state,
+                &mut out,
+                limits.max_expanded_text_bytes,
+                cancel,
+            )?;
+            if state.in_text_object {
+                return Err(ExtractError::UnsupportedFormat(
+                    "unclosed PDF text object in unlinked stream".to_string(),
+                ));
+            }
+        }
     }
 
     Ok(out)
@@ -935,5 +1242,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res2.excerpt, "endstreamVISIBLE");
+    }
+
+    #[test]
+    fn handles_dict_literal_delimiters_malformed_dicts_array_comments_and_page_contents_arrays() {
+        // 1. Dictionary with literal string `(>>)` AND unsupported filter must fail closed (not default to unfiltered)
+        let dict_with_string_parens = b"%PDF-1.4\n1 0 obj\n<< /Note (>>) /Filter /ASCII85Decode >>\nstream\n~>\nendstream\nendobj\n";
+        assert!(matches!(
+            extract_pdf_text(dict_with_string_parens, &ExtractLimits::default(), None),
+            Err(ExtractError::UnsupportedFormat(_))
+        ));
+
+        // 2. Malformed stream dictionary must fail closed as MalformedInput
+        let malformed_dict =
+            b"%PDF-1.4\n1 0 obj\n<< 123 /Filter /ASCII85Decode >>\nstream\n~>\nendstream\nendobj\n";
+        assert!(matches!(
+            extract_pdf_text(malformed_dict, &ExtractLimits::default(), None),
+            Err(ExtractError::MalformedInput(_))
+        ));
+
+        // 3. Comments inside `[...] TJ` arrays must be skipped cleanly
+        let array_comment_pdf =
+            b"%PDF-1.4\n1 0 obj\n<< /Length 44 >>\nstream\nBT [(VISIBLE) % (HIDDEN)\n] TJ ET\nendstream\nendobj\n";
+        let res_comment = crate::extract_text(
+            array_comment_pdf,
+            "application/pdf",
+            "array-comment.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_comment.excerpt, "VISIBLE");
+
+        // 4. `/Type /Page` `/Contents [4 0 R 5 0 R]` preserves BT/Tj state across streams (including out-of-order objects)
+        let split_contents_pdf = b"%PDF-1.4\n\
+            3 0 obj\n<< /Type /Page /Contents [4 0 R 5 0 R] >>\nendobj\n\
+            5 0 obj\n<< /Length 5 >>\nstream\nTj ET\nendstream\nendobj\n\
+            4 0 obj\n<< /Length 22 >>\nstream\nBT /F1 12 Tf (VISIBLE)\nendstream\nendobj\n";
+        let res_split = crate::extract_text(
+            split_contents_pdf,
+            "application/pdf",
+            "split.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_split.excerpt, "VISIBLE");
+
+        // 5. Indirect `/Contents 10 0 R` resolving to an indirect reference array `[4 0 R 5 0 R]`
+        let indirect_contents_pdf = b"%PDF-1.4\n\
+            3 0 obj\n<< /Type /Page /Contents 10 0 R >>\nendobj\n\
+            10 0 obj\n[4 0 R 5 0 R]\nendobj\n\
+            4 0 obj\n<< /Length 22 >>\nstream\nBT /F1 12 Tf (VISIBLE)\nendstream\nendobj\n\
+            5 0 obj\n<< /Length 5 >>\nstream\nTj ET\nendstream\nendobj\n";
+        let res_indirect = crate::extract_text(
+            indirect_contents_pdf,
+            "application/pdf",
+            "indirect-split.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_indirect.excerpt, "VISIBLE");
+
+        // 6. Missing `/Contents` stream reference fails closed
+        let missing_ref_pdf = b"%PDF-1.4\n\
+            3 0 obj\n<< /Type /Page /Contents [4 0 R 99 0 R] >>\nendobj\n\
+            4 0 obj\n<< /Length 17 >>\nstream\nBT (VISIBLE) Tj ET\nendstream\nendobj\n";
+        assert!(matches!(
+            extract_pdf_text(missing_ref_pdf, &ExtractLimits::default(), None),
+            Err(ExtractError::UnsupportedFormat(_))
+        ));
     }
 }
