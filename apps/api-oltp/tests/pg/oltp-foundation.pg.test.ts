@@ -948,5 +948,267 @@ describe.skipIf(!ADMIN_URL)(
         expect(afterRedrive).toEqual({ status: 'pending', attempts: 0 });
       });
     });
+
+    it('PR #12 Codex regressions: grants root owner to creator, serializes move+descendant create & concurrent idempotency, guards root promotion, and retries unregistered sinks', async () => {
+      const tenantId = `tenant-codex-${crypto.randomUUID().slice(0, 8)}`;
+      const adminA = 'u-codex-admin-a';
+      const adminEditorOnly = 'u-codex-admin-editor';
+      const memberEditor = 'u-codex-member-editor';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Codex Tenant', slug: tenantId }).execute();
+        await tx
+          .insertInto('users')
+          .values([
+            { id: adminA, tenant_id: tenantId, email: 'admin-a@codex.test', display_name: 'Admin A', role: 'sys_admin' },
+            { id: adminEditorOnly, tenant_id: tenantId, email: 'admin-ed@codex.test', display_name: 'Admin Editor', role: 'sys_admin' },
+            { id: memberEditor, tenant_id: tenantId, email: 'member-ed@codex.test', display_name: 'Member Editor', role: 'member' },
+          ])
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+
+      // 1. Finding 4954947727: Creating root folder grants direct owner permission to creator.
+      const createRootRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Oltp-Tenant-Id': tenantId,
+            'X-Oltp-User-Id': adminA,
+          },
+          body: JSON.stringify({ parentId: null, name: 'CreatorOwnedRoot' }),
+        })
+      );
+      expect(createRootRes.status).toBe(201);
+      const rootBody = (await createRootRes.json()) as { folderId: string };
+
+      const listVisibleRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders?parentId=null', {
+          headers: { 'X-Oltp-Tenant-Id': tenantId, 'X-Oltp-User-Id': adminA },
+        })
+      );
+      expect(listVisibleRes.status).toBe(200);
+      const visibleJson = (await listVisibleRes.json()) as {
+        items: Array<{ id: string; effectiveRole: string | null }>;
+      };
+      expect(visibleJson.items).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: rootBody.folderId, effectiveRole: 'owner' })])
+      );
+
+      // Creator can immediately create a child folder beneath the newly created root.
+      const createChildRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Oltp-Tenant-Id': tenantId,
+            'X-Oltp-User-Id': adminA,
+          },
+          body: JSON.stringify({ parentId: rootBody.folderId, name: 'ChildUnderNewRoot' }),
+        })
+      );
+      expect(createChildRes.status).toBe(201);
+
+      // 2. Finding 4954947770: Concurrent overlapping retries with same idempotencyKey reconcile cleanly.
+      const concurrentIdemKey = 'idem-concurrent-retry';
+      const [idemA, idemB] = await Promise.all([
+        withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(tx, {
+            tenantId,
+            actorId: adminA,
+            parentId: rootBody.folderId,
+            name: 'ConcurrentIdemFolder',
+            idempotencyKey: concurrentIdemKey,
+          })
+        ),
+        withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(tx, {
+            tenantId,
+            actorId: adminA,
+            parentId: rootBody.folderId,
+            name: 'ConcurrentIdemFolder',
+            idempotencyKey: concurrentIdemKey,
+          })
+        ),
+      ]);
+      expect(idemA.folderId).toBe(idemB.folderId);
+      expect(Boolean(idemA.replayed) || Boolean(idemB.replayed)).toBe(true);
+
+      // 3. Finding 4954947736: Serialize same-depth move with concurrent descendant folder creation.
+      const parentOne = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        createFolder(tx, { tenantId, actorId: adminA, parentId: null, name: 'ParentOne' })
+      );
+      const parentTwo = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        createFolder(tx, { tenantId, actorId: adminA, parentId: null, name: 'ParentTwo' })
+      );
+      const movingBranch = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        createFolder(tx, {
+          tenantId,
+          actorId: adminA,
+          parentId: parentOne.folderId,
+          name: 'MovingBranch',
+        })
+      );
+
+      const [, grandchild] = await Promise.all([
+        withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          moveFolderSubtree(tx, {
+            tenantId,
+            actorId: adminA,
+            folderId: movingBranch.folderId,
+            targetParentId: parentTwo.folderId,
+          })
+        ),
+        withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(tx, {
+            tenantId,
+            actorId: adminA,
+            parentId: movingBranch.folderId,
+            name: 'RaceGrandchild',
+          })
+        ),
+      ]);
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const closures = await tx
+          .selectFrom('folder_closures')
+          .select(['ancestor_id', 'depth'])
+          .where('tenant_id', '=', tenantId)
+          .where('descendant_id', '=', grandchild.folderId)
+          .orderBy('depth', 'asc')
+          .execute();
+        expect(closures).toEqual([
+          { ancestor_id: grandchild.folderId, depth: 0 },
+          { ancestor_id: movingBranch.folderId, depth: 1 },
+          { ancestor_id: parentTwo.folderId, depth: 2 },
+        ]);
+      });
+
+      // 4. Finding 4954947759: Root promotion via POST /v1/oltp/folders/:id/move requires admin + owner.
+      const nestedFolder = await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const created = await createFolder(tx, {
+          tenantId,
+          actorId: adminA,
+          parentId: parentTwo.folderId,
+          name: 'PromotableFolder',
+        });
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: created.folderId,
+              grantee_type: 'user',
+              grantee_id: memberEditor,
+              role: 'editor',
+              granted_by: adminA,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: created.folderId,
+              grantee_type: 'user',
+              grantee_id: adminEditorOnly,
+              role: 'editor',
+              granted_by: adminA,
+            },
+          ])
+          .execute();
+        return created;
+      });
+
+      const memberPromoteRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${nestedFolder.folderId}/move`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Oltp-Tenant-Id': tenantId,
+            'X-Oltp-User-Id': memberEditor,
+          },
+          body: JSON.stringify({ targetParentId: null }),
+        })
+      );
+      expect(memberPromoteRes.status).toBe(403);
+
+      const adminEditorPromoteRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${nestedFolder.folderId}/move`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Oltp-Tenant-Id': tenantId,
+            'X-Oltp-User-Id': adminEditorOnly,
+          },
+          body: JSON.stringify({ targetParentId: null }),
+        })
+      );
+      expect(adminEditorPromoteRes.status).toBe(403);
+
+      const ownerAdminPromoteRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${nestedFolder.folderId}/move`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Oltp-Tenant-Id': tenantId,
+            'X-Oltp-User-Id': adminA,
+          },
+          body: JSON.stringify({ targetParentId: null }),
+        })
+      );
+      expect(ownerAdminPromoteRes.status).toBe(200);
+      expect(((await ownerAdminPromoteRes.json()) as { parentId: string | null; depth: number })).toMatchObject({
+        parentId: null,
+        depth: 0,
+      });
+
+      // 5. Finding 4954947744: Unregistered sink handler throws for pg-boss retry until dead_letter threshold.
+      const bossStub = new PgBoss({
+        connectionString: appUrl,
+        migrate: false,
+        createSchema: false,
+        supervise: false,
+      });
+      await bossStub.start();
+      try {
+        const missingSinkOp = crypto.randomUUID();
+        let missingEventId = '';
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const enq = await enqueueOutboxEvent(tx, {
+            tenantId,
+            operationId: missingSinkOp,
+            eventType: 'custom.event',
+            sink: 'unregistered_sink',
+            payload: {},
+            maxAttempts: 2,
+          });
+          missingEventId = enq.outboxEventId;
+        });
+
+        const relayWorker = new OutboxWorker({
+          db: appDbHandle.db,
+          boss: bossStub,
+          retryBackoffMs: 0,
+          sinks: {},
+        });
+
+        // First attempt fails -> throws so pg-boss reschedules instead of silently completing.
+        await expect(
+          relayWorker.processSingleDispatch({ tenantId, outboxEventId: missingEventId })
+        ).rejects.toThrow('No registered sink handler for sink=unregistered_sink');
+
+        // Second attempt exhausts maxAttempts=2 -> moves cleanly to dead_letter.
+        const secondAttempt = await relayWorker.processSingleDispatch({
+          tenantId,
+          outboxEventId: missingEventId,
+        });
+        expect(secondAttempt).toBe('dead_letter');
+      } finally {
+        await bossStub.stop({ graceful: true, timeout: 5_000 });
+      }
+    });
   }
 );

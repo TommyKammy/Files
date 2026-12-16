@@ -350,6 +350,40 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               },
             } as const;
           }
+        } else {
+          const srcRow = await tx
+            .selectFrom('folders')
+            .select('parent_id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', folderId)
+            .where('deleted_at', 'is', null)
+            .executeTakeFirst();
+
+          if (srcRow && srcRow.parent_id !== null) {
+            if (user.role === 'member') {
+              return {
+                denied: {
+                  action: 'folder.move_root.denied',
+                  targetType: 'folder',
+                  targetId: folderId,
+                  reason: 'root promotion requires admin role',
+                  message:
+                    'Forbidden: promoting a folder to workspace root requires sys_admin or sec_admin',
+                },
+              } as const;
+            }
+            if (srcAccess.effectiveRole !== 'owner') {
+              return {
+                denied: {
+                  action: 'folder.move_root.denied',
+                  targetType: 'folder',
+                  targetId: folderId,
+                  reason: 'root promotion requires owner role',
+                  message: 'Forbidden: owner role required to promote a folder to workspace root',
+                },
+              } as const;
+            }
+          }
         }
 
         const moved = await moveFolderSubtree(

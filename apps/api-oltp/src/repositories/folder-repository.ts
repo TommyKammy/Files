@@ -43,6 +43,13 @@ async function checkOrLockIdempotency<T>(
   payloadHash: string
 ): Promise<{ replay: T } | null> {
   if (!idempotencyKey) return null;
+  await sql`
+    SELECT pg_advisory_xact_lock(
+      hashtext('oltp_idempotency'),
+      hashtext(${`${tenantId}:${idempotencyKey}`})
+    )
+  `.execute(tx);
+
   const existing = await tx
     .selectFrom('operation_idempotency')
     .select(['payload_hash', 'result_json'])
@@ -59,6 +66,24 @@ async function checkOrLockIdempotency<T>(
     );
   }
   return { replay: existing.result_json as T };
+}
+
+/**
+ * Serialize folder hierarchy mutations (`createFolder`, `moveFolderSubtree`) per
+ * tenant so concurrent subtree moves and descendant creations never observe
+ * stale closure ancestry. Always acquired AFTER any idempotency lock and BEFORE
+ * folder row `FOR UPDATE` locks.
+ */
+async function lockTenantFolderHierarchy(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  await sql`
+    SELECT pg_advisory_xact_lock(
+      hashtext('oltp_folder_hierarchy'),
+      hashtext(${tenantId})
+    )
+  `.execute(tx);
 }
 
 export interface CreateFolderInput {
@@ -112,6 +137,8 @@ export async function createFolder(
   if (replayed) {
     return { ...replayed.replay, replayed: true };
   }
+
+  await lockTenantFolderHierarchy(tx, input.tenantId);
 
   let depth = 0;
   let effectiveClass: ClassificationLabel = input.classification ?? 'unset';
@@ -183,6 +210,22 @@ export async function createFolder(
        WHERE tenant_id = ${input.tenantId}
          AND descendant_id = ${input.parentId}
     `.execute(tx);
+  } else {
+    // Root folders automatically assign direct owner permission to the creator
+    // so Closure ACL resolves the new root without an admin bypass.
+    await tx
+      .insertInto('permissions')
+      .values({
+        id: crypto.randomUUID(),
+        tenant_id: input.tenantId,
+        target_type: 'folder',
+        target_id: folderId,
+        grantee_type: 'user',
+        grantee_id: input.actorId,
+        role: 'owner',
+        granted_by: input.actorId,
+      })
+      .execute();
   }
 
   await recordAuditLog(tx, {
@@ -306,6 +349,8 @@ export async function moveFolderSubtree(
   if (replayed) {
     return { ...replayed.replay, replayed: true };
   }
+
+  await lockTenantFolderHierarchy(tx, input.tenantId);
 
   // Deterministic lock order avoids AB/BA deadlocks between concurrent moves.
   const lockIds = input.targetParentId

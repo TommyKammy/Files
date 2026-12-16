@@ -76,22 +76,41 @@ export class OutboxWorker {
     );
 
     if (!claimed) {
+      if (data.outboxEventId) {
+        const pendingState = await withTenantTransaction(this.db, data.tenantId, (tx) =>
+          tx
+            .selectFrom('outbox_events')
+            .select('status')
+            .where('tenant_id', '=', data.tenantId)
+            .where('id', '=', data.outboxEventId!)
+            .executeTakeFirst()
+        );
+        if (pendingState && (pendingState.status === 'pending' || pendingState.status === 'processing')) {
+          throw new Error(
+            `Outbox event ${data.outboxEventId} is currently ${pendingState.status} and not yet claimable`
+          );
+        }
+      }
       return 'empty';
     }
 
     const { event, leaseToken } = claimed;
     const handler = this.sinks[event.sink];
     if (!handler) {
+      const errMessage = `No registered sink handler for sink=${event.sink}`;
       const failOutcome = await withTenantTransaction(this.db, data.tenantId, (tx) =>
         failOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
-          errorMessage: `No registered sink handler for sink=${event.sink}`,
+          errorMessage: errMessage,
           retryBackoffMs: this.retryBackoffMs,
         })
       );
-      return failOutcome.deadLettered ? 'dead_letter' : 'retried';
+      if (failOutcome.deadLettered) {
+        return 'dead_letter';
+      }
+      throw new Error(errMessage);
     }
 
     try {
