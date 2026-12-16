@@ -89,7 +89,7 @@ node services/content-engine/scripts/verify-adapter-e2e.mjs
 | クレート | 解決版 | ライセンス | 用途 |
 |---|---|---|---|
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | OOXML `DEFLATE`・PDF `/FlateDecode` 展開 |
-| `quick-xml` | `0.37.5` | `MIT` | ストリーミング XML 解析（XXE なし・深さ上限付き） |
+| `quick-xml` | `0.41.0` | `MIT` | ストリーミング XML 解析（XXE なし・深さ上限付き） |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | 入力バイト SHA-256 算出 |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | 抽出エラー型 |
 

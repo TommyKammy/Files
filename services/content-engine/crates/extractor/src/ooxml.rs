@@ -2,7 +2,7 @@ use crate::{check_cancelled, read_bounded, ExtractError, ExtractLimits, OoxmlKin
 use flate2::read::DeflateDecoder;
 use quick_xml::events::Event;
 use quick_xml::name::ResolveResult;
-use quick_xml::NsReader;
+use quick_xml::{NsReader, XmlVersion};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
@@ -356,9 +356,40 @@ fn push_unescaped_text(
     remaining: &mut usize,
 ) -> Result<(), ExtractError> {
     let decoded = text_event
-        .unescape()
-        .map_err(|err| ExtractError::MalformedInput(format!("invalid XML text/entity: {err}")))?;
+        .xml10_content()
+        .map_err(|err| ExtractError::MalformedInput(format!("invalid XML text: {err}")))?;
     push_checked_str(out, decoded.as_ref(), remaining)
+}
+
+fn push_general_ref(
+    out: &mut String,
+    ref_event: &quick_xml::events::BytesRef<'_>,
+    remaining: &mut usize,
+) -> Result<(), ExtractError> {
+    if let Some(ch) = ref_event
+        .resolve_char_ref()
+        .map_err(|err| ExtractError::MalformedInput(format!("invalid XML char ref: {err}")))?
+    {
+        let mut buf = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buf);
+        return push_checked_str(out, encoded, remaining);
+    }
+    let name = ref_event
+        .xml10_content()
+        .map_err(|err| ExtractError::MalformedInput(format!("invalid XML entity: {err}")))?;
+    let resolved = match name.as_ref() {
+        "lt" => "<",
+        "gt" => ">",
+        "amp" => "&",
+        "apos" => "'",
+        "quot" => "\"",
+        other => {
+            return Err(ExtractError::MalformedInput(format!(
+                "unsupported XML entity reference: &{other};"
+            )));
+        }
+    };
+    push_checked_str(out, resolved, remaining)
 }
 
 fn push_cdata_text(
@@ -447,6 +478,9 @@ fn extract_docx_xml(
             }
             Ok((_, Event::Text(e))) if in_w_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
+            }
+            Ok((_, Event::GeneralRef(e))) if in_w_t => {
+                push_general_ref(&mut out, &e, remaining)?;
             }
             Ok((_, Event::CData(e))) if in_w_t => {
                 push_cdata_text(&mut out, &e, remaining)?;
@@ -543,6 +577,9 @@ fn extract_pptx_slide_xml(
             }
             Ok((_, Event::Text(e))) if in_a_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
+            }
+            Ok((_, Event::GeneralRef(e))) if in_a_t => {
+                push_general_ref(&mut out, &e, remaining)?;
             }
             Ok((_, Event::CData(e))) if in_a_t => {
                 push_cdata_text(&mut out, &e, remaining)?;
@@ -648,6 +685,9 @@ fn parse_shared_strings(
             Ok((_, Event::Text(e))) if in_si && in_t => {
                 push_unescaped_text(&mut current_si, &e, &mut remaining)?;
             }
+            Ok((_, Event::GeneralRef(e))) if in_si && in_t => {
+                push_general_ref(&mut current_si, &e, &mut remaining)?;
+            }
             Ok((_, Event::CData(e))) if in_si && in_t => {
                 push_cdata_text(&mut current_si, &e, &mut remaining)?;
             }
@@ -722,11 +762,13 @@ fn extract_xlsx_sheet_xml(
                             for attr in e.attributes().flatten() {
                                 if attr.key.local_name().as_ref() == b"t"
                                     && matches!(
-                                        classify_ns(reader.resolve_attribute(attr.key).0),
+                                        classify_ns(
+                                            reader.resolver().resolve_attribute(attr.key).0
+                                        ),
                                         OoxmlNsKind::Unbound
                                     )
                                 {
-                                    if let Ok(v) = attr.unescape_value() {
+                                    if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
                                         cell_type = v.into_owned();
                                     }
                                 }
@@ -813,6 +855,9 @@ fn extract_xlsx_sheet_xml(
             }
             Ok((_, Event::Text(e))) if in_cell && (in_v || in_t) => {
                 push_unescaped_text(&mut cell_buf, &e, &mut cell_budget)?;
+            }
+            Ok((_, Event::GeneralRef(e))) if in_cell && (in_v || in_t) => {
+                push_general_ref(&mut cell_buf, &e, &mut cell_budget)?;
             }
             Ok((_, Event::CData(e))) if in_cell && (in_v || in_t) => {
                 push_cdata_text(&mut cell_buf, &e, &mut cell_budget)?;
@@ -911,9 +956,12 @@ fn parse_ordered_rel_ids(
         let mut rel_id = None;
         for attr in e.attributes().flatten() {
             if attr.key.local_name().as_ref() == b"id"
-                && is_office_rels_ns(classify_ns(reader.resolve_attribute(attr.key).0))
+                && is_office_rels_ns(classify_ns(reader.resolver().resolve_attribute(attr.key).0))
             {
-                rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
+                rel_id = attr
+                    .normalized_value(XmlVersion::Implicit1_0)
+                    .ok()
+                    .map(|v| v.into_owned());
                 break;
             }
         }
@@ -1091,7 +1139,7 @@ fn read_relationship_attrs(
     let mut is_external = false;
     for attr in e.attributes().flatten() {
         if !matches!(
-            classify_ns(reader.resolve_attribute(attr.key).0),
+            classify_ns(reader.resolver().resolve_attribute(attr.key).0),
             OoxmlNsKind::Unbound
         ) {
             continue;
@@ -1099,20 +1147,20 @@ fn read_relationship_attrs(
         match attr.key.local_name().as_ref() {
             b"Id" => {
                 id = attr
-                    .unescape_value()
+                    .normalized_value(XmlVersion::Implicit1_0)
                     .ok()
                     .map(|v| v.into_owned())
                     .filter(|s| !s.is_empty());
             }
             b"Target" => {
                 target = attr
-                    .unescape_value()
+                    .normalized_value(XmlVersion::Implicit1_0)
                     .ok()
                     .map(|v| v.into_owned())
                     .filter(|s| !s.is_empty());
             }
             b"TargetMode" => {
-                if let Ok(mode) = attr.unescape_value() {
+                if let Ok(mode) = attr.normalized_value(XmlVersion::Implicit1_0) {
                     is_external = mode.eq_ignore_ascii_case("External");
                 }
             }
