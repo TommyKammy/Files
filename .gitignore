@@ -90,3 +90,6 @@ Desktop.ini
 .cursor/
 .gemini/
 .claude/settings.local.json
+
+# Rust / Cargo
+services/content-engine/target/

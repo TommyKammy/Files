@@ -1,0 +1,49 @@
+name: Content Engine CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  rust-content-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/content-engine
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path services/content-engine/Cargo.toml --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked
+
+      - name: Setup Node for schema & SBOM checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify contract JSON schemas
+        run: node services/content-engine/scripts/verify-contracts.mjs
+
+      - name: Verify locked Cargo CycloneDX SBOM
+        run: node services/content-engine/scripts/generate-sbom.mjs --check
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: files-content-engine-sbom
+          path: services/content-engine/sbom.cdx.json

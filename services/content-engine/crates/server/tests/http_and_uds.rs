@@ -1,0 +1,457 @@
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use files_content_engine_contracts::{ApiErrorResponse, HealthResponse, SCHEMA_VERSION};
+use files_content_engine_server::app::{build_router, AppState, CORRELATION_ID_HEADER};
+use files_content_engine_server::config::{BindTarget, ServerConfig};
+use http_body_util::BodyExt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tower::ServiceExt;
+
+const TEST_TOKEN: &str = "integration-test-token-with-at-least-32-chars";
+
+fn make_config(max_body_bytes: usize, max_concurrency: usize) -> ServerConfig {
+    ServerConfig {
+        bind: BindTarget::Tcp(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8790)),
+        allow_non_loopback: false,
+        internal_token: TEST_TOKEN.to_string(),
+        max_body_bytes,
+        request_timeout_ms: 5_000,
+        max_concurrency,
+    }
+}
+
+fn valid_zip_payload() -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-1",
+        "compression": "deflate",
+        "maxTotalBytes": 4096,
+        "entries": [
+            {
+                "archivePath": "folder/doc.txt",
+                "objectKey": "tenants/tenant-1/files/f1",
+                "sizeBytes": 128
+            }
+        ]
+    })
+}
+
+fn valid_extract_payload() -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-1",
+        "mimeType": "text/plain",
+        "fileName": "doc.txt",
+        "maxOutputChars": 3000,
+        "payloadBase64": "aGVsbG8="
+    })
+}
+
+fn valid_dlp_payload(profile: &str) -> serde_json::Value {
+    serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-dlp-1",
+        "classification": "confidential",
+        "profile": profile,
+        "text": "sample text",
+        "rules": []
+    })
+}
+
+#[tokio::test]
+async fn health_returns_200_without_auth() {
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let health: HealthResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(health.schema_version, SCHEMA_VERSION);
+    assert_eq!(health.status, "ok");
+    assert!(!health.capabilities.zip);
+    assert!(!health.capabilities.extract);
+    assert!(!health.capabilities.dlp);
+    assert_eq!(health.limits.max_body_bytes, 1024 * 1024);
+    assert_eq!(health.limits.max_concurrency, 8);
+}
+
+#[tokio::test]
+async fn v1_routes_require_valid_bearer_token() {
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+
+    for path in ["/v1/zip", "/v1/extract", "/v1/dlp/scan"] {
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+        let err: ApiErrorResponse =
+            serde_json::from_slice(&missing.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(err.code, "UNAUTHORIZED");
+
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn rejects_unknown_fields_malformed_json_and_wrong_content_type() {
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+
+    let mut unknown = valid_dlp_payload("required");
+    unknown["unexpectedField"] = serde_json::json!("bad");
+    let resp_unknown = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&unknown).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_unknown.status(), StatusCode::BAD_REQUEST);
+    let err: ApiErrorResponse =
+        serde_json::from_slice(&resp_unknown.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(err.code, "INVALID_REQUEST");
+
+    let resp_malformed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_malformed.status(), StatusCode::BAD_REQUEST);
+
+    let resp_ct = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_extract_payload()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ct.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn oversized_body_returns_413_payload_too_large() {
+    let app = build_router(AppState::new(make_config(64, 8)));
+    let body = serde_json::to_vec(&valid_dlp_payload("required")).unwrap();
+    assert!(body.len() > 64);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err: ApiErrorResponse =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err.code, "PAYLOAD_TOO_LARGE");
+}
+
+#[tokio::test]
+async fn valid_requests_return_501_fail_closed_and_echo_correlation_id() {
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+
+    let cases = [
+        ("/v1/dlp/scan", valid_dlp_payload("required"), "corr-dlp-1"),
+        ("/v1/zip", valid_zip_payload(), "corr-zip-1"),
+        ("/v1/extract", valid_extract_payload(), "corr-ext-1"),
+    ];
+
+    for (path, payload, corr) in cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(CORRELATION_ID_HEADER, corr)
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            resp.headers()
+                .get(CORRELATION_ID_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            corr
+        );
+        let err: ApiErrorResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(err.code, "NOT_IMPLEMENTED");
+        assert_eq!(err.correlation_id, corr);
+    }
+}
+
+#[tokio::test]
+async fn concurrency_exhaustion_returns_503_service_busy() {
+    let state = AppState::new(make_config(1024 * 1024, 1));
+    let held_permit = state.concurrency.clone().acquire_owned().await.unwrap();
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_dlp_payload("required")).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let err: ApiErrorResponse =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(err.code, "SERVICE_BUSY");
+
+    drop(held_permit);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_serves_health_and_v1_with_0600_mode_and_cleans_up() {
+    use files_content_engine_server::server::serve_unix;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let sock_path = tmp_dir.path().join("content-engine.sock");
+    let app = build_router(AppState::new(make_config(1024 * 1024, 4)));
+
+    let (tx, rx) = oneshot::channel::<()>();
+    let sock_clone = sock_path.clone();
+    let server_handle = tokio::spawn(async move {
+        serve_unix(&sock_clone, app, async move {
+            let _ = rx.await;
+        })
+        .await
+    });
+
+    // Wait briefly for the Unix socket file to be created.
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sock_path.exists(), "unix socket should exist");
+
+    let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // 1. GET /health over UDS
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let health_resp = String::from_utf8(buf).unwrap();
+    assert!(health_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(health_resp.contains("\"files-content-engine\""));
+
+    // 2. POST /v1/dlp/scan over UDS
+    let body = serde_json::to_vec(&valid_dlp_payload("required")).unwrap();
+    let req_head = format!(
+        "POST /v1/dlp/scan HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TEST_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut stream2 = UnixStream::connect(&sock_path).await.unwrap();
+    stream2.write_all(req_head.as_bytes()).await.unwrap();
+    stream2.write_all(&body).await.unwrap();
+    let mut buf2 = Vec::new();
+    stream2.read_to_end(&mut buf2).await.unwrap();
+    let dlp_resp = String::from_utf8(buf2).unwrap();
+    assert!(dlp_resp.starts_with("HTTP/1.1 501 Not Implemented"));
+    assert!(dlp_resp.contains("\"NOT_IMPLEMENTED\""));
+
+    // Graceful shutdown and cleanup verification
+    let _ = tx.send(());
+    server_handle.await.unwrap().unwrap();
+    assert!(
+        !sock_path.exists(),
+        "unix socket should be removed on shutdown"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_refuses_to_overwrite_regular_file() {
+    use files_content_engine_server::server::serve_unix;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let regular_path = tmp_dir.path().join("important-file.txt");
+    std::fs::write(&regular_path, b"do-not-delete").unwrap();
+
+    let app = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let err = serve_unix(&regular_path, app, std::future::pending::<()>())
+        .await
+        .expect_err("serve_unix must refuse to overwrite a regular file");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&regular_path).unwrap(), b"do-not-delete");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_refuses_to_unlink_active_listener_and_cleans_stale_socket() {
+    use files_content_engine_server::server::serve_unix;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let sock_path = tmp_dir.path().join("active.sock");
+
+    // 1. Start active listener #1
+    let app1 = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let (tx1, rx1) = oneshot::channel::<()>();
+    let sock1 = sock_path.clone();
+    let handle1 = tokio::spawn(async move {
+        serve_unix(&sock1, app1, async move {
+            let _ = rx1.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sock_path.exists());
+
+    // 2. Second instance on same socket path must fail with AddrInUse without disrupting #1
+    let app2 = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let err2 = serve_unix(&sock_path, app2, std::future::pending::<()>())
+        .await
+        .expect_err("second serve_unix on active socket must fail");
+    assert_eq!(err2.kind(), std::io::ErrorKind::AddrInUse);
+
+    // Listener #1 must still be alive and serving /health
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    assert!(String::from_utf8(buf)
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+
+    let _ = tx1.send(());
+    handle1.await.unwrap().unwrap();
+    assert!(!sock_path.exists());
+
+    // 3. Create a verified stale socket file (bound and dropped without unlinking)
+    {
+        let _stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    }
+    assert!(sock_path.exists());
+
+    let app3 = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let (tx3, rx3) = oneshot::channel::<()>();
+    let sock3 = sock_path.clone();
+    let handle3 = tokio::spawn(async move {
+        serve_unix(&sock3, app3, async move {
+            let _ = rx3.await;
+        })
+        .await
+    });
+
+    let mut connected = false;
+    for _ in 0..50 {
+        if UnixStream::connect(&sock_path).await.is_ok() {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        connected,
+        "serve_unix should replace a verified stale socket"
+    );
+
+    let _ = tx3.send(());
+    handle3.await.unwrap().unwrap();
+    assert!(!sock_path.exists());
+}

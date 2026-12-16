@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://files.example.invalid/schemas/content-engine/v1/dlp-scan.response.schema.json",
+  "title": "DlpScanResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "operationId",
+    "profile",
+    "outcome",
+    "inputSha256",
+    "matched",
+    "findings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "operationId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["not-required", "advisory", "required"]
+    },
+    "outcome": {
+      "type": "string",
+      "enum": ["allow", "alert", "escalate", "blocked", "uninspected"]
+    },
+    "inputSha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64
+    },
+    "matched": {
+      "type": "boolean"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ruleId", "ruleName", "patternType", "action", "matchCount"],
+        "properties": {
+          "ruleId": { "type": "string", "minLength": 1 },
+          "ruleName": { "type": "string", "minLength": 1 },
+          "patternType": {
+            "type": "string",
+            "enum": [
+              "builtin_credit_card",
+              "builtin_mynumber",
+              "builtin_email_bulk",
+              "custom_regex"
+            ]
+          },
+          "action": {
+            "type": "string",
+            "enum": ["alert", "escalate_confidential"]
+          },
+          "matchCount": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}

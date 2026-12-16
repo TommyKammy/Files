@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://files.example.invalid/schemas/content-engine/v1/extract.request.schema.json",
+  "title": "ExtractTextRequest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "tenantId",
+    "operationId",
+    "mimeType",
+    "fileName",
+    "maxOutputChars"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "tenantId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "operationId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "mimeType": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "fileName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512
+    },
+    "maxOutputChars": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000
+    },
+    "payloadBase64": {
+      "type": ["string", "null"]
+    },
+    "objectKey": {
+      "type": ["string", "null"],
+      "maxLength": 1024
+    }
+  },
+  "oneOf": [
+    {
+      "required": ["payloadBase64"],
+      "properties": {
+        "payloadBase64": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "objectKey": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "required": ["objectKey"],
+      "properties": {
+        "objectKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "\\S"
+        },
+        "payloadBase64": {
+          "type": "null"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://files.example.invalid/schemas/content-engine/v1/dlp-scan.request.schema.json",
+  "title": "DlpScanRequest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "tenantId",
+    "operationId",
+    "classification",
+    "profile",
+    "text"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "tenantId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "operationId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "classification": {
+      "type": "string",
+      "enum": ["unset", "public", "internal", "confidential"]
+    },
+    "profile": {
+      "type": "string",
+      "enum": ["not-required", "advisory", "required"]
+    },
+    "text": {
+      "type": "string"
+    },
+    "rules": {
+      "type": "array",
+      "maxItems": 50,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ruleId", "ruleName", "patternType", "action"],
+        "properties": {
+          "ruleId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "ruleName": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "patternType": {
+            "type": "string",
+            "enum": [
+              "builtin_credit_card",
+              "builtin_mynumber",
+              "builtin_email_bulk",
+              "custom_regex"
+            ]
+          },
+          "customPattern": {
+            "type": ["string", "null"],
+            "maxLength": 120
+          },
+          "action": {
+            "type": "string",
+            "enum": ["alert", "escalate_confidential"]
+          }
+        },
+        "oneOf": [
+          {
+            "required": ["customPattern"],
+            "properties": {
+              "patternType": {
+                "const": "custom_regex"
+              },
+              "customPattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              }
+            }
+          },
+          {
+            "properties": {
+              "patternType": {
+                "enum": [
+                  "builtin_credit_card",
+                  "builtin_mynumber",
+                  "builtin_email_bulk"
+                ]
+              },
+              "customPattern": {
+                "type": "null"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}
