@@ -190,4 +190,108 @@ assert(
   '513-char fileName must fail schema validation'
 );
 
-console.log(`Verified ${files.length} JSON schemas and extract.request exclusivity constraints.`);
+// DLP request schema customPattern conditional constraints
+const dlpSchema = JSON.parse(
+  fs.readFileSync(path.join(schemaDir, 'dlp-scan.request.schema.json'), 'utf8')
+);
+const baseDlp = {
+  schemaVersion: 1,
+  tenantId: 'tenant-1',
+  operationId: 'op-dlp-1',
+  classification: 'confidential',
+  profile: 'required',
+  text: 'sample text',
+};
+
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseDlp,
+      rules: [
+        {
+          ruleId: 'r1',
+          ruleName: 'Custom Secret',
+          patternType: 'custom_regex',
+          customPattern: 'TOK-[0-9]{6}',
+          action: 'alert',
+        },
+      ],
+    },
+    dlpSchema
+  ),
+  []
+);
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseDlp,
+      rules: [
+        {
+          ruleId: 'r2',
+          ruleName: '機密検知ルール'.repeat(8),
+          patternType: 'builtin_credit_card',
+          action: 'escalate_confidential',
+        },
+      ],
+    },
+    dlpSchema
+  ),
+  []
+);
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseDlp,
+      rules: [
+        {
+          ruleId: 'r3',
+          ruleName: 'MyNumber',
+          patternType: 'builtin_mynumber',
+          customPattern: null,
+          action: 'alert',
+        },
+      ],
+    },
+    dlpSchema
+  ),
+  []
+);
+
+for (const badCustom of [undefined, null, '']) {
+  const rule = {
+    ruleId: 'r-bad',
+    ruleName: 'Broken Custom',
+    patternType: 'custom_regex',
+    action: 'alert',
+  };
+  if (badCustom !== undefined) {
+    rule.customPattern = badCustom;
+  }
+  assert(
+    matchesSchema({ ...baseDlp, rules: [rule] }, dlpSchema).length > 0,
+    `custom_regex with customPattern=${JSON.stringify(badCustom)} must fail schema validation`
+  );
+}
+
+assert(
+  matchesSchema(
+    {
+      ...baseDlp,
+      rules: [
+        {
+          ruleId: 'r-bad-builtin',
+          ruleName: 'Invalid Builtin',
+          patternType: 'builtin_email_bulk',
+          customPattern: 'unexpected',
+          action: 'alert',
+        },
+      ],
+    },
+    dlpSchema
+  ).length > 0,
+  'builtin rule with non-null customPattern must fail schema validation'
+);
+
+console.log(
+  `Verified ${files.length} JSON schemas, extract.request exclusivity, and dlp-scan.request rule constraints.`
+);

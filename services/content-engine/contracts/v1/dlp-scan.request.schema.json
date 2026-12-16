@@ -73,7 +73,36 @@
             "type": "string",
             "enum": ["alert", "escalate_confidential"]
           }
-        }
+        },
+        "oneOf": [
+          {
+            "required": ["customPattern"],
+            "properties": {
+              "patternType": {
+                "const": "custom_regex"
+              },
+              "customPattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              }
+            }
+          },
+          {
+            "properties": {
+              "patternType": {
+                "enum": [
+                  "builtin_credit_card",
+                  "builtin_mynumber",
+                  "builtin_email_bulk"
+                ]
+              },
+              "customPattern": {
+                "type": "null"
+              }
+            }
+          }
+        ]
       }
     }
   }
