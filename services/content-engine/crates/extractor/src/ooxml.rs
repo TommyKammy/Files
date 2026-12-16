@@ -284,12 +284,14 @@ fn extract_docx_xml(
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
+    let mut saw_element = false;
     let mut in_w_t = false;
 
     loop {
         check_cancelled(cancel)?;
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
@@ -304,6 +306,7 @@ fn extract_docx_xml(
                 }
             }
             Ok(Event::Empty(e)) => {
+                saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
@@ -321,7 +324,12 @@ fn extract_docx_xml(
                     b"w:p" | b"p" | b"w:tr" | b"tr" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "unexpected XML closing tag".to_string(),
+                    ));
+                }
+                depth -= 1;
             }
             Ok(Event::Text(e)) if in_w_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
@@ -329,7 +337,14 @@ fn extract_docx_xml(
             Ok(Event::CData(e)) if in_w_t => {
                 push_cdata_text(&mut out, &e, remaining)?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if !saw_element || depth != 0 || in_w_t {
+                    return Err(ExtractError::MalformedInput(
+                        "truncated DOCX XML: unexpected EOF with unclosed elements".to_string(),
+                    ));
+                }
+                break;
+            }
             Err(err) => {
                 return Err(ExtractError::MalformedInput(format!(
                     "XML parse error: {err}"
@@ -351,12 +366,14 @@ fn extract_pptx_slide_xml(
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
+    let mut saw_element = false;
     let mut in_a_t = false;
 
     loop {
         check_cancelled(cancel)?;
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
@@ -370,6 +387,7 @@ fn extract_pptx_slide_xml(
                 }
             }
             Ok(Event::Empty(e)) => {
+                saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
@@ -385,7 +403,12 @@ fn extract_pptx_slide_xml(
                     b"a:p" => push_checked_str(&mut out, "\n", remaining)?,
                     _ => {}
                 }
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "unexpected XML closing tag".to_string(),
+                    ));
+                }
+                depth -= 1;
             }
             Ok(Event::Text(e)) if in_a_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
@@ -393,7 +416,14 @@ fn extract_pptx_slide_xml(
             Ok(Event::CData(e)) if in_a_t => {
                 push_cdata_text(&mut out, &e, remaining)?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if !saw_element || depth != 0 || in_a_t {
+                    return Err(ExtractError::MalformedInput(
+                        "truncated PPTX XML: unexpected EOF with unclosed elements".to_string(),
+                    ));
+                }
+                break;
+            }
             Err(err) => {
                 return Err(ExtractError::MalformedInput(format!(
                     "XML parse error: {err}"
@@ -414,6 +444,7 @@ fn parse_shared_strings(
     let mut reader = Reader::from_str(xml);
     let mut strings = Vec::new();
     let mut depth = 0usize;
+    let mut saw_element = false;
     let mut in_si = false;
     let mut in_t = false;
     let mut current_si = String::new();
@@ -423,6 +454,7 @@ fn parse_shared_strings(
         check_cancelled(cancel)?;
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
@@ -439,6 +471,7 @@ fn parse_shared_strings(
                 }
             }
             Ok(Event::Empty(e)) => {
+                saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
@@ -457,7 +490,12 @@ fn parse_shared_strings(
                     }
                     _ => {}
                 }
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "unexpected XML closing tag".to_string(),
+                    ));
+                }
+                depth -= 1;
             }
             Ok(Event::Text(e)) if in_si && in_t => {
                 push_unescaped_text(&mut current_si, &e, &mut remaining)?;
@@ -465,7 +503,15 @@ fn parse_shared_strings(
             Ok(Event::CData(e)) if in_si && in_t => {
                 push_cdata_text(&mut current_si, &e, &mut remaining)?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if !saw_element || depth != 0 || in_si || in_t {
+                    return Err(ExtractError::MalformedInput(
+                        "truncated XLSX sharedStrings XML: unexpected EOF with unclosed elements"
+                            .to_string(),
+                    ));
+                }
+                break;
+            }
             Err(err) => {
                 return Err(ExtractError::MalformedInput(format!(
                     "XML parse error: {err}"
@@ -488,6 +534,7 @@ fn extract_xlsx_sheet_xml(
     let mut reader = Reader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
+    let mut saw_element = false;
     let mut in_row = false;
     let mut row_buf = String::new();
     let mut cell_type = String::new();
@@ -501,6 +548,7 @@ fn extract_xlsx_sheet_xml(
         check_cancelled(cancel)?;
         match reader.read_event() {
             Ok(Event::Start(e)) => {
+                saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
@@ -540,6 +588,7 @@ fn extract_xlsx_sheet_xml(
                 }
             }
             Ok(Event::Empty(_)) => {
+                saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
@@ -585,7 +634,12 @@ fn extract_xlsx_sheet_xml(
                     }
                     _ => {}
                 }
-                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "unexpected XML closing tag".to_string(),
+                    ));
+                }
+                depth -= 1;
             }
             Ok(Event::Text(e)) if in_cell && (in_v || in_t) => {
                 push_unescaped_text(&mut cell_buf, &e, &mut cell_budget)?;
@@ -593,7 +647,22 @@ fn extract_xlsx_sheet_xml(
             Ok(Event::CData(e)) if in_cell && (in_v || in_t) => {
                 push_cdata_text(&mut cell_buf, &e, &mut cell_budget)?;
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if !saw_element
+                    || depth != 0
+                    || in_row
+                    || in_cell
+                    || in_v
+                    || in_t
+                    || !row_buf.is_empty()
+                {
+                    return Err(ExtractError::MalformedInput(
+                        "truncated XLSX worksheet XML: unexpected EOF with unclosed elements"
+                            .to_string(),
+                    ));
+                }
+                break;
+            }
             Err(err) => {
                 return Err(ExtractError::MalformedInput(format!(
                     "XML parse error: {err}"

@@ -689,6 +689,125 @@ mod tests {
     }
 
     #[test]
+    fn rejects_truncated_ooxml_xml_at_eof() {
+        // 1. Truncated XLSX worksheet (unclosed <row>, <sheetData>, <worksheet>) must fail closed
+        let truncated_xlsx_sheet = build_test_zip(
+            &[(
+                "xl/worksheets/sheet1.xml",
+                br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>Secret</t></is></c>"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        assert!(matches!(
+            extract_text(
+                &truncated_xlsx_sheet,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "truncated-sheet.xlsx",
+                1000,
+                &ExtractLimits::default(),
+                None
+            ),
+            Err(ExtractError::MalformedInput(_))
+        ));
+
+        // 2. Truncated XLSX sharedStrings alongside valid sheet1 must fail closed
+        let truncated_xlsx_shared = build_test_zip(
+            &[
+                ("xl/sharedStrings.xml", br#"<sst><si><t>Unclosed"#),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    br#"<worksheet><sheetData><row><c t="s"><v>0</v></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+            ZipCompressionMode::Deflate,
+        );
+        assert!(matches!(
+            extract_text(
+                &truncated_xlsx_shared,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                "truncated-shared.xlsx",
+                1000,
+                &ExtractLimits::default(),
+                None
+            ),
+            Err(ExtractError::MalformedInput(_))
+        ));
+
+        // 3. Truncated DOCX document.xml must fail closed
+        let truncated_docx = build_test_zip(
+            &[(
+                "word/document.xml",
+                br#"<w:document><w:body><w:p><w:r><w:t>Truncated"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        assert!(matches!(
+            extract_text(
+                &truncated_docx,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "truncated.docx",
+                1000,
+                &ExtractLimits::default(),
+                None
+            ),
+            Err(ExtractError::MalformedInput(_))
+        ));
+
+        // 4. Truncated PPTX slide XML must fail closed
+        let truncated_pptx = build_test_zip(
+            &[(
+                "ppt/slides/slide1.xml",
+                br#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Truncated"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        assert!(matches!(
+            extract_text(
+                &truncated_pptx,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "truncated.pptx",
+                1000,
+                &ExtractLimits::default(),
+                None
+            ),
+            Err(ExtractError::MalformedInput(_))
+        ));
+
+        // 5. Empty or XML-declaration-only OOXML part must fail closed
+        for xml in [b"".as_slice(), br#"<?xml version="1.0" encoding="UTF-8"?>"#] {
+            let empty_docx =
+                build_test_zip(&[("word/document.xml", xml)], ZipCompressionMode::Store);
+            assert!(matches!(
+                extract_text(
+                    &empty_docx,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "empty.docx",
+                    1000,
+                    &ExtractLimits::default(),
+                    None
+                ),
+                Err(ExtractError::MalformedInput(_))
+            ));
+        }
+
+        // 6. Valid self-closing root XML succeeds with empty excerpt
+        let empty_sheet_xlsx = build_test_zip(
+            &[("xl/worksheets/sheet1.xml", br#"<worksheet/>"#)],
+            ZipCompressionMode::Deflate,
+        );
+        let empty_res = extract_text(
+            &empty_sheet_xlsx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "empty-sheet.xlsx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(empty_res.excerpt, "");
+    }
+
+    #[test]
     fn cooperative_cancellation_stops_extraction() {
         let cancel = AtomicBool::new(true);
         assert_eq!(
