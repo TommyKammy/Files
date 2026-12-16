@@ -5,7 +5,10 @@ import type {
 } from '../types/classification';
 import { pickStricterClassification } from '../utils/classification';
 import {
+  canContentEngineExtract,
+  ContentEngineError,
   getContentEngineClient,
+  resolveContentEngineDlpProfile,
   type ContentEngineEnvLike,
 } from './content-engine-client';
 import {
@@ -125,6 +128,109 @@ export function sanitizeBinaryToTextExcerpt(
   return normalized.slice(0, maxChars);
 }
 
+interface DetailedExcerptResult {
+  excerpt: string | null;
+  errorCode?: string;
+}
+
+async function extractSearchableExcerptDetailed(
+  storage: R2Bucket,
+  r2Key: string,
+  mimeType: string,
+  fileName: string,
+  sizeBytes?: number | null,
+  options?: { env?: ContentEngineEnvLike; tenantId?: string }
+): Promise<DetailedExcerptResult> {
+  const env = options?.env;
+  let dlpRequired = false;
+  if (env) {
+    try {
+      dlpRequired =
+        resolveContentEngineDlpProfile(env.CONTENT_ENGINE_DLP_PROFILE, 'not-required') ===
+        'required';
+    } catch (err) {
+      return {
+        excerpt: null,
+        errorCode: err instanceof ContentEngineError ? err.code : 'INVALID_CONFIG',
+      };
+    }
+  }
+
+  try {
+    const hasEngineUrl = Boolean(env?.CONTENT_ENGINE_BASE_URL?.trim());
+    if (hasEngineUrl || dlpRequired) {
+      if (!canContentEngineExtract(mimeType, fileName)) {
+        return { excerpt: null };
+      }
+      if (!hasEngineUrl) {
+        return { excerpt: null, errorCode: 'NOT_CONFIGURED' };
+      }
+      if (typeof sizeBytes === 'number' && sizeBytes > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
+        return { excerpt: null, errorCode: 'LIMIT_EXCEEDED' };
+      }
+      const obj = await storage.get(r2Key, {
+        range: { offset: 0, length: CONTENT_ENGINE_MAX_EXTRACT_BYTES + 1 },
+      });
+      if (!obj) {
+        return { excerpt: null, errorCode: 'OBJECT_MISSING' };
+      }
+      const buf = new Uint8Array(await obj.arrayBuffer());
+      if (buf.byteLength > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
+        return { excerpt: null, errorCode: 'LIMIT_EXCEEDED' };
+      }
+      const client = getContentEngineClient(env!);
+      const res = await client.extractText({
+        tenantId: options?.tenantId ?? 'system',
+        operationId: crypto.randomUUID(),
+        mimeType,
+        fileName,
+        maxOutputChars: MAX_EXCERPT_CHARS,
+        bytes: buf,
+      });
+      const trimmed = res.excerpt.trim();
+      return { excerpt: trimmed.length > 0 ? trimmed : null };
+    }
+
+    const ooxmlKind = detectOoxmlKind(mimeType, fileName);
+    if (ooxmlKind) {
+      if (typeof sizeBytes === 'number' && sizeBytes > MAX_OOXML_ZIP_BYTES) {
+        return { excerpt: null };
+      }
+      const obj = await storage.get(r2Key, {
+        range: { offset: 0, length: MAX_OOXML_ZIP_BYTES + 1 },
+      });
+      if (!obj) {
+        return { excerpt: null };
+      }
+      const buf = new Uint8Array(await obj.arrayBuffer());
+      if (buf.byteLength > MAX_OOXML_ZIP_BYTES) {
+        return { excerpt: null };
+      }
+      return { excerpt: await extractOoxmlText(buf, ooxmlKind) };
+    }
+
+    const dotIdx = fileName.lastIndexOf('.');
+    const extension = dotIdx >= 0 ? fileName.slice(dotIdx + 1).toLowerCase() : null;
+    if (!isPlainTextCandidate(mimeType, extension)) {
+      return { excerpt: null };
+    }
+
+    const obj = await storage.get(r2Key, {
+      range: { offset: 0, length: R2_RANGE_BYTES },
+    });
+    if (!obj) {
+      return { excerpt: null };
+    }
+    const buf = new Uint8Array(await obj.arrayBuffer());
+    return { excerpt: sanitizeBinaryToTextExcerpt(buf, R2_RANGE_BYTES) };
+  } catch (err) {
+    return {
+      excerpt: null,
+      errorCode: err instanceof ContentEngineError ? err.code : 'UNAVAILABLE',
+    };
+  }
+}
+
 /**
  * Extract searchable plain-text excerpt from an R2 object (plain-text or OOXML <= 5 MiB).
  * Never throws; returns null on unsupported types, oversize files, or extraction errors.
@@ -137,69 +243,15 @@ export async function extractSearchableExcerpt(
   sizeBytes?: number | null,
   options?: { env?: ContentEngineEnvLike; tenantId?: string }
 ): Promise<string | null> {
-  try {
-    if (options?.env?.CONTENT_ENGINE_BASE_URL?.trim()) {
-      if (typeof sizeBytes === 'number' && sizeBytes > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
-        return null;
-      }
-      const obj = await storage.get(r2Key, {
-        range: { offset: 0, length: CONTENT_ENGINE_MAX_EXTRACT_BYTES + 1 },
-      });
-      if (!obj) {
-        return null;
-      }
-      const buf = new Uint8Array(await obj.arrayBuffer());
-      if (buf.byteLength > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
-        return null;
-      }
-      const client = getContentEngineClient(options.env);
-      const res = await client.extractText({
-        tenantId: options.tenantId ?? 'system',
-        operationId: crypto.randomUUID(),
-        mimeType,
-        fileName,
-        maxOutputChars: MAX_EXCERPT_CHARS,
-        bytes: buf,
-      });
-      const trimmed = res.excerpt.trim();
-      return trimmed.length > 0 ? trimmed : null;
-    }
-
-    const ooxmlKind = detectOoxmlKind(mimeType, fileName);
-    if (ooxmlKind) {
-      if (typeof sizeBytes === 'number' && sizeBytes > MAX_OOXML_ZIP_BYTES) {
-        return null;
-      }
-      const obj = await storage.get(r2Key, {
-        range: { offset: 0, length: MAX_OOXML_ZIP_BYTES + 1 },
-      });
-      if (!obj) {
-        return null;
-      }
-      const buf = new Uint8Array(await obj.arrayBuffer());
-      if (buf.byteLength > MAX_OOXML_ZIP_BYTES) {
-        return null;
-      }
-      return await extractOoxmlText(buf, ooxmlKind);
-    }
-
-    const dotIdx = fileName.lastIndexOf('.');
-    const extension = dotIdx >= 0 ? fileName.slice(dotIdx + 1).toLowerCase() : null;
-    if (!isPlainTextCandidate(mimeType, extension)) {
-      return null;
-    }
-
-    const obj = await storage.get(r2Key, {
-      range: { offset: 0, length: R2_RANGE_BYTES },
-    });
-    if (!obj) {
-      return null;
-    }
-    const buf = new Uint8Array(await obj.arrayBuffer());
-    return sanitizeBinaryToTextExcerpt(buf, R2_RANGE_BYTES);
-  } catch {
-    return null;
-  }
+  const result = await extractSearchableExcerptDetailed(
+    storage,
+    r2Key,
+    mimeType,
+    fileName,
+    sizeBytes,
+    options
+  );
+  return result.excerpt;
 }
 
 interface PolicyRow {
@@ -298,9 +350,10 @@ export async function extractClassificationContext(
 
   let excerpt: string | null = null;
   let excerptIncluded = false;
+  let extractionErrorCode: string | undefined;
 
   if (mode === 'content_excerpt') {
-    const extracted = await extractSearchableExcerpt(
+    const detailed = await extractSearchableExcerptDetailed(
       bucket,
       input.r2ObjectKey,
       mimeType,
@@ -308,8 +361,9 @@ export async function extractClassificationContext(
       fileMeta.size_bytes,
       { env: options?.env, tenantId: input.tenantId }
     );
-    if (extracted) {
-      excerpt = extracted.slice(0, MAX_EXCERPT_CHARS);
+    extractionErrorCode = detailed.errorCode;
+    if (detailed.excerpt) {
+      excerpt = detailed.excerpt.slice(0, MAX_EXCERPT_CHARS);
       excerptIncluded = true;
     }
   }
@@ -329,5 +383,6 @@ export async function extractClassificationContext(
     ancestorFloorClassification,
     excerpt,
     excerptIncluded,
+    ...(extractionErrorCode ? { extractionErrorCode } : {}),
   };
 }

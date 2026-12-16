@@ -1,5 +1,6 @@
 import {
   ContentEngineError,
+  estimateZipRawBytes,
   estimateZipRequestBytes,
   getContentEngineClient,
   resolveContentEngineZipMode,
@@ -62,8 +63,14 @@ export async function buildZipArchiveWithAdapter(
     correlationId: input.correlationId,
   };
 
+  const limits = client.getZipTransportLimits();
+  const rawBytes = estimateZipRawBytes(zipRequest.entries);
   const estimatedBytes = estimateZipRequestBytes(zipRequest);
-  if (estimatedBytes > client.getMaxBodyBytes()) {
+  const exceedsLimit =
+    (limits.maxRawBytes !== null && rawBytes > limits.maxRawBytes) ||
+    estimatedBytes > limits.maxBodyBytes;
+
+  if (exceedsLimit) {
     if (mode === 'auto') {
       return {
         archiveBytes: buildZipArchive(input.entries),
@@ -74,7 +81,7 @@ export async function buildZipArchiveWithAdapter(
     throw new ContentEngineError(
       'LIMIT_EXCEEDED',
       413,
-      `estimated ZIP request payload (${estimatedBytes} bytes) exceeds CONTENT_ENGINE_MAX_BODY_BYTES (${client.getMaxBodyBytes()})`,
+      `ZIP serialization exceeds inline transport limit (raw=${rawBytes}, estimatedBody=${estimatedBytes}, maxBody=${limits.maxBodyBytes}, maxRaw=${limits.maxRawBytes ?? 'unbounded'})`,
       { retryable: false, correlationId: zipRequest.correlationId }
     );
   }

@@ -197,6 +197,8 @@ const MIN_INTERNAL_TOKEN_BYTES = 32;
 const DEFAULT_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_BODY_BYTES = 144 * 1024 * 1024;
 const HARD_MAX_BODY_BYTES = 160 * 1024 * 1024;
+export const WORKERS_SAFE_ZIP_RAW_BYTES = 16 * 1024 * 1024;
+export const WORKERS_SAFE_ZIP_BODY_BYTES = 24 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENCY = 8;
 const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3;
 const DEFAULT_CIRCUIT_RESET_MS = 15_000;
@@ -441,6 +443,27 @@ export function parseContentEngineConfig(env: ContentEngineEnvLike): ContentEngi
   };
 }
 
+export function isWorkersIsolateRuntime(): boolean {
+  const nav = (globalThis as { navigator?: { userAgent?: unknown } }).navigator;
+  if (nav && nav.userAgent === 'Cloudflare-Workers') {
+    return true;
+  }
+  return (
+    typeof (globalThis as { WebSocketPair?: unknown }).WebSocketPair !== 'undefined' &&
+    typeof (globalThis as { process?: unknown }).process === 'undefined'
+  );
+}
+
+export function estimateZipRawBytes(
+  entries: ReadonlyArray<Pick<ZipEntryInput, 'data'>>
+): number {
+  let total = 0;
+  for (const entry of entries) {
+    total += entry.data.byteLength;
+  }
+  return total;
+}
+
 export function estimateZipRequestBytes(
   req: Pick<ZipBuildRequest, 'tenantId' | 'operationId' | 'entries'>
 ): number {
@@ -537,6 +560,25 @@ export class ContentEngineClient {
 
   getMaxBodyBytes(): number {
     return this.config.maxBodyBytes;
+  }
+
+  getZipTransportLimits(): {
+    maxBodyBytes: number;
+    maxRawBytes: number | null;
+    workersBounded: boolean;
+  } {
+    if (isWorkersIsolateRuntime()) {
+      return {
+        maxBodyBytes: Math.min(this.config.maxBodyBytes, WORKERS_SAFE_ZIP_BODY_BYTES),
+        maxRawBytes: WORKERS_SAFE_ZIP_RAW_BYTES,
+        workersBounded: true,
+      };
+    }
+    return {
+      maxBodyBytes: this.config.maxBodyBytes,
+      maxRawBytes: null,
+      workersBounded: false,
+    };
   }
 
   getDiagnostics(): ContentEngineDiagnostics {
@@ -848,12 +890,22 @@ export class ContentEngineClient {
 
   async buildZip(req: ZipBuildRequest): Promise<ZipBuildResult> {
     const corrId = sanitizeCorrelationId(req.correlationId);
-    const estimatedBytes = estimateZipRequestBytes(req);
-    if (estimatedBytes > this.config.maxBodyBytes) {
+    const limits = this.getZipTransportLimits();
+    const rawBytes = estimateZipRawBytes(req.entries);
+    if (limits.maxRawBytes !== null && rawBytes > limits.maxRawBytes) {
       throw new ContentEngineError(
         'LIMIT_EXCEEDED',
         413,
-        `estimated ZIP request payload (${estimatedBytes} bytes) exceeds CONTENT_ENGINE_MAX_BODY_BYTES (${this.config.maxBodyBytes})`,
+        `ZIP input (${rawBytes} raw bytes) exceeds Workers isolate inline serialization limit (${limits.maxRawBytes} bytes)`,
+        { retryable: false, correlationId: corrId }
+      );
+    }
+    const estimatedBytes = estimateZipRequestBytes(req);
+    if (estimatedBytes > limits.maxBodyBytes) {
+      throw new ContentEngineError(
+        'LIMIT_EXCEEDED',
+        413,
+        `estimated ZIP request payload (${estimatedBytes} bytes) exceeds inline ZIP body limit (${limits.maxBodyBytes} bytes)`,
         { retryable: false, correlationId: corrId }
       );
     }

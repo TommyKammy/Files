@@ -9,9 +9,11 @@ import {
   ContentEngineClient,
   ContentEngineError,
   estimateZipRequestBytes,
+  isWorkersIsolateRuntime,
   parseContentEngineConfig,
   resetContentEngineClientsForTests,
   setContentEngineFetchForTests,
+  WORKERS_SAFE_ZIP_RAW_BYTES,
 } from '../src/services/content-engine-client';
 import { buildZipArchiveWithAdapter } from '../src/services/content-engine-zip';
 import { evaluateDlpRulesForFile } from '../src/services/dlp-scanner';
@@ -989,5 +991,107 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     expect(inspectAllowed.classification).toBe('confidential');
     expect(inspectAllowed.watermarkRequired).toBe(true);
     expect(inspectAllowed.watermarkText).toContain('ce-owner@ce.example.com');
+  });
+
+  it('PR #10 regression: required classification propagates extraction failure to retry even when /v1/dlp/scan succeeds', async () => {
+    let dlpScanCalled = false;
+    setContentEngineFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/extract')) {
+        return new Response(JSON.stringify({ message: 'extract overloaded' }), { status: 503 });
+      }
+      if (url.endsWith('/v1/dlp/scan')) {
+        dlpScanCalled = true;
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: 'should-not-run',
+            profile: 'required',
+            outcome: 'allow',
+            inputSha256: '0'.repeat(64),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 500 });
+    });
+
+    const requiredEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    const outcome = await handleClassifyFile(
+      {
+        type: 'classify_file',
+        tenantId: TENANT_ID,
+        fileId: 'ce-file-unset',
+        versionId: 'ce-fv-unset',
+        r2ObjectKey: `tenants/${TENANT_ID}/ce/sample.txt`,
+        mimeType: 'text/plain',
+        fileName: 'pending.txt',
+        extension: 'txt',
+      },
+      requiredEnv
+    );
+    expect(outcome).toBe('retry');
+    expect(dlpScanCalled).toBe(false);
+
+    const fileAfterRetry = await env.DB.prepare(
+      'SELECT classification FROM files WHERE tenant_id = ? AND id = ?'
+    )
+      .bind(TENANT_ID, 'ce-file-unset')
+      .first<{ classification: string }>();
+    expect(fileAfterRetry?.classification).toBe('unset');
+  });
+
+  it('PR #10 regression: Workers isolate enforces inline ZIP serialization memory cap cleanly in auto and required modes', async () => {
+    expect(isWorkersIsolateRuntime()).toBe(true);
+
+    let fetchCalled = false;
+    setContentEngineFetchForTests(async () => {
+      fetchCalled = true;
+      return new Response('{}', { status: 500 });
+    });
+
+    // 16 MiB + 1 KiB exceeds Workers isolate inline JSON threshold even under 144 MiB default server cap
+    const overWorkersCapPayload = new Uint8Array(WORKERS_SAFE_ZIP_RAW_BYTES + 1024);
+
+    const autoZip = await buildZipArchiveWithAdapter(
+      {
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_ZIP_MODE: 'auto',
+      },
+      {
+        tenantId: TENANT_ID,
+        operationId: 'zip-workers-auto-cap',
+        maxTotalBytes: 100 * 1024 * 1024,
+        entries: [{ path: 'large.bin', data: overWorkersCapPayload }],
+      }
+    );
+    expect(autoZip.usedEngine).toBe(false);
+    expect(autoZip.archiveBytes.byteLength).toBeGreaterThan(overWorkersCapPayload.byteLength);
+    expect(fetchCalled).toBe(false);
+
+    await expect(
+      buildZipArchiveWithAdapter(
+        {
+          CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+          CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+          CONTENT_ENGINE_ZIP_MODE: 'required',
+        },
+        {
+          tenantId: TENANT_ID,
+          operationId: 'zip-workers-req-cap',
+          maxTotalBytes: 100 * 1024 * 1024,
+          entries: [{ path: 'large.bin', data: overWorkersCapPayload }],
+        }
+      )
+    ).rejects.toMatchObject({ code: 'LIMIT_EXCEEDED', status: 413 });
+    expect(fetchCalled).toBe(false);
   });
 });

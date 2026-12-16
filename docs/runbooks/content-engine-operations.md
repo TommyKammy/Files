@@ -11,7 +11,7 @@
 | `CONTENT_ENGINE_BASE_URL` | 未設定 | `http://` または `https://`（資格情報・query/hash 禁止）。未設定時は既存 TS 実装または `not-required`（`AC-15`）で動作 |
 | `CONTENT_ENGINE_INTERNAL_TOKEN` | **必須（URL 設定時）** | UTF-8 32 bytes 以上・制御文字禁止。`/v1/*` の `Authorization: Bearer` 認証に使用 |
 | `CONTENT_ENGINE_TIMEOUT_MS` | `5000` | `100`〜`300000` ms（`fetch` からボディ読取完了までを `AbortController` で保護） |
-| `CONTENT_ENGINE_MAX_BODY_BYTES` | `150994944` (144 MiB) | `1`〜`167772160`（160 MiB。100 MiB 生 ZIP 入力の Base64 + JSON 封筒上限） |
+| `CONTENT_ENGINE_MAX_BODY_BYTES` | `150994944` (144 MiB) | `1`〜`167772160`（160 MiB。Node.js Control Plane では 100 MiB 生 ZIP 入力まで送信可能。Workers 環境では 128 MiB isolate 保護のため 16 MiB raw / 24 MiB JSON を上限制約とし、`auto` 時は Edge ZIP に自動フォールバック、`required` 時は `413 LIMIT_EXCEEDED`） |
 | `CONTENT_ENGINE_MAX_CONCURRENCY` | `8` | `1`〜`256`（Control Plane 側バルクヘッド。超過時は `503 CONCURRENCY_LIMIT`） |
 | `CONTENT_ENGINE_CIRCUIT_FAILURE_THRESHOLD` | `3` | `1`〜`50`（連続可用性障害回数。`400/413/422` の入力起因エラーでは開かない） |
 | `CONTENT_ENGINE_CIRCUIT_RESET_MS` | `15000` | `500`〜`300000` ms（`open` → 単一 `half_open` プローブ遷移の冷却時間） |

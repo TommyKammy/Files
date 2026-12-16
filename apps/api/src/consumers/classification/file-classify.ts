@@ -61,6 +61,9 @@ export async function handleClassifyFile(
     dlpProfileRequired =
       resolveContentEngineDlpProfile(env.CONTENT_ENGINE_DLP_PROFILE, 'not-required') ===
       'required';
+    if (dlpProfileRequired && ctx.extractionErrorCode) {
+      return 'retry';
+    }
     const dlp = await evaluateDlpRulesForFile(
       env.DB,
       msg.tenantId,
