@@ -171,6 +171,7 @@ struct PdfTextState {
     in_text_object: bool,
     pending_strings: Vec<String>,
     pending_bytes: usize,
+    last_operand_name: Option<Vec<u8>>,
 }
 
 impl PdfTextState {
@@ -227,7 +228,6 @@ fn extract_text_operators_with_state(
 ) -> Result<(), ExtractError> {
     let mut i = 0usize;
     let mut iter_count = 0usize;
-    let mut last_operand_name: Option<Vec<u8>> = None;
     let max_expanded_bytes = ctx.max_expanded_bytes;
 
     while i < stream_bytes.len() {
@@ -248,7 +248,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'(' {
-            last_operand_name = None;
+            state.last_operand_name = None;
             if state.in_text_object {
                 let (s, next) = parse_pdf_literal_string(stream_bytes, i);
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
@@ -259,7 +259,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if stream_bytes.get(i..i + 2) == Some(b"<<") {
-            last_operand_name = None;
+            state.last_operand_name = None;
             let dict_end = parse_pdf_dict_end(stream_bytes, i).ok_or_else(|| {
                 ExtractError::MalformedInput(
                     "unterminated inline PDF dictionary in content stream".to_string(),
@@ -269,7 +269,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'<' {
-            last_operand_name = None;
+            state.last_operand_name = None;
             if state.in_text_object {
                 let (s, next) = parse_pdf_hex_string(stream_bytes, i);
                 state.push_pending(s, out.len(), max_expanded_bytes)?;
@@ -280,7 +280,7 @@ fn extract_text_operators_with_state(
             continue;
         }
         if b == b'[' {
-            last_operand_name = None;
+            state.last_operand_name = None;
             let mut arr_text = String::new();
             let arr_budget =
                 max_expanded_bytes.saturating_sub(out.len().saturating_add(state.pending_bytes));
@@ -339,7 +339,8 @@ fn extract_text_operators_with_state(
         }
         if b == b'/' {
             let name_end = skip_pdf_name(stream_bytes, i);
-            last_operand_name = Some(decode_pdf_name(&stream_bytes[i + 1..name_end])?.into_owned());
+            state.last_operand_name =
+                Some(decode_pdf_name(&stream_bytes[i + 1..name_end])?.into_owned());
             i = name_end;
             continue;
         }
@@ -347,15 +348,15 @@ fn extract_text_operators_with_state(
         let tok_start = i;
         i = read_pdf_word_end(stream_bytes, i);
         if i == tok_start {
-            last_operand_name = None;
+            state.last_operand_name = None;
             i += 1;
             continue;
         }
         let tok = &stream_bytes[tok_start..i];
         let op_name = if tok == b"Do" {
-            last_operand_name.take()
+            state.last_operand_name.take()
         } else {
-            last_operand_name = None;
+            state.last_operand_name = None;
             None
         };
         match tok {
@@ -2284,5 +2285,25 @@ mod tests {
             extract_pdf_text(cyclic_form_pdf, &ExtractLimits::default(), None),
             Err(ExtractError::MalformedInput(_))
         ));
+
+        // 3. Form XObject `/Name Do` split across `/Contents` stream array boundaries
+        let split_do_pdf = b"%PDF-1.4\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm1 6 0 R >> >> /Contents [4 0 R 5 0 R] >>\nendobj\n\
+            4 0 obj\n<< /Length 5 >>\nstream\n/Fm1 \nendstream\nendobj\n\
+            5 0 obj\n<< /Length 2 >>\nstream\nDo\nendstream\nendobj\n\
+            6 0 obj\n<< /Subtype /Form /Length 16 >>\nstream\nBT (Hello) Tj ET\nendstream\nendobj\n\
+            trailer\n<< /Root 1 0 R >>\n";
+        let res_split_do = crate::extract_text(
+            split_do_pdf,
+            "application/pdf",
+            "split-do.pdf",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_split_do.excerpt, "Hello");
     }
 }
