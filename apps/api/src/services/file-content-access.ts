@@ -342,7 +342,7 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
     }
 
     const scanText = scanBody ? `${fileName}\n${scanBody}` : fileName;
-    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs);
+    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs, scanText);
 
     const scanRes = await client.scanDlp({
       tenantId,

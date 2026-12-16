@@ -22,6 +22,7 @@ import {
 } from '../src/services/content-engine-zip';
 import {
   evaluateDlpRulesForFile,
+  partitionDlpRulesForEngine,
   scanLegacyCustomPattern,
   scanText,
   validateCustomPattern,
@@ -2329,5 +2330,131 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       .first<{ metadata_json: string }>();
     expect(wopiAudit?.metadata_json).toContain('"dlpDegraded":true');
     expect(wopiAudit?.metadata_json).toContain('LIMIT_EXCEEDED');
+  });
+
+  it('PR #10 regression (4949452918): preserves UTF-16 custom regex matching on supplementary Unicode text', async () => {
+    expect(scanText('custom_regex', 'S..CRET', 'S😀CRET')).toEqual({
+      matched: true,
+      matchCount: 1,
+    });
+
+    const ruleSpec = {
+      ruleId: 'ce-rule-utf16-surrogate',
+      ruleName: 'UTF-16 Surrogate Pattern',
+      patternType: 'custom_regex' as const,
+      customPattern: 'S..CRET',
+      action: 'escalate_confidential' as const,
+    };
+
+    const bmpPartition = partitionDlpRulesForEngine([ruleSpec], 'a.txt\nS12CRET');
+    expect(bmpPartition.engineRules.map((r) => r.ruleId)).toEqual(['ce-rule-utf16-surrogate']);
+    expect(bmpPartition.legacyZeroLengthRules).toHaveLength(0);
+
+    const astralPartition = partitionDlpRulesForEngine([ruleSpec], 'a.txt\nS😀CRET');
+    expect(astralPartition.engineRules).toHaveLength(0);
+    expect(astralPartition.legacyZeroLengthRules.map((r) => r.ruleId)).toEqual([
+      'ce-rule-utf16-surrogate',
+    ]);
+
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, 'UTF-16 Surrogate Pattern', 'custom_regex', 'S..CRET', 'escalate_confidential', 1, ?, ?, ?)`
+    )
+      .bind(ruleSpec.ruleId, TENANT_ID, OWNER_ID, nowIso, nowIso)
+      .run();
+
+    try {
+      setContentEngineFetchForTests(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId?: string;
+          rules?: unknown[];
+        };
+        if (url.endsWith('/v1/extract')) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              extractor: 'plain_text',
+              charCount: 8,
+              truncated: false,
+              inputSha256: '0'.repeat(64),
+              excerpt: 'S😀CRET',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        // Routed to JS UTF-16 compat evaluator because the extracted text contains surrogate pairs
+        expect(reqBody.rules).toHaveLength(0);
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            profile: 'required',
+            outcome: 'allow',
+            inputSha256: 'a'.repeat(64),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      });
+
+      const reqEnv = buildTestEnv({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_DLP_PROFILE: 'required',
+      });
+
+      const deliveryResult = await inspectBufferedDeliveryContentWithDlp({
+        env: reqEnv,
+        tenantId: TENANT_ID,
+        actor: { id: OWNER_ID, email: 'ce-owner@ce.example.com', ipAddress: '127.0.0.1' },
+        fileId: 'ce-file-1',
+        intent: 'download',
+        fileName: 'a.txt',
+        contentType: 'text/plain',
+        classification: 'internal',
+        profile: 'required',
+        nowIso,
+        bytes: new TextEncoder().encode('S😀CRET'),
+        knownByteLength: 9,
+      });
+      expect(deliveryResult.ok).toBe(true);
+      if (deliveryResult.ok) {
+        expect(deliveryResult.classification).toBe('confidential');
+      }
+
+      await env.DB.prepare(
+        "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .run();
+
+      const evalResult = await evaluateDlpRulesForFile(
+        env.DB,
+        TENANT_ID,
+        {
+          fileId: 'ce-file-1',
+          fileName: 'a.txt',
+          excerpt: 'S😀CRET',
+          actorId: OWNER_ID,
+        },
+        { env: reqEnv, profile: 'required', classification: 'internal' }
+      );
+      expect(evalResult.matchedRuleIds).toContain(ruleSpec.ruleId);
+      expect(evalResult.escalated).toBe(true);
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM dlp_rules WHERE tenant_id = ? AND id = ?').bind(
+          TENANT_ID,
+          ruleSpec.ruleId
+        ),
+        env.DB.prepare(
+          "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+        ).bind(TENANT_ID),
+      ]);
+    }
   });
 });

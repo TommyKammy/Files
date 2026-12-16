@@ -154,7 +154,34 @@ function hasJsAsciiClassOrBoundary(pattern: string): boolean {
   return /(^|[^\\])(?:\\\\)*\\[bBwWdD]/.test(pattern);
 }
 
-export function partitionDlpRulesForEngine(rules: readonly DlpRuleSpec[]): {
+function requiresJsRegexCompatForText(pattern: string, text?: string): boolean {
+  if (
+    hasJsAsciiClassOrBoundary(pattern) ||
+    /\\u[dD][89a-fA-F][0-9a-fA-F]{2}/.test(pattern)
+  ) {
+    return true;
+  }
+  if (text === undefined) {
+    return false;
+  }
+  // Supplementary Unicode characters (surrogate pairs) diverge between JS UTF-16 `.` / range semantics and Rust char semantics.
+  if (/[\uD800-\uDFFF]/.test(text)) {
+    return true;
+  }
+  // JS `\s`/`\S` matches BOM (`\uFEFF`), whereas Rust `regex` excludes it; JS `.` excludes `\r`/`\u2028`/`\u2029`.
+  if (text.includes('\uFEFF') && /(^|[^\\])(?:\\\\)*\\[sS]/.test(pattern)) {
+    return true;
+  }
+  if (/[\r\u2028\u2029]/.test(text) && /(^|[^\\])(?:\\\\)*\./.test(pattern)) {
+    return true;
+  }
+  return false;
+}
+
+export function partitionDlpRulesForEngine(
+  rules: readonly DlpRuleSpec[],
+  text?: string
+): {
   engineRules: DlpRuleSpec[];
   legacyZeroLengthRules: DlpRuleSpec[];
 } {
@@ -167,7 +194,7 @@ export function partitionDlpRulesForEngine(rules: readonly DlpRuleSpec[]): {
     }
     if (
       validateCustomPattern(rule.customPattern) === null &&
-      !hasJsAsciiClassOrBoundary(rule.customPattern ?? '')
+      !requiresJsRegexCompatForText(rule.customPattern ?? '', text)
     ) {
       engineRules.push(rule);
     } else if (validateCustomPatternSafety(rule.customPattern) === null) {
@@ -393,7 +420,7 @@ export async function evaluateDlpRulesForFile(
       action: r.action,
     }));
 
-    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs);
+    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs, text);
 
     let scanRes;
     try {
