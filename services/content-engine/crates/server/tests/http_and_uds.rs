@@ -1,6 +1,9 @@
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use files_content_engine_contracts::{ApiErrorResponse, HealthResponse, SCHEMA_VERSION};
+use files_content_engine_contracts::{
+    ApiErrorResponse, DlpOutcome, DlpScanResponse, ExtractTextResponse, HealthResponse,
+    SCHEMA_VERSION,
+};
 use files_content_engine_server::app::{build_router, AppState, CORRELATION_ID_HEADER};
 use files_content_engine_server::config::{BindTarget, ServerConfig};
 use http_body_util::BodyExt;
@@ -82,8 +85,8 @@ async fn health_returns_200_without_auth() {
     assert_eq!(health.schema_version, SCHEMA_VERSION);
     assert_eq!(health.status, "ok");
     assert!(health.capabilities.zip);
-    assert!(!health.capabilities.extract);
-    assert!(!health.capabilities.dlp);
+    assert!(health.capabilities.extract);
+    assert!(health.capabilities.dlp);
     assert_eq!(health.limits.max_body_bytes, 1024 * 1024);
     assert_eq!(health.limits.max_concurrency, 8);
 }
@@ -211,13 +214,21 @@ async fn oversized_body_returns_413_payload_too_large() {
 }
 
 #[tokio::test]
-async fn valid_requests_return_501_fail_closed_and_echo_correlation_id() {
+async fn object_key_requests_return_501_and_echo_correlation_id() {
     let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+    let extract_with_key = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-key",
+        "mimeType": "text/plain",
+        "fileName": "doc.txt",
+        "maxOutputChars": 3000,
+        "objectKey": "tenants/tenant-1/files/f1"
+    });
 
     let cases = [
-        ("/v1/dlp/scan", valid_dlp_payload("required"), "corr-dlp-1"),
         ("/v1/zip", valid_zip_payload(), "corr-zip-1"),
-        ("/v1/extract", valid_extract_payload(), "corr-ext-1"),
+        ("/v1/extract", extract_with_key, "corr-ext-1"),
     ];
 
     for (path, payload, corr) in cases {
@@ -339,8 +350,8 @@ async fn unix_socket_serves_health_and_v1_with_0600_mode_and_cleans_up() {
     let mut buf2 = Vec::new();
     stream2.read_to_end(&mut buf2).await.unwrap();
     let dlp_resp = String::from_utf8(buf2).unwrap();
-    assert!(dlp_resp.starts_with("HTTP/1.1 501 Not Implemented"));
-    assert!(dlp_resp.contains("\"NOT_IMPLEMENTED\""));
+    assert!(dlp_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(dlp_resp.contains("\"outcome\":\"allow\""));
 
     // Graceful shutdown and cleanup verification
     let _ = tx.send(());
@@ -636,4 +647,306 @@ async fn v1_zip_rejects_invalid_base64_size_mismatch_zip_slip_and_bad_timestamp(
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(err.code, "INVALID_REQUEST");
     }
+}
+
+#[tokio::test]
+async fn v1_extract_handles_plain_text_ooxml_pdf_and_negative_cases() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    let app = build_router(AppState::new(make_config(4 * 1024 * 1024, 8)));
+
+    // 1. Plain text
+    let plain_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_extract_payload()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::OK);
+    let extracted: ExtractTextResponse =
+        serde_json::from_slice(&plain_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(extracted.extractor, "plain_text");
+    assert_eq!(extracted.excerpt, "hello");
+
+    // 2. Build a real .docx via /v1/zip and feed it into /v1/extract
+    let docx_xml =
+        "<w:document><w:body><w:p><w:t>Extracted DOCX 本文</w:t></w:p></w:body></w:document>";
+    let zip_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-mk-docx",
+        "compression": "deflate",
+        "maxTotalBytes": 1024 * 1024,
+        "entries": [{
+            "archivePath": "word/document.xml",
+            "sizeBytes": docx_xml.len(),
+            "payloadBase64": B64.encode(docx_xml.as_bytes())
+        }]
+    });
+    let docx_zip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&zip_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(docx_zip_resp.status(), StatusCode::OK);
+    let docx_bytes = docx_zip_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+
+    let ext_docx_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-docx",
+        "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "fileName": "spec.docx",
+        "maxOutputChars": 1000,
+        "payloadBase64": B64.encode(&docx_bytes)
+    });
+    let ext_docx_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&ext_docx_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext_docx_resp.status(), StatusCode::OK);
+    let ext_docx: ExtractTextResponse = serde_json::from_slice(
+        &ext_docx_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(ext_docx.extractor, "ooxml_docx");
+    assert_eq!(ext_docx.excerpt, "Extracted DOCX 本文");
+
+    // 3. PDF
+    let pdf_bytes =
+        b"%PDF-1.4\n1 0 obj\n<< /Length 25 >>\nstream\nBT (PDF OK) Tj ET\nendstream\nendobj\n";
+    let ext_pdf_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-pdf",
+        "mimeType": "application/pdf",
+        "fileName": "report.pdf",
+        "maxOutputChars": 1000,
+        "payloadBase64": B64.encode(pdf_bytes)
+    });
+    let ext_pdf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&ext_pdf_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext_pdf_resp.status(), StatusCode::OK);
+    let ext_pdf: ExtractTextResponse =
+        serde_json::from_slice(&ext_pdf_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ext_pdf.extractor, "pdf");
+    assert_eq!(ext_pdf.excerpt, "PDF OK");
+
+    // 4. Invalid UTF-8 -> 400 INVALID_REQUEST
+    let bad_utf8_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-bad-utf8",
+        "mimeType": "text/plain",
+        "fileName": "bad.txt",
+        "maxOutputChars": 1000,
+        "payloadBase64": B64.encode([0xff_u8, 0xfe])
+    });
+    let bad_utf8_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&bad_utf8_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_utf8_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Unsupported binary -> 422 UNSUPPORTED_FORMAT
+    let img_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-img",
+        "mimeType": "image/png",
+        "fileName": "img.png",
+        "maxOutputChars": 1000,
+        "payloadBase64": B64.encode(b"\x89PNG\r\n\x1a\n")
+    });
+    let img_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&img_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn v1_dlp_scan_enforces_profiles_redos_safety_and_pii_non_leakage() {
+    let app = build_router(AppState::new(make_config(4 * 1024 * 1024, 8)));
+
+    // 1. Required profile escalates on credit card without echoing raw PAN
+    let req_cc = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-dlp-cc",
+        "classification": "confidential",
+        "profile": "required",
+        "text": "Sensitive PAN 4111-1111-1111-1111 attached",
+        "rules": [{
+            "ruleId": "r-cc",
+            "ruleName": "Credit Card",
+            "patternType": "builtin_credit_card",
+            "action": "escalate_confidential"
+        }]
+    });
+    let resp_cc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&req_cc).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_cc.status(), StatusCode::OK);
+    let body_bytes = resp_cc.into_body().collect().await.unwrap().to_bytes();
+    let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+    assert!(!body_str.contains("4111"));
+    let parsed: DlpScanResponse = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(parsed.outcome, DlpOutcome::Escalate);
+    assert!(parsed.matched);
+    assert_eq!(parsed.findings[0].match_count, 1);
+
+    // 2. not-required returns uninspected
+    let resp_nr = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&valid_dlp_payload("not-required")).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_nr.status(), StatusCode::OK);
+    let nr_parsed: DlpScanResponse =
+        serde_json::from_slice(&resp_nr.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(nr_parsed.outcome, DlpOutcome::Uninspected);
+
+    // 3. Invalid custom regex fails closed with 400 INVALID_REQUEST
+    let req_bad_re = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-dlp-bad-re",
+        "classification": "confidential",
+        "profile": "required",
+        "text": "abc",
+        "rules": [{
+            "ruleId": "r-bad",
+            "ruleName": "Lookaround",
+            "patternType": "custom_regex",
+            "customPattern": "(?=abc)abc",
+            "action": "alert"
+        }]
+    });
+    let resp_bad_re = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&req_bad_re).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_bad_re.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Oversized text under required profile fails closed with 413 LIMIT_EXCEEDED
+    let big_text = "a".repeat(1024 * 1024 + 1);
+    let req_big = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-dlp-big",
+        "classification": "confidential",
+        "profile": "required",
+        "text": big_text,
+        "rules": []
+    });
+    let resp_big = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&req_big).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }

@@ -9,10 +9,12 @@ use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use files_content_engine_contracts::{
-    sanitize_correlation_id, ApiErrorResponse, DlpScanRequest, EngineCapabilities, EngineLimits,
-    ExtractTextRequest, HealthResponse, ZipBuildRequest, ZipCompressionMode, CONTRACT_VERSION,
-    MAX_ZIP_ENTRIES_LIMIT, SCHEMA_VERSION, SERVICE_NAME,
+    sanitize_correlation_id, ApiErrorResponse, DlpScanRequest, DlpScanResponse, EngineCapabilities,
+    EngineLimits, ExtractTextRequest, ExtractTextResponse, HealthResponse, ZipBuildRequest,
+    ZipCompressionMode, CONTRACT_VERSION, MAX_ZIP_ENTRIES_LIMIT, SCHEMA_VERSION, SERVICE_NAME,
 };
+use files_content_engine_dlp::{scan_dlp, DlpError, DlpLimits};
+use files_content_engine_extractor::{extract_text, ExtractError, ExtractLimits};
 use files_content_engine_zip::{StreamingZipWriter, ZipError, ZipLimits};
 use serde::de::DeserializeOwned;
 use std::io::Cursor;
@@ -242,8 +244,8 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
         status: "ok".to_string(),
         capabilities: EngineCapabilities {
             zip: true,
-            extract: false,
-            dlp: false,
+            extract: true,
+            dlp: true,
         },
         limits: EngineLimits {
             max_body_bytes: state.config.max_body_bytes,
@@ -423,47 +425,205 @@ fn map_zip_error(err: ZipError) -> ZipBuildTaskError {
     }
 }
 
-async fn extract_stub_handler(
-    req_ext: axum::Extension<CorrelationId>,
-    StrictJson(payload): StrictJson<ExtractTextRequest>,
-) -> Response {
-    if let Err(err) = payload.validate() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "INVALID_REQUEST",
-            err.to_string(),
-            req_ext.0 .0,
-        );
-    }
-
-    error_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "NOT_IMPLEMENTED",
-        "extract endpoint skeleton is reserved for Phase 1 Issue 1.3",
-        req_ext.0 .0,
-    )
+enum ExtractTaskError {
+    BadRequest(String),
+    UnsupportedFormat(String),
+    LimitExceeded(String),
+    Cancelled,
 }
 
-async fn dlp_scan_stub_handler(
+fn map_extract_error(err: ExtractError) -> ExtractTaskError {
+    match err {
+        ExtractError::InvalidUtf8 | ExtractError::MalformedInput(_) => {
+            ExtractTaskError::BadRequest(err.to_string())
+        }
+        ExtractError::UnsupportedFormat(_) => ExtractTaskError::UnsupportedFormat(err.to_string()),
+        ExtractError::LimitExceeded(_) => ExtractTaskError::LimitExceeded(err.to_string()),
+        ExtractError::Cancelled => ExtractTaskError::Cancelled,
+    }
+}
+
+async fn extract_handler(
     req_ext: axum::Extension<CorrelationId>,
-    StrictJson(payload): StrictJson<DlpScanRequest>,
+    req_permit: Option<axum::Extension<RequestPermit>>,
+    StrictJson(payload): StrictJson<ExtractTextRequest>,
 ) -> Response {
+    let corr_id = req_ext.0 .0;
+
     if let Err(err) = payload.validate() {
         return error_response(
             StatusCode::BAD_REQUEST,
             "INVALID_REQUEST",
             err.to_string(),
-            req_ext.0 .0,
+            corr_id,
         );
     }
 
-    // Fail-closed for all profiles (including `required`): never allow or downgrade.
-    error_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "NOT_IMPLEMENTED",
-        "dlp scan endpoint skeleton is reserved for Phase 1 Issue 1.3",
-        req_ext.0 .0,
-    )
+    if payload.object_key.is_some() {
+        return error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "NOT_IMPLEMENTED",
+            "objectKey storage fetch is reserved for Phase 1 Issue 1.4",
+            corr_id,
+        );
+    }
+
+    let operation_id = payload.operation_id.clone();
+    let mime_type = payload.mime_type.clone();
+    let file_name = payload.file_name.clone();
+    let max_output_chars = payload.max_output_chars;
+    let b64 = match payload.payload_base64 {
+        Some(b) => b,
+        None => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "INVALID_REQUEST",
+                "missing payloadBase64",
+                corr_id,
+            );
+        }
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let blocking_permit = req_permit.map(|ext| ext.0);
+
+    let extract_result =
+        tokio::task::spawn_blocking(move || -> Result<ExtractTextResponse, ExtractTaskError> {
+            let _held_permit = blocking_permit;
+            let raw_bytes = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                ExtractTaskError::BadRequest("invalid base64 payloadBase64".to_string())
+            })?;
+
+            let extracted = extract_text(
+                &raw_bytes,
+                &mime_type,
+                &file_name,
+                max_output_chars,
+                &ExtractLimits::default(),
+                Some(&cancel_flag),
+            )
+            .map_err(map_extract_error)?;
+
+            Ok(ExtractTextResponse {
+                schema_version: SCHEMA_VERSION,
+                operation_id,
+                extractor: extracted.extractor,
+                char_count: extracted.char_count,
+                truncated: extracted.truncated,
+                input_sha256: extracted.input_sha256,
+                excerpt: extracted.excerpt,
+            })
+        })
+        .await;
+
+    match extract_result {
+        Ok(Ok(resp)) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(resp),
+        )
+            .into_response(),
+        Ok(Err(ExtractTaskError::BadRequest(msg))) => {
+            error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg, corr_id)
+        }
+        Ok(Err(ExtractTaskError::UnsupportedFormat(msg))) => error_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "UNSUPPORTED_FORMAT",
+            msg,
+            corr_id,
+        ),
+        Ok(Err(ExtractTaskError::LimitExceeded(msg))) => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "LIMIT_EXCEEDED",
+            msg,
+            corr_id,
+        ),
+        Ok(Err(ExtractTaskError::Cancelled)) => error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "REQUEST_TIMEOUT",
+            "content engine request timed out",
+            corr_id,
+        ),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "EXTRACT_FAILED",
+            "extract worker execution failed",
+            corr_id,
+        ),
+    }
+}
+
+enum DlpTaskError {
+    BadRequest(String),
+    LimitExceeded(String),
+    Cancelled,
+}
+
+fn map_dlp_error(err: DlpError) -> DlpTaskError {
+    match err {
+        DlpError::InvalidRulePattern { .. } => DlpTaskError::BadRequest(err.to_string()),
+        DlpError::LimitExceeded(_) => DlpTaskError::LimitExceeded(err.to_string()),
+        DlpError::Cancelled => DlpTaskError::Cancelled,
+    }
+}
+
+async fn dlp_scan_handler(
+    req_ext: axum::Extension<CorrelationId>,
+    req_permit: Option<axum::Extension<RequestPermit>>,
+    StrictJson(payload): StrictJson<DlpScanRequest>,
+) -> Response {
+    let corr_id = req_ext.0 .0;
+
+    if let Err(err) = payload.validate() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            err.to_string(),
+            corr_id,
+        );
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let blocking_permit = req_permit.map(|ext| ext.0);
+
+    let dlp_result =
+        tokio::task::spawn_blocking(move || -> Result<DlpScanResponse, DlpTaskError> {
+            let _held_permit = blocking_permit;
+            scan_dlp(&payload, &DlpLimits::default(), Some(&cancel_flag)).map_err(map_dlp_error)
+        })
+        .await;
+
+    match dlp_result {
+        Ok(Ok(resp)) => (
+            StatusCode::OK,
+            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(resp),
+        )
+            .into_response(),
+        Ok(Err(DlpTaskError::BadRequest(msg))) => {
+            error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg, corr_id)
+        }
+        Ok(Err(DlpTaskError::LimitExceeded(msg))) => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "LIMIT_EXCEEDED",
+            msg,
+            corr_id,
+        ),
+        Ok(Err(DlpTaskError::Cancelled)) => error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "REQUEST_TIMEOUT",
+            "content engine request timed out",
+            corr_id,
+        ),
+        Err(_) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "DLP_SCAN_FAILED",
+            "dlp worker execution failed",
+            corr_id,
+        ),
+    }
 }
 
 async fn fallback_handler(req: Request) -> Response {
@@ -495,8 +655,8 @@ pub fn build_router(state: AppState) -> Router {
     let v1_routes = attach_v1_layers(
         Router::new()
             .route("/zip", post(zip_build_handler))
-            .route("/extract", post(extract_stub_handler))
-            .route("/dlp/scan", post(dlp_scan_stub_handler)),
+            .route("/extract", post(extract_handler))
+            .route("/dlp/scan", post(dlp_scan_handler)),
         state.clone(),
     );
 
