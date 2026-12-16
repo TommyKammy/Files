@@ -20,7 +20,7 @@ function handleAdminContentError(
   c: {
     json: (
       body: unknown,
-      status: 400 | 403 | 404 | 409 | 503
+      status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 502 | 503 | 504
     ) => Response;
   },
   err: unknown

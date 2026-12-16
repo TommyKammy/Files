@@ -6,8 +6,8 @@ use thiserror::Error;
 pub const DEFAULT_BIND_HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 pub const DEFAULT_BIND_PORT: u16 = 8790;
 pub const MIN_INTERNAL_TOKEN_BYTES: usize = 32;
-pub const DEFAULT_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
-pub const HARD_MAX_BODY_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_MAX_BODY_BYTES: usize = 144 * 1024 * 1024;
+pub const HARD_MAX_BODY_BYTES: usize = 160 * 1024 * 1024;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 15_000;
 pub const MIN_REQUEST_TIMEOUT_MS: u64 = 100;
 pub const MAX_REQUEST_TIMEOUT_MS: u64 = 300_000;
@@ -243,5 +243,24 @@ mod tests {
             cfg.bind,
             BindTarget::UnixSocket(PathBuf::from("/tmp/files-ce-test.sock"))
         );
+    }
+
+    #[test]
+    fn default_max_body_bytes_allows_100mib_base64_zip_and_rejects_above_hard_cap() {
+        let env = valid_env();
+        let cfg = ServerConfig::from_env_map(&env).unwrap();
+        assert_eq!(cfg.max_body_bytes, 144 * 1024 * 1024);
+        let base64_100mib = (100 * 1024 * 1024usize).div_ceil(3) * 4;
+        assert!(cfg.max_body_bytes > base64_100mib + 2 * 1024 * 1024);
+
+        let mut too_large = valid_env();
+        too_large.insert(
+            "CONTENT_ENGINE_MAX_BODY_BYTES".to_string(),
+            (HARD_MAX_BODY_BYTES + 1).to_string(),
+        );
+        assert!(matches!(
+            ServerConfig::from_env_map(&too_large),
+            Err(ConfigError::InvalidMaxBodyBytes(_))
+        ));
     }
 }

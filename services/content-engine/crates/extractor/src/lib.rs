@@ -200,6 +200,7 @@ fn detect_format(mime_type: &str, file_name: &str) -> Option<DetectedFormat> {
                 | "application/javascript"
                 | "application/typescript"
                 | "application/sql"
+                | "image/svg+xml"
         )
     {
         return Some(DetectedFormat::PlainText);
@@ -222,6 +223,7 @@ fn detect_format(mime_type: &str, file_name: &str) -> Option<DetectedFormat> {
                 | "conf"
                 | "toml"
                 | "sql"
+                | "env"
                 | "html"
                 | "htm"
                 | "svg"
@@ -977,5 +979,56 @@ mod tests {
             ),
             Err(ExtractError::Cancelled)
         );
+    }
+
+    #[test]
+    fn detects_env_and_svg_mime_and_rejects_legacy_office_binaries() {
+        let env_dot = extract_text(
+            b"API_KEY=secret-value\n",
+            "application/octet-stream",
+            ".env",
+            100,
+            &ExtractLimits::default(),
+            None,
+        )
+        .expect(".env must extract as plain_text");
+        assert_eq!(env_dot.extractor, "plain_text");
+        assert_eq!(env_dot.excerpt, "API_KEY=secret-value");
+
+        let env_named = extract_text(
+            b"DB_PASS=secret\n",
+            "application/octet-stream",
+            "prod.env",
+            100,
+            &ExtractLimits::default(),
+            None,
+        )
+        .expect("prod.env must extract as plain_text");
+        assert_eq!(env_named.extractor, "plain_text");
+
+        let svg = extract_text(
+            b"<svg>ok</svg>",
+            "image/svg+xml",
+            "diagram",
+            100,
+            &ExtractLimits::default(),
+            None,
+        )
+        .expect("image/svg+xml must extract as plain_text");
+        assert_eq!(svg.extractor, "plain_text");
+
+        for legacy_name in ["legacy.doc", "legacy.xls", "legacy.ppt"] {
+            assert!(matches!(
+                extract_text(
+                    b"binary",
+                    "text/plain",
+                    legacy_name,
+                    100,
+                    &ExtractLimits::default(),
+                    None,
+                ),
+                Err(ExtractError::UnsupportedFormat(_))
+            ));
+        }
     }
 }

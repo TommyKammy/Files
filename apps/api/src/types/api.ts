@@ -87,6 +87,16 @@ export interface Env {
   MAIL_FROM?: string;
   /** AES-GCM key used to seal tenant SIEM webhook secrets at rest. */
   SIEM_WEBHOOK_SECRET_KEY?: string;
+  /** Rust `files-content-engine` Control Plane integration settings (Phase 1 Issue 1.4). */
+  CONTENT_ENGINE_BASE_URL?: string;
+  CONTENT_ENGINE_INTERNAL_TOKEN?: string;
+  CONTENT_ENGINE_TIMEOUT_MS?: string;
+  CONTENT_ENGINE_MAX_BODY_BYTES?: string;
+  CONTENT_ENGINE_MAX_CONCURRENCY?: string;
+  CONTENT_ENGINE_CIRCUIT_FAILURE_THRESHOLD?: string;
+  CONTENT_ENGINE_CIRCUIT_RESET_MS?: string;
+  CONTENT_ENGINE_DLP_PROFILE?: 'not-required' | 'advisory' | 'required' | string;
+  CONTENT_ENGINE_ZIP_MODE?: 'auto' | 'required' | 'disabled' | string;
 }
 
 export interface AuthUser {

@@ -60,6 +60,8 @@ export interface ExtractedClassificationContext {
   ancestorFloorClassification: ClassificationLabel;
   excerpt: string | null;
   excerptIncluded: boolean;
+  /** Set when content extraction errored instead of returning empty/unextractable text. */
+  extractionErrorCode?: string;
 }
 
 export interface LlmClassificationResult {

@@ -11,7 +11,20 @@ import {
   resolveBatchFileAccess,
 } from '../services/workspace-item-hydrator';
 import { dedupeBatchItems, WorkspaceOpError } from '../services/workspace/shared';
-import { buildZipArchive, sanitizeZipPath, type ZipEntryInput } from '../services/zip-builder';
+import {
+  canContentEngineExtract,
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../services/content-engine-client';
+import { buildZipArchiveWithAdapter } from '../services/content-engine-zip';
+import {
+  DELIVERY_EXTRACT_MAX_BYTES,
+  inspectBufferedDeliveryContentWithDlp,
+  loadEnabledDlpRulesForTenant,
+} from '../services/file-content-access';
+import { sanitizeZipPath, type ZipEntryInput } from '../services/zip-builder';
+import type { ClassificationLabel } from '../types/api';
 import type { OidcHonoEnv } from '../types/oidc';
 import { chunkArray } from '../utils/batch';
 
@@ -27,6 +40,9 @@ export function buildZipAttachmentDisposition(rawName: string): string {
 
 interface ZipCandidateFile {
   id: string;
+  fileName: string;
+  mimeType: string;
+  classification: ClassificationLabel;
   archivePath: string;
   sizeBytes: number;
   r2ObjectKey: string;
@@ -44,9 +60,12 @@ interface FileVersionJoinRow {
   id: string;
   folder_id: string | null;
   name: string;
+  mime_type: string;
+  classification: ClassificationLabel;
   size_bytes: number;
   updated_at: string | null;
   r2_object_key: string | null;
+  version_mime_type: string | null;
 }
 
 export const workspaceZipRoutes = new Hono<OidcHonoEnv>();
@@ -66,6 +85,34 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
   }
 
   const nowIso = new Date().toISOString();
+  let dlpProfile: InspectionProfile;
+  try {
+    dlpProfile = resolveContentEngineDlpProfile(
+      c.env.CONTENT_ENGINE_DLP_PROFILE,
+      'not-required'
+    );
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+    await c.env.DB.batch([
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'workspace.download_zip',
+        targetType: requestedItems[0]!.type,
+        targetId: requestedItems[0]!.id,
+        status: 'blocked',
+        metadata: { reason: 'dlp_invalid_config', errorCode: normalized.code },
+        nowIso,
+      }),
+    ]);
+    return c.json({ error: normalized.message, code: normalized.code }, normalized.status);
+  }
+
   const seenFileIds = new Set<string>();
   const candidates: ZipCandidateFile[] = [];
   let skippedForbiddenCount = 0;
@@ -109,7 +156,9 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
 
       if (seenFileIds.has(item.id)) continue;
       const row = await c.env.DB.prepare(
-        `SELECT f.id, f.folder_id, f.name, f.size_bytes, f.updated_at, fv.r2_object_key
+        `SELECT f.id, f.folder_id, f.name, f.mime_type, f.classification,
+                f.size_bytes, f.updated_at, fv.r2_object_key,
+                fv.mime_type AS version_mime_type
          FROM files f
          JOIN file_versions fv ON fv.id = f.current_version_id
          WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL AND f.upload_state = 'active'`
@@ -128,6 +177,9 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
       if (requestedItems.length === 1) singleLabel = row.name;
       candidates.push({
         id: row.id,
+        fileName: row.name,
+        mimeType: row.version_mime_type ?? row.mime_type,
+        classification: row.classification,
         archivePath: sanitizeZipPath(row.name),
         sizeBytes: row.size_bytes,
         r2ObjectKey: row.r2_object_key,
@@ -184,7 +236,9 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
       for (const chunk of chunkArray(folderIds, 40)) {
         const placeholders = chunk.map(() => '?').join(', ');
         const res = await c.env.DB.prepare(
-          `SELECT f.id, f.folder_id, f.name, f.size_bytes, f.updated_at, fv.r2_object_key
+          `SELECT f.id, f.folder_id, f.name, f.mime_type, f.classification,
+                  f.size_bytes, f.updated_at, fv.r2_object_key,
+                  fv.mime_type AS version_mime_type
            FROM files f
            JOIN file_versions fv ON fv.id = f.current_version_id
            WHERE f.tenant_id = ?
@@ -225,6 +279,9 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
           const parentPath = f.folder_id ? folderPathMap.get(f.folder_id) ?? '' : '';
           candidates.push({
             id: f.id,
+            fileName: f.name,
+            mimeType: f.version_mime_type ?? f.mime_type,
+            classification: f.classification,
             archivePath: parentPath
               ? `${parentPath}/${sanitizeZipPath(f.name)}`
               : sanitizeZipPath(f.name),
@@ -279,9 +336,62 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
     );
   }
 
+  const dlpRules =
+    dlpProfile !== 'not-required'
+      ? await loadEnabledDlpRulesForTenant(c.env.DB, user.tenantId)
+      : [];
+
   const zipEntries: ZipEntryInput[] = [];
   let actualTotalBytes = 0;
   for (const candidate of candidates) {
+    if (dlpProfile === 'required') {
+      if (!canContentEngineExtract(candidate.mimeType, candidate.fileName)) {
+        const formatBlocked = await inspectBufferedDeliveryContentWithDlp({
+          env: c.env,
+          tenantId: user.tenantId,
+          actor: user,
+          fileId: candidate.id,
+          intent: 'zip',
+          fileName: candidate.fileName,
+          contentType: candidate.mimeType,
+          classification: candidate.classification,
+          profile: dlpProfile,
+          nowIso,
+          rules: dlpRules,
+        });
+        if (!formatBlocked.ok) {
+          return c.json(formatBlocked.body, formatBlocked.status);
+        }
+      } else {
+        const head = await c.env.BUCKET.head(candidate.r2ObjectKey);
+        if (!head) {
+          return c.json(
+            { error: 'ストレージ上のファイルが見つかりません', code: 'STORAGE_OBJECT_MISSING' },
+            404
+          );
+        }
+        if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
+          const sizeBlocked = await inspectBufferedDeliveryContentWithDlp({
+            env: c.env,
+            tenantId: user.tenantId,
+            actor: user,
+            fileId: candidate.id,
+            intent: 'zip',
+            fileName: candidate.fileName,
+            contentType: candidate.mimeType,
+            classification: candidate.classification,
+            profile: dlpProfile,
+            nowIso,
+            knownByteLength: head.size,
+            rules: dlpRules,
+          });
+          if (!sizeBlocked.ok) {
+            return c.json(sizeBlocked.body, sizeBlocked.status);
+          }
+        }
+      }
+    }
+
     const obj = await c.env.BUCKET.get(candidate.r2ObjectKey);
     if (!obj) {
       return c.json(
@@ -304,6 +414,27 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
         413
       );
     }
+
+    if (dlpProfile !== 'not-required') {
+      const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
+        env: c.env,
+        tenantId: user.tenantId,
+        actor: user,
+        fileId: candidate.id,
+        intent: 'zip',
+        fileName: candidate.fileName,
+        contentType: candidate.mimeType,
+        classification: candidate.classification,
+        profile: dlpProfile,
+        nowIso,
+        bytes: data,
+        rules: dlpRules,
+      });
+      if (!dlpCheck.ok) {
+        return c.json(dlpCheck.body, dlpCheck.status);
+      }
+    }
+
     zipEntries.push({
       path: candidate.archivePath,
       data,
@@ -311,7 +442,47 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
     });
   }
 
-  const zipBytes = buildZipArchive(zipEntries);
+  let zipResult;
+  try {
+    zipResult = await buildZipArchiveWithAdapter(c.env, {
+      tenantId: user.tenantId,
+      operationId: crypto.randomUUID(),
+      entries: zipEntries,
+      maxTotalBytes: MAX_ZIP_BYTES,
+      correlationId: c.req.header('x-correlation-id'),
+    });
+  } catch (err) {
+    if (err instanceof ContentEngineError) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: user.ipAddress,
+          action: 'workspace.download_zip',
+          targetType: requestedItems[0]!.type,
+          targetId: requestedItems[0]!.id,
+          status: 'blocked',
+          metadata: {
+            reason: 'content_engine_unavailable',
+            errorCode: err.code,
+            fileCount: zipEntries.length,
+          },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        {
+          error: 'ZIPの生成に失敗しました。Content Engine が利用できないか制限を超過しました。',
+          code: err.code,
+        },
+        err.status
+      );
+    }
+    throw err;
+  }
+
+  const zipBytes = zipResult.archiveBytes;
 
   await c.env.DB.batch([
     buildAuditLogStmt(c.env.DB, {
@@ -328,6 +499,7 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
         fileCount: zipEntries.length,
         totalBytes: actualTotalBytes,
         skippedForbiddenCount,
+        usedContentEngine: zipResult.usedEngine,
       },
       nowIso,
     }),
@@ -340,6 +512,7 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
       'Content-Type': 'application/zip',
       'Content-Disposition': buildZipAttachmentDisposition(zipFilename),
       'Content-Length': String(zipBytes.byteLength),
+      ...(zipResult.archiveSha256 ? { 'X-Content-SHA256': zipResult.archiveSha256 } : {}),
       'Cache-Control': 'no-store',
     },
   });

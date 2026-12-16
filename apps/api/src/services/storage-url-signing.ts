@@ -22,6 +22,8 @@ export interface SignedStorageUrlRequest {
   disposition?: 'inline' | 'attachment';
   filename?: string;
   contentType?: string;
+  /** Optional R2 ETag that GET proxy must match before serving bytes. */
+  expectedEtag?: string;
 }
 
 export interface SignedStorageUrlResult {
@@ -79,6 +81,7 @@ export async function computeProxyHmacSignature(
     disposition: string;
     filename: string;
     contentType: string;
+    expectedEtag?: string;
   }
 ): Promise<string> {
   const canonical = [
@@ -90,6 +93,7 @@ export async function computeProxyHmacSignature(
     claims.disposition,
     claims.filename,
     claims.contentType,
+    ...(claims.expectedEtag ? [claims.expectedEtag] : []),
   ].join('\n');
   return computeHmacSignature(secret, canonical);
 }
@@ -102,6 +106,7 @@ export interface PreviewStreamClaims {
   disposition: 'inline' | 'attachment';
   filename: string;
   contentType: string;
+  expectedEtag?: string;
 }
 
 export function getPreviewStreamSecret(
@@ -149,6 +154,9 @@ function decodePreviewClaims(raw: string): PreviewStreamClaims | null {
       disposition: parsed.disposition,
       filename: parsed.filename,
       contentType: parsed.contentType,
+      ...(typeof parsed.expectedEtag === 'string' && parsed.expectedEtag.length > 0
+        ? { expectedEtag: parsed.expectedEtag }
+        : {}),
     };
   } catch {
     return null;
@@ -172,6 +180,7 @@ export async function issueSingleUsePreviewUrl(
     contentType: string;
     disposition?: 'inline' | 'attachment';
     expiresInSeconds?: number;
+    expectedEtag?: string;
   }
 ): Promise<{ url: string; expiresAt: string; expiresInSeconds: number }> {
   if (!req.objectKey.startsWith(`tenants/${req.tenantId}/`)) {
@@ -217,6 +226,7 @@ export async function issueSingleUsePreviewUrl(
     ),
     filename: req.filename || 'file',
     contentType: req.contentType || 'application/octet-stream',
+    ...(req.expectedEtag ? { expectedEtag: req.expectedEtag } : {}),
   };
   const encoded = encodePreviewClaims(claims);
   const signature = await computeHmacSignature(
@@ -339,6 +349,7 @@ export async function issueSignedStorageUrl(
   const dispositionStr = safeDisposition ?? '';
   const filenameStr = req.filename ?? '';
   const contentTypeStr = req.contentType ?? '';
+  const expectedEtagStr = req.method === 'GET' ? (req.expectedEtag ?? '') : '';
 
   const sig = await computeProxyHmacSignature(secret, {
     method: req.method,
@@ -349,6 +360,7 @@ export async function issueSignedStorageUrl(
     disposition: dispositionStr,
     filename: filenameStr,
     contentType: contentTypeStr,
+    ...(expectedEtagStr ? { expectedEtag: expectedEtagStr } : {}),
   });
 
   const proxyUrl = new URL('/api/storage/proxy', 'http://local-proxy.invalid');
@@ -359,6 +371,7 @@ export async function issueSignedStorageUrl(
   if (dispositionStr) proxyUrl.searchParams.set('disposition', dispositionStr);
   if (filenameStr) proxyUrl.searchParams.set('filename', filenameStr);
   if (contentTypeStr) proxyUrl.searchParams.set('contentType', contentTypeStr);
+  if (expectedEtagStr) proxyUrl.searchParams.set('etag', expectedEtagStr);
   proxyUrl.searchParams.set('sig', sig);
 
   // Relative URL seamlessly works across Next.js dev proxy (:3000) & Worker (:8787)

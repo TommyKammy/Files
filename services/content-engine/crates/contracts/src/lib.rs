@@ -12,6 +12,7 @@ pub const SERVICE_NAME: &str = "files-content-engine";
 pub const MAX_ZIP_ENTRIES_LIMIT: usize = 10_000;
 pub const MAX_CUSTOM_RULES: usize = 50;
 pub const MAX_PATH_LEN: usize = 512;
+pub const MAX_ARCHIVE_PATH_LEN: usize = 8192;
 pub const MAX_CORRELATION_ID_LEN: usize = 128;
 pub const MAX_ID_LEN: usize = 128;
 pub const MAX_OBJECT_KEY_LEN: usize = 1024;
@@ -278,10 +279,10 @@ pub fn validate_archive_path(path: &str) -> Result<(), ValidationError> {
             field: "entries[].archivePath",
         });
     }
-    if path.chars().count() > MAX_PATH_LEN {
+    if path.chars().count() > MAX_ARCHIVE_PATH_LEN {
         return Err(ValidationError::FieldTooLong {
             field: "entries[].archivePath",
-            max: MAX_PATH_LEN,
+            max: MAX_ARCHIVE_PATH_LEN,
         });
     }
     if has_control_chars(path) {
@@ -786,16 +787,16 @@ mod tests {
         ));
 
         let mut zip: ZipBuildRequest = serde_json::from_value(valid_zip_request_json()).unwrap();
-        zip.entries[0].archive_path = "書".repeat(MAX_PATH_LEN);
+        zip.entries[0].archive_path = "書".repeat(MAX_ARCHIVE_PATH_LEN);
         zip.entries[0].object_key = Some("鍵".repeat(MAX_OBJECT_KEY_LEN));
         assert!(zip.validate().is_ok());
 
-        zip.entries[0].archive_path = "書".repeat(MAX_PATH_LEN + 1);
+        zip.entries[0].archive_path = "書".repeat(MAX_ARCHIVE_PATH_LEN + 1);
         assert!(matches!(
             zip.validate(),
             Err(ValidationError::FieldTooLong {
                 field: "entries[].archivePath",
-                max: MAX_PATH_LEN
+                max: MAX_ARCHIVE_PATH_LEN
             })
         ));
 

@@ -2,6 +2,18 @@ import { Hono } from 'hono';
 import { buildAuditLogStmt } from '../services/audit';
 import { resolveTargetAccess } from '../services/authorization';
 import { can, type Capability } from '../services/capabilities';
+import {
+  canContentEngineExtract,
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../services/content-engine-client';
+import {
+  DELIVERY_EXTRACT_MAX_BYTES,
+  inspectBufferedDeliveryContentWithDlp,
+  inspectStorageObjectForDeliveryDlp,
+  type DeliveryDlpOutcome,
+} from '../services/file-content-access';
 import type { FileRow } from '../services/file-upload-common';
 import {
   finalizeWopiDraft,
@@ -40,7 +52,7 @@ interface WopiRequestContext {
 }
 
 function wopiError(
-  status: 400 | 401 | 403 | 404 | 409 | 413 | 501 | 503,
+  status: 400 | 401 | 403 | 404 | 409 | 413 | 422 | 500 | 501 | 502 | 503 | 504,
   code: string,
   message: string,
   lock?: string
@@ -192,17 +204,164 @@ async function auditWopi(
   ]);
 }
 
+interface WopiTargetObject {
+  objectKey: string;
+  sizeBytes: number;
+  mimeType: string;
+  version: string;
+}
+
+async function resolveWopiTargetObject(
+  db: D1Database,
+  tenantId: string,
+  file: FileRow,
+  draft: Awaited<ReturnType<typeof getActiveWopiDraft>>
+): Promise<WopiTargetObject | null> {
+  if (draft?.r2_object_key) {
+    return {
+      objectKey: draft.r2_object_key,
+      sizeBytes: draft.size_bytes ?? file.size_bytes,
+      mimeType: draft.mime_type ?? file.mime_type,
+      version: draft.id,
+    };
+  }
+  if (!file.current_version_id) {
+    return null;
+  }
+  const currentVersion = await db
+    .prepare(
+      `SELECT id, r2_object_key, size_bytes, mime_type
+         FROM file_versions
+        WHERE tenant_id = ? AND id = ?`
+    )
+      .bind(tenantId, file.current_version_id)
+      .first<{
+        id: string;
+        r2_object_key: string;
+        size_bytes: number;
+        mime_type: string;
+      }>();
+  if (!currentVersion) {
+    return null;
+  }
+  return {
+    objectKey: currentVersion.r2_object_key,
+    sizeBytes: currentVersion.size_bytes,
+    mimeType: currentVersion.mime_type,
+    version: currentVersion.id,
+  };
+}
+
+async function resolveWopiDlpProfileOrError(
+  c: {
+    env: OidcHonoEnv['Bindings'];
+    req: { header: (key: string) => string | undefined };
+  },
+  context: WopiRequestContext,
+  fileId: string,
+  nowIso: string
+): Promise<InspectionProfile | Response> {
+  try {
+    return resolveContentEngineDlpProfile(
+      c.env.CONTENT_ENGINE_DLP_PROFILE,
+      'not-required'
+    );
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+    await c.env.DB.batch([
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: context.payload.tenantId,
+        actorId: context.user.id,
+        actorEmail: context.user.email,
+        actorIp: c.req.header('CF-Connecting-IP') ?? 'wopi-client',
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: context.file.classification,
+        status: 'blocked',
+        metadata: { intent: 'preview', reason: 'wopi_dlp_invalid_config', errorCode: normalized.code },
+        nowIso,
+      }),
+    ]);
+    return wopiError(normalized.status, normalized.code, normalized.message);
+  }
+}
+
+function buildWopiContentHeaders(
+  mimeType: string,
+  sizeBytes: number,
+  version: string
+): Headers {
+  const headers = new Headers();
+  headers.set('Content-Type', mimeType);
+  headers.set('Content-Length', String(sizeBytes));
+  headers.set('X-WOPI-ItemVersion', version);
+  headers.set('Cache-Control', 'no-store');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  return headers;
+}
+
 /** GET /wopi/files/:fileId — CheckFileInfo */
 wopiHostRoutes.get('/files/:fileId', async (c) => {
   const fileId = c.req.param('fileId');
   const context = await authenticateWopi(c, fileId);
   if (context instanceof Response) return context;
 
+  const nowIso = new Date().toISOString();
+  const dlpProfileOrError = await resolveWopiDlpProfileOrError(c, context, fileId, nowIso);
+  if (dlpProfileOrError instanceof Response) return dlpProfileOrError;
+  const dlpProfile = dlpProfileOrError;
+
   const draft = await getActiveWopiDraft(
     c.env.DB,
     context.payload.tenantId,
     fileId
   );
+
+  let effectiveClassification = context.file.classification;
+  if (dlpProfile !== 'not-required') {
+    const target = await resolveWopiTargetObject(
+      c.env.DB,
+      context.payload.tenantId,
+      context.file,
+      draft
+    );
+    if (!target) {
+      if (dlpProfile === 'required') {
+        return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
+      }
+    } else {
+      const dlpCheck = await inspectStorageObjectForDeliveryDlp({
+        env: c.env,
+        tenantId: context.payload.tenantId,
+        actor: {
+          id: context.user.id,
+          email: context.user.email,
+          ipAddress: c.req.header('CF-Connecting-IP') ?? 'wopi-client',
+        },
+        fileId,
+        intent: 'preview',
+        objectKey: target.objectKey,
+        fileName: context.file.name,
+        contentType: target.mimeType,
+        classification: context.file.classification,
+        profile: dlpProfile,
+        nowIso,
+      });
+      if (!dlpCheck.ok) {
+        return wopiError(
+          dlpCheck.status,
+          dlpCheck.body.code ?? 'DLP_BLOCKED',
+          dlpCheck.body.error
+        );
+      }
+      effectiveClassification = dlpCheck.classification;
+    }
+  }
+
   const lock = await getFileLockState(c.env, fileId);
   const desktopLocked = lock?.mode === 'desktop_exclusive';
   const canWrite = context.canWrite && !desktopLocked;
@@ -210,7 +369,7 @@ wopiHostRoutes.get('/files/:fileId', async (c) => {
   const previewOnly =
     can(context.capabilities, 'item.preview') &&
     !can(context.capabilities, 'item.download');
-  const dlp = context.file.classification === 'confidential' || previewOnly;
+  const dlp = effectiveClassification === 'confidential' || previewOnly;
 
   return c.json({
     BaseFileName: context.file.name,
@@ -232,7 +391,7 @@ wopiHostRoutes.get('/files/:fileId', async (c) => {
     HideExportOption: dlp,
     ...(dlp
       ? {
-          WatermarkText: `${context.user.email} • ${new Date().toISOString()}`,
+          WatermarkText: `${context.user.email} • ${nowIso}`,
         }
       : {}),
     LastModifiedTime: draft?.updated_at ?? context.file.updated_at,
@@ -247,53 +406,322 @@ wopiHostRoutes.get('/files/:fileId/contents', async (c) => {
   const context = await authenticateWopi(c, fileId);
   if (context instanceof Response) return context;
 
+  const nowIso = new Date().toISOString();
+  const dlpProfileOrError = await resolveWopiDlpProfileOrError(c, context, fileId, nowIso);
+  if (dlpProfileOrError instanceof Response) return dlpProfileOrError;
+  const dlpProfile = dlpProfileOrError;
+
   const draft = await getActiveWopiDraft(
     c.env.DB,
     context.payload.tenantId,
     fileId
   );
-  let objectKey = draft?.r2_object_key ?? null;
-  let sizeBytes = draft?.size_bytes ?? context.file.size_bytes;
-  let mimeType = draft?.mime_type ?? context.file.mime_type;
-  let version = draft?.id ?? String(context.file.meta_version);
-
-  if (!objectKey) {
-    const currentVersion = await c.env.DB.prepare(
-      `SELECT id, r2_object_key, size_bytes, mime_type
-         FROM file_versions
-        WHERE tenant_id = ? AND id = ?`
-    )
-      .bind(context.payload.tenantId, context.file.current_version_id)
-      .first<{
-        id: string;
-        r2_object_key: string;
-        size_bytes: number;
-        mime_type: string;
-      }>();
-    if (!currentVersion) {
-      return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
-    }
-    objectKey = currentVersion.r2_object_key;
-    sizeBytes = currentVersion.size_bytes;
-    mimeType = currentVersion.mime_type;
-    version = currentVersion.id;
-  }
-
-  const object = await c.env.BUCKET.get(objectKey);
-  if (!object) {
+  const target = await resolveWopiTargetObject(
+    c.env.DB,
+    context.payload.tenantId,
+    context.file,
+    draft
+  );
+  if (!target) {
     return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
   }
 
-  const nowIso = new Date().toISOString();
-  await auditWopi(c, context, 'wopi.read', { sizeBytes, version }, nowIso);
+  if (dlpProfile === 'not-required') {
+    const object = await c.env.BUCKET.get(target.objectKey);
+    if (!object) {
+      return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
+    }
 
-  const headers = new Headers();
-  headers.set('Content-Type', mimeType);
-  headers.set('Content-Length', String(sizeBytes));
-  headers.set('X-WOPI-ItemVersion', version);
-  headers.set('Cache-Control', 'no-store');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  return new Response(object.body, { status: 200, headers });
+    await auditWopi(
+      c,
+      context,
+      'wopi.read',
+      { sizeBytes: target.sizeBytes, version: target.version },
+      nowIso
+    );
+
+    const headers = buildWopiContentHeaders(target.mimeType, target.sizeBytes, target.version);
+    return new Response(object.body, { status: 200, headers });
+  }
+
+  const actorIp = c.req.header('CF-Connecting-IP') ?? 'wopi-client';
+  const wopiActor = {
+    id: context.user.id,
+    email: context.user.email,
+    ipAddress: actorIp,
+  };
+
+  const rejectIfEscalatedToConfidential = async (
+    dlpCheck: Extract<DeliveryDlpOutcome, { ok: true }>
+  ): Promise<Response | null> => {
+    if (
+      context.file.classification !== 'confidential' &&
+      dlpCheck.classification === 'confidential'
+    ) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: context.payload.tenantId,
+          actorId: context.user.id,
+          actorEmail: context.user.email,
+          actorIp,
+          action: 'file.content_delivery_blocked',
+          targetType: 'file',
+          targetId: fileId,
+          classificationSnapshot: dlpCheck.classification,
+          status: 'blocked',
+          metadata: {
+            intent: 'preview',
+            reason: 'wopi_post_dlp_confidential_escalation',
+            sessionId: context.session.id,
+          },
+          nowIso,
+        }),
+      ]);
+      return wopiError(
+        409,
+        'WOPI_CLASSIFICATION_CHANGED',
+        'File classification escalated to confidential; restart WOPI session'
+      );
+    }
+    return null;
+  };
+
+  const streamDegradedAdvisory = async (
+    dlpCheck: Extract<DeliveryDlpOutcome, { ok: true }>,
+    fallbackSizeBytes: number
+  ): Promise<Response> => {
+    const escalationError = await rejectIfEscalatedToConfidential(dlpCheck);
+    if (escalationError) return escalationError;
+
+    const streamObj = await c.env.BUCKET.get(target.objectKey);
+    if (!streamObj) {
+      return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
+    }
+
+    const effectiveSize = streamObj.size ?? fallbackSizeBytes;
+    const effectiveContext: WopiRequestContext = {
+      ...context,
+      file: {
+        ...context.file,
+        classification: dlpCheck.classification,
+      },
+    };
+    await auditWopi(
+      c,
+      effectiveContext,
+      'wopi.read',
+      {
+        sizeBytes: effectiveSize,
+        version: target.version,
+        dlpProfile: dlpCheck.dlpProfile,
+        dlpDegraded: dlpCheck.dlpDegraded,
+        ...(dlpCheck.dlpErrorCode ? { dlpErrorCode: dlpCheck.dlpErrorCode } : {}),
+      },
+      nowIso
+    );
+
+    const headers = buildWopiContentHeaders(target.mimeType, effectiveSize, target.version);
+    return new Response(streamObj.body, { status: 200, headers });
+  };
+
+  const respondWithInspectedBytes = async (
+    dlpCheck: Extract<DeliveryDlpOutcome, { ok: true }>,
+    objBytes: Uint8Array
+  ): Promise<Response> => {
+    const escalationError = await rejectIfEscalatedToConfidential(dlpCheck);
+    if (escalationError) return escalationError;
+
+    const effectiveContext: WopiRequestContext = {
+      ...context,
+      file: {
+        ...context.file,
+        classification: dlpCheck.classification,
+      },
+    };
+    await auditWopi(
+      c,
+      effectiveContext,
+      'wopi.read',
+      {
+        sizeBytes: objBytes.byteLength,
+        version: target.version,
+        dlpProfile: dlpCheck.dlpProfile,
+        dlpDegraded: dlpCheck.dlpDegraded,
+        ...(dlpCheck.dlpErrorCode ? { dlpErrorCode: dlpCheck.dlpErrorCode } : {}),
+      },
+      nowIso
+    );
+
+    const headers = buildWopiContentHeaders(
+      target.mimeType,
+      objBytes.byteLength,
+      target.version
+    );
+    return new Response(objBytes as Uint8Array<ArrayBuffer>, { status: 200, headers });
+  };
+
+  if (!canContentEngineExtract(target.mimeType, context.file.name)) {
+    const formatCheck = await inspectBufferedDeliveryContentWithDlp({
+      env: c.env,
+      tenantId: context.payload.tenantId,
+      actor: wopiActor,
+      fileId,
+      intent: 'preview',
+      fileName: context.file.name,
+      contentType: target.mimeType,
+      classification: context.file.classification,
+      profile: dlpProfile,
+      nowIso,
+      bytes: null,
+      knownByteLength: null,
+    });
+    if (!formatCheck.ok) {
+      return wopiError(
+        formatCheck.status,
+        formatCheck.body.code ?? 'UNSUPPORTED_FORMAT',
+        formatCheck.body.error
+      );
+    }
+    return streamDegradedAdvisory(formatCheck, target.sizeBytes);
+  }
+
+  const head = await c.env.BUCKET.head(target.objectKey);
+  if (!head) {
+    return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
+  }
+  if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
+    const sizeCheck = await inspectBufferedDeliveryContentWithDlp({
+      env: c.env,
+      tenantId: context.payload.tenantId,
+      actor: wopiActor,
+      fileId,
+      intent: 'preview',
+      fileName: context.file.name,
+      contentType: target.mimeType,
+      classification: context.file.classification,
+      profile: dlpProfile,
+      nowIso,
+      bytes: null,
+      knownByteLength: head.size,
+    });
+    if (!sizeCheck.ok) {
+      return wopiError(
+        sizeCheck.status,
+        sizeCheck.body.code ?? 'LIMIT_EXCEEDED',
+        sizeCheck.body.error
+      );
+    }
+    return streamDegradedAdvisory(sizeCheck, head.size);
+  }
+
+  if (head.size === 0) {
+    const emptyBytes = new Uint8Array(0);
+    const emptyCheck = await inspectBufferedDeliveryContentWithDlp({
+      env: c.env,
+      tenantId: context.payload.tenantId,
+      actor: wopiActor,
+      fileId,
+      intent: 'preview',
+      fileName: context.file.name,
+      contentType: target.mimeType,
+      classification: context.file.classification,
+      profile: dlpProfile,
+      nowIso,
+      bytes: emptyBytes,
+      knownByteLength: 0,
+    });
+    if (!emptyCheck.ok) {
+      return wopiError(
+        emptyCheck.status,
+        emptyCheck.body.code ?? 'DLP_BLOCKED',
+        emptyCheck.body.error
+      );
+    }
+    return respondWithInspectedBytes(emptyCheck, emptyBytes);
+  }
+
+  const object = await c.env.BUCKET.get(target.objectKey, {
+    range: { offset: 0, length: DELIVERY_EXTRACT_MAX_BYTES + 1 },
+  });
+  if (!object) {
+    return wopiError(404, 'WOPI_CONTENT_NOT_FOUND', 'File content not found');
+  }
+  if (dlpProfile === 'required' && head.etag && object.etag && head.etag !== object.etag) {
+    await c.env.DB.batch([
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: context.payload.tenantId,
+        actorId: context.user.id,
+        actorEmail: context.user.email,
+        actorIp,
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: context.file.classification,
+        status: 'blocked',
+        metadata: {
+          intent: 'preview',
+          reason: 'wopi_object_etag_changed_during_read',
+          sessionId: context.session.id,
+          errorCode: 'OBJECT_MODIFIED_AFTER_INSPECTION',
+        },
+        nowIso,
+      }),
+    ]);
+    return wopiError(
+      409,
+      'OBJECT_MODIFIED_AFTER_INSPECTION',
+      'File content changed during required security inspection'
+    );
+  }
+
+  const objBytes = new Uint8Array(await object.arrayBuffer());
+  if (objBytes.byteLength > DELIVERY_EXTRACT_MAX_BYTES) {
+    const overflowCheck = await inspectBufferedDeliveryContentWithDlp({
+      env: c.env,
+      tenantId: context.payload.tenantId,
+      actor: wopiActor,
+      fileId,
+      intent: 'preview',
+      fileName: context.file.name,
+      contentType: target.mimeType,
+      classification: context.file.classification,
+      profile: dlpProfile,
+      nowIso,
+      bytes: null,
+      knownByteLength: objBytes.byteLength,
+    });
+    if (!overflowCheck.ok) {
+      return wopiError(
+        overflowCheck.status,
+        overflowCheck.body.code ?? 'LIMIT_EXCEEDED',
+        overflowCheck.body.error
+      );
+    }
+    return streamDegradedAdvisory(overflowCheck, objBytes.byteLength);
+  }
+
+  const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
+    env: c.env,
+    tenantId: context.payload.tenantId,
+    actor: wopiActor,
+    fileId,
+    intent: 'preview',
+    fileName: context.file.name,
+    contentType: target.mimeType,
+    classification: context.file.classification,
+    profile: dlpProfile,
+    nowIso,
+    bytes: objBytes,
+    knownByteLength: objBytes.byteLength,
+  });
+  if (!dlpCheck.ok) {
+    return wopiError(
+      dlpCheck.status,
+      dlpCheck.body.code ?? 'DLP_BLOCKED',
+      dlpCheck.body.error
+    );
+  }
+  return respondWithInspectedBytes(dlpCheck, objBytes);
 });
 
 /** POST /wopi/files/:fileId — LOCK / GET_LOCK / REFRESH_LOCK / UNLOCK / UNLOCK_AND_RELOCK */

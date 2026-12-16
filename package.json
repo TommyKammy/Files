@@ -18,7 +18,8 @@
     "rust:clippy": "cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --all-targets -- -D warnings",
     "rust:test": "cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked",
     "rust:contracts:check": "node services/content-engine/scripts/verify-contracts.mjs",
-    "rust:sbom:check": "node services/content-engine/scripts/generate-sbom.mjs --check"
+    "rust:sbom:check": "node services/content-engine/scripts/generate-sbom.mjs --check",
+    "rust:adapter:e2e": "node services/content-engine/scripts/verify-adapter-e2e.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

@@ -1003,3 +1003,71 @@ async fn v1_dlp_scan_enforces_profiles_redos_safety_and_pii_non_leakage() {
         .unwrap();
     assert_eq!(resp_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn dlp_route_enforces_tighter_4mib_body_limit_under_144mib_default_config() {
+    use files_content_engine_server::config::DEFAULT_MAX_BODY_BYTES;
+    assert_eq!(DEFAULT_MAX_BODY_BYTES, 144 * 1024 * 1024);
+
+    let app = build_router(AppState::new(make_config(DEFAULT_MAX_BODY_BYTES, 8)));
+    let oversized_for_dlp_route = "a".repeat(4 * 1024 * 1024 + 1024);
+    let req_body = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-dlp-route-cap",
+        "classification": "confidential",
+        "profile": "required",
+        "text": oversized_for_dlp_route,
+        "rules": []
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/dlp/scan")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&req_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn v1_zip_accepts_nested_archive_paths_longer_than_512_chars() {
+    use base64::Engine as _;
+
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+    let deep_path = format!("{}/report.txt", "nested-folder-name".repeat(35));
+    assert!(deep_path.chars().count() > 600);
+
+    let payload = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-long-path",
+        "compression": "deflate",
+        "maxTotalBytes": 4096,
+        "entries": [{
+            "archivePath": deep_path,
+            "sizeBytes": 5,
+            "payloadBase64": base64::engine::general_purpose::STANDARD.encode(b"hello")
+        }]
+    });
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

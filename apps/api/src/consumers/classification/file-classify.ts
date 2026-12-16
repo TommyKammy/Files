@@ -2,6 +2,10 @@ import { buildAuditLogStmt } from '../../services/audit';
 import { buildClassificationChangeStatements } from '../../services/classification-updater';
 import { extractClassificationContext } from '../../services/excerpt-extractor';
 import { evaluateDlpRulesForFile } from '../../services/dlp-scanner';
+import {
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+} from '../../services/content-engine-client';
 import { buildSyncChangeStmt } from '../../services/sync-changes';
 import { extractLastSyncSeq, notifyTenantSyncHub } from '../../services/sync-notifier';
 import { classifyWithLlm, LlmQuotaExceededError } from '../../services/llm-classifier';
@@ -46,24 +50,43 @@ export async function handleClassifyFile(
     return 'ack';
   }
 
-  const ctx = await extractClassificationContext(env.DB, env.BUCKET, msg);
+  const ctx = await extractClassificationContext(env.DB, env.BUCKET, msg, { env });
   if (!ctx || ctx.mode === 'disabled') {
     return 'ack';
   }
 
-  // DLP rules (non-blocking): failures must never break classification.
+  // DLP rules: `required` profile fails closed (retry), while `advisory` / unset degrades safely.
+  let dlpProfileRequired = false;
   try {
-    const dlp = await evaluateDlpRulesForFile(env.DB, msg.tenantId, {
-      fileId: msg.fileId,
-      fileName: ctx.fileName,
-      excerpt: ctx.excerpt,
-      actorId: null,
-    });
+    dlpProfileRequired =
+      resolveContentEngineDlpProfile(env.CONTENT_ENGINE_DLP_PROFILE, 'not-required') ===
+      'required';
+    if (dlpProfileRequired && ctx.extractionErrorCode) {
+      return 'retry';
+    }
+    const dlp = await evaluateDlpRulesForFile(
+      env.DB,
+      msg.tenantId,
+      {
+        fileId: msg.fileId,
+        fileName: ctx.fileName,
+        excerpt: ctx.excerpt,
+        actorId: null,
+      },
+      { env, classification: file.classification }
+    );
     if (dlp.escalated) {
       return 'ack';
     }
-  } catch {
-    // swallow
+  } catch (err) {
+    if (
+      dlpProfileRequired ||
+      (err instanceof ContentEngineError &&
+        (err.code === 'INVALID_CONFIG' || env.CONTENT_ENGINE_DLP_PROFILE?.trim() === 'required'))
+    ) {
+      return 'retry';
+    }
+    // advisory / legacy non-blocking degradation
   }
 
   const nowIso = new Date().toISOString();

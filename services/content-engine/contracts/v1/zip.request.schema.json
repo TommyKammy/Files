@@ -47,7 +47,7 @@
           "archivePath": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 512,
+            "maxLength": 8192,
             "pattern": "\\S"
           },
           "sizeBytes": {

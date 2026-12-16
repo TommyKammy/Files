@@ -43,7 +43,7 @@
 | `CONTENT_ENGINE_SOCKET_PATH` | 未設定 | 設定時は Unix Domain Socket（`0600`）で待ち受け |
 | `CONTENT_ENGINE_BIND_ADDR` | `127.0.0.1:8790` | `SOCKET_PATH` 未設定時の TCP バインド先 |
 | `CONTENT_ENGINE_ALLOW_NON_LOOPBACK` | `false` | 非 loopback TCP 許可フラグ（明示的設定なしは起動拒否） |
-| `CONTENT_ENGINE_MAX_BODY_BYTES` | `10485760` (10 MiB) | 最大リクエストボディ（上限 128 MiB） |
+| `CONTENT_ENGINE_MAX_BODY_BYTES` | `150994944` (144 MiB) | 最大リクエストボディ（上限 160 MiB。`/v1/extract` は 32 MiB、`/v1/dlp/scan` は 4 MiB で追加制限） |
 | `CONTENT_ENGINE_REQUEST_TIMEOUT_MS` | `15000` | リクエストタイムアウト（`100`〜`300000` ms） |
 | `CONTENT_ENGINE_MAX_CONCURRENCY` | `32` | 同時実行上限（`1`〜`1024`、超過時は `503 SERVICE_BUSY`） |
 
@@ -55,9 +55,14 @@ cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --al
 cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked
 node services/content-engine/scripts/verify-contracts.mjs
 node services/content-engine/scripts/generate-sbom.mjs --check
+node services/content-engine/scripts/verify-adapter-e2e.mjs
 ```
 
-ルートからも `pnpm rust:fmt:check` / `pnpm rust:clippy` / `pnpm rust:test` / `pnpm rust:contracts:check` / `pnpm rust:sbom:check` で実行できる。
+ルートからも `pnpm rust:fmt:check` / `pnpm rust:clippy` / `pnpm rust:test` / `pnpm rust:contracts:check` / `pnpm rust:sbom:check` / `pnpm rust:adapter:e2e` で実行できる。
+
+## Control Plane アダプタ接続（Issue 1.4）
+
+`apps/api` 側の [content-engine-client.ts](../../apps/api/src/services/content-engine-client.ts) および [content-engine-zip.ts](../../apps/api/src/services/content-engine-zip.ts) が、`CONTENT_ENGINE_BASE_URL`・`CONTENT_ENGINE_INTERNAL_TOKEN`（32 bytes 以上）を通じて Rust `files-content-engine` を呼び出す。運用・障害対応手順は [content-engine-operations.md](../../docs/runbooks/content-engine-operations.md) を参照。
 
 ## SBOM（CycloneDX 1.5）
 

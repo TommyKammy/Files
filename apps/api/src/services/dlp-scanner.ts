@@ -1,5 +1,14 @@
+import type { ClassificationLabel } from '../types/api';
 import { buildAuditLogStmt } from './audit';
 import { buildClassificationChangeStatements } from './classification-updater';
+import {
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  scanDlpWithProfile,
+  type ContentEngineEnvLike,
+  type DlpRuleSpec,
+  type InspectionProfile,
+} from './content-engine-client';
 
 /**
  * Phase 4 Task 7: ReDoS-safe PII detectors + tenant DLP rule evaluation.
@@ -91,8 +100,7 @@ function scanDistinctEmails(text: string): number {
   return seen.size;
 }
 
-/** Returns an error message when the custom pattern is unsafe/invalid, else null. */
-export function validateCustomPattern(pattern: unknown): string | null {
+function validateCustomPatternSafety(pattern: unknown): string | null {
   if (typeof pattern !== 'string' || pattern.length === 0) {
     return 'customPattern is required for custom_regex';
   }
@@ -119,8 +127,182 @@ export function validateCustomPattern(pattern: unknown): string | null {
   return null;
 }
 
-function scanCustom(pattern: string, text: string): number {
-  if (validateCustomPattern(pattern) !== null) return 0;
+/** Returns an error message when the custom pattern is unsafe/invalid or matches empty text, else null. */
+export function validateCustomPattern(pattern: unknown): string | null {
+  const safetyErr = validateCustomPatternSafety(pattern);
+  if (safetyErr !== null) {
+    return safetyErr;
+  }
+  const str = pattern as string;
+  const emptyCheckRe = new RegExp(str, 'g');
+  if (emptyCheckRe.test('')) {
+    return 'customPattern must not match empty string';
+  }
+  for (const probe of ['a', 'a b 123', '\n']) {
+    for (const match of probe.matchAll(new RegExp(str, 'g'))) {
+      if (match[0].length === 0) {
+        return 'customPattern must not produce zero-length matches';
+      }
+    }
+  }
+  return null;
+}
+
+const RUST_COMPAT_ESCAPES_OUTSIDE_CLASS = new Set([
+  '\\',
+  '.',
+  '*',
+  '+',
+  '?',
+  '(',
+  ')',
+  '[',
+  ']',
+  '{',
+  '}',
+  '|',
+  '^',
+  '$',
+  '/',
+  'n',
+  'r',
+  't',
+]);
+
+const RUST_COMPAT_MAX_QUANTIFIER = 256;
+
+function isStrictlyRustEquivalentCustomPattern(pattern: string, text?: string): boolean {
+  if (/[\uD800-\uDFFF]/.test(pattern)) {
+    return false;
+  }
+  if (text !== undefined && /[\uD800-\uDFFF]/.test(text)) {
+    return false;
+  }
+  // Compiling with `/u` rejects Annex B syntax accepted by legacy non-`/u` RegExp
+  // (e.g. identity escapes like `\q`, octal escapes, lone quantifiers, `\-` outside `[...]`).
+  try {
+    new RegExp(pattern, 'gu');
+  } catch {
+    return false;
+  }
+
+  let inCharClass = false;
+  let charClassStart = -1;
+  let hasDot = false;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      if (i + 1 >= pattern.length) {
+        return false;
+      }
+      const esc = pattern[i + 1];
+      if (!RUST_COMPAT_ESCAPES_OUTSIDE_CLASS.has(esc) && !(inCharClass && esc === '-')) {
+        return false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') {
+        if (i === charClassStart || (i === charClassStart + 1 && pattern[charClassStart] === '^')) {
+          return false;
+        }
+        inCharClass = false;
+        continue;
+      }
+      if (ch === '[') {
+        return false;
+      }
+      if ((ch === '-' || ch === '&' || ch === '~') && pattern[i + 1] === ch) {
+        return false;
+      }
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      charClassStart = i + 1;
+      continue;
+    }
+    if (ch === '(' && pattern[i + 1] === '?') {
+      if (pattern[i + 2] !== ':') {
+        return false;
+      }
+      continue;
+    }
+    if (ch === '.') {
+      hasDot = true;
+      continue;
+    }
+    if (ch === '{') {
+      const closeIdx = pattern.indexOf('}', i + 1);
+      if (closeIdx === -1) {
+        return false;
+      }
+      const quantMatch = /^(\d+)(?:,(\d*))?$/.exec(pattern.slice(i + 1, closeIdx));
+      if (!quantMatch) {
+        return false;
+      }
+      const min = Number(quantMatch[1]);
+      const max = quantMatch[2] ? Number(quantMatch[2]) : null;
+      if (
+        !Number.isSafeInteger(min) ||
+        min > RUST_COMPAT_MAX_QUANTIFIER ||
+        (max !== null && (!Number.isSafeInteger(max) || max > RUST_COMPAT_MAX_QUANTIFIER))
+      ) {
+        return false;
+      }
+      i = closeIdx;
+    }
+  }
+
+  if (inCharClass) {
+    return false;
+  }
+  if (hasDot && (text === undefined || /[\r\u2028\u2029]/.test(text))) {
+    return false;
+  }
+  return true;
+}
+
+export function partitionDlpRulesForEngine(
+  rules: readonly DlpRuleSpec[],
+  text?: string
+): {
+  engineRules: DlpRuleSpec[];
+  legacyZeroLengthRules: DlpRuleSpec[];
+} {
+  const engineRules: DlpRuleSpec[] = [];
+  const legacyZeroLengthRules: DlpRuleSpec[] = [];
+  for (const rule of rules) {
+    if (rule.patternType !== 'custom_regex') {
+      engineRules.push(rule);
+      continue;
+    }
+    if (
+      validateCustomPattern(rule.customPattern) === null &&
+      isStrictlyRustEquivalentCustomPattern(rule.customPattern ?? '', text)
+    ) {
+      engineRules.push(rule);
+    } else if (validateCustomPatternSafety(rule.customPattern) === null) {
+      legacyZeroLengthRules.push(rule);
+    } else {
+      // Malformed / unsafe syntax stays on the fail-closed engine path rather than silently bypassed.
+      engineRules.push(rule);
+    }
+  }
+  return { engineRules, legacyZeroLengthRules };
+}
+
+export function scanLegacyCustomPattern(
+  pattern: string,
+  rawText: string,
+  maxScanChars: number | null = null
+): number {
+  if (validateCustomPatternSafety(pattern) !== null) return 0;
+  const text = maxScanChars === null ? rawText : rawText.slice(0, maxScanChars);
   const re = new RegExp(pattern, 'g');
   let count = 0;
   for (const m of text.matchAll(re)) {
@@ -131,6 +313,10 @@ function scanCustom(pattern: string, text: string): number {
     if (count >= 1000) break;
   }
   return count;
+}
+
+function scanCustom(pattern: string, text: string): number {
+  return scanLegacyCustomPattern(pattern, text, DLP_MAX_SCAN_CHARS);
 }
 
 export function scanText(
@@ -167,36 +353,27 @@ interface DlpRuleRow {
   action: DlpAction;
 }
 
-export async function evaluateDlpRulesForFile(
+interface DlpMatchedRuleRecord {
+  ruleId: string;
+  ruleName: string;
+  patternType: DlpPatternType;
+  action: DlpAction;
+  matchCount: number;
+}
+
+export async function buildMatchedDlpStatements(
   db: D1Database,
   tenantId: string,
-  input: {
-    fileId: string;
-    fileName: string;
-    excerpt: string | null | undefined;
-    actorId: string | null;
-  }
-): Promise<{ matchedRuleIds: string[]; escalated: boolean }> {
-  const result = { matchedRuleIds: [] as string[], escalated: false };
-  const rules = await db
-    .prepare(
-      `SELECT id, name, pattern_type, custom_pattern, action
-         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
-    )
-    .bind(tenantId)
-    .all<DlpRuleRow>();
-  if (rules.results.length === 0) return result;
-
-  const text = `${input.fileName}\n${input.excerpt ?? ''}`;
-  const nowIso = new Date().toISOString();
+  input: { fileId: string; actorId: string | null },
+  matches: DlpMatchedRuleRecord[],
+  nowIso: string,
+  actorIp = 'queue-worker'
+): Promise<{ stmts: D1PreparedStatement[]; escalated: boolean }> {
   const stmts: D1PreparedStatement[] = [];
   let escalate = false;
 
-  for (const rule of rules.results) {
-    const scan = scanText(rule.pattern_type, rule.custom_pattern, text);
-    if (!scan.matched) continue;
-    result.matchedRuleIds.push(rule.id);
-    if (rule.action === 'escalate_confidential') escalate = true;
+  for (const m of matches) {
+    if (m.action === 'escalate_confidential') escalate = true;
     stmts.push(
       db
         .prepare(
@@ -207,14 +384,14 @@ export async function evaluateDlpRulesForFile(
         .bind(
           crypto.randomUUID(),
           tenantId,
-          rule.action === 'escalate_confidential' ? 'high' : 'medium',
-          `DLP rule matched: ${rule.name}`.slice(0, 200),
+          m.action === 'escalate_confidential' ? 'high' : 'medium',
+          `DLP rule matched: ${m.ruleName}`.slice(0, 200),
           JSON.stringify({
-            ruleId: rule.id,
-            ruleName: rule.name,
-            patternType: rule.pattern_type,
-            action: rule.action,
-            matchCount: scan.matchCount,
+            ruleId: m.ruleId,
+            ruleName: m.ruleName,
+            patternType: m.patternType,
+            action: m.action,
+            matchCount: m.matchCount,
           }),
           input.fileId,
           input.actorId
@@ -223,25 +400,24 @@ export async function evaluateDlpRulesForFile(
         tenantId,
         actorId: input.actorId,
         actorEmail: 'dlp-scanner@system',
-        actorIp: 'queue-worker',
+        actorIp,
         action: 'dlp.rule_matched',
         targetType: 'file',
         targetId: input.fileId,
         metadata: {
-          ruleId: rule.id,
-          ruleName: rule.name,
-          patternType: rule.pattern_type,
-          matchCount: scan.matchCount,
-          action: rule.action,
+          ruleId: m.ruleId,
+          ruleName: m.ruleName,
+          patternType: m.patternType,
+          matchCount: m.matchCount,
+          action: m.action,
         },
         nowIso,
       })
     );
   }
 
-  if (stmts.length === 0) return result;
-
-  if (escalate) {
+  let escalated = false;
+  if (escalate && stmts.length > 0) {
     const file = await db
       .prepare(
         `SELECT folder_id, size_bytes, classification FROM files
@@ -261,17 +437,171 @@ export async function evaluateDlpRulesForFile(
           clearSuggestion: true,
           actorId: null,
           actorEmail: 'dlp-scanner@system',
-          actorIp: 'queue-worker',
+          actorIp,
           auditAction: 'dlp.classification_escalated',
           auditMetadata: { reason: 'DLP rule escalate_confidential' },
           nowIso,
         })
       );
-      result.escalated = true;
+      escalated = true;
     }
   }
 
-  await db.batch(stmts);
+  return { stmts, escalated };
+}
+
+export async function evaluateDlpRulesForFile(
+  db: D1Database,
+  tenantId: string,
+  input: {
+    fileId: string;
+    fileName: string;
+    excerpt: string | null | undefined;
+    actorId: string | null;
+  },
+  options?: {
+    env?: ContentEngineEnvLike;
+    profile?: InspectionProfile;
+    operationId?: string;
+    classification?: ClassificationLabel;
+  }
+): Promise<{ matchedRuleIds: string[]; escalated: boolean }> {
+  const result = { matchedRuleIds: [] as string[], escalated: false };
+  const envProfileRaw = options?.env?.CONTENT_ENGINE_DLP_PROFILE;
+  const hasEngineBaseUrl = Boolean(options?.env?.CONTENT_ENGINE_BASE_URL?.trim());
+  const useEngine =
+    options?.profile !== undefined || Boolean(envProfileRaw?.trim()) || hasEngineBaseUrl;
+
+  const effectiveProfile: InspectionProfile = useEngine
+    ? options?.profile ??
+      resolveContentEngineDlpProfile(
+        envProfileRaw,
+        hasEngineBaseUrl ? 'advisory' : 'not-required'
+      )
+    : 'not-required';
+
+  if (useEngine && effectiveProfile === 'not-required') {
+    return result;
+  }
+
+  const rules = await db
+    .prepare(
+      `SELECT id, name, pattern_type, custom_pattern, action
+         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
+    )
+    .bind(tenantId)
+    .all<DlpRuleRow>();
+
+  const text = `${input.fileName}\n${input.excerpt ?? ''}`;
+  const nowIso = new Date().toISOString();
+
+  if (useEngine) {
+    if (rules.results.length === 0 && effectiveProfile !== 'required') {
+      return result;
+    }
+    const ruleSpecs: DlpRuleSpec[] = rules.results.map((r) => ({
+      ruleId: r.id,
+      ruleName: r.name,
+      patternType: r.pattern_type,
+      ...(r.pattern_type === 'custom_regex' && r.custom_pattern
+        ? { customPattern: r.custom_pattern }
+        : {}),
+      action: r.action,
+    }));
+
+    const { engineRules, legacyZeroLengthRules } = partitionDlpRulesForEngine(ruleSpecs, text);
+
+    let scanRes;
+    try {
+      scanRes = await scanDlpWithProfile(options?.env ?? {}, {
+        tenantId,
+        operationId: options?.operationId ?? crypto.randomUUID(),
+        classification: options?.classification ?? 'unset',
+        profile: effectiveProfile,
+        text,
+        rules: engineRules,
+      });
+    } catch (err) {
+      if (effectiveProfile === 'required' && err instanceof ContentEngineError) {
+        await db.batch([
+          buildAuditLogStmt(db, {
+            tenantId,
+            actorId: input.actorId,
+            actorEmail: 'dlp-scanner@system',
+            actorIp: 'queue-worker',
+            action: 'dlp.inspection_failed',
+            targetType: 'file',
+            targetId: input.fileId,
+            status: 'blocked',
+            metadata: { profile: 'required', errorCode: err.code },
+            nowIso,
+          }),
+        ]);
+      }
+      throw err;
+    }
+
+    if (!scanRes.ok) {
+      return result;
+    }
+
+    const matches: DlpMatchedRuleRecord[] = scanRes.response.findings.map((f) => ({
+      ruleId: f.ruleId,
+      ruleName: f.ruleName,
+      patternType: f.patternType,
+      action: f.action,
+      matchCount: f.matchCount,
+    }));
+    for (const legacyRule of legacyZeroLengthRules) {
+      if (!legacyRule.customPattern) continue;
+      const matchCount = scanLegacyCustomPattern(legacyRule.customPattern, text);
+      if (matchCount > 0) {
+        matches.push({
+          ruleId: legacyRule.ruleId,
+          ruleName: legacyRule.ruleName,
+          patternType: legacyRule.patternType,
+          action: legacyRule.action,
+          matchCount,
+        });
+      }
+    }
+
+    if (matches.length === 0) {
+      return result;
+    }
+
+    result.matchedRuleIds = matches.map((m) => m.ruleId);
+
+    const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
+    if (built.stmts.length > 0) {
+      await db.batch(built.stmts);
+    }
+    result.escalated = built.escalated;
+    return result;
+  }
+
+  if (rules.results.length === 0) return result;
+
+  const matches: DlpMatchedRuleRecord[] = [];
+  for (const rule of rules.results) {
+    const scan = scanText(rule.pattern_type, rule.custom_pattern, text);
+    if (!scan.matched) continue;
+    result.matchedRuleIds.push(rule.id);
+    matches.push({
+      ruleId: rule.id,
+      ruleName: rule.name,
+      patternType: rule.pattern_type,
+      action: rule.action,
+      matchCount: scan.matchCount,
+    });
+  }
+
+  if (matches.length === 0) return result;
+  const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
+  if (built.stmts.length > 0) {
+    await db.batch(built.stmts);
+  }
+  result.escalated = built.escalated;
   return result;
 }
 

@@ -6,7 +6,19 @@ import {
   getShareLinkPolicyFlags,
   resolveEffectiveShareCapabilities,
 } from '../../../services/shared-link-permissions';
-import { buildZipArchive, sanitizeZipPath, type ZipEntryInput } from '../../../services/zip-builder';
+import {
+  canContentEngineExtract,
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../../../services/content-engine-client';
+import { buildZipArchiveWithAdapter } from '../../../services/content-engine-zip';
+import {
+  DELIVERY_EXTRACT_MAX_BYTES,
+  inspectBufferedDeliveryContentWithDlp,
+  loadEnabledDlpRulesForTenant,
+} from '../../../services/file-content-access';
+import { sanitizeZipPath, type ZipEntryInput } from '../../../services/zip-builder';
 import type { ClassificationLabel } from '../../../types/api';
 import type { OidcHonoEnv } from '../../../types/oidc';
 import { chunkArray } from '../../../utils/batch';
@@ -30,10 +42,12 @@ interface SharedFolderFileRow {
   id: string;
   folder_id: string | null;
   name: string;
+  mime_type: string;
   size_bytes: number;
   classification: ClassificationLabel;
   updated_at: string | null;
   r2_object_key: string | null;
+  version_mime_type: string | null;
 }
 
 export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
@@ -90,6 +104,35 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
 
     const clientIp = getClientIp(c.req, user);
     const nowIso = new Date().toISOString();
+
+    let dlpProfile: InspectionProfile;
+    try {
+      dlpProfile = resolveContentEngineDlpProfile(
+        c.env.CONTENT_ENGINE_DLP_PROFILE,
+        'not-required'
+      );
+    } catch (err) {
+      const normalized =
+        err instanceof ContentEngineError
+          ? err
+          : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_zip',
+          targetType: 'folder',
+          targetId: activeFolder.id,
+          classificationSnapshot: activeFolder.classification,
+          status: 'blocked',
+          metadata: { linkId: link.id, reason: 'dlp_invalid_config', errorCode: normalized.code },
+          nowIso,
+        }),
+      ]);
+      return c.json({ error: normalized.message, code: normalized.code }, normalized.status);
+    }
 
     const [policy, ancestorConfidential, collaboratorAccess] = await Promise.all([
       getShareLinkPolicyFlags(c.env.DB, link.tenant_id).catch(() => ({
@@ -166,6 +209,9 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
 
     const candidates: Array<{
       id: string;
+      fileName: string;
+      mimeType: string;
+      classification: ClassificationLabel;
       archivePath: string;
       sizeBytes: number;
       r2ObjectKey: string;
@@ -175,7 +221,9 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
     for (const chunk of chunkArray([...folderPathMap.keys()], 40)) {
       const placeholders = chunk.map(() => '?').join(', ');
       const filesRes = await c.env.DB.prepare(
-        `SELECT f.id, f.folder_id, f.name, f.size_bytes, f.classification, f.updated_at, fv.r2_object_key
+        `SELECT f.id, f.folder_id, f.name, f.mime_type, f.size_bytes,
+                f.classification, f.updated_at, fv.r2_object_key,
+                fv.mime_type AS version_mime_type
          FROM files f
          JOIN file_versions fv ON fv.id = f.current_version_id
          WHERE f.tenant_id = ?
@@ -196,6 +244,9 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
         const dirPath = f.folder_id ? folderPathMap.get(f.folder_id) ?? '' : '';
         candidates.push({
           id: f.id,
+          fileName: f.name,
+          mimeType: f.version_mime_type ?? f.mime_type,
+          classification: f.classification,
           archivePath: dirPath
             ? `${dirPath}/${sanitizeZipPath(f.name)}`
             : sanitizeZipPath(f.name),
@@ -231,7 +282,219 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
       );
     }
 
-    // Atomic download count check & increment
+    // Pre-check download limit before reading R2 / invoking Content Engine so failures
+    // never consume the shared link quota.
+    const activeLinkCheck = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM shared_links
+       WHERE tenant_id = ?
+         AND id = ?
+         AND revoked_at IS NULL
+         AND can_download = 1
+         AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+         AND (max_downloads IS NULL OR download_count < max_downloads)
+       LIMIT 1`
+    )
+      .bind(link.tenant_id, link.id, nowIso)
+      .first();
+
+    if (!activeLinkCheck) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_limit_exceeded',
+          targetType: 'folder',
+          targetId: activeFolder.id,
+          classificationSnapshot: activeFolder.classification,
+          status: 'blocked',
+          metadata: { linkId: link.id, maxDownloads: link.max_downloads },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        { error: 'Shared link download limit exceeded or link no longer active', code: 'DOWNLOAD_LIMIT_EXCEEDED' },
+        403
+      );
+    }
+
+    const dlpActor = {
+      id: user?.id ?? null,
+      email: user?.email ?? null,
+      ipAddress: clientIp,
+    };
+    const dlpRules =
+      dlpProfile !== 'not-required'
+        ? await loadEnabledDlpRulesForTenant(c.env.DB, link.tenant_id)
+        : [];
+
+    const zipEntries: ZipEntryInput[] = [];
+    let actualTotalBytes = 0;
+    for (const candidate of candidates) {
+      if (dlpProfile === 'required') {
+        if (!canContentEngineExtract(candidate.mimeType, candidate.fileName)) {
+          const formatBlocked = await inspectBufferedDeliveryContentWithDlp({
+            env: c.env,
+            tenantId: link.tenant_id,
+            actor: dlpActor,
+            fileId: candidate.id,
+            intent: 'zip',
+            fileName: candidate.fileName,
+            contentType: candidate.mimeType,
+            classification: candidate.classification,
+            profile: dlpProfile,
+            nowIso,
+            rules: dlpRules,
+          });
+          if (!formatBlocked.ok) {
+            return c.json(formatBlocked.body, formatBlocked.status);
+          }
+        } else {
+          const head = await c.env.BUCKET.head(candidate.r2ObjectKey);
+          if (!head) {
+            return c.json(
+              { error: 'Shared file storage object not found', code: 'TARGET_UNAVAILABLE' },
+              404
+            );
+          }
+          if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
+            const sizeBlocked = await inspectBufferedDeliveryContentWithDlp({
+              env: c.env,
+              tenantId: link.tenant_id,
+              actor: dlpActor,
+              fileId: candidate.id,
+              intent: 'zip',
+              fileName: candidate.fileName,
+              contentType: candidate.mimeType,
+              classification: candidate.classification,
+              profile: dlpProfile,
+              nowIso,
+              knownByteLength: head.size,
+              rules: dlpRules,
+            });
+            if (!sizeBlocked.ok) {
+              return c.json(sizeBlocked.body, sizeBlocked.status);
+            }
+          }
+        }
+      }
+
+      const obj = await c.env.BUCKET.get(candidate.r2ObjectKey);
+      if (!obj) {
+        return c.json(
+          { error: 'Shared file storage object not found', code: 'TARGET_UNAVAILABLE' },
+          404
+        );
+      }
+      const data = new Uint8Array(await obj.arrayBuffer());
+      actualTotalBytes += data.byteLength;
+      if (actualTotalBytes > MAX_ZIP_BYTES) {
+        return c.json(
+          {
+            error: 'ZIPダウンロードの上限（最大100ファイル / 100MB）を超えています。',
+            code: 'ZIP_LIMIT_EXCEEDED',
+            maxFiles: MAX_ZIP_FILES,
+            maxBytes: MAX_ZIP_BYTES,
+            actualFiles: candidates.length,
+            actualBytes: actualTotalBytes,
+          },
+          413
+        );
+      }
+
+      if (dlpProfile !== 'not-required') {
+        const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
+          env: c.env,
+          tenantId: link.tenant_id,
+          actor: dlpActor,
+          fileId: candidate.id,
+          intent: 'zip',
+          fileName: candidate.fileName,
+          contentType: candidate.mimeType,
+          classification: candidate.classification,
+          profile: dlpProfile,
+          nowIso,
+          bytes: data,
+          rules: dlpRules,
+        });
+        if (!dlpCheck.ok) {
+          return c.json(dlpCheck.body, dlpCheck.status);
+        }
+        if (dlpCheck.classification === 'confidential') {
+          await c.env.DB.batch([
+            buildAuditLogStmt(c.env.DB, {
+              tenantId: link.tenant_id,
+              actorId: user?.id ?? null,
+              actorEmail: user?.email ?? null,
+              actorIp: clientIp,
+              action: 'shared_link.download_blocked',
+              targetType: 'file',
+              targetId: candidate.id,
+              classificationSnapshot: dlpCheck.classification,
+              status: 'blocked',
+              metadata: {
+                linkId: link.id,
+                reason: 'post_dlp_confidential_blocked',
+                dlpProfile,
+              },
+              nowIso,
+            }),
+          ]);
+          return c.json(
+            { error: 'Downloads are disabled for confidential content', code: 'DOWNLOAD_DISABLED' },
+            403
+          );
+        }
+      }
+
+      zipEntries.push({
+        path: candidate.archivePath,
+        data,
+        lastModified: candidate.updatedAt ? new Date(candidate.updatedAt) : undefined,
+      });
+    }
+
+    let zipResult;
+    try {
+      zipResult = await buildZipArchiveWithAdapter(c.env, {
+        tenantId: link.tenant_id,
+        operationId: crypto.randomUUID(),
+        entries: zipEntries,
+        maxTotalBytes: MAX_ZIP_BYTES,
+        correlationId: c.req.header('x-correlation-id'),
+      });
+    } catch (err) {
+      if (err instanceof ContentEngineError) {
+        await c.env.DB.batch([
+          buildAuditLogStmt(c.env.DB, {
+            tenantId: link.tenant_id,
+            actorId: user?.id ?? null,
+            actorEmail: user?.email ?? null,
+            actorIp: clientIp,
+            action: 'shared_link.download_zip',
+            targetType: 'folder',
+            targetId: activeFolder.id,
+            classificationSnapshot: activeFolder.classification,
+            status: 'blocked',
+            metadata: {
+              linkId: link.id,
+              reason: 'content_engine_unavailable',
+              errorCode: err.code,
+              fileCount: zipEntries.length,
+            },
+            nowIso,
+          }),
+        ]);
+        return c.json(
+          { error: 'ZIP archive generation failed', code: err.code },
+          err.status
+        );
+      }
+      throw err;
+    }
+
+    // Atomic download count check & increment after successful ZIP build
     const incremented = await c.env.DB.prepare(
       `UPDATE shared_links
        SET download_count = download_count + 1
@@ -268,39 +531,7 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
       );
     }
 
-    const zipEntries: ZipEntryInput[] = [];
-    let actualTotalBytes = 0;
-    for (const candidate of candidates) {
-      const obj = await c.env.BUCKET.get(candidate.r2ObjectKey);
-      if (!obj) {
-        return c.json(
-          { error: 'Shared file storage object not found', code: 'TARGET_UNAVAILABLE' },
-          404
-        );
-      }
-      const data = new Uint8Array(await obj.arrayBuffer());
-      actualTotalBytes += data.byteLength;
-      if (actualTotalBytes > MAX_ZIP_BYTES) {
-        return c.json(
-          {
-            error: 'ZIPダウンロードの上限（最大100ファイル / 100MB）を超えています。',
-            code: 'ZIP_LIMIT_EXCEEDED',
-            maxFiles: MAX_ZIP_FILES,
-            maxBytes: MAX_ZIP_BYTES,
-            actualFiles: candidates.length,
-            actualBytes: actualTotalBytes,
-          },
-          413
-        );
-      }
-      zipEntries.push({
-        path: candidate.archivePath,
-        data,
-        lastModified: candidate.updatedAt ? new Date(candidate.updatedAt) : undefined,
-      });
-    }
-
-    const zipBytes = buildZipArchive(zipEntries);
+    const zipBytes = zipResult.archiveBytes;
 
     await c.env.DB.batch([
       buildAuditLogStmt(c.env.DB, {
@@ -320,6 +551,7 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
           totalBytes: actualTotalBytes,
           downloadCount: incremented.download_count,
           skippedConfidentialCount,
+          usedContentEngine: zipResult.usedEngine,
         },
         nowIso,
       }),
@@ -332,6 +564,7 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
         'Content-Disposition': buildZipAttachmentDisposition(`${activeFolder.name}.zip`),
         'Content-Length': String(zipBytes.byteLength),
         'X-Download-Count': String(incremented.download_count),
+        ...(zipResult.archiveSha256 ? { 'X-Content-SHA256': zipResult.archiveSha256 } : {}),
         'Cache-Control': 'no-store',
       },
     });

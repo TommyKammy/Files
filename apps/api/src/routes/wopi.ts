@@ -5,6 +5,12 @@ import {
   resolveTargetAccess,
 } from '../services/authorization';
 import { can } from '../services/capabilities';
+import {
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../services/content-engine-client';
+import { inspectStorageObjectForDeliveryDlp } from '../services/file-content-access';
 import type { FileRow } from '../services/file-upload-common';
 import { getFileLockState } from '../services/file-lock';
 import { getActiveWopiDraft } from '../services/wopi-drafts';
@@ -59,23 +65,15 @@ wopiSessionRoutes.post('/:id/wopi-session', async (c) => {
   const previewOnly =
     can(access.capabilities, 'item.preview') &&
     !can(access.capabilities, 'item.download');
-  const dlp = file.classification === 'confidential' || previewOnly;
-  const readOnlyReason = canWrite
-    ? null
-    : desktopLocked
-      ? 'desktop_lock'
-      : dlp
-        ? 'dlp'
-        : 'permission';
 
   const [currentVersion, activeDraft] = await Promise.all([
     file.current_version_id
       ? c.env.DB.prepare(
-          `SELECT id, r2_object_key FROM file_versions
+          `SELECT id, r2_object_key, mime_type FROM file_versions
             WHERE tenant_id = ? AND id = ? LIMIT 1`
         )
           .bind(user.tenantId, file.current_version_id)
-          .first<{ id: string; r2_object_key: string }>()
+          .first<{ id: string; r2_object_key: string; mime_type?: string }>()
       : null,
     getActiveWopiDraft(c.env.DB, user.tenantId, fileId),
   ]);
@@ -127,6 +125,56 @@ wopiSessionRoutes.post('/:id/wopi-session', async (c) => {
       );
     }
   }
+
+  let effectiveClassification = file.classification;
+  let dlpProfile: InspectionProfile;
+  try {
+    dlpProfile = resolveContentEngineDlpProfile(
+      c.env.CONTENT_ENGINE_DLP_PROFILE,
+      'not-required'
+    );
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+    return c.json({ error: normalized.message, code: normalized.code }, normalized.status);
+  }
+
+  if (dlpProfile !== 'not-required') {
+    const targetObjectKey =
+      effectiveActiveDraft?.r2_object_key ?? effectiveCurrentVersion!.r2_object_key;
+    const targetMimeType =
+      effectiveActiveDraft?.mime_type ??
+      effectiveCurrentVersion?.mime_type ??
+      file.mime_type;
+    const dlpCheck = await inspectStorageObjectForDeliveryDlp({
+      env: c.env,
+      tenantId: user.tenantId,
+      actor: user,
+      fileId,
+      intent: 'preview',
+      objectKey: targetObjectKey,
+      fileName: file.name,
+      contentType: targetMimeType,
+      classification: file.classification,
+      profile: dlpProfile,
+      nowIso: new Date().toISOString(),
+    });
+    if (!dlpCheck.ok) {
+      return c.json(dlpCheck.body, dlpCheck.status);
+    }
+    effectiveClassification = dlpCheck.classification;
+  }
+
+  const dlp = effectiveClassification === 'confidential' || previewOnly;
+  const readOnlyReason = canWrite
+    ? null
+    : desktopLocked
+      ? 'desktop_lock'
+      : dlp
+        ? 'dlp'
+        : 'permission';
   const sessionId = crypto.randomUUID();
   const wopiSrc = buildWopiSrc(c.env, fileId);
   const discovery = await getWopiDiscovery(c.env).catch((err) => {
@@ -174,7 +222,7 @@ wopiSessionRoutes.post('/:id/wopi-session', async (c) => {
       fileId,
       fileName: file.name,
       mimeType: file.mime_type,
-      classification: file.classification,
+      classification: effectiveClassification,
       role,
       capabilities: access.capabilities,
       canWrite,
