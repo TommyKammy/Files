@@ -902,6 +902,46 @@ mod tests {
         .unwrap();
         assert_eq!(xlsx_res.excerpt, "CellVal");
 
+        // Reordered XLSX workbook extracts sheets in xl/workbook.xml + _rels/workbook.xml.rels order (sheet2 before sheet1)
+        let workbook_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <ss:workbook xmlns:ss="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                         xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <ss:sheets>
+                <ss:sheet name="SecondFirst" sheetId="2" rel:id="rId2"/>
+                <ss:sheet name="FirstSecond" sheetId="1" rel:id="rId1"/>
+              </ss:sheets>
+            </ss:workbook>"#;
+        let workbook_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/customSheet.xml"/>
+            </Relationships>"#;
+        let reordered_xlsx = build_test_zip(
+            &[
+                ("xl/workbook.xml", workbook_xml),
+                ("xl/_rels/workbook.xml.rels", workbook_rels),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>SheetOneSecond</t></is></c></row></sheetData></worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/customSheet.xml",
+                    br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>SheetTwoFirst</t></is></c></row></sheetData></worksheet>"#,
+                ),
+            ],
+            ZipCompressionMode::Deflate,
+        );
+        let reordered_xlsx_res = extract_text(
+            &reordered_xlsx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "reordered.xlsx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(reordered_xlsx_res.excerpt, "SheetTwoFirst\nSheetOneSecond");
+
         // 3. Unsupported bound root namespace must fail closed instead of returning empty excerpt
         let bad_ns_pptx = build_test_zip(
             &[(

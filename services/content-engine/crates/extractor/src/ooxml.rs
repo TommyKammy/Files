@@ -55,8 +55,11 @@ fn want_ooxml_entry(kind: OoxmlKind, name: &str) -> bool {
     match kind {
         OoxmlKind::Docx => name == "word/document.xml",
         OoxmlKind::Xlsx => {
-            name == "xl/sharedStrings.xml"
-                || parse_numbered_xml_suffix(name, "xl/worksheets/sheet").is_some()
+            let lower = name.to_ascii_lowercase();
+            lower == "xl/sharedstrings.xml"
+                || lower == "xl/workbook.xml"
+                || lower == "xl/_rels/workbook.xml.rels"
+                || (lower.starts_with("xl/worksheets/") && lower.ends_with(".xml"))
         }
         OoxmlKind::Pptx => {
             let lower = name.to_ascii_lowercase();
@@ -878,8 +881,21 @@ fn normalize_ooxml_target(base_dir: &str, target: &str) -> Result<String, Extrac
     Ok(parts.join("/"))
 }
 
-fn parse_pptx_presentation_rel_ids(
+struct OrderedOoxmlPartsSpec<'a> {
+    main_path: &'a str,
+    rels_path: &'a str,
+    base_dir: &'a str,
+    list_tag: &'a [u8],
+    item_tag: &'a [u8],
+    fallback_prefix: &'a str,
+    kind_label: &'a str,
+    missing_fallback_msg: &'a str,
+    ns_check: fn(OoxmlNsKind) -> bool,
+}
+
+fn parse_ordered_rel_ids(
     xml: &str,
+    spec: &OrderedOoxmlPartsSpec<'_>,
     limits: &ExtractLimits,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<String>, ExtractError> {
@@ -887,17 +903,35 @@ fn parse_pptx_presentation_rel_ids(
     let mut rel_ids = Vec::new();
     let mut depth = 0usize;
     let mut saw_element = false;
-    let mut in_sld_id_lst = false;
+    let mut in_list = false;
+
+    let read_rid = |e: &quick_xml::events::BytesStart<'_>,
+                    reader: &NsReader<&[u8]>|
+     -> Result<String, ExtractError> {
+        let mut rel_id = None;
+        for attr in e.attributes().flatten() {
+            if attr.key.local_name().as_ref() == b"id"
+                && is_office_rels_ns(classify_ns(reader.resolve_attribute(attr.key).0))
+            {
+                rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
+                break;
+            }
+        }
+        rel_id.filter(|s| !s.is_empty()).ok_or_else(|| {
+            ExtractError::MalformedInput(format!("{} missing r:id", spec.kind_label))
+        })
+    };
 
     loop {
         check_cancelled(cancel)?;
         match reader.read_resolved_event() {
             Ok((ns, Event::Start(e))) => {
                 let ns_kind = classify_ns(ns);
-                if !saw_element && !is_presentation_ns(ns_kind) {
-                    return Err(ExtractError::UnsupportedFormat(
-                        "unsupported PPTX presentation root XML namespace".to_string(),
-                    ));
+                if !saw_element && !(spec.ns_check)(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(format!(
+                        "unsupported {} root XML namespace",
+                        spec.kind_label
+                    )));
                 }
                 saw_element = true;
                 depth += 1;
@@ -906,37 +940,22 @@ fn parse_pptx_presentation_rel_ids(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                if is_presentation_ns(ns_kind) {
+                if (spec.ns_check)(ns_kind) {
                     let local = e.local_name();
-                    if local.as_ref() == b"sldIdLst" {
-                        in_sld_id_lst = true;
-                    } else if in_sld_id_lst && local.as_ref() == b"sldId" {
-                        let mut rel_id = None;
-                        for attr in e.attributes().flatten() {
-                            if attr.key.local_name().as_ref() == b"id"
-                                && is_office_rels_ns(classify_ns(
-                                    reader.resolve_attribute(attr.key).0,
-                                ))
-                            {
-                                rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
-                                break;
-                            }
-                        }
-                        let Some(rid) = rel_id.filter(|s| !s.is_empty()) else {
-                            return Err(ExtractError::MalformedInput(
-                                "PPTX presentation sldId missing r:id".to_string(),
-                            ));
-                        };
-                        rel_ids.push(rid);
+                    if local.as_ref() == spec.list_tag {
+                        in_list = true;
+                    } else if in_list && local.as_ref() == spec.item_tag {
+                        rel_ids.push(read_rid(&e, &reader)?);
                     }
                 }
             }
             Ok((ns, Event::Empty(e))) => {
                 let ns_kind = classify_ns(ns);
-                if !saw_element && !is_presentation_ns(ns_kind) {
-                    return Err(ExtractError::UnsupportedFormat(
-                        "unsupported PPTX presentation root XML namespace".to_string(),
-                    ));
+                if !saw_element && !(spec.ns_check)(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(format!(
+                        "unsupported {} root XML namespace",
+                        spec.kind_label
+                    )));
                 }
                 saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
@@ -944,30 +963,13 @@ fn parse_pptx_presentation_rel_ids(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                if in_sld_id_lst
-                    && is_presentation_ns(ns_kind)
-                    && e.local_name().as_ref() == b"sldId"
-                {
-                    let mut rel_id = None;
-                    for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == b"id"
-                            && is_office_rels_ns(classify_ns(reader.resolve_attribute(attr.key).0))
-                        {
-                            rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
-                            break;
-                        }
-                    }
-                    let Some(rid) = rel_id.filter(|s| !s.is_empty()) else {
-                        return Err(ExtractError::MalformedInput(
-                            "PPTX presentation sldId missing r:id".to_string(),
-                        ));
-                    };
-                    rel_ids.push(rid);
+                if in_list && (spec.ns_check)(ns_kind) && e.local_name().as_ref() == spec.item_tag {
+                    rel_ids.push(read_rid(&e, &reader)?);
                 }
             }
             Ok((ns, Event::End(e))) => {
-                if is_presentation_ns(classify_ns(ns)) && e.local_name().as_ref() == b"sldIdLst" {
-                    in_sld_id_lst = false;
+                if (spec.ns_check)(classify_ns(ns)) && e.local_name().as_ref() == spec.list_tag {
+                    in_list = false;
                 }
                 if depth == 0 {
                     return Err(ExtractError::MalformedInput(
@@ -977,11 +979,11 @@ fn parse_pptx_presentation_rel_ids(
                 depth -= 1;
             }
             Ok((_, Event::Eof)) => {
-                if !saw_element || depth != 0 || in_sld_id_lst {
-                    return Err(ExtractError::MalformedInput(
-                        "truncated PPTX presentation.xml: unexpected EOF with unclosed elements"
-                            .to_string(),
-                    ));
+                if !saw_element || depth != 0 || in_list {
+                    return Err(ExtractError::MalformedInput(format!(
+                        "truncated {} XML: unexpected EOF with unclosed elements",
+                        spec.kind_label
+                    )));
                 }
                 break;
             }
@@ -1131,6 +1133,78 @@ fn find_entry_by_path<'a>(
     entries.iter().find(|e| e.name.eq_ignore_ascii_case(path))
 }
 
+fn resolve_ordered_ooxml_parts<'a>(
+    input: &[u8],
+    entries: &'a [ZipEntryMeta],
+    by_name: &HashMap<&str, &'a ZipEntryMeta>,
+    spec: &OrderedOoxmlPartsSpec<'_>,
+    total_decompressed: &mut usize,
+    limits: &ExtractLimits,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<&'a ZipEntryMeta>, ExtractError> {
+    let main_entry = find_entry_by_path(entries, by_name, spec.main_path);
+    let rels_entry = find_entry_by_path(entries, by_name, spec.rels_path);
+
+    if let Some(entry) = main_entry {
+        let main_xml = read_zip_entry_xml(input, entry, total_decompressed, limits, cancel)?;
+        let rel_ids = parse_ordered_rel_ids(&main_xml, spec, limits, cancel)?;
+        let rels_map = if let Some(rels) = rels_entry {
+            let rels_xml = read_zip_entry_xml(input, rels, total_decompressed, limits, cancel)?;
+            parse_rels_targets(&rels_xml, limits, cancel)?
+        } else if !rel_ids.is_empty() {
+            return Err(ExtractError::MalformedInput(format!(
+                "OOXML archive is missing {}",
+                spec.rels_path
+            )));
+        } else {
+            HashMap::new()
+        };
+
+        let mut ordered = Vec::with_capacity(rel_ids.len());
+        for rid in rel_ids {
+            let Some((target, is_external)) = rels_map.get(&rid) else {
+                return Err(ExtractError::MalformedInput(format!(
+                    "{} relationship '{rid}' not found",
+                    spec.kind_label
+                )));
+            };
+            if *is_external {
+                return Err(ExtractError::UnsupportedFormat(format!(
+                    "external {} relationship is not supported",
+                    spec.kind_label
+                )));
+            }
+            let resolved_path = normalize_ooxml_target(spec.base_dir, target)?;
+            let Some(part_entry) = find_entry_by_path(entries, by_name, &resolved_path) else {
+                return Err(ExtractError::MalformedInput(format!(
+                    "{} target '{resolved_path}' missing from archive",
+                    spec.kind_label
+                )));
+            };
+            ordered.push(part_entry);
+        }
+        return Ok(ordered);
+    }
+
+    if rels_entry.is_some() {
+        return Err(ExtractError::MalformedInput(format!(
+            "OOXML archive is missing {}",
+            spec.main_path
+        )));
+    }
+    let mut fallback: Vec<(u32, &ZipEntryMeta)> = entries
+        .iter()
+        .filter_map(|e| parse_numbered_xml_suffix(&e.name, spec.fallback_prefix).map(|n| (n, e)))
+        .collect();
+    fallback.sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
+    if fallback.is_empty() {
+        return Err(ExtractError::MalformedInput(
+            spec.missing_fallback_msg.to_string(),
+        ));
+    }
+    Ok(fallback.into_iter().map(|(_, e)| e).collect())
+}
+
 pub fn extract_ooxml_text(
     input: &[u8],
     kind: OoxmlKind,
@@ -1160,7 +1234,9 @@ pub fn extract_ooxml_text(
             extract_docx_xml(&xml, limits, &mut expanded_remaining, cancel)
         }
         OoxmlKind::Xlsx => {
-            let shared_strings = if let Some(shared) = by_name.get("xl/sharedStrings.xml") {
+            let shared_strings = if let Some(shared) =
+                find_entry_by_path(&entries, &by_name, "xl/sharedStrings.xml")
+            {
                 let xml =
                     read_zip_entry_xml(input, shared, &mut total_decompressed, limits, cancel)?;
                 parse_shared_strings(&xml, limits, cancel)?
@@ -1168,21 +1244,29 @@ pub fn extract_ooxml_text(
                 Vec::new()
             };
 
-            let mut sheets: Vec<(u32, &ZipEntryMeta)> = entries
-                .iter()
-                .filter_map(|e| {
-                    parse_numbered_xml_suffix(&e.name, "xl/worksheets/sheet").map(|n| (n, e))
-                })
-                .collect();
-            sheets.sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
-            if sheets.is_empty() {
-                return Err(ExtractError::MalformedInput(
-                    "XLSX archive is missing worksheet XML parts".to_string(),
-                ));
-            }
+            let xlsx_spec = OrderedOoxmlPartsSpec {
+                main_path: "xl/workbook.xml",
+                rels_path: "xl/_rels/workbook.xml.rels",
+                base_dir: "xl",
+                list_tag: b"sheets",
+                item_tag: b"sheet",
+                fallback_prefix: "xl/worksheets/sheet",
+                kind_label: "XLSX workbook sheet",
+                missing_fallback_msg: "XLSX archive is missing worksheet XML parts",
+                ns_check: is_spreadsheet_ns,
+            };
+            let sheets = resolve_ordered_ooxml_parts(
+                input,
+                &entries,
+                &by_name,
+                &xlsx_spec,
+                &mut total_decompressed,
+                limits,
+                cancel,
+            )?;
 
             let mut out = String::new();
-            for (_, sheet) in sheets {
+            for sheet in sheets {
                 let xml =
                     read_zip_entry_xml(input, sheet, &mut total_decompressed, limits, cancel)?;
                 let text = extract_xlsx_sheet_xml(
@@ -1212,74 +1296,26 @@ pub fn extract_ooxml_text(
             Ok(out)
         }
         OoxmlKind::Pptx => {
-            let presentation = find_entry_by_path(&entries, &by_name, "ppt/presentation.xml");
-            let presentation_rels =
-                find_entry_by_path(&entries, &by_name, "ppt/_rels/presentation.xml.rels");
-
-            let slides: Vec<&ZipEntryMeta> = if let Some(pres_entry) = presentation {
-                let pres_xml =
-                    read_zip_entry_xml(input, pres_entry, &mut total_decompressed, limits, cancel)?;
-                let rel_ids = parse_pptx_presentation_rel_ids(&pres_xml, limits, cancel)?;
-                let rels_map = if let Some(rels_entry) = presentation_rels {
-                    let rels_xml = read_zip_entry_xml(
-                        input,
-                        rels_entry,
-                        &mut total_decompressed,
-                        limits,
-                        cancel,
-                    )?;
-                    parse_rels_targets(&rels_xml, limits, cancel)?
-                } else if !rel_ids.is_empty() {
-                    return Err(ExtractError::MalformedInput(
-                        "PPTX archive is missing ppt/_rels/presentation.xml.rels".to_string(),
-                    ));
-                } else {
-                    HashMap::new()
-                };
-
-                let mut ordered = Vec::with_capacity(rel_ids.len());
-                for rid in rel_ids {
-                    let Some((target, is_external)) = rels_map.get(&rid) else {
-                        return Err(ExtractError::MalformedInput(format!(
-                            "PPTX slide relationship '{rid}' not found"
-                        )));
-                    };
-                    if *is_external {
-                        return Err(ExtractError::UnsupportedFormat(
-                            "external PPTX slide relationship is not supported".to_string(),
-                        ));
-                    }
-                    let resolved_path = normalize_ooxml_target("ppt", target)?;
-                    let Some(slide_entry) = find_entry_by_path(&entries, &by_name, &resolved_path)
-                    else {
-                        return Err(ExtractError::MalformedInput(format!(
-                            "PPTX slide target '{resolved_path}' missing from archive"
-                        )));
-                    };
-                    ordered.push(slide_entry);
-                }
-                ordered
-            } else {
-                if presentation_rels.is_some() {
-                    return Err(ExtractError::MalformedInput(
-                        "PPTX archive is missing ppt/presentation.xml".to_string(),
-                    ));
-                }
-                let mut fallback_slides: Vec<(u32, &ZipEntryMeta)> = entries
-                    .iter()
-                    .filter_map(|e| {
-                        parse_numbered_xml_suffix(&e.name, "ppt/slides/slide").map(|n| (n, e))
-                    })
-                    .collect();
-                fallback_slides
-                    .sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
-                if fallback_slides.is_empty() {
-                    return Err(ExtractError::MalformedInput(
-                        "PPTX archive is missing slide XML parts".to_string(),
-                    ));
-                }
-                fallback_slides.into_iter().map(|(_, e)| e).collect()
+            let pptx_spec = OrderedOoxmlPartsSpec {
+                main_path: "ppt/presentation.xml",
+                rels_path: "ppt/_rels/presentation.xml.rels",
+                base_dir: "ppt",
+                list_tag: b"sldIdLst",
+                item_tag: b"sldId",
+                fallback_prefix: "ppt/slides/slide",
+                kind_label: "PPTX presentation sldId",
+                missing_fallback_msg: "PPTX archive is missing slide XML parts",
+                ns_check: is_presentation_ns,
             };
+            let slides = resolve_ordered_ooxml_parts(
+                input,
+                &entries,
+                &by_name,
+                &pptx_spec,
+                &mut total_decompressed,
+                limits,
+                cancel,
+            )?;
 
             let mut out = String::new();
             for slide in slides {
