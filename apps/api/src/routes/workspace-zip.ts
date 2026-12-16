@@ -11,7 +11,9 @@ import {
   resolveBatchFileAccess,
 } from '../services/workspace-item-hydrator';
 import { dedupeBatchItems, WorkspaceOpError } from '../services/workspace/shared';
-import { buildZipArchive, sanitizeZipPath, type ZipEntryInput } from '../services/zip-builder';
+import { ContentEngineError } from '../services/content-engine-client';
+import { buildZipArchiveWithAdapter } from '../services/content-engine-zip';
+import { sanitizeZipPath, type ZipEntryInput } from '../services/zip-builder';
 import type { OidcHonoEnv } from '../types/oidc';
 import { chunkArray } from '../utils/batch';
 
@@ -311,7 +313,47 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
     });
   }
 
-  const zipBytes = buildZipArchive(zipEntries);
+  let zipResult;
+  try {
+    zipResult = await buildZipArchiveWithAdapter(c.env, {
+      tenantId: user.tenantId,
+      operationId: crypto.randomUUID(),
+      entries: zipEntries,
+      maxTotalBytes: MAX_ZIP_BYTES,
+      correlationId: c.req.header('x-correlation-id'),
+    });
+  } catch (err) {
+    if (err instanceof ContentEngineError) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: user.ipAddress,
+          action: 'workspace.download_zip',
+          targetType: requestedItems[0]!.type,
+          targetId: requestedItems[0]!.id,
+          status: 'blocked',
+          metadata: {
+            reason: 'content_engine_unavailable',
+            errorCode: err.code,
+            fileCount: zipEntries.length,
+          },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        {
+          error: 'ZIPの生成に失敗しました。Content Engine が利用できないか制限を超過しました。',
+          code: err.code,
+        },
+        err.status
+      );
+    }
+    throw err;
+  }
+
+  const zipBytes = zipResult.archiveBytes;
 
   await c.env.DB.batch([
     buildAuditLogStmt(c.env.DB, {
@@ -328,6 +370,7 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
         fileCount: zipEntries.length,
         totalBytes: actualTotalBytes,
         skippedForbiddenCount,
+        usedContentEngine: zipResult.usedEngine,
       },
       nowIso,
     }),
@@ -340,6 +383,7 @@ workspaceZipRoutes.post('/download-zip', async (c) => {
       'Content-Type': 'application/zip',
       'Content-Disposition': buildZipAttachmentDisposition(zipFilename),
       'Content-Length': String(zipBytes.byteLength),
+      ...(zipResult.archiveSha256 ? { 'X-Content-SHA256': zipResult.archiveSha256 } : {}),
       'Cache-Control': 'no-store',
     },
   });

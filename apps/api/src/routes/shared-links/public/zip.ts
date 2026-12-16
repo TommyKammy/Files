@@ -6,7 +6,9 @@ import {
   getShareLinkPolicyFlags,
   resolveEffectiveShareCapabilities,
 } from '../../../services/shared-link-permissions';
-import { buildZipArchive, sanitizeZipPath, type ZipEntryInput } from '../../../services/zip-builder';
+import { ContentEngineError } from '../../../services/content-engine-client';
+import { buildZipArchiveWithAdapter } from '../../../services/content-engine-zip';
+import { sanitizeZipPath, type ZipEntryInput } from '../../../services/zip-builder';
 import type { ClassificationLabel } from '../../../types/api';
 import type { OidcHonoEnv } from '../../../types/oidc';
 import { chunkArray } from '../../../utils/batch';
@@ -231,22 +233,22 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
       );
     }
 
-    // Atomic download count check & increment
-    const incremented = await c.env.DB.prepare(
-      `UPDATE shared_links
-       SET download_count = download_count + 1
+    // Pre-check download limit before reading R2 / invoking Content Engine so failures
+    // never consume the shared link quota.
+    const activeLinkCheck = await c.env.DB.prepare(
+      `SELECT 1 AS ok FROM shared_links
        WHERE tenant_id = ?
          AND id = ?
          AND revoked_at IS NULL
          AND can_download = 1
          AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
          AND (max_downloads IS NULL OR download_count < max_downloads)
-       RETURNING download_count`
+       LIMIT 1`
     )
       .bind(link.tenant_id, link.id, nowIso)
-      .first<{ download_count: number }>();
+      .first();
 
-    if (!incremented) {
+    if (!activeLinkCheck) {
       await c.env.DB.batch([
         buildAuditLogStmt(c.env.DB, {
           tenantId: link.tenant_id,
@@ -300,7 +302,83 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
       });
     }
 
-    const zipBytes = buildZipArchive(zipEntries);
+    let zipResult;
+    try {
+      zipResult = await buildZipArchiveWithAdapter(c.env, {
+        tenantId: link.tenant_id,
+        operationId: crypto.randomUUID(),
+        entries: zipEntries,
+        maxTotalBytes: MAX_ZIP_BYTES,
+        correlationId: c.req.header('x-correlation-id'),
+      });
+    } catch (err) {
+      if (err instanceof ContentEngineError) {
+        await c.env.DB.batch([
+          buildAuditLogStmt(c.env.DB, {
+            tenantId: link.tenant_id,
+            actorId: user?.id ?? null,
+            actorEmail: user?.email ?? null,
+            actorIp: clientIp,
+            action: 'shared_link.download_zip',
+            targetType: 'folder',
+            targetId: activeFolder.id,
+            classificationSnapshot: activeFolder.classification,
+            status: 'blocked',
+            metadata: {
+              linkId: link.id,
+              reason: 'content_engine_unavailable',
+              errorCode: err.code,
+              fileCount: zipEntries.length,
+            },
+            nowIso,
+          }),
+        ]);
+        return c.json(
+          { error: 'ZIP archive generation failed', code: err.code },
+          err.status
+        );
+      }
+      throw err;
+    }
+
+    // Atomic download count check & increment after successful ZIP build
+    const incremented = await c.env.DB.prepare(
+      `UPDATE shared_links
+       SET download_count = download_count + 1
+       WHERE tenant_id = ?
+         AND id = ?
+         AND revoked_at IS NULL
+         AND can_download = 1
+         AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+         AND (max_downloads IS NULL OR download_count < max_downloads)
+       RETURNING download_count`
+    )
+      .bind(link.tenant_id, link.id, nowIso)
+      .first<{ download_count: number }>();
+
+    if (!incremented) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_limit_exceeded',
+          targetType: 'folder',
+          targetId: activeFolder.id,
+          classificationSnapshot: activeFolder.classification,
+          status: 'blocked',
+          metadata: { linkId: link.id, maxDownloads: link.max_downloads },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        { error: 'Shared link download limit exceeded or link no longer active', code: 'DOWNLOAD_LIMIT_EXCEEDED' },
+        403
+      );
+    }
+
+    const zipBytes = zipResult.archiveBytes;
 
     await c.env.DB.batch([
       buildAuditLogStmt(c.env.DB, {
@@ -320,6 +398,7 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
           totalBytes: actualTotalBytes,
           downloadCount: incremented.download_count,
           skippedConfidentialCount,
+          usedContentEngine: zipResult.usedEngine,
         },
         nowIso,
       }),
@@ -332,6 +411,7 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
         'Content-Disposition': buildZipAttachmentDisposition(`${activeFolder.name}.zip`),
         'Content-Length': String(zipBytes.byteLength),
         'X-Download-Count': String(incremented.download_count),
+        ...(zipResult.archiveSha256 ? { 'X-Content-SHA256': zipResult.archiveSha256 } : {}),
         'Cache-Control': 'no-store',
       },
     });

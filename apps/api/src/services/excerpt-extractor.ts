@@ -5,12 +5,17 @@ import type {
 } from '../types/classification';
 import { pickStricterClassification } from '../utils/classification';
 import {
+  getContentEngineClient,
+  type ContentEngineEnvLike,
+} from './content-engine-client';
+import {
   detectOoxmlKind,
   extractOoxmlText,
   MAX_OOXML_ZIP_BYTES,
 } from './ooxml-text-extractor';
 
 const R2_RANGE_BYTES = 16 * 1024; // 16 KB head range read
+const CONTENT_ENGINE_MAX_EXTRACT_BYTES = 20 * 1024 * 1024;
 const MAX_EXCERPT_CHARS = 3000;
 
 const TEXT_EXTENSIONS = new Set([
@@ -129,9 +134,37 @@ export async function extractSearchableExcerpt(
   r2Key: string,
   mimeType: string,
   fileName: string,
-  sizeBytes?: number | null
+  sizeBytes?: number | null,
+  options?: { env?: ContentEngineEnvLike; tenantId?: string }
 ): Promise<string | null> {
   try {
+    if (options?.env?.CONTENT_ENGINE_BASE_URL?.trim()) {
+      if (typeof sizeBytes === 'number' && sizeBytes > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
+        return null;
+      }
+      const obj = await storage.get(r2Key, {
+        range: { offset: 0, length: CONTENT_ENGINE_MAX_EXTRACT_BYTES + 1 },
+      });
+      if (!obj) {
+        return null;
+      }
+      const buf = new Uint8Array(await obj.arrayBuffer());
+      if (buf.byteLength > CONTENT_ENGINE_MAX_EXTRACT_BYTES) {
+        return null;
+      }
+      const client = getContentEngineClient(options.env);
+      const res = await client.extractText({
+        tenantId: options.tenantId ?? 'system',
+        operationId: crypto.randomUUID(),
+        mimeType,
+        fileName,
+        maxOutputChars: MAX_EXCERPT_CHARS,
+        bytes: buf,
+      });
+      const trimmed = res.excerpt.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+
     const ooxmlKind = detectOoxmlKind(mimeType, fileName);
     if (ooxmlKind) {
       if (typeof sizeBytes === 'number' && sizeBytes > MAX_OOXML_ZIP_BYTES) {
@@ -195,7 +228,8 @@ export async function extractClassificationContext(
     mimeType?: string;
     fileName?: string;
     extension?: string | null;
-  }
+  },
+  options?: { env?: ContentEngineEnvLike }
 ): Promise<ExtractedClassificationContext | null> {
   const [policy, fileMeta] = await Promise.all([
     db
@@ -271,7 +305,8 @@ export async function extractClassificationContext(
       input.r2ObjectKey,
       mimeType,
       fileName,
-      fileMeta.size_bytes
+      fileMeta.size_bytes,
+      { env: options?.env, tenantId: input.tenantId }
     );
     if (extracted) {
       excerpt = extracted.slice(0, MAX_EXCERPT_CHARS);

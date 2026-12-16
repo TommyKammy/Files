@@ -55,9 +55,14 @@ cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --al
 cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked
 node services/content-engine/scripts/verify-contracts.mjs
 node services/content-engine/scripts/generate-sbom.mjs --check
+node services/content-engine/scripts/verify-adapter-e2e.mjs
 ```
 
-ルートからも `pnpm rust:fmt:check` / `pnpm rust:clippy` / `pnpm rust:test` / `pnpm rust:contracts:check` / `pnpm rust:sbom:check` で実行できる。
+ルートからも `pnpm rust:fmt:check` / `pnpm rust:clippy` / `pnpm rust:test` / `pnpm rust:contracts:check` / `pnpm rust:sbom:check` / `pnpm rust:adapter:e2e` で実行できる。
+
+## Control Plane アダプタ接続（Issue 1.4）
+
+`apps/api` 側の [content-engine-client.ts](../../apps/api/src/services/content-engine-client.ts) および [content-engine-zip.ts](../../apps/api/src/services/content-engine-zip.ts) が、`CONTENT_ENGINE_BASE_URL`・`CONTENT_ENGINE_INTERNAL_TOKEN`（32 bytes 以上）を通じて Rust `files-content-engine` を呼び出す。運用・障害対応手順は [content-engine-operations.md](../../docs/runbooks/content-engine-operations.md) を参照。
 
 ## SBOM（CycloneDX 1.5）
 

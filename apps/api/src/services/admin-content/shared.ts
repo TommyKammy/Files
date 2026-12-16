@@ -22,7 +22,17 @@ export const DEFAULT_ADMIN_CONTENT_INSPECT_POLICY: AdminContentInspectPolicy =
 
 export class AdminContentError extends Error {
   constructor(
-    public readonly status: 400 | 403 | 404 | 409 | 503,
+    public readonly status:
+      | 400
+      | 403
+      | 404
+      | 409
+      | 413
+      | 422
+      | 500
+      | 502
+      | 503
+      | 504,
     public readonly code: string,
     message: string
   ) {

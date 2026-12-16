@@ -282,7 +282,7 @@ export async function inspectAdminContentFile(
   if (!delivered.ok) {
     throw new AdminContentError(
       delivered.status,
-      'FILE_CONTENT_NOT_FOUND',
+      delivered.body.code ?? 'FILE_CONTENT_NOT_FOUND',
       delivered.body.error
     );
   }

@@ -42,6 +42,9 @@ jobs:
       - name: Verify locked Cargo CycloneDX SBOM
         run: node services/content-engine/scripts/generate-sbom.mjs --check
 
+      - name: Run live TS adapter <-> Rust Content Engine E2E
+        run: node services/content-engine/scripts/verify-adapter-e2e.mjs
+
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@v4
         with:

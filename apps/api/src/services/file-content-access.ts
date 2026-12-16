@@ -1,6 +1,17 @@
 import type { AuthUser, ClassificationLabel } from '../types/api';
 import type { OidcEnv } from '../types/oidc';
 import { buildAuditLogStmt } from './audit';
+import {
+  canContentEngineExtract,
+  ContentEngineError,
+  getContentEngineClient,
+  resolveContentEngineDlpProfile,
+  type DlpAction,
+  type DlpPatternType,
+  type DlpRuleSpec,
+  type InspectionProfile,
+} from './content-engine-client';
+import { buildMatchedDlpStatements } from './dlp-scanner';
 import { resolveTargetAccess, type TargetMetadata } from './authorization';
 import { can } from './capabilities';
 import {
@@ -91,7 +102,11 @@ export interface FileContentDeliveryBody {
 
 export type FileContentDeliveryResult =
   | { ok: true; body: FileContentDeliveryBody }
-  | { ok: false; status: 404; body: { error: string } };
+  | {
+      ok: false;
+      status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
+      body: { error: string; code?: string };
+    };
 
 interface ContentTargetRow {
   name: string;
@@ -110,6 +125,216 @@ interface ContentTargetRow {
  * tenant watermark policy so preview/download constraints stay identical to
  * `GET /api/files/:id/content-url`.
  */
+interface DeliveryDlpRuleRow {
+  id: string;
+  name: string;
+  pattern_type: DlpPatternType;
+  custom_pattern: string | null;
+  action: DlpAction;
+}
+
+const DELIVERY_EXTRACT_MAX_CHARS = 100_000;
+const DELIVERY_EXTRACT_MAX_BYTES = 20 * 1024 * 1024;
+
+type DeliveryDlpOutcome =
+  | {
+      ok: true;
+      classification: ClassificationLabel;
+      dlpProfile: InspectionProfile;
+      dlpDegraded: boolean;
+      dlpErrorCode?: string;
+    }
+  | {
+      ok: false;
+      status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
+      body: { error: string; code?: string };
+    };
+
+async function inspectDeliveryContentWithDlp(input: {
+  env: OidcEnv;
+  user: AuthUser;
+  fileId: string;
+  intent: ContentIntent;
+  objectKey: string;
+  fileName: string;
+  contentType: string;
+  classification: ClassificationLabel;
+  profile: InspectionProfile;
+  nowIso: string;
+}): Promise<DeliveryDlpOutcome> {
+  const {
+    env,
+    user,
+    fileId,
+    intent,
+    objectKey,
+    fileName,
+    contentType,
+    classification,
+    profile,
+    nowIso,
+  } = input;
+
+  if (profile === 'not-required') {
+    return { ok: true, classification, dlpProfile: profile, dlpDegraded: false };
+  }
+
+  const recordBlocked = async (
+    errorCode: string,
+    reason: string,
+    status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504,
+    message: string
+  ): Promise<DeliveryDlpOutcome> => {
+    await env.DB.batch([
+      buildAuditLogStmt(env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: classification,
+        status: 'blocked',
+        metadata: { intent, profile, reason, errorCode },
+        nowIso,
+      }),
+    ]);
+    return { ok: false, status, body: { error: message, code: errorCode } };
+  };
+
+  try {
+    const client = getContentEngineClient(env);
+    const rulesRes = await env.DB.prepare(
+      `SELECT id, name, pattern_type, custom_pattern, action
+         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
+    )
+      .bind(user.tenantId)
+      .all<DeliveryDlpRuleRow>();
+
+    const obj = await env.BUCKET.get(objectKey);
+    if (!obj) {
+      if (profile === 'required') {
+        return { ok: false, status: 404, body: { error: 'File content object not found' } };
+      }
+      return {
+        ok: true,
+        classification,
+        dlpProfile: profile,
+        dlpDegraded: true,
+        dlpErrorCode: 'OBJECT_MISSING',
+      };
+    }
+
+    let scanBody = '';
+    if (canContentEngineExtract(contentType, fileName)) {
+      const objBytes = new Uint8Array(await obj.arrayBuffer());
+      if (objBytes.byteLength > DELIVERY_EXTRACT_MAX_BYTES) {
+        throw new ContentEngineError(
+          'LIMIT_EXCEEDED',
+          413,
+          'file exceeds content engine extraction size limit'
+        );
+      }
+      const extracted = await client.extractText({
+        tenantId: user.tenantId,
+        operationId: crypto.randomUUID(),
+        mimeType: contentType,
+        fileName,
+        maxOutputChars: DELIVERY_EXTRACT_MAX_CHARS,
+        bytes: objBytes,
+      });
+      scanBody = extracted.excerpt;
+    }
+
+    const ruleSpecs: DlpRuleSpec[] = rulesRes.results.map((r) => ({
+      ruleId: r.id,
+      ruleName: r.name,
+      patternType: r.pattern_type,
+      ...(r.pattern_type === 'custom_regex' && r.custom_pattern
+        ? { customPattern: r.custom_pattern }
+        : {}),
+      action: r.action,
+    }));
+
+    const scanRes = await client.scanDlp({
+      tenantId: user.tenantId,
+      operationId: crypto.randomUUID(),
+      classification,
+      profile,
+      text: scanBody ? `${fileName}\n${scanBody}` : fileName,
+      rules: ruleSpecs,
+    });
+
+    if (
+      profile === 'required' &&
+      (scanRes.outcome === 'blocked' || scanRes.outcome === 'uninspected')
+    ) {
+      return await recordBlocked(
+        'DLP_BLOCKED',
+        `dlp_outcome_${scanRes.outcome}`,
+        403,
+        'Content delivery blocked by DLP policy'
+      );
+    }
+
+    let effectiveClassification = classification;
+    if (scanRes.matched && scanRes.findings.length > 0) {
+      const built = await buildMatchedDlpStatements(
+        env.DB,
+        user.tenantId,
+        { fileId, actorId: user.id },
+        scanRes.findings.map((f) => ({
+          ruleId: f.ruleId,
+          ruleName: f.ruleName,
+          patternType: f.patternType,
+          action: f.action,
+          matchCount: f.matchCount,
+        })),
+        nowIso,
+        user.ipAddress
+      );
+      if (built.stmts.length > 0) {
+        await env.DB.batch(built.stmts);
+      }
+      if (scanRes.outcome === 'escalate' || built.escalated) {
+        effectiveClassification = 'confidential';
+      }
+    }
+
+    return {
+      ok: true,
+      classification: effectiveClassification,
+      dlpProfile: profile,
+      dlpDegraded: false,
+    };
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('UNAVAILABLE', 503, 'content engine inspection failed', {
+            retryable: true,
+          });
+
+    if (profile === 'required') {
+      return await recordBlocked(
+        normalized.code,
+        'content_engine_required_failure',
+        normalized.status,
+        normalized.message
+      );
+    }
+
+    return {
+      ok: true,
+      classification,
+      dlpProfile: profile,
+      dlpDegraded: true,
+      dlpErrorCode: normalized.code,
+    };
+  }
+}
+
 export async function deliverFileContent(
   input: FileContentDeliveryInput
 ): Promise<FileContentDeliveryResult> {
@@ -122,6 +347,39 @@ export async function deliverFileContent(
     forceWatermark = false,
     canDownload = true,
   } = input;
+
+  const nowIso = new Date().toISOString();
+  let dlpProfile: InspectionProfile;
+  try {
+    dlpProfile = resolveContentEngineDlpProfile(
+      env.CONTENT_ENGINE_DLP_PROFILE,
+      'not-required'
+    );
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+    await env.DB.batch([
+      buildAuditLogStmt(env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        status: 'blocked',
+        metadata: { intent, reason: 'dlp_invalid_config', errorCode: normalized.code },
+        nowIso,
+      }),
+    ]);
+    return {
+      ok: false,
+      status: normalized.status,
+      body: { error: normalized.message, code: normalized.code },
+    };
+  }
 
   const row = await env.DB.prepare(
     `SELECT fl.name,
@@ -151,6 +409,22 @@ export async function deliverFileContent(
     ? row.version_mime_type ?? row.file_mime_type
     : row.file_mime_type;
 
+  const dlpCheck = await inspectDeliveryContentWithDlp({
+    env,
+    user,
+    fileId,
+    intent,
+    objectKey: row.r2_object_key,
+    fileName: row.name,
+    contentType,
+    classification: row.classification,
+    profile: dlpProfile,
+    nowIso,
+  });
+  if (!dlpCheck.ok) {
+    return dlpCheck;
+  }
+
   const disposition = resolveSafeDisposition(
     intent === 'download' ? 'attachment' : 'inline',
     row.name,
@@ -178,8 +452,7 @@ export async function deliverFileContent(
 
   const requireWatermark =
     forceWatermark ||
-    (row.classification === 'confidential' && row.require_wm === 1);
-  const nowIso = new Date().toISOString();
+    (dlpCheck.classification === 'confidential' && row.require_wm === 1);
 
   await env.DB.batch([
     buildAuditLogStmt(env.DB, {
@@ -196,17 +469,26 @@ export async function deliverFileContent(
           : 'file.preview',
       targetType: 'file',
       targetId: fileId,
-      classificationSnapshot: row.classification,
-      metadata: isHistorical
-        ? {
-            fileId,
-            versionId: row.version_id,
-            versionNum: row.version_num,
-            disposition,
-            requireWatermark,
-            previewStream: previewStreamOnly,
-          }
-        : { disposition, requireWatermark, previewStream: previewStreamOnly },
+      classificationSnapshot: dlpCheck.classification,
+      metadata: {
+        ...(isHistorical
+          ? {
+              fileId,
+              versionId: row.version_id,
+              versionNum: row.version_num,
+            }
+          : {}),
+        disposition,
+        requireWatermark,
+        previewStream: previewStreamOnly,
+        ...(dlpProfile !== 'not-required'
+          ? {
+              dlpProfile: dlpCheck.dlpProfile,
+              dlpDegraded: dlpCheck.dlpDegraded,
+              ...(dlpCheck.dlpErrorCode ? { dlpErrorCode: dlpCheck.dlpErrorCode } : {}),
+            }
+          : {}),
+      },
       nowIso,
     }),
   ]);

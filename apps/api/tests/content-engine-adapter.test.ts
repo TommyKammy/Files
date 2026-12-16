@@ -1,0 +1,628 @@
+import { applyD1Migrations } from 'cloudflare:test';
+import { env } from 'cloudflare:workers';
+import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { handleClassifyFile } from '../src/consumers/classification/file-classify';
+import { app } from '../src/index';
+import {
+  ContentEngineClient,
+  ContentEngineError,
+  parseContentEngineConfig,
+  resetContentEngineClientsForTests,
+  setContentEngineFetchForTests,
+} from '../src/services/content-engine-client';
+import { evaluateDlpRulesForFile } from '../src/services/dlp-scanner';
+import type { OidcEnv } from '../src/types/oidc';
+
+const TENANT_ID = 'tenant-ce-adapter';
+const OWNER_ID = 'ce-owner';
+const VIEWER_ID = 'ce-viewer';
+const OUTSIDER_ID = 'ce-outsider';
+const ENGINE_URL = 'http://127.0.0.1:8799';
+const ENGINE_TOKEN = 'test-content-engine-internal-token-32bytes-minimum';
+
+function authHeaders(
+  userId = OWNER_ID,
+  role: 'sys_admin' | 'member' = 'member',
+  tenantId = TENANT_ID
+): Record<string, string> {
+  return {
+    'X-Dev-User-Id': userId,
+    'X-Dev-User-Role': role,
+    'X-Dev-Tenant-Id': tenantId,
+    'X-Dev-User-Email': `${userId}@ce.example.com`,
+    'Content-Type': 'application/json',
+  };
+}
+
+function buildTestEnv(overrides: Partial<OidcEnv> = {}): OidcEnv {
+  return {
+    ...env,
+    ENVIRONMENT: 'local',
+    ALLOW_DEV_AUTH: 'true',
+    APP_ORIGIN: 'http://127.0.0.1:8787',
+    STORAGE_MODE: 'local_proxy',
+    LOCAL_PROXY_SECRET: 'ce-adapter-local-proxy-secret',
+    SESSION_SECRET: 'ce-adapter-session-secret',
+    JOBS_QUEUE: { send: async () => {} } as unknown as Queue,
+    ...overrides,
+  } as OidcEnv;
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const input =
+    bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? (bytes as Uint8Array<ArrayBuffer>)
+      : bytes.slice();
+  const digest = await crypto.subtle.digest('SHA-256', input);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function createFolderSharedLink(testEnv: OidcEnv, maxDownloads = 1): Promise<string> {
+  const res = await app.fetch(
+    new Request('http://127.0.0.1:8787/api/shared-links', {
+      method: 'POST',
+      headers: authHeaders(OWNER_ID),
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: 'ce-folder-root',
+        accessScope: 'public',
+        permissionLevel: 'download',
+        maxDownloads,
+      }),
+    }),
+    testEnv
+  );
+  expect(res.status).toBe(201);
+  const body = (await res.json()) as { token: string };
+  return body.token;
+}
+
+describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', () => {
+  beforeAll(async () => {
+    await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
+
+    await env.BUCKET.put(
+      'ce/sample.txt',
+      new TextEncoder().encode('Normal internal specification text')
+    );
+    await env.BUCKET.put('ce/binary.png', new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+
+    await env.DB.batch([
+      env.DB.prepare(
+        "INSERT OR IGNORE INTO tenants (id, name, slug, storage_quota_bytes) VALUES (?, 'CE Tenant', 'ce-tenant', 10000000)"
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        "INSERT OR IGNORE INTO tenant_policies (tenant_id, ai_classification_mode, enforce_company_only_links, require_watermark_confidential) VALUES (?, 'content_excerpt', 0, 1)"
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO users (id, tenant_id, email, display_name, role, status)
+         VALUES
+           (?, ?, 'ce-owner@ce.example.com', 'CE Owner', 'member', 'active'),
+           (?, ?, 'ce-viewer@ce.example.com', 'CE Viewer', 'member', 'active'),
+           (?, ?, 'ce-outsider@ce.example.com', 'CE Outsider', 'member', 'active')`
+      ).bind(OWNER_ID, TENANT_ID, VIEWER_ID, TENANT_ID, OUTSIDER_ID, TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folders (id, tenant_id, parent_id, name, depth, version, classification, created_by)
+         VALUES ('ce-folder-root', ?, NULL, 'CERoot', 0, 1, 'internal', ?)`
+      ).bind(TENANT_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
+         VALUES (?, 'ce-folder-root', 'ce-folder-root', 0)`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES
+           ('cep-owner', ?, 'folder', 'ce-folder-root', 'user', ?, 'owner', ?),
+           ('cep-viewer', ?, 'folder', 'ce-folder-root', 'user', ?, 'viewer', ?)`
+      ).bind(TENANT_ID, OWNER_ID, OWNER_ID, TENANT_ID, VIEWER_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, created_by, updated_by, current_version_id)
+         VALUES
+           ('ce-file-1', ?, 'ce-folder-root', 'spec.txt', 'txt', 'text/plain', 34, 'active', 'internal', ?, ?, NULL),
+           ('ce-file-bin', ?, 'ce-folder-root', 'logo.png', 'png', 'image/png', 4, 'active', 'internal', ?, ?, NULL),
+           ('ce-file-unset', ?, 'ce-folder-root', 'pending.txt', 'txt', 'text/plain', 34, 'active', 'unset', ?, ?, NULL)`
+      ).bind(TENANT_ID, OWNER_ID, OWNER_ID, TENANT_ID, OWNER_ID, OWNER_ID, TENANT_ID, OWNER_ID, OWNER_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO file_versions (id, tenant_id, file_id, version_num, size_bytes, mime_type, r2_object_key, upload_status, uploaded_by)
+         VALUES
+           ('ce-fv-1', ?, 'ce-file-1', 1, 34, 'text/plain', 'ce/sample.txt', 'completed', ?),
+           ('ce-fv-bin', ?, 'ce-file-bin', 1, 4, 'image/png', 'ce/binary.png', 'completed', ?),
+           ('ce-fv-unset', ?, 'ce-file-unset', 1, 34, 'text/plain', 'ce/sample.txt', 'completed', ?)`
+      ).bind(TENANT_ID, OWNER_ID, TENANT_ID, OWNER_ID, TENANT_ID, OWNER_ID),
+      env.DB.prepare("UPDATE files SET current_version_id = 'ce-fv-1' WHERE id = 'ce-file-1'"),
+      env.DB.prepare("UPDATE files SET current_version_id = 'ce-fv-bin' WHERE id = 'ce-file-bin'"),
+      env.DB.prepare("UPDATE files SET current_version_id = 'ce-fv-unset' WHERE id = 'ce-file-unset'"),
+    ]);
+  });
+
+  afterEach(async () => {
+    setContentEngineFetchForTests(null);
+    resetContentEngineClientsForTests();
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM dlp_rules WHERE tenant_id = ?').bind(TENANT_ID),
+      env.DB.prepare('DELETE FROM security_alerts WHERE tenant_id = ?').bind(TENANT_ID),
+      env.DB.prepare('DELETE FROM audit_logs WHERE tenant_id = ?').bind(TENANT_ID),
+      env.DB.prepare('DELETE FROM shared_links WHERE tenant_id = ?').bind(TENANT_ID),
+      env.DB.prepare("UPDATE files SET classification = 'unset' WHERE id = 'ce-file-unset'"),
+      env.DB.prepare("UPDATE files SET classification = 'internal' WHERE id = 'ce-file-1'"),
+    ]);
+  });
+
+  it('AC-15: Authorization and core operations work standalone when Content Engine / DLP are disabled', async () => {
+    const testEnv = buildTestEnv();
+
+    const listOk = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/folders/roots', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      testEnv
+    );
+    expect(listOk.status).toBe(200);
+
+    const urlOk = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      testEnv
+    );
+    expect(urlOk.status).toBe(200);
+    const body = (await urlOk.json()) as { url?: string };
+    expect(body.url).toBeTruthy();
+
+    // Unauthorized outsider is still rejected by RBAC standalone
+    const urlForbidden = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(OUTSIDER_ID),
+      }),
+      testEnv
+    );
+    expect(urlForbidden.status).toBe(403);
+  });
+
+  it('AC-16 / AC-42: required profile fails closed with 0 bytes on engine down/timeout/downgrade/invalid-config while folders remain available', async () => {
+    // 1. Engine unreachable (network error)
+    setContentEngineFetchForTests(async () => {
+      throw new TypeError('connect ECONNREFUSED 127.0.0.1:8799');
+    });
+    const requiredDownEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    const blockedRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      requiredDownEnv
+    );
+    expect(blockedRes.status).toBe(503);
+    const blockedBody = (await blockedRes.json()) as { code?: string; url?: string };
+    expect(blockedBody.code).toBe('UNAVAILABLE');
+    expect(blockedBody.url).toBeUndefined();
+
+    // Normal folder browsing and health continue unaffected
+    const foldersWhileDown = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/folders/roots', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      requiredDownEnv
+    );
+    expect(foldersWhileDown.status).toBe(200);
+
+    const blockedAudit = await env.DB.prepare(
+      "SELECT status, metadata_json FROM audit_logs WHERE tenant_id = ? AND action = 'file.content_delivery_blocked'"
+    )
+      .bind(TENANT_ID)
+      .first<{ status: string; metadata_json: string }>();
+    expect(blockedAudit?.status).toBe('blocked');
+    expect(blockedAudit?.metadata_json).toContain('UNAVAILABLE');
+
+    // 2. Engine timeout
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (_input, init) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      });
+    });
+    const timeoutEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_TIMEOUT_MS: '100',
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+    const timeoutRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      timeoutEnv
+    );
+    expect(timeoutRes.status).toBe(504);
+    expect(((await timeoutRes.json()) as { code?: string }).code).toBe('TIMEOUT');
+
+    // 3. Upstream silent downgrade (returns profile: "advisory" when "required" requested) -> 502 INVALID_RESPONSE
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/dlp/scan')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: 'wrong-or-downgraded',
+            profile: 'advisory',
+            outcome: 'uninspected',
+            inputSha256: '0'.repeat(64),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response('{}', { status: 500 });
+    });
+    const downgradeRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-bin/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      buildTestEnv({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_DLP_PROFILE: 'required',
+      })
+    );
+    expect(downgradeRes.status).toBe(502);
+    expect(((await downgradeRes.json()) as { code?: string }).code).toBe('INVALID_RESPONSE');
+
+    // 4. Missing engine URL or invalid profile string never silently downgrades to advisory
+    const missingEngineRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      buildTestEnv({ CONTENT_ENGINE_DLP_PROFILE: 'required' })
+    );
+    expect(missingEngineRes.status).toBe(503);
+    expect(((await missingEngineRes.json()) as { code?: string }).code).toBe('NOT_CONFIGURED');
+
+    const badProfileRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      buildTestEnv({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_DLP_PROFILE: 'optional',
+      })
+    );
+    expect(badProfileRes.status).toBe(500);
+    expect(((await badProfileRes.json()) as { code?: string }).code).toBe('INVALID_CONFIG');
+  });
+
+  it('AC-16 / AC-29: bulkhead limits concurrent engine calls without blocking unrelated routes, and advisory degrades cleanly', async () => {
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      setContentEngineFetchForTests(async () => {
+        resolve();
+        await new Promise<void>((r) => {
+          releaseFirst = r;
+        });
+        return new Response(JSON.stringify({}), { status: 503 });
+      });
+    });
+
+    const envBulkhead = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_MAX_CONCURRENCY: '1',
+      CONTENT_ENGINE_TIMEOUT_MS: '2000',
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    const firstCall = app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      envBulkhead
+    );
+    await firstEntered;
+
+    const secondCall = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-bin/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      envBulkhead
+    );
+    expect(secondCall.status).toBe(503);
+    expect(((await secondCall.json()) as { code?: string }).code).toBe('CONCURRENCY_LIMIT');
+
+    const folderDuringSaturation = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/folders/roots', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      envBulkhead
+    );
+    expect(folderDuringSaturation.status).toBe(200);
+
+    releaseFirst();
+    await firstCall;
+
+    // Advisory allows delivery while recording dlpDegraded = true when engine is unavailable
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async () => {
+      throw new Error('engine down');
+    });
+    const advisoryRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+        headers: authHeaders(VIEWER_ID),
+      }),
+      buildTestEnv({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_DLP_PROFILE: 'advisory',
+      })
+    );
+    expect(advisoryRes.status).toBe(200);
+    const advisoryBody = (await advisoryRes.json()) as { url?: string };
+    expect(advisoryBody.url).toBeTruthy();
+
+    const dlpDegradedAudit = await env.DB.prepare(
+      "SELECT metadata_json FROM audit_logs WHERE tenant_id = ? AND action = 'file.download' ORDER BY created_at DESC LIMIT 1"
+    )
+      .bind(TENANT_ID)
+      .first<{ metadata_json: string }>();
+    expect(dlpDegradedAudit?.metadata_json).toContain('"dlpDegraded":true');
+  });
+
+  it('AC-16 / AC-18: ZIP adapter routes verify SHA-256 on success, fail closed on tampering/outage, and preserve shared link quota', async () => {
+    const fakeZip = new TextEncoder().encode('PK\x03\x04fake-deflate-zip-payload');
+    const fakeZipSha = await sha256Hex(fakeZip);
+    const token = await createFolderSharedLink(buildTestEnv(), 1);
+
+    // 1. Tampered x-content-sha256 rejected with 502 INVALID_RESPONSE & shared link quota stays 0
+    setContentEngineFetchForTests(async () => {
+      return new Response(fakeZip, {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'x-content-sha256': 'f'.repeat(64),
+        },
+      });
+    });
+    const requiredZipEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_ZIP_MODE: 'required',
+    });
+
+    const badShaRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${token}/zip`),
+      requiredZipEnv
+    );
+    expect(badShaRes.status).toBe(502);
+    expect(((await badShaRes.json()) as { code?: string }).code).toBe('INVALID_RESPONSE');
+
+    const linkAfterFail = await env.DB.prepare(
+      'SELECT download_count FROM shared_links WHERE tenant_id = ?'
+    )
+      .bind(TENANT_ID)
+      .first<{ download_count: number }>();
+    expect(linkAfterFail?.download_count).toBe(0);
+
+    // 2. Engine down fails closed on workspace download-zip (0 bytes, no fallback to TS ZIP)
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async () => {
+      throw new Error('connect refused');
+    });
+    const wsZipDown = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/workspace/download-zip', {
+        method: 'POST',
+        headers: authHeaders(OWNER_ID),
+        body: JSON.stringify({ items: [{ type: 'folder', id: 'ce-folder-root' }] }),
+      }),
+      requiredZipEnv
+    );
+    expect(wsZipDown.status).toBe(503);
+    expect(((await wsZipDown.json()) as { code?: string }).code).toBe('UNAVAILABLE');
+
+    // 3. Valid engine response passes SHA-256 check, sets X-Content-SHA256, and consumes shared link quota once
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async () => {
+      return new Response(fakeZip, {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'x-content-sha256': fakeZipSha,
+          'x-zip-entry-count': '2',
+          'x-zip-compression': 'deflate',
+        },
+      });
+    });
+    const okZipRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/s/${token}/zip`),
+      requiredZipEnv
+    );
+    expect(okZipRes.status).toBe(200);
+    expect(okZipRes.headers.get('X-Content-SHA256')).toBe(fakeZipSha);
+    expect(new Uint8Array(await okZipRes.arrayBuffer())).toEqual(fakeZip);
+  });
+
+  it('AC-29: Circuit breaker ignores 4xx client errors, opens on availability failures, and recovers via single half-open probe', async () => {
+    let nowMs = 1_000_000;
+    let mode: '422' | '503' | '200' = '422';
+    let fetchCount = 0;
+
+    const client = new ContentEngineClient(
+      parseContentEngineConfig({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_CIRCUIT_FAILURE_THRESHOLD: '2',
+        CONTENT_ENGINE_CIRCUIT_RESET_MS: '5000',
+      })!,
+      {
+        now: () => nowMs,
+        fetchFn: async () => {
+          fetchCount += 1;
+          if (mode === '422') {
+            return new Response(JSON.stringify({ message: 'bad pdf' }), { status: 422 });
+          }
+          if (mode === '503') {
+            return new Response(JSON.stringify({ message: 'busy' }), { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              service: 'files-content-engine',
+              contractVersion: '1',
+              status: 'ok',
+              capabilities: { zip: true, extract: true, dlp: true },
+              limits: { maxBodyBytes: 1024, requestTimeoutMs: 5000, maxConcurrency: 8 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      }
+    );
+
+    // 422 client errors do NOT trip the circuit breaker
+    for (let i = 0; i < 3; i += 1) {
+      await expect(
+        client.extractText({
+          tenantId: TENANT_ID,
+          operationId: `op-422-${i}`,
+          mimeType: 'application/pdf',
+          fileName: 'bad.pdf',
+          maxOutputChars: 100,
+          bytes: new Uint8Array([1, 2, 3]),
+        })
+      ).rejects.toMatchObject({ code: 'UNSUPPORTED_FORMAT', status: 422 });
+    }
+    expect(client.getDiagnostics().circuitState).toBe('closed');
+    expect(client.getDiagnostics().consecutiveFailures).toBe(0);
+
+    // 2 consecutive 503s open the circuit
+    mode = '503';
+    for (let i = 0; i < 2; i += 1) {
+      await expect(client.health()).rejects.toBeInstanceOf(ContentEngineError);
+    }
+    expect(client.getDiagnostics().circuitState).toBe('open');
+
+    const countBeforeOpen = fetchCount;
+    await expect(client.health()).rejects.toMatchObject({ code: 'CIRCUIT_OPEN', status: 503 });
+    expect(fetchCount).toBe(countBeforeOpen); // fast-fail without hitting fetch
+
+    // After cooldown, half-open probe succeeds and closes the circuit
+    nowMs += 5001;
+    mode = '200';
+    const health = await client.health();
+    expect(health.status).toBe('ok');
+    expect(client.getDiagnostics().circuitState).toBe('closed');
+    expect(client.getDiagnostics().consecutiveFailures).toBe(0);
+  });
+
+  it('AC-16 / AC-18: classify consumer retries on required DLP outage and persists safe non-PII alerts on match', async () => {
+    await env.DB.prepare(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, action, enabled, created_by)
+       VALUES ('ce-rule-cc', ?, 'Card Rule', 'builtin_credit_card', 'escalate_confidential', 1, ?)`
+    )
+      .bind(TENANT_ID, OWNER_ID)
+      .run();
+
+    // 1. Required DLP failure returns 'retry' in handleClassifyFile and throws in evaluateDlpRulesForFile
+    setContentEngineFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: 'noop',
+            extractor: 'plain_text',
+            charCount: 10,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'sample',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      throw new Error('dlp down');
+    });
+
+    const requiredConsumerEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    await expect(
+      evaluateDlpRulesForFile(
+        env.DB,
+        TENANT_ID,
+        { fileId: 'ce-file-unset', fileName: 'pending.txt', excerpt: 'sample', actorId: null },
+        { env: requiredConsumerEnv, profile: 'required' }
+      )
+    ).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+
+    const queueRes = await handleClassifyFile(
+      {
+        type: 'classify_file',
+        tenantId: TENANT_ID,
+        fileId: 'ce-file-unset',
+        versionId: 'ce-fv-unset',
+        r2ObjectKey: 'ce/sample.txt',
+        mimeType: 'text/plain',
+        fileName: 'pending.txt',
+        extension: 'txt',
+      },
+      requiredConsumerEnv
+    );
+    expect(queueRes).toBe('retry');
+
+    // 2. When Rust returns escalate findings, D1 alert/audit contains no raw PII and file escalates
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (_input, init) => {
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'escalate',
+          inputSha256: 'a'.repeat(64),
+          matched: true,
+          findings: [
+            {
+              ruleId: 'ce-rule-cc',
+              ruleName: 'Card Rule',
+              patternType: 'builtin_credit_card',
+              action: 'escalate_confidential',
+              matchCount: 1,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const evalRes = await evaluateDlpRulesForFile(
+      env.DB,
+      TENANT_ID,
+      {
+        fileId: 'ce-file-unset',
+        fileName: 'pending.txt',
+        excerpt: 'card 4111-1111-1111-1111',
+        actorId: null,
+      },
+      { env: requiredConsumerEnv, profile: 'required' }
+    );
+    expect(evalRes).toEqual({ matchedRuleIds: ['ce-rule-cc'], escalated: true });
+
+    const alertRow = await env.DB.prepare(
+      'SELECT details_json FROM security_alerts WHERE tenant_id = ? AND target_id = ?'
+    )
+      .bind(TENANT_ID, 'ce-file-unset')
+      .first<{ details_json: string }>();
+    expect(alertRow?.details_json).toContain('Card Rule');
+    expect(alertRow?.details_json).not.toContain('4111');
+  });
+});

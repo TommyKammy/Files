@@ -1,5 +1,14 @@
+import type { ClassificationLabel } from '../types/api';
 import { buildAuditLogStmt } from './audit';
 import { buildClassificationChangeStatements } from './classification-updater';
+import {
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  scanDlpWithProfile,
+  type ContentEngineEnvLike,
+  type DlpRuleSpec,
+  type InspectionProfile,
+} from './content-engine-client';
 
 /**
  * Phase 4 Task 7: ReDoS-safe PII detectors + tenant DLP rule evaluation.
@@ -167,36 +176,27 @@ interface DlpRuleRow {
   action: DlpAction;
 }
 
-export async function evaluateDlpRulesForFile(
+interface DlpMatchedRuleRecord {
+  ruleId: string;
+  ruleName: string;
+  patternType: DlpPatternType;
+  action: DlpAction;
+  matchCount: number;
+}
+
+export async function buildMatchedDlpStatements(
   db: D1Database,
   tenantId: string,
-  input: {
-    fileId: string;
-    fileName: string;
-    excerpt: string | null | undefined;
-    actorId: string | null;
-  }
-): Promise<{ matchedRuleIds: string[]; escalated: boolean }> {
-  const result = { matchedRuleIds: [] as string[], escalated: false };
-  const rules = await db
-    .prepare(
-      `SELECT id, name, pattern_type, custom_pattern, action
-         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
-    )
-    .bind(tenantId)
-    .all<DlpRuleRow>();
-  if (rules.results.length === 0) return result;
-
-  const text = `${input.fileName}\n${input.excerpt ?? ''}`;
-  const nowIso = new Date().toISOString();
+  input: { fileId: string; actorId: string | null },
+  matches: DlpMatchedRuleRecord[],
+  nowIso: string,
+  actorIp = 'queue-worker'
+): Promise<{ stmts: D1PreparedStatement[]; escalated: boolean }> {
   const stmts: D1PreparedStatement[] = [];
   let escalate = false;
 
-  for (const rule of rules.results) {
-    const scan = scanText(rule.pattern_type, rule.custom_pattern, text);
-    if (!scan.matched) continue;
-    result.matchedRuleIds.push(rule.id);
-    if (rule.action === 'escalate_confidential') escalate = true;
+  for (const m of matches) {
+    if (m.action === 'escalate_confidential') escalate = true;
     stmts.push(
       db
         .prepare(
@@ -207,14 +207,14 @@ export async function evaluateDlpRulesForFile(
         .bind(
           crypto.randomUUID(),
           tenantId,
-          rule.action === 'escalate_confidential' ? 'high' : 'medium',
-          `DLP rule matched: ${rule.name}`.slice(0, 200),
+          m.action === 'escalate_confidential' ? 'high' : 'medium',
+          `DLP rule matched: ${m.ruleName}`.slice(0, 200),
           JSON.stringify({
-            ruleId: rule.id,
-            ruleName: rule.name,
-            patternType: rule.pattern_type,
-            action: rule.action,
-            matchCount: scan.matchCount,
+            ruleId: m.ruleId,
+            ruleName: m.ruleName,
+            patternType: m.patternType,
+            action: m.action,
+            matchCount: m.matchCount,
           }),
           input.fileId,
           input.actorId
@@ -223,25 +223,24 @@ export async function evaluateDlpRulesForFile(
         tenantId,
         actorId: input.actorId,
         actorEmail: 'dlp-scanner@system',
-        actorIp: 'queue-worker',
+        actorIp,
         action: 'dlp.rule_matched',
         targetType: 'file',
         targetId: input.fileId,
         metadata: {
-          ruleId: rule.id,
-          ruleName: rule.name,
-          patternType: rule.pattern_type,
-          matchCount: scan.matchCount,
-          action: rule.action,
+          ruleId: m.ruleId,
+          ruleName: m.ruleName,
+          patternType: m.patternType,
+          matchCount: m.matchCount,
+          action: m.action,
         },
         nowIso,
       })
     );
   }
 
-  if (stmts.length === 0) return result;
-
-  if (escalate) {
+  let escalated = false;
+  if (escalate && stmts.length > 0) {
     const file = await db
       .prepare(
         `SELECT folder_id, size_bytes, classification FROM files
@@ -261,17 +260,155 @@ export async function evaluateDlpRulesForFile(
           clearSuggestion: true,
           actorId: null,
           actorEmail: 'dlp-scanner@system',
-          actorIp: 'queue-worker',
+          actorIp,
           auditAction: 'dlp.classification_escalated',
           auditMetadata: { reason: 'DLP rule escalate_confidential' },
           nowIso,
         })
       );
-      result.escalated = true;
+      escalated = true;
     }
   }
 
-  await db.batch(stmts);
+  return { stmts, escalated };
+}
+
+export async function evaluateDlpRulesForFile(
+  db: D1Database,
+  tenantId: string,
+  input: {
+    fileId: string;
+    fileName: string;
+    excerpt: string | null | undefined;
+    actorId: string | null;
+  },
+  options?: {
+    env?: ContentEngineEnvLike;
+    profile?: InspectionProfile;
+    operationId?: string;
+    classification?: ClassificationLabel;
+  }
+): Promise<{ matchedRuleIds: string[]; escalated: boolean }> {
+  const result = { matchedRuleIds: [] as string[], escalated: false };
+  const envProfileRaw = options?.env?.CONTENT_ENGINE_DLP_PROFILE;
+  const hasEngineBaseUrl = Boolean(options?.env?.CONTENT_ENGINE_BASE_URL?.trim());
+  const useEngine =
+    options?.profile !== undefined || Boolean(envProfileRaw?.trim()) || hasEngineBaseUrl;
+
+  const effectiveProfile: InspectionProfile = useEngine
+    ? options?.profile ??
+      resolveContentEngineDlpProfile(
+        envProfileRaw,
+        hasEngineBaseUrl ? 'advisory' : 'not-required'
+      )
+    : 'not-required';
+
+  if (useEngine && effectiveProfile === 'not-required') {
+    return result;
+  }
+
+  const rules = await db
+    .prepare(
+      `SELECT id, name, pattern_type, custom_pattern, action
+         FROM dlp_rules WHERE tenant_id = ? AND enabled = 1`
+    )
+    .bind(tenantId)
+    .all<DlpRuleRow>();
+
+  const text = `${input.fileName}\n${input.excerpt ?? ''}`;
+  const nowIso = new Date().toISOString();
+
+  if (useEngine) {
+    if (rules.results.length === 0 && effectiveProfile !== 'required') {
+      return result;
+    }
+    const ruleSpecs: DlpRuleSpec[] = rules.results.map((r) => ({
+      ruleId: r.id,
+      ruleName: r.name,
+      patternType: r.pattern_type,
+      ...(r.pattern_type === 'custom_regex' && r.custom_pattern
+        ? { customPattern: r.custom_pattern }
+        : {}),
+      action: r.action,
+    }));
+
+    let scanRes;
+    try {
+      scanRes = await scanDlpWithProfile(options?.env ?? {}, {
+        tenantId,
+        operationId: options?.operationId ?? crypto.randomUUID(),
+        classification: options?.classification ?? 'unset',
+        profile: effectiveProfile,
+        text,
+        rules: ruleSpecs,
+      });
+    } catch (err) {
+      if (effectiveProfile === 'required' && err instanceof ContentEngineError) {
+        await db.batch([
+          buildAuditLogStmt(db, {
+            tenantId,
+            actorId: input.actorId,
+            actorEmail: 'dlp-scanner@system',
+            actorIp: 'queue-worker',
+            action: 'dlp.inspection_failed',
+            targetType: 'file',
+            targetId: input.fileId,
+            status: 'blocked',
+            metadata: { profile: 'required', errorCode: err.code },
+            nowIso,
+          }),
+        ]);
+      }
+      throw err;
+    }
+
+    if (!scanRes.ok) {
+      return result;
+    }
+
+    if (!scanRes.response.matched || scanRes.response.findings.length === 0) {
+      return result;
+    }
+
+    const matches: DlpMatchedRuleRecord[] = scanRes.response.findings.map((f) => ({
+      ruleId: f.ruleId,
+      ruleName: f.ruleName,
+      patternType: f.patternType,
+      action: f.action,
+      matchCount: f.matchCount,
+    }));
+    result.matchedRuleIds = matches.map((m) => m.ruleId);
+
+    const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
+    if (built.stmts.length > 0) {
+      await db.batch(built.stmts);
+    }
+    result.escalated = built.escalated;
+    return result;
+  }
+
+  if (rules.results.length === 0) return result;
+
+  const matches: DlpMatchedRuleRecord[] = [];
+  for (const rule of rules.results) {
+    const scan = scanText(rule.pattern_type, rule.custom_pattern, text);
+    if (!scan.matched) continue;
+    result.matchedRuleIds.push(rule.id);
+    matches.push({
+      ruleId: rule.id,
+      ruleName: rule.name,
+      patternType: rule.pattern_type,
+      action: rule.action,
+      matchCount: scan.matchCount,
+    });
+  }
+
+  if (matches.length === 0) return result;
+  const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
+  if (built.stmts.length > 0) {
+    await db.batch(built.stmts);
+  }
+  result.escalated = built.escalated;
   return result;
 }
 
