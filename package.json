@@ -16,7 +16,9 @@
     "db:bench": "node scripts/run-d1-benchmark.mjs",
     "rust:fmt:check": "cargo fmt --manifest-path services/content-engine/Cargo.toml --all -- --check",
     "rust:clippy": "cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --all-targets -- -D warnings",
-    "rust:test": "cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked"
+    "rust:test": "cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked",
+    "rust:contracts:check": "node services/content-engine/scripts/verify-contracts.mjs",
+    "rust:sbom:check": "node services/content-engine/scripts/generate-sbom.mjs --check"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

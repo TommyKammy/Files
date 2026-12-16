@@ -358,33 +358,28 @@ impl ExtractTextRequest {
             )));
         }
 
-        let has_payload = self
-            .payload_base64
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_object_key = self.object_key.is_some();
-
-        match (has_payload, has_object_key) {
-            (true, false) => {
-                if let Some(ref b64) = self.payload_base64 {
-                    if has_control_chars(b64) {
-                        return Err(ValidationError::ControlCharacters {
-                            field: "payloadBase64",
-                        });
-                    }
+        match (&self.payload_base64, &self.object_key) {
+            (Some(b64), None) => {
+                if b64.trim().is_empty() {
+                    return Err(ValidationError::EmptyField {
+                        field: "payloadBase64",
+                    });
+                }
+                if has_control_chars(b64) {
+                    return Err(ValidationError::ControlCharacters {
+                        field: "payloadBase64",
+                    });
                 }
             }
-            (false, true) => {
-                if let Some(ref key) = self.object_key {
-                    validate_identifier("objectKey", key, MAX_OBJECT_KEY_LEN)?;
-                }
+            (None, Some(key)) => {
+                validate_identifier("objectKey", key, MAX_OBJECT_KEY_LEN)?;
             }
-            (true, true) => {
+            (Some(_), Some(_)) => {
                 return Err(ValidationError::InvalidValue(
                     "specify exactly one of payloadBase64 or objectKey, not both".to_string(),
                 ));
             }
-            (false, false) => {
+            (None, None) => {
                 return Err(ValidationError::InvalidValue(
                     "one of payloadBase64 or objectKey is required".to_string(),
                 ));
@@ -576,9 +571,28 @@ mod tests {
         let req: ExtractTextRequest = serde_json::from_value(valid_extract_request_json()).unwrap();
         assert!(req.validate().is_ok());
 
+        let mut with_object_key = req.clone();
+        with_object_key.payload_base64 = None;
+        with_object_key.object_key = Some("tenants/tenant-1/files/f1".to_string());
+        assert!(with_object_key.validate().is_ok());
+
         let mut both = req.clone();
         both.object_key = Some("obj/1".to_string());
         assert!(both.validate().is_err());
+
+        let mut empty_b64_with_key = req.clone();
+        empty_b64_with_key.payload_base64 = Some("   ".to_string());
+        empty_b64_with_key.object_key = Some("obj/1".to_string());
+        assert!(empty_b64_with_key.validate().is_err());
+
+        let mut empty_b64 = req.clone();
+        empty_b64.payload_base64 = Some("   ".to_string());
+        assert!(empty_b64.validate().is_err());
+
+        let mut empty_key = req.clone();
+        empty_key.payload_base64 = None;
+        empty_key.object_key = Some("   ".to_string());
+        assert!(empty_key.validate().is_err());
 
         let mut neither = req;
         neither.payload_base64 = None;

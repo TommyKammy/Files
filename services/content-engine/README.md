@@ -46,9 +46,15 @@
 cargo fmt --manifest-path services/content-engine/Cargo.toml --all -- --check
 cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --all-targets -- -D warnings
 cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked
+node services/content-engine/scripts/verify-contracts.mjs
+node services/content-engine/scripts/generate-sbom.mjs --check
 ```
 
-ルートからも `pnpm rust:fmt:check` / `pnpm rust:clippy` / `pnpm rust:test` で実行できる。
+ルートからも `pnpm rust:fmt:check` / `pnpm rust:clippy` / `pnpm rust:test` / `pnpm rust:contracts:check` / `pnpm rust:sbom:check` で実行できる。
+
+## SBOM（CycloneDX 1.5）
+
+推移的依存を含むロック済みクレート一覧は [sbom.cdx.json](sbom.cdx.json) として生成・保持し、CI で差分検証・アーティファクト保存を行う。`Cargo.lock` 更新時は `node services/content-engine/scripts/generate-sbom.mjs --write` で再生成する。
 
 ## 直接依存クレート・ライセンス記録（`ENG-02`、`cargo metadata` 実測）
 

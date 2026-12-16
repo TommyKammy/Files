@@ -49,5 +49,34 @@
       "type": ["string", "null"],
       "maxLength": 1024
     }
-  }
+  },
+  "oneOf": [
+    {
+      "required": ["payloadBase64"],
+      "properties": {
+        "payloadBase64": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "objectKey": {
+          "type": "null"
+        }
+      }
+    },
+    {
+      "required": ["objectKey"],
+      "properties": {
+        "objectKey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "\\S"
+        },
+        "payloadBase64": {
+          "type": "null"
+        }
+      }
+    }
+  ]
 }

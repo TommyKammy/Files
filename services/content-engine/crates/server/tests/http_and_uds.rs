@@ -350,3 +350,108 @@ async fn unix_socket_serves_health_and_v1_with_0600_mode_and_cleans_up() {
         "unix socket should be removed on shutdown"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_refuses_to_overwrite_regular_file() {
+    use files_content_engine_server::server::serve_unix;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let regular_path = tmp_dir.path().join("important-file.txt");
+    std::fs::write(&regular_path, b"do-not-delete").unwrap();
+
+    let app = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let err = serve_unix(&regular_path, app, std::future::pending::<()>())
+        .await
+        .expect_err("serve_unix must refuse to overwrite a regular file");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(&regular_path).unwrap(), b"do-not-delete");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_refuses_to_unlink_active_listener_and_cleans_stale_socket() {
+    use files_content_engine_server::server::serve_unix;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use tokio::sync::oneshot;
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let sock_path = tmp_dir.path().join("active.sock");
+
+    // 1. Start active listener #1
+    let app1 = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let (tx1, rx1) = oneshot::channel::<()>();
+    let sock1 = sock_path.clone();
+    let handle1 = tokio::spawn(async move {
+        serve_unix(&sock1, app1, async move {
+            let _ = rx1.await;
+        })
+        .await
+    });
+
+    for _ in 0..50 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sock_path.exists());
+
+    // 2. Second instance on same socket path must fail with AddrInUse without disrupting #1
+    let app2 = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let err2 = serve_unix(&sock_path, app2, std::future::pending::<()>())
+        .await
+        .expect_err("second serve_unix on active socket must fail");
+    assert_eq!(err2.kind(), std::io::ErrorKind::AddrInUse);
+
+    // Listener #1 must still be alive and serving /health
+    let mut stream = UnixStream::connect(&sock_path).await.unwrap();
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    assert!(String::from_utf8(buf)
+        .unwrap()
+        .starts_with("HTTP/1.1 200 OK"));
+
+    let _ = tx1.send(());
+    handle1.await.unwrap().unwrap();
+    assert!(!sock_path.exists());
+
+    // 3. Create a verified stale socket file (bound and dropped without unlinking)
+    {
+        let _stale = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+    }
+    assert!(sock_path.exists());
+
+    let app3 = build_router(AppState::new(make_config(1024 * 1024, 4)));
+    let (tx3, rx3) = oneshot::channel::<()>();
+    let sock3 = sock_path.clone();
+    let handle3 = tokio::spawn(async move {
+        serve_unix(&sock3, app3, async move {
+            let _ = rx3.await;
+        })
+        .await
+    });
+
+    let mut connected = false;
+    for _ in 0..50 {
+        if UnixStream::connect(&sock_path).await.is_ok() {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        connected,
+        "serve_unix should replace a verified stale socket"
+    );
+
+    let _ = tx3.send(());
+    handle3.await.unwrap().unwrap();
+    assert!(!sock_path.exists());
+}

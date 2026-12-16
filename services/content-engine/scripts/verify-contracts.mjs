@@ -1,0 +1,181 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const schemaDir = path.resolve(__dirname, '../contracts/v1');
+
+function jsonType(val) {
+  if (val === null) return 'null';
+  if (Array.isArray(val)) return 'array';
+  return typeof val;
+}
+
+function matchesSchema(value, schema, label = '$') {
+  const errors = [];
+
+  if (schema.type !== undefined) {
+    const allowed = Array.isArray(schema.type) ? schema.type : [schema.type];
+    const actual = jsonType(value);
+    const typeOk = allowed.some((t) =>
+      t === 'integer' ? Number.isInteger(value) : actual === t
+    );
+    if (!typeOk) {
+      errors.push(`${label}: expected type ${allowed.join('|')}, got ${actual}`);
+      return errors;
+    }
+  }
+
+  if (schema.const !== undefined && value !== schema.const) {
+    errors.push(`${label}: expected const ${JSON.stringify(schema.const)}`);
+  }
+  if (schema.enum !== undefined && !schema.enum.includes(value)) {
+    errors.push(`${label}: value not in enum`);
+  }
+
+  if (typeof value === 'string') {
+    if (schema.minLength !== undefined && value.length < schema.minLength) {
+      errors.push(`${label}: shorter than minLength ${schema.minLength}`);
+    }
+    if (schema.maxLength !== undefined && value.length > schema.maxLength) {
+      errors.push(`${label}: longer than maxLength ${schema.maxLength}`);
+    }
+    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
+      errors.push(`${label}: does not match pattern ${schema.pattern}`);
+    }
+  }
+
+  if (typeof value === 'number') {
+    if (schema.minimum !== undefined && value < schema.minimum) {
+      errors.push(`${label}: below minimum ${schema.minimum}`);
+    }
+    if (schema.maximum !== undefined && value > schema.maximum) {
+      errors.push(`${label}: above maximum ${schema.maximum}`);
+    }
+  }
+
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) {
+      errors.push(`${label}: fewer than minItems ${schema.minItems}`);
+    }
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+      errors.push(`${label}: more than maxItems ${schema.maxItems}`);
+    }
+    if (schema.items) {
+      value.forEach((item, idx) => {
+        errors.push(...matchesSchema(item, schema.items, `${label}[${idx}]`));
+      });
+    }
+  }
+
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(schema.required)) {
+      for (const reqKey of schema.required) {
+        if (!(reqKey in value)) {
+          errors.push(`${label}: missing required key ${reqKey}`);
+        }
+      }
+    }
+    const props = schema.properties ?? {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k in props) {
+        errors.push(...matchesSchema(v, props[k], `${label}.${k}`));
+      } else if (schema.additionalProperties === false) {
+        errors.push(`${label}: unexpected additional property ${k}`);
+      }
+    }
+  }
+
+  if (Array.isArray(schema.oneOf)) {
+    const validBranches = schema.oneOf.filter(
+      (branch) => matchesSchema(value, branch, label).length === 0
+    ).length;
+    if (validBranches !== 1) {
+      errors.push(`${label}: expected exactly 1 oneOf branch match, got ${validBranches}`);
+    }
+  }
+
+  return errors;
+}
+
+const files = fs.readdirSync(schemaDir).filter((f) => f.endsWith('.schema.json')).sort();
+assert(files.length >= 6, 'Expected at least 6 schema files');
+
+for (const f of files) {
+  const schema = JSON.parse(fs.readFileSync(path.join(schemaDir, f), 'utf8'));
+  assert.equal(
+    schema.$schema,
+    'https://json-schema.org/draft/2020-12/schema',
+    `Unexpected $schema in ${f}`
+  );
+  if (f.includes('.request.')) {
+    assert.equal(schema.additionalProperties, false, `${f} must set additionalProperties: false`);
+  }
+}
+
+const extractSchema = JSON.parse(
+  fs.readFileSync(path.join(schemaDir, 'extract.request.schema.json'), 'utf8')
+);
+const baseExtract = {
+  schemaVersion: 1,
+  tenantId: 'tenant-1',
+  operationId: 'op-1',
+  mimeType: 'text/plain',
+  fileName: 'note.txt',
+  maxOutputChars: 3000,
+};
+
+// Valid cases matching ExtractTextRequest::validate()
+assert.deepEqual(
+  matchesSchema({ ...baseExtract, payloadBase64: 'aGVsbG8=' }, extractSchema),
+  []
+);
+assert.deepEqual(
+  matchesSchema({ ...baseExtract, payloadBase64: 'aGVsbG8=', objectKey: null }, extractSchema),
+  []
+);
+assert.deepEqual(
+  matchesSchema({ ...baseExtract, objectKey: 'tenants/t1/files/f1' }, extractSchema),
+  []
+);
+assert.deepEqual(
+  matchesSchema(
+    { ...baseExtract, objectKey: 'tenants/t1/files/f1', payloadBase64: null },
+    extractSchema
+  ),
+  []
+);
+
+// Invalid cases matching ExtractTextRequest::validate()
+assert(
+  matchesSchema({ ...baseExtract }, extractSchema).length > 0,
+  'neither source must fail schema validation'
+);
+assert(
+  matchesSchema({ ...baseExtract, payloadBase64: null, objectKey: null }, extractSchema).length > 0,
+  'both null must fail schema validation'
+);
+assert(
+  matchesSchema(
+    { ...baseExtract, payloadBase64: 'aGVsbG8=', objectKey: 'tenants/t1/files/f1' },
+    extractSchema
+  ).length > 0,
+  'both sources must fail schema validation'
+);
+assert(
+  matchesSchema({ ...baseExtract, payloadBase64: '   ' }, extractSchema).length > 0,
+  'whitespace payloadBase64 must fail schema validation'
+);
+assert(
+  matchesSchema({ ...baseExtract, objectKey: '   ' }, extractSchema).length > 0,
+  'whitespace objectKey must fail schema validation'
+);
+assert(
+  matchesSchema({ ...baseExtract, payloadBase64: 'aGVsbG8=', extra: true }, extractSchema).length >
+    0,
+  'unknown property must fail schema validation'
+);
+
+console.log(`Verified ${files.length} JSON schemas and extract.request exclusivity constraints.`);
