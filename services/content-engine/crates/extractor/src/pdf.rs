@@ -1563,16 +1563,15 @@ pub fn extract_pdf_text(
                         )));
                     }
 
+                    let stream_type = dict_entry(&entries, b"Type")
+                        .and_then(|v| decode_pdf_name_token(v).transpose())
+                        .transpose()?;
                     let is_image = dict_entry(&entries, b"Subtype")
                         .and_then(|v| decode_pdf_name_token(v).transpose())
                         .transpose()?
                         .as_deref()
                         == Some(b"Image");
-                    let is_xref = dict_entry(&entries, b"Type")
-                        .and_then(|v| decode_pdf_name_token(v).transpose())
-                        .transpose()?
-                        .as_deref()
-                        == Some(b"XRef");
+                    let is_xref = stream_type.as_deref() == Some(b"XRef");
                     if is_image || is_xref {
                         if is_image {
                             if let Some(obj_id) = current_obj {
@@ -1583,6 +1582,11 @@ pub fn extract_pdf_text(
                         last_dict = None;
                         dict_immediately_preceded = false;
                         continue;
+                    }
+                    if stream_type.as_deref() == Some(b"ObjStm") {
+                        return Err(ExtractError::UnsupportedFormat(
+                            "PDF object streams (/ObjStm) are not supported".to_string(),
+                        ));
                     }
                     if dict_entry(&entries, b"F").is_some() {
                         return Err(ExtractError::UnsupportedFormat(
@@ -1640,17 +1644,15 @@ pub fn extract_pdf_text(
         }
     }
 
-    // Resolve document page order via the catalog/page tree when present.
+    // Resolve document page order via the catalog/page tree when present, failing closed if a
+    // declared catalog cannot be resolved (such as catalog/page metadata stored in /ObjStm).
     let tree_roots: Vec<(u32, u32)> = if let Some(root_id) = trailer_root {
-        if let Some(&pages_id) = catalog_pages_by_id.get(&root_id) {
-            vec![pages_id]
-        } else if !pages_nodes_by_id.is_empty() {
+        let Some(&pages_id) = catalog_pages_by_id.get(&root_id) else {
             return Err(ExtractError::UnsupportedFormat(
                 "unresolved PDF /Catalog /Pages root".to_string(),
             ));
-        } else {
-            Vec::new()
-        }
+        };
+        vec![pages_id]
     } else if let Some(pages_id) = fallback_catalog_pages {
         vec![pages_id]
     } else if !pages_nodes_by_id.is_empty() {
@@ -2305,5 +2307,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(res_split_do.excerpt, "Hello");
+    }
+
+    #[test]
+    fn rejects_unresolved_catalog_and_objstm_instead_of_extracting_unreferenced_streams() {
+        // 1. Trailer /Root pointing to an unresolved Catalog must fail closed (never fall back to all streams)
+        let unresolved_catalog_pdf = b"%PDF-1.5\n\
+            4 0 obj\n<< /Length 16 >>\nstream\nBT (Hello) Tj ET\nendstream\nendobj\n\
+            5 0 obj\n<< /Length 23 >>\nstream\nBT (Unreferenced) Tj ET\nendstream\nendobj\n\
+            trailer\n<< /Size 6 /Root 1 0 R >>\n";
+        assert!(matches!(
+            extract_pdf_text(unresolved_catalog_pdf, &ExtractLimits::default(), None),
+            Err(ExtractError::UnsupportedFormat(_))
+        ));
+
+        // 2. PDF containing an `/ObjStm` must fail closed as UnsupportedFormat
+        let objstm_pdf = b"%PDF-1.5\n\
+            10 0 obj\n<< /Type /ObjStm /N 1 /First 5 /Length 21 >>\nstream\n1 0 << /Type /Catalog >>\nendstream\nendobj\n\
+            4 0 obj\n<< /Length 16 >>\nstream\nBT (Hello) Tj ET\nendstream\nendobj\n\
+            5 0 obj\n<< /Type /XRef /Root 1 0 R /Length 0 >>\nstream\n\nendstream\nendobj\n";
+        assert!(matches!(
+            extract_pdf_text(objstm_pdf, &ExtractLimits::default(), None),
+            Err(ExtractError::UnsupportedFormat(_))
+        ));
     }
 }
