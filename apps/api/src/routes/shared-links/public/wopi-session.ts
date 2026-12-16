@@ -1,13 +1,13 @@
 import { Hono } from 'hono';
+import { buildAuditLogStmt } from '../../../services/audit';
 import { resolveTargetAccess } from '../../../services/authorization';
 import { can } from '../../../services/capabilities';
 import {
-  canContentEngineExtract,
   ContentEngineError,
-  getContentEngineClient,
   resolveContentEngineDlpProfile,
   type InspectionProfile,
 } from '../../../services/content-engine-client';
+import { inspectStorageObjectForDeliveryDlp } from '../../../services/file-content-access';
 import type { FileRow } from '../../../services/file-upload-common';
 import { getFileLockState } from '../../../services/file-lock';
 import {
@@ -116,21 +116,8 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
       );
     }
 
-    const effective = resolveEffectiveShareCapabilities({
-      link,
-      collaboratorCapabilities: collaboratorAccess?.capabilities ?? null,
-      user,
-      policy,
-      isConfidential: confidential,
-    });
     const desktopLocked = lock?.mode === 'desktop_exclusive';
     const linkAllowsEdit = resolvePermissionLevel(link) === 'edit';
-    const canWrite =
-      linkAllowsEdit &&
-      effective.canEdit &&
-      can(effective.composedCapabilities, 'item.edit_content') &&
-      !desktopLocked &&
-      !confidential;
 
     const [currentVersion, activeDraft] = await Promise.all([
       file.current_version_id
@@ -189,28 +176,14 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
       }
     }
 
+    const nowIso = new Date().toISOString();
+    let effectiveClassification = file.classification;
     let dlpProfile: InspectionProfile;
     try {
       dlpProfile = resolveContentEngineDlpProfile(
         c.env.CONTENT_ENGINE_DLP_PROFILE,
         'not-required'
       );
-      if (dlpProfile === 'required') {
-        getContentEngineClient(c.env);
-        const targetMimeType =
-          effectiveActiveDraft?.mime_type ??
-          effectiveCurrentVersion?.mime_type ??
-          file.mime_type;
-        if (!canContentEngineExtract(targetMimeType, file.name)) {
-          return c.json(
-            {
-              error: 'File format is not supported for required DLP content extraction',
-              code: 'UNSUPPORTED_FORMAT',
-            },
-            422
-          );
-        }
-      }
     } catch (err) {
       const normalized =
         err instanceof ContentEngineError
@@ -218,6 +191,85 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
           : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
       return c.json({ error: normalized.message, code: normalized.code }, normalized.status);
     }
+
+    if (dlpProfile !== 'not-required') {
+      const targetObjectKey =
+        effectiveActiveDraft?.r2_object_key ?? effectiveCurrentVersion!.r2_object_key;
+      const targetMimeType =
+        effectiveActiveDraft?.mime_type ??
+        effectiveCurrentVersion?.mime_type ??
+        file.mime_type;
+      const clientIp = c.req.header('CF-Connecting-IP') ?? 'unknown';
+      const dlpCheck = await inspectStorageObjectForDeliveryDlp({
+        env: c.env,
+        tenantId: link.tenant_id,
+        actor: {
+          id: user?.id ?? null,
+          email: user?.email ?? null,
+          ipAddress: clientIp,
+        },
+        fileId: file.id,
+        intent: 'preview',
+        objectKey: targetObjectKey,
+        fileName: file.name,
+        contentType: targetMimeType,
+        classification: file.classification,
+        profile: dlpProfile,
+        nowIso,
+      });
+      if (!dlpCheck.ok) {
+        return c.json(dlpCheck.body, dlpCheck.status);
+      }
+      effectiveClassification = dlpCheck.classification;
+      if (
+        file.classification !== 'confidential' &&
+        effectiveClassification === 'confidential' &&
+        link.access_scope === 'public'
+      ) {
+        await c.env.DB.batch([
+          buildAuditLogStmt(c.env.DB, {
+            tenantId: link.tenant_id,
+            actorId: user?.id ?? null,
+            actorEmail: user?.email ?? null,
+            actorIp: clientIp,
+            action: 'shared_link.download_blocked',
+            targetType: 'file',
+            targetId: file.id,
+            classificationSnapshot: effectiveClassification,
+            status: 'blocked',
+            metadata: {
+              linkId: link.id,
+              reason: 'post_dlp_public_link_revoked',
+              dlpProfile,
+            },
+            nowIso,
+          }),
+        ]);
+        return c.json(
+          {
+            error: 'Public shared link access was revoked after confidential classification',
+            code: 'LINK_REVOKED',
+          },
+          410
+        );
+      }
+    }
+
+    const effectiveConfidential =
+      confidential || effectiveClassification === 'confidential';
+    const effective = resolveEffectiveShareCapabilities({
+      link,
+      collaboratorCapabilities: collaboratorAccess?.capabilities ?? null,
+      user,
+      policy,
+      isConfidential: effectiveConfidential,
+    });
+    const canWrite =
+      linkAllowsEdit &&
+      effective.canEdit &&
+      can(effective.composedCapabilities, 'item.edit_content') &&
+      !desktopLocked &&
+      !effectiveConfidential;
 
     const sessionId = crypto.randomUUID();
     const wopiSrc = buildWopiSrc(c.env, file.id);
@@ -267,7 +319,7 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
       ? null
       : desktopLocked
         ? 'desktop_lock'
-        : confidential
+        : effectiveConfidential
           ? 'dlp'
           : 'permission';
 
@@ -277,7 +329,7 @@ export function registerPublicShareWopiRoutes(routes: Hono<OidcHonoEnv>) {
         fileId: file.id,
         fileName: file.name,
         mimeType: file.mime_type,
-        classification: file.classification,
+        classification: effectiveClassification,
         role: effective.composedRole ?? 'viewer',
         capabilities: effective.composedCapabilities,
         permissionLevel: effective.permissionLevel,

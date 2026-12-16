@@ -22,9 +22,11 @@ import {
 } from '../src/services/content-engine-zip';
 import {
   evaluateDlpRulesForFile,
+  scanLegacyCustomPattern,
   scanText,
   validateCustomPattern,
 } from '../src/services/dlp-scanner';
+import { inspectBufferedDeliveryContentWithDlp } from '../src/services/file-content-access';
 import type { OidcEnv } from '../src/types/oidc';
 
 const TENANT_ID = 'tenant-ce-adapter';
@@ -1921,7 +1923,37 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     expect(((await binSessionRes.json()) as { code?: string }).code).toBe('UNSUPPORTED_FORMAT');
     expect(engineCalled).toBe(false);
 
-    // 2. Session creation succeeds for extractable text file, but GetFile fails closed 503 when engine is down
+    // 2. Session creation succeeds when inspectable & clean, then GetFile fails closed 503 if engine goes down
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 34,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'Normal internal specification text',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'allow',
+          inputSha256: 'a'.repeat(64),
+          matched: false,
+          findings: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
     const txtSessionRes = await app.fetch(
       new Request('http://127.0.0.1:8787/api/files/ce-file-1/wopi-session', {
         method: 'POST',
@@ -1932,6 +1964,7 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     expect(txtSessionRes.status).toBe(201);
     const { accessToken } = (await txtSessionRes.json()) as { accessToken: string };
 
+    resetContentEngineClientsForTests();
     setContentEngineFetchForTests(async () => {
       throw new Error('engine unreachable during WOPI read');
     });
@@ -1985,5 +2018,316 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     );
     expect(wopiOkRes.status).toBe(200);
     expect(await wopiOkRes.text()).toBe('Normal internal specification text');
+  });
+
+  it('PR #10 regression (4949282862): compatibility fallback scans full non-truncated text past 1,000,000 chars', async () => {
+    const tailText = `a.txt\n${'x'.repeat(999_993)} SECRET`;
+    expect(tailText.length).toBeGreaterThan(1_000_000);
+    expect(scanLegacyCustomPattern('\\bSECRET\\b', tailText)).toBe(1);
+
+    const ruleId = 'ce-rule-long-tail-word-boundary';
+    const nowIso = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by, created_at, updated_at)
+       VALUES (?, ?, 'Tail Word Boundary Rule', 'custom_regex', '\\bSECRET\\b', 'escalate_confidential', 1, ?, ?, ?)`
+    )
+      .bind(ruleId, TENANT_ID, OWNER_ID, nowIso, nowIso)
+      .run();
+
+    try {
+      const longExcerpt = `${'x'.repeat(999_993)} SECRET`;
+      setContentEngineFetchForTests(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string; rules?: unknown[] };
+        if (url.endsWith('/v1/extract')) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              extractor: 'plain_text',
+              charCount: longExcerpt.length,
+              truncated: false,
+              inputSha256: '0'.repeat(64),
+              excerpt: longExcerpt,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        // JS ASCII \b rule is routed to scanLegacyCustomPattern, so engine receives 0 rules here
+        expect(reqBody.rules).toHaveLength(0);
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            profile: 'required',
+            outcome: 'allow',
+            inputSha256: 'a'.repeat(64),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      });
+
+      const reqEnv = buildTestEnv({
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_DLP_PROFILE: 'required',
+      });
+      const result = await inspectBufferedDeliveryContentWithDlp({
+        env: reqEnv,
+        tenantId: TENANT_ID,
+        actor: { id: OWNER_ID, email: 'ce-owner@ce.example.com', ipAddress: '127.0.0.1' },
+        fileId: 'ce-file-1',
+        intent: 'download',
+        fileName: 'a.txt',
+        contentType: 'text/plain',
+        classification: 'internal',
+        profile: 'required',
+        nowIso,
+        bytes: new TextEncoder().encode(longExcerpt),
+        knownByteLength: longExcerpt.length,
+      });
+
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.classification).toBe('confidential');
+      }
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM dlp_rules WHERE tenant_id = ? AND id = ?').bind(TENANT_ID, ruleId),
+        env.DB.prepare("UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'").bind(TENANT_ID),
+      ]);
+    }
+  });
+
+  it('PR #10 regression (4949282874): WOPI CheckFileInfo and GetFile reflect post-DLP confidentiality escalation', async () => {
+    const wopiRequiredEnv = buildTestEnv({
+      WOPI_TOKEN_SECRET: 'ce-adapter-wopi-token-secret-32b',
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    try {
+      // Create WOPI session while initial inspect is clean
+      setContentEngineFetchForTests(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+        if (url.endsWith('/v1/extract')) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              extractor: 'plain_text',
+              charCount: 34,
+              truncated: false,
+              inputSha256: '0'.repeat(64),
+              excerpt: 'Normal internal specification text',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            profile: 'required',
+            outcome: 'allow',
+            inputSha256: 'a'.repeat(64),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      });
+
+      const sessionRes = await app.fetch(
+        new Request('http://127.0.0.1:8787/api/files/ce-file-1/wopi-session', {
+          method: 'POST',
+          headers: authHeaders(OWNER_ID),
+        }),
+        wopiRequiredEnv
+      );
+      expect(sessionRes.status).toBe(201);
+      const { accessToken } = (await sessionRes.json()) as { accessToken: string };
+
+      // Subsequent scan escalates the internal file to confidential
+      resetContentEngineClientsForTests();
+      setContentEngineFetchForTests(async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+        if (url.endsWith('/v1/extract')) {
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: reqBody.operationId,
+              extractor: 'plain_text',
+              charCount: 34,
+              truncated: false,
+              inputSha256: '0'.repeat(64),
+              excerpt: 'Normal internal specification text',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            profile: 'required',
+            outcome: 'escalate',
+            inputSha256: 'a'.repeat(64),
+            matched: true,
+            findings: [
+              {
+                ruleId: 'dlp-escalation-test',
+                ruleName: 'Escalation Test',
+                patternType: 'custom_regex',
+                action: 'escalate_confidential',
+                matchCount: 1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      });
+
+      // 1. CheckFileInfo applies post-DLP confidential restrictions immediately
+      const checkInfoRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1:8787/wopi/files/ce-file-1?access_token=${encodeURIComponent(accessToken)}`
+        ),
+        wopiRequiredEnv
+      );
+      expect(checkInfoRes.status).toBe(200);
+      const info = (await checkInfoRes.json()) as {
+        DisablePrint?: boolean;
+        DisableExport?: boolean;
+        DisableCopy?: boolean;
+        HidePrintOption?: boolean;
+        HideSaveOption?: boolean;
+        HideExportOption?: boolean;
+        WatermarkText?: string;
+      };
+      expect(info.DisablePrint).toBe(true);
+      expect(info.DisableExport).toBe(true);
+      expect(info.DisableCopy).toBe(true);
+      expect(info.HidePrintOption).toBe(true);
+      expect(info.HideSaveOption).toBe(true);
+      expect(info.HideExportOption).toBe(true);
+      expect(info.WatermarkText).toContain('ce-owner@ce.example.com');
+
+      // 2. If a non-confidential session calls GetFile directly and escalates during GetFile, reject 409 before streaming bytes
+      await env.DB.prepare(
+        "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .run();
+
+      const getFileEscalatedRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1:8787/wopi/files/ce-file-1/contents?access_token=${encodeURIComponent(accessToken)}`
+        ),
+        wopiRequiredEnv
+      );
+      expect(getFileEscalatedRes.status).toBe(409);
+      const escalatedBody = (await getFileEscalatedRes.json()) as { code?: string };
+      expect(escalatedBody.code).toBe('WOPI_CLASSIFICATION_CHANGED');
+
+      const escalatedRow = await env.DB.prepare(
+        "SELECT classification FROM files WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .first<{ classification: string }>();
+      expect(escalatedRow?.classification).toBe('confidential');
+
+      // 3. Re-running CheckFileInfo & GetFile now succeeds in confidential restricted mode
+      const restrictedInfoRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1:8787/wopi/files/ce-file-1?access_token=${encodeURIComponent(accessToken)}`
+        ),
+        wopiRequiredEnv
+      );
+      expect(restrictedInfoRes.status).toBe(200);
+      expect(((await restrictedInfoRes.json()) as { DisablePrint?: boolean }).DisablePrint).toBe(true);
+
+      const restrictedGetRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1:8787/wopi/files/ce-file-1/contents?access_token=${encodeURIComponent(accessToken)}`
+        ),
+        wopiRequiredEnv
+      );
+      expect(restrictedGetRes.status).toBe(200);
+      expect(await restrictedGetRes.text()).toBe('Normal internal specification text');
+    } finally {
+      await env.DB.prepare(
+        "UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .run();
+    }
+  });
+
+  it('PR #10 regression (4949282890): advisory WOPI GetFile checks head size first and streams oversized files without arrayBuffer()', async () => {
+    const advisoryEnv = buildTestEnv({
+      WOPI_TOKEN_SECRET: 'ce-adapter-wopi-token-secret-32b',
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'advisory',
+    });
+
+    const sessionRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/ce-file-1/wopi-session', {
+        method: 'POST',
+        headers: authHeaders(VIEWER_ID),
+      }),
+      buildTestEnv({
+        WOPI_TOKEN_SECRET: 'ce-adapter-wopi-token-secret-32b',
+        CONTENT_ENGINE_DLP_PROFILE: 'not-required',
+      })
+    );
+    expect(sessionRes.status).toBe(201);
+    const { accessToken } = (await sessionRes.json()) as { accessToken: string };
+
+    const oversizedBytes = 20 * 1024 * 1024 + 1;
+    const fakeBucket = {
+      head: async () => ({ size: oversizedBytes, etag: 'oversized-wopi-etag' }),
+      get: async () => ({
+        size: oversizedBytes,
+        etag: 'oversized-wopi-etag',
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('streamed-oversized-content'));
+            controller.close();
+          },
+        }),
+        arrayBuffer: async () => {
+          throw new Error('arrayBuffer must not be called for >20MiB advisory WOPI read');
+        },
+      }),
+    } as unknown as R2Bucket;
+
+    const streamingAdvisoryEnv: OidcEnv = {
+      ...advisoryEnv,
+      BUCKET: fakeBucket,
+    };
+
+    const getRes = await app.fetch(
+      new Request(
+        `http://127.0.0.1:8787/wopi/files/ce-file-1/contents?access_token=${encodeURIComponent(accessToken)}`
+      ),
+      streamingAdvisoryEnv
+    );
+    expect(getRes.status).toBe(200);
+    expect(await getRes.text()).toBe('streamed-oversized-content');
+
+    const wopiAudit = await env.DB.prepare(
+      "SELECT metadata_json FROM audit_logs WHERE tenant_id = ? AND action = 'wopi.read' AND target_id = 'ce-file-1' ORDER BY created_at DESC LIMIT 1"
+    )
+      .bind(TENANT_ID)
+      .first<{ metadata_json: string }>();
+    expect(wopiAudit?.metadata_json).toContain('"dlpDegraded":true');
+    expect(wopiAudit?.metadata_json).toContain('LIMIT_EXCEEDED');
   });
 });

@@ -183,10 +183,10 @@ export function partitionDlpRulesForEngine(rules: readonly DlpRuleSpec[]): {
 export function scanLegacyCustomPattern(
   pattern: string,
   rawText: string,
-  maxScanChars = 1_000_000
+  maxScanChars: number | null = null
 ): number {
   if (validateCustomPatternSafety(pattern) !== null) return 0;
-  const text = rawText.slice(0, maxScanChars);
+  const text = maxScanChars === null ? rawText : rawText.slice(0, maxScanChars);
   const re = new RegExp(pattern, 'g');
   let count = 0;
   for (const m of text.matchAll(re)) {
