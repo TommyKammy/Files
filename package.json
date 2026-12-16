@@ -19,7 +19,10 @@
     "rust:test": "cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked",
     "rust:contracts:check": "node services/content-engine/scripts/verify-contracts.mjs",
     "rust:sbom:check": "node services/content-engine/scripts/generate-sbom.mjs --check",
-    "rust:adapter:e2e": "node services/content-engine/scripts/verify-adapter-e2e.mjs"
+    "rust:adapter:e2e": "node services/content-engine/scripts/verify-adapter-e2e.mjs",
+    "oltp:test": "pnpm --filter @files/api-oltp test",
+    "oltp:test:pg": "pnpm --filter @files/api-oltp test:pg",
+    "oltp:test:pg:docker": "pnpm --filter @files/api-oltp test:pg:docker"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

@@ -1,0 +1,540 @@
+import crypto from 'node:crypto';
+import type { PgBoss } from 'pg-boss';
+import { sql, type Transaction } from 'kysely';
+import type { FolderRow, OltpDatabase } from '../db/types.js';
+import type { ClassificationLabel } from '../domain/capabilities.js';
+import { enqueueOutboxEvent, recordAuditLog } from '../outbox/outbox-service.js';
+
+export const MAX_FOLDER_DEPTH = 20;
+
+export class OltpDomainError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, status: number, message: string) {
+    super(message);
+    this.name = 'OltpDomainError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function hashPayload(payload: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload))
+    .digest('hex');
+}
+
+function isPgUniqueViolation(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    (err as { code?: unknown }).code === '23505'
+  );
+}
+
+async function checkOrLockIdempotency<T>(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  idempotencyKey: string | undefined,
+  action: string,
+  payloadHash: string
+): Promise<{ replay: T } | null> {
+  if (!idempotencyKey) return null;
+  const existing = await tx
+    .selectFrom('operation_idempotency')
+    .select(['payload_hash', 'result_json'])
+    .where('tenant_id', '=', tenantId)
+    .where('idempotency_key', '=', idempotencyKey)
+    .executeTakeFirst();
+
+  if (!existing) return null;
+  if (existing.payload_hash !== payloadHash) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_CONFLICT',
+      409,
+      `Idempotency key reused with different ${action} payload`
+    );
+  }
+  return { replay: existing.result_json as T };
+}
+
+export interface CreateFolderInput {
+  tenantId: string;
+  actorId: string;
+  actorEmail?: string;
+  actorIp?: string;
+  parentId: string | null;
+  name: string;
+  classification?: ClassificationLabel;
+  idempotencyKey?: string;
+  /** Fault-injection hook for atomicity tests before commit. */
+  beforeCommitHook?: (tx: Transaction<OltpDatabase>) => Promise<void>;
+}
+
+export interface CreateFolderResult {
+  folderId: string;
+  operationId: string;
+  name: string;
+  parentId: string | null;
+  depth: number;
+  classification: ClassificationLabel;
+  version: string;
+  outboxEventId: string;
+  replayed?: boolean;
+}
+
+export async function createFolder(
+  tx: Transaction<OltpDatabase>,
+  input: CreateFolderInput,
+  boss?: PgBoss
+): Promise<CreateFolderResult> {
+  const trimmedName = input.name.trim();
+  if (trimmedName.length === 0 || trimmedName.length > 255) {
+    throw new OltpDomainError('INVALID_NAME', 400, 'Folder name must be 1..255 characters');
+  }
+
+  const payloadHash = hashPayload({
+    parentId: input.parentId,
+    name: trimmedName,
+    classification: input.classification ?? null,
+  });
+
+  const replayed = await checkOrLockIdempotency<CreateFolderResult>(
+    tx,
+    input.tenantId,
+    input.idempotencyKey,
+    'folder.create',
+    payloadHash
+  );
+  if (replayed) {
+    return { ...replayed.replay, replayed: true };
+  }
+
+  let depth = 0;
+  let effectiveClass: ClassificationLabel = input.classification ?? 'unset';
+
+  if (input.parentId !== null) {
+    const parent = await tx
+      .selectFrom('folders')
+      .select(['id', 'depth', 'classification', 'deleted_at'])
+      .where('tenant_id', '=', input.tenantId)
+      .where('id', '=', input.parentId)
+      .forUpdate()
+      .executeTakeFirst();
+
+    if (!parent || parent.deleted_at !== null) {
+      throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
+    }
+    depth = parent.depth + 1;
+    if (depth > MAX_FOLDER_DEPTH) {
+      throw new OltpDomainError(
+        'MAX_DEPTH_EXCEEDED',
+        400,
+        `Folder depth cannot exceed ${MAX_FOLDER_DEPTH}`
+      );
+    }
+    if (parent.classification === 'confidential') {
+      effectiveClass = 'confidential';
+    }
+  }
+
+  const folderId = crypto.randomUUID();
+  const operationId = crypto.randomUUID();
+
+  try {
+    await tx
+      .insertInto('folders')
+      .values({
+        id: folderId,
+        tenant_id: input.tenantId,
+        parent_id: input.parentId,
+        name: trimmedName,
+        depth,
+        classification: effectiveClass,
+        created_by: input.actorId,
+      })
+      .execute();
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      throw new OltpDomainError('NAME_CONFLICT', 409, 'A folder with this name already exists');
+    }
+    throw err;
+  }
+
+  // Insert closure rows: self (depth 0) + all parent ancestors (depth + 1).
+  await tx
+    .insertInto('folder_closures')
+    .values({
+      tenant_id: input.tenantId,
+      ancestor_id: folderId,
+      descendant_id: folderId,
+      depth: 0,
+    })
+    .execute();
+
+  if (input.parentId !== null) {
+    await sql`
+      INSERT INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
+      SELECT tenant_id, ancestor_id, ${folderId}, depth + 1
+        FROM folder_closures
+       WHERE tenant_id = ${input.tenantId}
+         AND descendant_id = ${input.parentId}
+    `.execute(tx);
+  }
+
+  await recordAuditLog(tx, {
+    tenantId: input.tenantId,
+    operationId,
+    actorId: input.actorId,
+    actorEmail: input.actorEmail,
+    actorIp: input.actorIp,
+    action: 'folder.create',
+    targetType: 'folder',
+    targetId: folderId,
+    status: 'allowed',
+    metadata: {
+      parentId: input.parentId,
+      name: trimmedName,
+      depth,
+      classification: effectiveClass,
+    },
+  });
+
+  const { outboxEventId } = await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: input.tenantId,
+      operationId,
+      eventType: 'folder.created',
+      sink: 'retraced',
+      payload: {
+        folderId,
+        parentId: input.parentId,
+        depth,
+        classification: effectiveClass,
+        actorId: input.actorId,
+      },
+    },
+    boss
+  );
+
+  const result: CreateFolderResult = {
+    folderId,
+    operationId,
+    name: trimmedName,
+    parentId: input.parentId,
+    depth,
+    classification: effectiveClass,
+    version: '1',
+    outboxEventId,
+  };
+
+  if (input.idempotencyKey) {
+    await tx
+      .insertInto('operation_idempotency')
+      .values({
+        tenant_id: input.tenantId,
+        idempotency_key: input.idempotencyKey,
+        operation_id: operationId,
+        action: 'folder.create',
+        payload_hash: payloadHash,
+        result_json: result as unknown as Record<string, unknown>,
+      })
+      .execute();
+  }
+
+  if (input.beforeCommitHook) {
+    await input.beforeCommitHook(tx);
+  }
+
+  return result;
+}
+
+export interface MoveFolderInput {
+  tenantId: string;
+  actorId: string;
+  actorEmail?: string;
+  actorIp?: string;
+  folderId: string;
+  targetParentId: string | null;
+  expectedVersion?: number;
+  idempotencyKey?: string;
+  beforeCommitHook?: (tx: Transaction<OltpDatabase>) => Promise<void>;
+}
+
+export interface MoveFolderResult {
+  folderId: string;
+  operationId: string;
+  parentId: string | null;
+  depth: number;
+  version: string;
+  classificationEscalated: boolean;
+  outboxEventId: string;
+  replayed?: boolean;
+}
+
+/**
+ * Atomic subtree move using PostgreSQL `FOR UPDATE` row locks (ordered by folder
+ * ID to prevent deadlocks), Closure Table rebuild, confidential floor escalation,
+ * audit logging, and outbox/pg-boss transactional enqueue.
+ */
+export async function moveFolderSubtree(
+  tx: Transaction<OltpDatabase>,
+  input: MoveFolderInput,
+  boss?: PgBoss
+): Promise<MoveFolderResult> {
+  if (input.targetParentId === input.folderId) {
+    throw new OltpDomainError('CYCLE_DETECTED', 400, 'Cannot move a folder into itself');
+  }
+
+  const payloadHash = hashPayload({
+    folderId: input.folderId,
+    targetParentId: input.targetParentId,
+    expectedVersion: input.expectedVersion ?? null,
+  });
+
+  const replayed = await checkOrLockIdempotency<MoveFolderResult>(
+    tx,
+    input.tenantId,
+    input.idempotencyKey,
+    'folder.move',
+    payloadHash
+  );
+  if (replayed) {
+    return { ...replayed.replay, replayed: true };
+  }
+
+  // Deterministic lock order avoids AB/BA deadlocks between concurrent moves.
+  const lockIds = input.targetParentId
+    ? [input.folderId, input.targetParentId].sort()
+    : [input.folderId];
+
+  const lockedRows = await tx
+    .selectFrom('folders')
+    .selectAll()
+    .where('tenant_id', '=', input.tenantId)
+    .where('id', 'in', lockIds)
+    .orderBy('id', 'asc')
+    .forUpdate()
+    .execute();
+
+  const source = lockedRows.find((r) => r.id === input.folderId);
+  if (!source || source.deleted_at !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
+  }
+
+  if (
+    input.expectedVersion !== undefined &&
+    Number(source.version) !== input.expectedVersion
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Folder version conflict: expected ${input.expectedVersion}, actual ${source.version}`
+    );
+  }
+
+  let target: FolderRow | undefined;
+  if (input.targetParentId !== null) {
+    target = lockedRows.find((r) => r.id === input.targetParentId);
+    if (!target || target.deleted_at !== null) {
+      throw new OltpDomainError('TARGET_NOT_FOUND', 404, 'Target parent folder not found');
+    }
+
+    const cycleHit = await tx
+      .selectFrom('folder_closures')
+      .select('descendant_id')
+      .where('tenant_id', '=', input.tenantId)
+      .where('ancestor_id', '=', input.folderId)
+      .where('descendant_id', '=', input.targetParentId)
+      .executeTakeFirst();
+    if (cycleHit) {
+      throw new OltpDomainError('CYCLE_DETECTED', 400, 'Cannot move folder into its own descendant');
+    }
+  }
+
+  const maxSubtreeDepthRes = await sql<{ max_rel_depth: number | null }>`
+    SELECT MAX(depth)::int AS max_rel_depth
+      FROM folder_closures
+     WHERE tenant_id = ${input.tenantId}
+       AND ancestor_id = ${input.folderId}
+  `.execute(tx);
+  const maxRelDepth = maxSubtreeDepthRes.rows[0]?.max_rel_depth ?? 0;
+
+  const newRootDepth = target ? target.depth + 1 : 0;
+  if (newRootDepth + maxRelDepth > MAX_FOLDER_DEPTH) {
+    throw new OltpDomainError(
+      'MAX_DEPTH_EXCEEDED',
+      400,
+      `Moving subtree would exceed max depth ${MAX_FOLDER_DEPTH}`
+    );
+  }
+
+  const depthDelta = newRootDepth - source.depth;
+  const escalateConfidential = target?.classification === 'confidential';
+
+  // Detach old proper ancestors from every node in the moving subtree,
+  // keeping internal closure paths intact.
+  await sql`
+    DELETE FROM folder_closures fc
+     WHERE fc.tenant_id = ${input.tenantId}
+       AND fc.descendant_id IN (
+         SELECT sub.descendant_id
+           FROM folder_closures sub
+          WHERE sub.tenant_id = ${input.tenantId}
+            AND sub.ancestor_id = ${input.folderId}
+       )
+       AND fc.ancestor_id NOT IN (
+         SELECT sub2.descendant_id
+           FROM folder_closures sub2
+          WHERE sub2.tenant_id = ${input.tenantId}
+            AND sub2.ancestor_id = ${input.folderId}
+       )
+  `.execute(tx);
+
+  // Re-attach new ancestors from targetParentId.
+  if (input.targetParentId !== null) {
+    await sql`
+      INSERT INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
+      SELECT ${input.tenantId},
+             anc.ancestor_id,
+             desc_sub.descendant_id,
+             anc.depth + 1 + desc_sub.depth
+        FROM folder_closures anc
+       CROSS JOIN folder_closures desc_sub
+       WHERE anc.tenant_id = ${input.tenantId}
+         AND anc.descendant_id = ${input.targetParentId}
+         AND desc_sub.tenant_id = ${input.tenantId}
+         AND desc_sub.ancestor_id = ${input.folderId}
+    `.execute(tx);
+  }
+
+  const updatedVersion = String(BigInt(source.version) + 1n);
+
+  try {
+    await tx
+      .updateTable('folders')
+      .set({
+        parent_id: input.targetParentId,
+        version: updatedVersion,
+        updated_at: new Date(),
+      })
+      .where('tenant_id', '=', input.tenantId)
+      .where('id', '=', input.folderId)
+      .execute();
+  } catch (err) {
+    if (isPgUniqueViolation(err)) {
+      throw new OltpDomainError(
+        'NAME_CONFLICT',
+        409,
+        'Destination folder already contains a folder with this name'
+      );
+    }
+    throw err;
+  }
+
+  if (depthDelta !== 0 || escalateConfidential) {
+    await sql`
+      UPDATE folders f
+         SET depth = f.depth + ${depthDelta},
+             classification = CASE
+               WHEN ${escalateConfidential} THEN 'confidential'
+               ELSE f.classification
+             END,
+             updated_at = now()
+       WHERE f.tenant_id = ${input.tenantId}
+         AND f.id IN (
+           SELECT fc.descendant_id
+             FROM folder_closures fc
+            WHERE fc.tenant_id = ${input.tenantId}
+              AND fc.ancestor_id = ${input.folderId}
+         )
+    `.execute(tx);
+  }
+
+  if (escalateConfidential) {
+    await sql`
+      UPDATE files fl
+         SET classification = 'confidential',
+             updated_at = now()
+       WHERE fl.tenant_id = ${input.tenantId}
+         AND fl.classification <> 'confidential'
+         AND fl.folder_id IN (
+           SELECT fc.descendant_id
+             FROM folder_closures fc
+            WHERE fc.tenant_id = ${input.tenantId}
+              AND fc.ancestor_id = ${input.folderId}
+         )
+    `.execute(tx);
+  }
+
+  const operationId = crypto.randomUUID();
+  await recordAuditLog(tx, {
+    tenantId: input.tenantId,
+    operationId,
+    actorId: input.actorId,
+    actorEmail: input.actorEmail,
+    actorIp: input.actorIp,
+    action: 'folder.move',
+    targetType: 'folder',
+    targetId: input.folderId,
+    status: 'allowed',
+    metadata: {
+      fromParentId: source.parent_id,
+      toParentId: input.targetParentId,
+      fromDepth: source.depth,
+      toDepth: newRootDepth,
+      classificationEscalated: escalateConfidential,
+    },
+  });
+
+  const { outboxEventId } = await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: input.tenantId,
+      operationId,
+      eventType: 'folder.moved',
+      sink: 'retraced',
+      payload: {
+        folderId: input.folderId,
+        fromParentId: source.parent_id,
+        toParentId: input.targetParentId,
+        classificationEscalated: escalateConfidential,
+      },
+    },
+    boss
+  );
+
+  const result: MoveFolderResult = {
+    folderId: input.folderId,
+    operationId,
+    parentId: input.targetParentId,
+    depth: newRootDepth,
+    version: updatedVersion,
+    classificationEscalated: escalateConfidential,
+    outboxEventId,
+  };
+
+  if (input.idempotencyKey) {
+    await tx
+      .insertInto('operation_idempotency')
+      .values({
+        tenant_id: input.tenantId,
+        idempotency_key: input.idempotencyKey,
+        operation_id: operationId,
+        action: 'folder.move',
+        payload_hash: payloadHash,
+        result_json: result as unknown as Record<string, unknown>,
+      })
+      .execute();
+  }
+
+  if (input.beforeCommitHook) {
+    await input.beforeCommitHook(tx);
+  }
+
+  return result;
+}

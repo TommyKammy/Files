@@ -1,0 +1,440 @@
+import { Hono } from 'hono';
+import type { Kysely } from 'kysely';
+import { sql } from 'kysely';
+import type { PgBoss } from 'pg-boss';
+import { withTenantTransaction } from './db/connection.js';
+import type { OltpDatabase } from './db/types.js';
+import {
+  can,
+  type ClassificationLabel,
+} from './domain/capabilities.js';
+import { recordAuditLog } from './outbox/outbox-service.js';
+import {
+  decodeKeysetCursor,
+  listAndSearchAuthorizedFiles,
+  listAuthorizedFolders,
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './repositories/authorization-repository.js';
+import {
+  createFolder,
+  moveFolderSubtree,
+  OltpDomainError,
+} from './repositories/folder-repository.js';
+
+export type RequestAuthenticator = (headers: Headers) => Promise<OltpAuthUser | null>;
+
+export interface OltpAppOptions {
+  db: Kysely<OltpDatabase>;
+  boss?: PgBoss;
+  authenticate?: RequestAuthenticator;
+  /**
+   * Synthetic test/local header authentication (`X-Oltp-Tenant-Id`, `X-Oltp-User-Id`).
+   * Disabled by default; fail-closed unless explicitly enabled or custom `authenticate` is passed.
+   */
+  allowTestHeaderAuth?: boolean;
+}
+
+const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
+  'unset',
+  'confidential',
+  'internal',
+  'public',
+]);
+
+export function createOltpApp(options: OltpAppOptions): Hono<{
+  Variables: { authUser: OltpAuthUser };
+}> {
+  const app = new Hono<{ Variables: { authUser: OltpAuthUser } }>();
+  const { db, boss } = options;
+
+  app.get('/health', async (c) => {
+    try {
+      const roleRes = await sql<{
+        current_user: string;
+        rolsuper: boolean;
+        rolbypassrls: boolean;
+      }>`
+        SELECT current_user::text AS current_user,
+               r.rolsuper,
+               r.rolbypassrls
+          FROM pg_roles r
+         WHERE r.rolname = current_user
+      `.execute(db);
+
+      const row = roleRes.rows[0];
+      return c.json({
+        status: 'ok',
+        profile: 'enterprise_oltp',
+        runtimeRole: row?.current_user ?? 'unknown',
+        isSuperuser: Boolean(row?.rolsuper),
+        bypassRls: Boolean(row?.rolbypassrls),
+      });
+    } catch {
+      return c.json({ status: 'unhealthy', code: 'DB_UNAVAILABLE' }, 503);
+    }
+  });
+
+  app.use('/v1/oltp/*', async (c, next) => {
+    let user: OltpAuthUser | null = null;
+    if (options.authenticate) {
+      user = await options.authenticate(c.req.raw.headers);
+    } else if (options.allowTestHeaderAuth) {
+      const tenantId = c.req.header('x-oltp-tenant-id')?.trim();
+      const userId = c.req.header('x-oltp-user-id')?.trim();
+      if (tenantId && userId) {
+        user = await withTenantTransaction(db, tenantId, async (tx) => {
+          const row = await tx
+            .selectFrom('users')
+            .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
+            .where('tenant_id', '=', tenantId)
+            .where('id', '=', userId)
+            .executeTakeFirst();
+          if (!row) return null;
+          return {
+            id: row.id,
+            tenantId: row.tenant_id,
+            email: row.email,
+            role: row.role,
+            userType: row.user_type,
+            status: row.status,
+          };
+        });
+      }
+    }
+
+    if (!user || user.status !== 'active') {
+      return c.json({ error: 'Authentication required', code: 'UNAUTHORIZED' }, 401);
+    }
+
+    c.set('authUser', user);
+    await next();
+  });
+
+  app.post('/v1/oltp/authz/check', async (c) => {
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as {
+      targetType?: unknown;
+      targetId?: unknown;
+      capability?: unknown;
+    } | null;
+
+    if (
+      !body ||
+      (body.targetType !== 'folder' && body.targetType !== 'file') ||
+      typeof body.targetId !== 'string' ||
+      body.targetId.length === 0
+    ) {
+      return c.json({ error: 'Invalid authz check payload', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const access = await withTenantTransaction(db, user.tenantId, (tx) =>
+      resolveTargetAccess(tx, user, body.targetType as 'folder' | 'file', body.targetId as string)
+    );
+
+    if (!access) {
+      return c.json({ error: 'Target not found', code: 'NOT_FOUND' }, 404);
+    }
+
+    return c.json({
+      allowed:
+        typeof body.capability === 'string'
+          ? can(access.capabilities, body.capability as never)
+          : access.accessMode !== null,
+      accessMode: access.accessMode,
+      effectiveRole: access.effectiveRole,
+      capabilities: access.capabilities,
+    });
+  });
+
+  app.get('/v1/oltp/folders', async (c) => {
+    const user = c.get('authUser');
+    const rawParentId = c.req.query('parentId');
+    const parentId =
+      rawParentId === undefined
+        ? undefined
+        : rawParentId === '' || rawParentId === 'null'
+          ? null
+          : rawParentId;
+
+    const rawCursor = c.req.query('cursor');
+    const cursor = decodeKeysetCursor(rawCursor);
+    if (rawCursor && !cursor) {
+      return c.json({ error: 'Invalid pagination cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+
+    const limitRaw = c.req.query('limit');
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
+    }
+
+    const list = await withTenantTransaction(db, user.tenantId, (tx) =>
+      listAuthorizedFolders(tx, user, { parentId, limit, cursor })
+    );
+    return c.json(list);
+  });
+
+  app.post('/v1/oltp/folders', async (c) => {
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as {
+      parentId?: unknown;
+      name?: unknown;
+      classification?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+
+    if (!body || typeof body.name !== 'string') {
+      return c.json({ error: 'Folder name is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parentId =
+      body.parentId === undefined || body.parentId === null
+        ? null
+        : typeof body.parentId === 'string' && body.parentId.length > 0
+          ? body.parentId
+          : undefined;
+    if (parentId === undefined) {
+      return c.json({ error: 'Invalid parentId', code: 'INVALID_REQUEST' }, 400);
+    }
+    let classification: ClassificationLabel | undefined;
+    if (body.classification !== undefined) {
+      if (
+        typeof body.classification !== 'string' ||
+        !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+      ) {
+        return c.json({ error: 'Invalid classification', code: 'INVALID_REQUEST' }, 400);
+      }
+      classification = body.classification as ClassificationLabel;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        if (parentId !== null) {
+          const access = await resolveTargetAccess(tx, user, 'folder', parentId);
+          if (!access) {
+            throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
+          }
+          if (!can(access.capabilities, 'folder.create')) {
+            return {
+              denied: {
+                action: 'folder.create.denied',
+                targetType: 'folder',
+                targetId: parentId,
+                reason: 'missing folder.create capability',
+                message: 'Forbidden: missing folder.create capability on parent folder',
+              },
+            } as const;
+          }
+        } else if (user.role === 'member') {
+          // Root folder creation is permitted only for admins.
+          return {
+            denied: {
+              action: 'folder.create_root.denied',
+              targetType: 'tenant',
+              targetId: user.tenantId,
+              reason: 'root folder creation requires admin role',
+              message: 'Forbidden: root folder creation requires sys_admin or sec_admin',
+            },
+          } as const;
+        }
+
+        const created = await createFolder(
+          tx,
+          {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            parentId,
+            name: body.name as string,
+            classification,
+            idempotencyKey,
+          },
+          boss
+        );
+        return { created } as const;
+      });
+
+      if ('denied' in outcome) {
+        const denied = outcome.denied!;
+        await withTenantTransaction(db, user.tenantId, (tx) =>
+          recordAuditLog(tx, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            action: denied.action,
+            targetType: denied.targetType,
+            targetId: denied.targetId,
+            status: 'blocked',
+            metadata: { reason: denied.reason },
+          })
+        );
+        return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
+      }
+
+      return c.json(outcome.created, outcome.created.replayed ? 200 : 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/folders/:id/move', async (c) => {
+    const user = c.get('authUser');
+    const folderId = c.req.param('id');
+    const body = (await c.req.json().catch(() => null)) as {
+      targetParentId?: unknown;
+      expectedVersion?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+
+    if (!body) {
+      return c.json({ error: 'Request body required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const targetParentId =
+      body.targetParentId === undefined || body.targetParentId === null
+        ? null
+        : typeof body.targetParentId === 'string' && body.targetParentId.length > 0
+          ? body.targetParentId
+          : undefined;
+    if (targetParentId === undefined) {
+      return c.json({ error: 'Invalid targetParentId', code: 'INVALID_REQUEST' }, 400);
+    }
+    const expectedVersion =
+      body.expectedVersion === undefined
+        ? undefined
+        : typeof body.expectedVersion === 'number' && Number.isSafeInteger(body.expectedVersion)
+          ? body.expectedVersion
+          : Number.NaN;
+    if (expectedVersion !== undefined && !Number.isSafeInteger(expectedVersion)) {
+      return c.json({ error: 'expectedVersion must be an integer', code: 'INVALID_REQUEST' }, 400);
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (!srcAccess) {
+          throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
+        }
+        if (!can(srcAccess.capabilities, 'folder.move')) {
+          return {
+            denied: {
+              action: 'folder.move.denied',
+              targetType: 'folder',
+              targetId: folderId,
+              reason: 'missing folder.move capability',
+              message: 'Forbidden: missing folder.move capability',
+            },
+          } as const;
+        }
+        if (targetParentId !== null) {
+          const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId);
+          if (!dstAccess) {
+            throw new OltpDomainError('TARGET_NOT_FOUND', 404, 'Target parent folder not found');
+          }
+          if (!can(dstAccess.capabilities, 'folder.create')) {
+            return {
+              denied: {
+                action: 'folder.move.denied',
+                targetType: 'folder',
+                targetId: targetParentId,
+                reason: 'missing folder.create capability on target',
+                message: 'Forbidden: missing folder.create capability on destination folder',
+              },
+            } as const;
+          }
+        }
+
+        const moved = await moveFolderSubtree(
+          tx,
+          {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            folderId,
+            targetParentId,
+            expectedVersion,
+            idempotencyKey,
+          },
+          boss
+        );
+        return { moved } as const;
+      });
+
+      if ('denied' in outcome) {
+        const denied = outcome.denied!;
+        await withTenantTransaction(db, user.tenantId, (tx) =>
+          recordAuditLog(tx, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            action: denied.action,
+            targetType: denied.targetType,
+            targetId: denied.targetId,
+            status: 'blocked',
+            metadata: { reason: denied.reason },
+          })
+        );
+        return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
+      }
+
+      return c.json(outcome.moved);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/files/search', async (c) => {
+    const user = c.get('authUser');
+    const rawFolderId = c.req.query('folderId');
+    const folderId =
+      rawFolderId === undefined
+        ? undefined
+        : rawFolderId === '' || rawFolderId === 'null'
+          ? null
+          : rawFolderId;
+    const rawClass = c.req.query('classification');
+    let classification: ClassificationLabel | undefined;
+    if (rawClass) {
+      if (!VALID_CLASSIFICATIONS.has(rawClass as ClassificationLabel)) {
+        return c.json({ error: 'Invalid classification filter', code: 'INVALID_REQUEST' }, 400);
+      }
+      classification = rawClass as ClassificationLabel;
+    }
+
+    const rawCursor = c.req.query('cursor');
+    const cursor = decodeKeysetCursor(rawCursor);
+    if (rawCursor && !cursor) {
+      return c.json({ error: 'Invalid pagination cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+
+    const limitRaw = c.req.query('limit');
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
+    }
+
+    const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+      listAndSearchAuthorizedFiles(tx, user, {
+        folderId,
+        classification,
+        query: c.req.query('q'),
+        limit,
+        cursor,
+      })
+    );
+    return c.json(result);
+  });
+
+  return app;
+}

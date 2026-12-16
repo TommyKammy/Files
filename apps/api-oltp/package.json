@@ -1,0 +1,30 @@
+{
+  "name": "@files/api-oltp",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "node --watch dist/server.js",
+    "start": "node dist/server.js",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run tests/unit",
+    "test:pg": "vitest run tests/pg",
+    "test:pg:docker": "node scripts/run-pg-tests-docker.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.1.13",
+    "hono": "^4.13.18",
+    "kysely": "0.29.9",
+    "pg": "8.23.1",
+    "pg-boss": "12.42.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "@types/pg": "8.23.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

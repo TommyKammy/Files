@@ -1,0 +1,952 @@
+import crypto from 'node:crypto';
+import { sql } from 'kysely';
+import { Pool } from 'pg';
+import { PgBoss } from 'pg-boss';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createOltpApp } from '../../src/app.js';
+import {
+  createOltpDb,
+  MissingTenantContextError,
+  withTenantTransaction,
+  type OltpDbHandle,
+} from '../../src/db/connection.js';
+import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
+import { can, type ClassificationLabel, type ResourceRole } from '../../src/domain/capabilities.js';
+import {
+  claimOutboxEvent,
+  completeOutboxEvent,
+  enqueueOutboxEvent,
+  failOutboxEvent,
+  OLTP_OUTBOX_QUEUE,
+  redriveDeadLetterEvent,
+} from '../../src/outbox/outbox-service.js';
+import { OutboxWorker } from '../../src/outbox/outbox-worker.js';
+import {
+  decodeKeysetCursor,
+  listAndSearchAuthorizedFiles,
+  listAuthorizedFolders,
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from '../../src/repositories/authorization-repository.js';
+import {
+  createFolder,
+  moveFolderSubtree,
+  OltpDomainError,
+} from '../../src/repositories/folder-repository.js';
+
+const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
+const APP_ROLE = 'files_app';
+const APP_PASSWORD = `app_${crypto.randomBytes(12).toString('hex')}`;
+
+function buildRoleUrl(adminUrl: string, roleName: string, password: string): string {
+  const url = new URL(adminUrl);
+  url.username = roleName;
+  url.password = password;
+  return url.toString();
+}
+
+function getPgErrorCode(err: unknown): string | undefined {
+  return typeof err === 'object' && err !== null && 'code' in err
+    ? String((err as { code?: unknown }).code)
+    : undefined;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+describe.skipIf(!ADMIN_URL)(
+  'Phase 2 Issue 2.1: Enterprise OLTP PostgreSQL + Kysely + RLS + Outbox + Closure Authz',
+  () => {
+    let adminPool: Pool;
+    let appUrl: string;
+    let appDbHandle: OltpDbHandle;
+    let singleConnHandle: OltpDbHandle;
+
+    beforeAll(async () => {
+      adminPool = new Pool({ connectionString: ADMIN_URL! });
+
+      const firstMig = await runOltpMigrations(adminPool, { installPgBoss: true });
+      expect(firstMig.appliedMigrations).toEqual(['0001_oltp_core_and_rls']);
+
+      // Re-run migration to confirm idempotency under advisory lock.
+      const secondMig = await runOltpMigrations(adminPool, { installPgBoss: true });
+      expect(secondMig.appliedMigrations).toEqual([]);
+
+      // Ensure pg-boss queue metadata is provisioned by migrator role before locking down runtime role.
+      const bossAdmin = new PgBoss({ connectionString: ADMIN_URL!, migrate: true });
+      await bossAdmin.start();
+      await bossAdmin.createQueue(OLTP_OUTBOX_QUEUE, { retryLimit: 2, retryDelay: 1 });
+      await bossAdmin.stop({ graceful: true, timeout: 5_000 });
+
+      await provisionAppRuntimeRole(adminPool, {
+        roleName: APP_ROLE,
+        password: APP_PASSWORD,
+      });
+
+      appUrl = buildRoleUrl(ADMIN_URL!, APP_ROLE, APP_PASSWORD);
+      appDbHandle = createOltpDb(appUrl, { max: 10 });
+      singleConnHandle = createOltpDb(appUrl, { max: 1 });
+    });
+
+    afterAll(async () => {
+      await singleConnHandle?.close();
+      await appDbHandle?.close();
+      await adminPool?.end();
+    });
+
+    it('AC-20 / AC-21: enforces non-superuser NOBYPASSRLS role separation, FORCE RLS, pool reuse isolation, and CHECK constraints', async () => {
+      const roleCheck = await appDbHandle.pool.query<{
+        current_user: string;
+        rolsuper: boolean;
+        rolbypassrls: boolean;
+      }>(`
+        SELECT current_user::text AS current_user, r.rolsuper, r.rolbypassrls
+          FROM pg_roles r
+         WHERE r.rolname = current_user
+      `);
+      expect(roleCheck.rows[0]).toEqual({
+        current_user: APP_ROLE,
+        rolsuper: false,
+        rolbypassrls: false,
+      });
+
+      const ownerCheck = await adminPool.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+           FROM pg_tables
+          WHERE schemaname = 'public' AND tableowner = $1`,
+        [APP_ROLE]
+      );
+      expect(ownerCheck.rows[0]?.cnt).toBe('0');
+
+      const rlsFlags = await adminPool.query<{
+        relname: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(`
+        SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relkind = 'r'
+           AND c.relname NOT LIKE 'kysely_migration%'
+      `);
+      expect(rlsFlags.rows.length).toBe(12);
+      for (const row of rlsFlags.rows) {
+        expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
+        expect(row.relforcerowsecurity, `${row.relname} must FORCE RLS`).toBe(true);
+      }
+
+      // Fail-closed: missing app.tenant_id returns 0 rows on SELECT and fails INSERT (42501).
+      const noCtxSelect = await singleConnHandle.db.selectFrom('tenants').selectAll().execute();
+      expect(noCtxSelect).toHaveLength(0);
+
+      await expect(
+        singleConnHandle.db
+          .insertInto('tenants')
+          .values({ id: 't-no-ctx', name: 'NoCtx', slug: 'no-ctx' })
+          .execute()
+      ).rejects.toSatisfy((err) => getPgErrorCode(err) === '42501');
+
+      await expect(
+        withTenantTransaction(singleConnHandle.db, '   ', async () => 'nope')
+      ).rejects.toBeInstanceOf(MissingTenantContextError);
+
+      const tenantA = `tenant-rls-a-${crypto.randomUUID().slice(0, 8)}`;
+      const tenantB = `tenant-rls-b-${crypto.randomUUID().slice(0, 8)}`;
+
+      await withTenantTransaction(singleConnHandle.db, tenantA, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantA, name: 'Tenant A', slug: tenantA }).execute();
+        await tx
+          .insertInto('users')
+          .values({
+            id: 'u-a',
+            tenant_id: tenantA,
+            email: 'a@example.com',
+            display_name: 'User A',
+          })
+          .execute();
+      });
+
+      // Exact same single-connection pool slot reused without tenant context -> MUST see 0 rows.
+      const leakedCheck = await singleConnHandle.db.selectFrom('users').selectAll().execute();
+      expect(leakedCheck).toHaveLength(0);
+
+      await withTenantTransaction(singleConnHandle.db, tenantB, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantB, name: 'Tenant B', slug: tenantB }).execute();
+        const visibleTenants = await tx.selectFrom('tenants').select('id').execute();
+        expect(visibleTenants.map((r) => r.id)).toEqual([tenantB]);
+      });
+
+      // Each rejected statement runs in its own transaction because PostgreSQL aborts the active tx on constraint/RLS error.
+      // Cross-tenant INSERT fails WITH CHECK (42501).
+      await expect(
+        withTenantTransaction(singleConnHandle.db, tenantB, (tx) =>
+          tx
+            .insertInto('users')
+            .values({
+              id: 'u-forged',
+              tenant_id: tenantA,
+              email: 'forged@example.com',
+              display_name: 'Forged',
+            })
+            .execute()
+        )
+      ).rejects.toSatisfy((err) => getPgErrorCode(err) === '42501');
+
+      // CHECK constraint: file target cannot receive folder-only advanced roles (`23514`).
+      await expect(
+        withTenantTransaction(singleConnHandle.db, tenantB, (tx) =>
+          tx
+            .insertInto('permissions')
+            .values({
+              id: 'perm-bad-file-role',
+              tenant_id: tenantB,
+              target_type: 'file',
+              target_id: 'f-any',
+              grantee_type: 'user',
+              grantee_id: 'u-any',
+              role: 'uploader',
+              granted_by: 'u-any',
+            })
+            .execute()
+        )
+      ).rejects.toSatisfy((err) => getPgErrorCode(err) === '23514');
+
+      // CHECK constraint: depth > 20 rejected (`23514`).
+      await expect(
+        withTenantTransaction(singleConnHandle.db, tenantB, (tx) =>
+          tx
+            .insertInto('folders')
+            .values({
+              id: 'folder-too-deep',
+              tenant_id: tenantB,
+              parent_id: null,
+              name: 'TooDeep',
+              depth: 21,
+              created_by: 'system',
+            })
+            .execute()
+        )
+      ).rejects.toSatisfy((err) => getPgErrorCode(err) === '23514');
+    });
+
+    it('AC-09: guarantees 100% set & count equivalence between single-item Closure ACL and paginated list/search/COUNT queries', async () => {
+      const tenantId = `tenant-eq-${crypto.randomUUID().slice(0, 8)}`;
+      const otherTenant = `tenant-eq-other-${crypto.randomUUID().slice(0, 8)}`;
+
+      const users: Record<string, OltpAuthUser> = {
+        owner: {
+          id: 'u-owner',
+          tenantId,
+          email: 'owner@eq.example.com',
+          role: 'sys_admin',
+          userType: 'member',
+          status: 'active',
+        },
+        uploader: {
+          id: 'u-uploader',
+          tenantId,
+          email: 'uploader@eq.example.com',
+          role: 'member',
+          userType: 'member',
+          status: 'active',
+        },
+        viewerPlusUploader: {
+          id: 'u-viewer-uploader',
+          tenantId,
+          email: 'vu@eq.example.com',
+          role: 'member',
+          userType: 'member',
+          status: 'active',
+        },
+        pathFileOnly: {
+          id: 'u-path-file',
+          tenantId,
+          email: 'pathfile@eq.example.com',
+          role: 'member',
+          userType: 'member',
+          status: 'active',
+        },
+        suspendedOwner: {
+          id: 'u-suspended',
+          tenantId,
+          email: 'suspended@eq.example.com',
+          role: 'member',
+          userType: 'member',
+          status: 'suspended',
+        },
+        outsider: {
+          id: 'u-outsider',
+          tenantId,
+          email: 'outsider@eq.example.com',
+          role: 'member',
+          userType: 'member',
+          status: 'active',
+        },
+      };
+
+      const folderSpecs = [
+        { id: 'fld-root-alpha', parentId: null, name: 'AlphaRoot', cls: 'internal' as ClassificationLabel },
+        { id: 'fld-root-beta', parentId: null, name: 'BetaRoot', cls: 'public' as ClassificationLabel },
+        { id: 'fld-secret', parentId: 'fld-root-alpha', name: 'SecretChild', cls: 'confidential' as ClassificationLabel },
+        { id: 'fld-grand', parentId: 'fld-secret', name: 'GrandShared', cls: 'confidential' as ClassificationLabel },
+        { id: 'fld-upload', parentId: 'fld-root-alpha', name: 'UploadDrop', cls: 'internal' as ClassificationLabel },
+        { id: 'fld-multi', parentId: 'fld-root-alpha', name: 'MultiRole', cls: 'internal' as ClassificationLabel },
+        { id: 'fld-deleted', parentId: 'fld-root-alpha', name: 'DeletedDir', cls: 'internal' as ClassificationLabel, deletedAt: new Date() },
+      ];
+
+      const fileSpecs = [
+        { id: 'file-alpha-1', folderId: 'fld-root-alpha', name: 'Alpha_Report.docx', cls: 'internal' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-secret-1', folderId: 'fld-secret', name: '機密仕様_100%_Draft.pdf', cls: 'confidential' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-grand-shared', folderId: 'fld-grand', name: 'BoardDeck_100%.pptx', cls: 'confidential' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-upload-1', folderId: 'fld-upload', name: 'drop-payload.txt', cls: 'internal' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-multi-1', folderId: 'fld-multi', name: 'multi-collab.txt', cls: 'internal' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-beta-1', folderId: 'fld-root-beta', name: 'public-note.txt', cls: 'public' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-orphan-1', folderId: null, name: 'OrphanDirect.txt', cls: 'confidential' as ClassificationLabel, state: 'active' as const },
+        { id: 'file-pending-1', folderId: 'fld-root-alpha', name: 'PendingUpload.txt', cls: 'internal' as ClassificationLabel, state: 'pending' as const },
+        { id: 'file-deleted-1', folderId: 'fld-root-alpha', name: 'SoftDeleted.txt', cls: 'internal' as ClassificationLabel, state: 'active' as const, deletedAt: new Date() },
+      ];
+
+      // Seed decoy tenant B to verify cross-tenant isolation during search/listing.
+      await withTenantTransaction(appDbHandle.db, otherTenant, async (tx) => {
+        await tx.insertInto('tenants').values({ id: otherTenant, name: 'Other', slug: otherTenant }).execute();
+        await tx
+          .insertInto('files')
+          .values({
+            id: 'decoy-file',
+            tenant_id: otherTenant,
+            folder_id: null,
+            name: 'Alpha_Report_Decoy.docx',
+            mime_type: 'text/plain',
+            created_by: 'other',
+            updated_by: 'other',
+          })
+          .execute();
+      });
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Eq Tenant', slug: tenantId }).execute();
+        for (const u of Object.values(users)) {
+          await tx
+            .insertInto('users')
+            .values({
+              id: u.id,
+              tenant_id: tenantId,
+              email: u.email,
+              display_name: u.id,
+              role: u.role,
+              user_type: u.userType,
+              status: u.status,
+            })
+            .execute();
+        }
+        await tx.insertInto('groups').values({ id: 'grp-viewers', tenant_id: tenantId, name: 'Viewers' }).execute();
+        await tx
+          .insertInto('group_members')
+          .values({ tenant_id: tenantId, group_id: 'grp-viewers', user_id: users.viewerPlusUploader.id })
+          .execute();
+
+        const createdIdsBySpec: Record<string, string> = {};
+        for (const f of folderSpecs) {
+          const depth =
+            f.parentId === null
+              ? 0
+              : f.parentId === 'fld-root-alpha'
+                ? 1
+                : f.parentId === 'fld-secret'
+                  ? 2
+                  : 0;
+          await tx
+            .insertInto('folders')
+            .values({
+              id: f.id,
+              tenant_id: tenantId,
+              parent_id: f.parentId,
+              name: f.name,
+              depth,
+              classification: f.cls,
+              created_by: users.owner.id,
+              deleted_at: f.deletedAt ?? null,
+            })
+            .execute();
+          createdIdsBySpec[f.id] = f.id;
+          await tx
+            .insertInto('folder_closures')
+            .values({ tenant_id: tenantId, ancestor_id: f.id, descendant_id: f.id, depth: 0 })
+            .execute();
+          if (f.parentId) {
+            await tx
+              .insertInto('folder_closures')
+              .columns(['tenant_id', 'ancestor_id', 'descendant_id', 'depth'])
+              .expression((eb) =>
+                eb
+                  .selectFrom('folder_closures as fc')
+                  .select([
+                    eb.val(tenantId).as('tenant_id'),
+                    'fc.ancestor_id',
+                    eb.val(f.id).as('descendant_id'),
+                    sql<number>`fc.depth + 1`.as('depth'),
+                  ])
+                  .where('fc.tenant_id', '=', tenantId)
+                  .where('fc.descendant_id', '=', f.parentId!)
+              )
+              .execute();
+          }
+        }
+
+        for (const fl of fileSpecs) {
+          await tx
+            .insertInto('files')
+            .values({
+              id: fl.id,
+              tenant_id: tenantId,
+              folder_id: fl.folderId,
+              name: fl.name,
+              mime_type: 'text/plain',
+              size_bytes: '128',
+              upload_state: fl.state,
+              classification: fl.cls,
+              created_by: users.owner.id,
+              updated_by: users.owner.id,
+              deleted_at: fl.deletedAt ?? null,
+            })
+            .execute();
+        }
+
+        const grants: Array<{
+          id: string;
+          targetType: 'folder' | 'file';
+          targetId: string;
+          granteeType: 'user' | 'group';
+          granteeId: string;
+          role: ResourceRole;
+        }> = [
+          { id: 'p-1', targetType: 'folder', targetId: 'fld-root-alpha', granteeType: 'user', granteeId: users.owner.id, role: 'owner' },
+          { id: 'p-2', targetType: 'folder', targetId: 'fld-root-alpha', granteeType: 'user', granteeId: users.suspendedOwner.id, role: 'owner' },
+          { id: 'p-3', targetType: 'folder', targetId: 'fld-upload', granteeType: 'user', granteeId: users.uploader.id, role: 'uploader' },
+          { id: 'p-4', targetType: 'folder', targetId: 'fld-multi', granteeType: 'group', granteeId: 'grp-viewers', role: 'viewer' },
+          { id: 'p-5', targetType: 'folder', targetId: 'fld-multi', granteeType: 'user', granteeId: users.viewerPlusUploader.id, role: 'uploader' },
+          { id: 'p-6', targetType: 'file', targetId: 'file-grand-shared', granteeType: 'user', granteeId: users.pathFileOnly.id, role: 'previewer' },
+          { id: 'p-7', targetType: 'file', targetId: 'file-orphan-1', granteeType: 'user', granteeId: users.pathFileOnly.id, role: 'viewer' },
+        ];
+        for (const g of grants) {
+          await tx
+            .insertInto('permissions')
+            .values({
+              id: g.id,
+              tenant_id: tenantId,
+              target_type: g.targetType,
+              target_id: g.targetId,
+              grantee_type: g.granteeType,
+              grantee_id: g.granteeId,
+              role: g.role,
+              granted_by: users.owner.id,
+            })
+            .execute();
+        }
+      });
+
+      // Verify exhaustive single-item vs list/search/COUNT/LIMIT equivalence for EVERY user.
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        for (const user of Object.values(users)) {
+          // 1. Files equivalence across paginated Keyset reads (limit = 2).
+          const expectedFileIds = new Set<string>();
+          for (const fl of fileSpecs) {
+            const access = await resolveTargetAccess(tx, user, 'file', fl.id);
+            if (
+              access &&
+              access.deletedAt === null &&
+              access.uploadState === 'active' &&
+              can(access.capabilities, 'item.preview')
+            ) {
+              expectedFileIds.add(fl.id);
+            }
+          }
+
+          const listedFileIds: string[] = [];
+          let fileCursor: string | null = null;
+          let expectedTotalFiles = -1;
+          do {
+            const page = await listAndSearchAuthorizedFiles(tx, user, {
+              limit: 2,
+              cursor: decodeKeysetCursor(fileCursor),
+            });
+            if (expectedTotalFiles === -1) expectedTotalFiles = page.totalCount;
+            expect(page.totalCount).toBe(expectedTotalFiles);
+            for (const item of page.items) listedFileIds.push(item.id);
+            fileCursor = page.nextCursor;
+          } while (fileCursor !== null);
+
+          expect(new Set(listedFileIds), `File set mismatch for ${user.id}`).toEqual(expectedFileIds);
+          expect(listedFileIds.length).toBe(expectedTotalFiles);
+
+          // Also check classification + LIKE-escaped query filter equivalence (`100%`).
+          const expectedPercentFiles = new Set<string>();
+          for (const fl of fileSpecs) {
+            if (!fl.name.includes('100%') || fl.cls !== 'confidential') continue;
+            const access = await resolveTargetAccess(tx, user, 'file', fl.id);
+            if (
+              access &&
+              access.deletedAt === null &&
+              access.uploadState === 'active' &&
+              can(access.capabilities, 'item.preview')
+            ) {
+              expectedPercentFiles.add(fl.id);
+            }
+          }
+          const filteredSearch = await listAndSearchAuthorizedFiles(tx, user, {
+            classification: 'confidential',
+            query: '100%',
+            limit: 50,
+          });
+          expect(new Set(filteredSearch.items.map((i) => i.id))).toEqual(expectedPercentFiles);
+          expect(filteredSearch.totalCount).toBe(expectedPercentFiles.size);
+
+          // 2. Folders equivalence (including `full` vs `path` traversal mode & capabilities).
+          const expectedFolders = new Map<string, { mode: 'full' | 'path'; role: ResourceRole | null }>();
+          for (const f of folderSpecs) {
+            const access = await resolveTargetAccess(tx, user, 'folder', f.id);
+            if (access && access.deletedAt === null && access.accessMode !== null) {
+              expectedFolders.set(f.id, { mode: access.accessMode, role: access.effectiveRole });
+            }
+          }
+
+          const listedFolders = new Map<string, { mode: 'full' | 'path'; role: ResourceRole | null }>();
+          let folderCursor: string | null = null;
+          let expectedTotalFolders = -1;
+          do {
+            const page = await listAuthorizedFolders(tx, user, {
+              limit: 2,
+              cursor: decodeKeysetCursor(folderCursor),
+            });
+            if (expectedTotalFolders === -1) expectedTotalFolders = page.totalCount;
+            expect(page.totalCount).toBe(expectedTotalFolders);
+            for (const item of page.items) {
+              listedFolders.set(item.id, { mode: item.accessMode, role: item.effectiveRole });
+            }
+            folderCursor = page.nextCursor;
+          } while (folderCursor !== null);
+
+          expect(listedFolders, `Folder set mismatch for ${user.id}`).toEqual(expectedFolders);
+          expect(listedFolders.size).toBe(expectedTotalFolders);
+        }
+
+        // Spot-check specific orthogonal invariants:
+        const uploaderAccess = await resolveTargetAccess(tx, users.uploader, 'file', 'file-upload-1');
+        expect(can(uploaderAccess?.capabilities, 'item.preview')).toBe(false);
+        expect(can(uploaderAccess?.capabilities, 'item.upload_new')).toBe(true);
+
+        const vuAccess = await resolveTargetAccess(tx, users.viewerPlusUploader, 'file', 'file-multi-1');
+        expect(vuAccess?.effectiveRole).toBe('viewer_uploader');
+        expect(can(vuAccess?.capabilities, 'item.preview')).toBe(true);
+        expect(can(vuAccess?.capabilities, 'item.upload_new')).toBe(true);
+
+        const pathAccess = await resolveTargetAccess(tx, users.pathFileOnly, 'folder', 'fld-root-alpha');
+        expect(pathAccess?.accessMode).toBe('path');
+        expect(pathAccess?.capabilities).toEqual(['folder.traverse']);
+      });
+    });
+
+    it('AC-22 / AC-20: commits folder + closure + audit + outbox + pg-boss atomically, rolls back on fault, handles idempotency, and races cleanly', async () => {
+      const tenantId = `tenant-atom-${crypto.randomUUID().slice(0, 8)}`;
+      const adminUserId = 'u-atom-admin';
+      const memberUserId = 'u-atom-member';
+
+      const boss = new PgBoss({
+        connectionString: appUrl,
+        migrate: false,
+        createSchema: false,
+        supervise: false,
+      });
+      await boss.start();
+
+      try {
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          await tx.insertInto('tenants').values({ id: tenantId, name: 'Atom Tenant', slug: tenantId }).execute();
+          await tx
+            .insertInto('users')
+            .values([
+              { id: adminUserId, tenant_id: tenantId, email: 'admin@atom.test', display_name: 'Admin', role: 'sys_admin' },
+              { id: memberUserId, tenant_id: tenantId, email: 'member@atom.test', display_name: 'Member', role: 'member' },
+            ])
+            .execute();
+        });
+
+        // 1. Fault injection before commit rolls back EVERYTHING (including pgboss.job).
+        await expect(
+          withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+            createFolder(
+              tx,
+              {
+                tenantId,
+                actorId: adminUserId,
+                parentId: null,
+                name: 'ShouldRollback',
+                beforeCommitHook: async () => {
+                  throw new Error('simulated crash before commit');
+                },
+              },
+              boss
+            )
+          )
+        ).rejects.toThrow('simulated crash before commit');
+
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const folders = await tx.selectFrom('folders').select('id').execute();
+          const audits = await tx.selectFrom('audit_logs').select('id').execute();
+          const outbox = await tx.selectFrom('outbox_events').select('id').execute();
+          expect(folders).toHaveLength(0);
+          expect(audits).toHaveLength(0);
+          expect(outbox).toHaveLength(0);
+        });
+        const jobsAfterRollback = await adminPool.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM pgboss.job WHERE name = $1 AND data->>'tenantId' = $2`,
+          [OLTP_OUTBOX_QUEUE, tenantId]
+        );
+        expect(jobsAfterRollback.rows[0]?.cnt).toBe('0');
+
+        // 2. Successful atomic create + idempotent replay + conflict detection.
+        const rootCreated = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(
+            tx,
+            {
+              tenantId,
+              actorId: adminUserId,
+              parentId: null,
+              name: 'SourceRoot',
+              classification: 'internal',
+              idempotencyKey: 'idem-create-src',
+            },
+            boss
+          )
+        );
+        expect(rootCreated.replayed).toBeUndefined();
+
+        const replayed = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(
+            tx,
+            {
+              tenantId,
+              actorId: adminUserId,
+              parentId: null,
+              name: 'SourceRoot',
+              classification: 'internal',
+              idempotencyKey: 'idem-create-src',
+            },
+            boss
+          )
+        );
+        expect(replayed.replayed).toBe(true);
+        expect(replayed.folderId).toBe(rootCreated.folderId);
+
+        await expect(
+          withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+            createFolder(tx, {
+              tenantId,
+              actorId: adminUserId,
+              parentId: null,
+              name: 'DifferentName',
+              idempotencyKey: 'idem-create-src',
+            })
+          )
+        ).rejects.toSatisfy(
+          (err) => err instanceof OltpDomainError && err.code === 'IDEMPOTENCY_CONFLICT'
+        );
+
+        // 3. Create ConfidentialRoot, TargetB, and child under SourceRoot, then race 2 concurrent moves.
+        const confRoot = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(tx, {
+            tenantId,
+            actorId: adminUserId,
+            parentId: null,
+            name: 'ConfidentialDest',
+            classification: 'confidential',
+          })
+        );
+        const targetB = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(tx, {
+            tenantId,
+            actorId: adminUserId,
+            parentId: null,
+            name: 'InternalDest',
+            classification: 'internal',
+          })
+        );
+        const child = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          createFolder(tx, {
+            tenantId,
+            actorId: adminUserId,
+            parentId: rootCreated.folderId,
+            name: 'MovingChild',
+          })
+        );
+
+        const raceResults = await Promise.allSettled([
+          withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+            moveFolderSubtree(tx, {
+              tenantId,
+              actorId: adminUserId,
+              folderId: child.folderId,
+              targetParentId: confRoot.folderId,
+              expectedVersion: 1,
+            })
+          ),
+          withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+            moveFolderSubtree(tx, {
+              tenantId,
+              actorId: adminUserId,
+              folderId: child.folderId,
+              targetParentId: targetB.folderId,
+              expectedVersion: 1,
+            })
+          ),
+        ]);
+
+        const fulfilled = raceResults.filter((r) => r.status === 'fulfilled');
+        const rejected = raceResults.filter((r) => r.status === 'rejected');
+        expect(fulfilled).toHaveLength(1);
+        expect(rejected).toHaveLength(1);
+        expect(rejected[0].reason).toSatisfy(
+          (err) => err instanceof OltpDomainError && err.code === 'VERSION_CONFLICT'
+        );
+
+        // 4. HTTP boundary refusal records an independent audit_logs (`status='blocked'`) row (`AC-22`).
+        const app = createOltpApp({ db: appDbHandle.db, boss, allowTestHeaderAuth: true });
+        const unauthRes = await app.fetch(new Request('http://127.0.0.1/v1/oltp/folders'));
+        expect(unauthRes.status).toBe(401);
+
+        const deniedRes = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/folders', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Oltp-Tenant-Id': tenantId,
+              'X-Oltp-User-Id': memberUserId,
+            },
+            body: JSON.stringify({ parentId: confRoot.folderId, name: 'DeniedChild' }),
+          })
+        );
+        expect(deniedRes.status).toBe(403);
+
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const blocked = await tx
+            .selectFrom('audit_logs')
+            .selectAll()
+            .where('tenant_id', '=', tenantId)
+            .where('status', '=', 'blocked')
+            .execute();
+          expect(blocked).toHaveLength(1);
+          expect(blocked[0]?.action).toBe('folder.create.denied');
+        });
+      } finally {
+        await boss.stop({ graceful: true, timeout: 5_000 });
+      }
+    });
+
+    it('AC-24: verifies pg-boss stop/restart durability, lease expiry recovery, stale worker fencing, DLQ redrive, and sink independence', async () => {
+      const tenantId = `tenant-worker-${crypto.randomUUID().slice(0, 8)}`;
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Worker Tenant', slug: tenantId }).execute();
+      });
+
+      // 1. Worker stop -> transactional enqueue -> restart -> delivery via real pg-boss.
+      const bossProducer = new PgBoss({
+        connectionString: appUrl,
+        migrate: false,
+        createSchema: false,
+        supervise: false,
+      });
+      await bossProducer.start();
+      const firstOpId = crypto.randomUUID();
+      let firstEventId = '';
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const res = await enqueueOutboxEvent(
+          tx,
+          {
+            tenantId,
+            operationId: firstOpId,
+            eventType: 'folder.created',
+            sink: 'retraced',
+            payload: { test: 'restart-durability' },
+          },
+          bossProducer
+        );
+        firstEventId = res.outboxEventId;
+      });
+      await bossProducer.stop({ graceful: true, timeout: 5_000 });
+
+      const deliveredIds: string[] = [];
+      const bossConsumer = new PgBoss({
+        connectionString: appUrl,
+        migrate: false,
+        createSchema: false,
+        supervise: false,
+      });
+      await bossConsumer.start();
+      const worker = new OutboxWorker({
+        db: appDbHandle.db,
+        boss: bossConsumer,
+        pollingIntervalSeconds: 0.5,
+        sinks: {
+          retraced: async (ev) => {
+            deliveredIds.push(ev.id);
+          },
+        },
+      });
+      await worker.start();
+
+      // Wait up to 8s for pg-boss worker to pick up the persisted job after restart.
+      for (let i = 0; i < 40 && !deliveredIds.includes(firstEventId); i += 1) {
+        await sleep(200);
+      }
+      expect(deliveredIds).toContain(firstEventId);
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const row = await tx
+          .selectFrom('outbox_events')
+          .selectAll()
+          .where('id', '=', firstEventId)
+          .executeTakeFirst();
+        expect(row?.status).toBe('delivered');
+      });
+
+      await worker.stop();
+      await bossConsumer.stop({ graceful: true, timeout: 5_000 });
+
+      // 2. Lease expiry + stale worker fencing (`lease_token`).
+      const leaseOpId = crypto.randomUUID();
+      let leaseEventId = '';
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const res = await enqueueOutboxEvent(tx, {
+          tenantId,
+          operationId: leaseOpId,
+          eventType: 'perm.changed',
+          sink: 'retraced',
+          payload: { test: 'lease-fencing' },
+        });
+        leaseEventId = res.outboxEventId;
+      });
+
+      const workerAClaim = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        claimOutboxEvent(tx, { tenantId, eventId: leaseEventId, leaseMs: 120 })
+      );
+      expect(workerAClaim).not.toBeNull();
+      expect(workerAClaim?.event.attempts).toBe(1);
+
+      await sleep(200);
+
+      const workerBClaim = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        claimOutboxEvent(tx, { tenantId, eventId: leaseEventId, leaseMs: 5_000 })
+      );
+      expect(workerBClaim).not.toBeNull();
+      expect(workerBClaim?.event.attempts).toBe(2);
+      expect(workerBClaim?.leaseToken).not.toBe(workerAClaim?.leaseToken);
+
+      // Stale Worker A completion MUST be rejected cleanly!
+      const staleComplete = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        completeOutboxEvent(tx, {
+          tenantId,
+          eventId: leaseEventId,
+          leaseToken: workerAClaim!.leaseToken,
+        })
+      );
+      expect(staleComplete).toBe(false);
+
+      // Active Worker B completion succeeds.
+      const freshComplete = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        completeOutboxEvent(tx, {
+          tenantId,
+          eventId: leaseEventId,
+          leaseToken: workerBClaim!.leaseToken,
+        })
+      );
+      expect(freshComplete).toBe(true);
+
+      // 3. DLQ exhaustion (`dead_letter`), explicit redrive + audit, and multi-sink independence.
+      const sharedOpId = crypto.randomUUID();
+      let retracedSinkId = '';
+      let webhookSinkId = '';
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const r1 = await enqueueOutboxEvent(tx, {
+          tenantId,
+          operationId: sharedOpId,
+          eventType: 'file.shared',
+          sink: 'retraced',
+          payload: { sink: 'retraced' },
+          maxAttempts: 2,
+        });
+        const r2 = await enqueueOutboxEvent(tx, {
+          tenantId,
+          operationId: sharedOpId,
+          eventType: 'file.shared',
+          sink: 'webhook',
+          payload: { sink: 'webhook' },
+          maxAttempts: 2,
+        });
+        retracedSinkId = r1.outboxEventId;
+        webhookSinkId = r2.outboxEventId;
+      });
+
+      // Deliver `retraced` while `webhook` fails twice -> `webhook` moves to DLQ independently.
+      const cRetraced = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        claimOutboxEvent(tx, { tenantId, eventId: retracedSinkId, leaseMs: 5_000 })
+      );
+      await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        completeOutboxEvent(tx, {
+          tenantId,
+          eventId: retracedSinkId,
+          leaseToken: cRetraced!.leaseToken,
+        })
+      );
+
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const cWeb = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          claimOutboxEvent(tx, { tenantId, eventId: webhookSinkId, leaseMs: 5_000 })
+        );
+        const failRes = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          failOutboxEvent(tx, {
+            tenantId,
+            eventId: webhookSinkId,
+            leaseToken: cWeb!.leaseToken,
+            errorMessage: `downstream HTTP 503 attempt ${attempt}`,
+            retryBackoffMs: 0,
+          })
+        );
+        expect(failRes.applied).toBe(true);
+        expect(failRes.deadLettered).toBe(attempt === 2);
+      }
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const retracedRow = await tx
+          .selectFrom('outbox_events')
+          .select('status')
+          .where('id', '=', retracedSinkId)
+          .executeTakeFirst();
+        const webhookRow = await tx
+          .selectFrom('outbox_events')
+          .select(['status', 'last_error'])
+          .where('id', '=', webhookSinkId)
+          .executeTakeFirst();
+        expect(retracedRow?.status).toBe('delivered');
+        expect(webhookRow?.status).toBe('dead_letter');
+        expect(webhookRow?.last_error).toContain('HTTP 503 attempt 2');
+
+        const redriven = await redriveDeadLetterEvent(tx, {
+          tenantId,
+          eventId: webhookSinkId,
+          actorId: 'sec-admin-1',
+        });
+        expect(redriven).toBe(true);
+
+        const afterRedrive = await tx
+          .selectFrom('outbox_events')
+          .select(['status', 'attempts'])
+          .where('id', '=', webhookSinkId)
+          .executeTakeFirst();
+        expect(afterRedrive).toEqual({ status: 'pending', attempts: 0 });
+      });
+    });
+  }
+);

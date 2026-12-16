@@ -1,0 +1,680 @@
+import { sql, type Transaction } from 'kysely';
+import type { OltpDatabase } from '../db/types.js';
+import {
+  can,
+  FILE_PREVIEW_DIRECT_FILE_ROLES,
+  FILE_PREVIEW_FOLDER_ROLES,
+  filterFileTargetRoles,
+  isResourceRole,
+  synthesizeEffectiveAccess,
+  type Capability,
+  type ClassificationLabel,
+  type ResourceRole,
+  type UserRole,
+  type UserType,
+} from '../domain/capabilities.js';
+
+export interface OltpAuthUser {
+  id: string;
+  tenantId: string;
+  email: string;
+  role: UserRole;
+  userType: UserType;
+  status: 'active' | 'suspended';
+}
+
+export interface TargetMetadata {
+  exists: boolean;
+  targetType: 'folder' | 'file';
+  targetId: string;
+  folderId: string | null;
+  classification: ClassificationLabel;
+  deletedAt: Date | null;
+  uploadState?: 'pending' | 'active' | 'failed';
+  accessMode: 'full' | 'path' | null;
+  effectiveRole: ResourceRole | null;
+  capabilities: Capability[];
+  grantedRoles: ResourceRole[];
+}
+
+export interface AuthorizedFolderItem {
+  id: string;
+  parentId: string | null;
+  name: string;
+  depth: number;
+  version: string;
+  isPinned: boolean;
+  classification: ClassificationLabel;
+  accessMode: 'full' | 'path';
+  effectiveRole: ResourceRole | null;
+  capabilities: Capability[];
+}
+
+export interface AuthorizedFileItem {
+  id: string;
+  folderId: string | null;
+  name: string;
+  extension: string | null;
+  mimeType: string;
+  sizeBytes: string;
+  classification: ClassificationLabel;
+  effectiveRole: ResourceRole;
+  capabilities: Capability[];
+}
+
+export interface KeysetCursor {
+  sortVal: string;
+  id: string;
+}
+
+export function encodeKeysetCursor(cursor: KeysetCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+export function decodeKeysetCursor(raw: string | undefined | null): KeysetCursor | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<KeysetCursor>;
+    if (typeof parsed.sortVal !== 'string' || typeof parsed.id !== 'string' || parsed.id.length === 0) {
+      return null;
+    }
+    return { sortVal: parsed.sortVal, id: parsed.id };
+  } catch {
+    return null;
+  }
+}
+
+function parsePgRoleArray(raw: string[] | string | null | undefined): ResourceRole[] {
+  if (!raw) return [];
+  const items = Array.isArray(raw)
+    ? raw
+    : raw
+        .replace(/^\{|\}$/g, '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+  const out = new Set<ResourceRole>();
+  for (const item of items) {
+    if (isResourceRole(item)) out.add(item);
+  }
+  return [...out];
+}
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+const FOLDER_PREVIEW_ROLES_SQL = sql.raw(
+  FILE_PREVIEW_FOLDER_ROLES.map((r) => `'${r}'`).join(', ')
+);
+const DIRECT_FILE_PREVIEW_ROLES_SQL = sql.raw(
+  FILE_PREVIEW_DIRECT_FILE_ROLES.map((r) => `'${r}'`).join(', ')
+);
+
+function granteeMatchSql(alias: string, tenantCol: string, userId: string) {
+  return sql<boolean>`(
+    (${sql.raw(alias)}.grantee_type = 'user' AND ${sql.raw(alias)}.grantee_id = ${userId})
+    OR (
+      ${sql.raw(alias)}.grantee_type = 'group'
+      AND EXISTS (
+        SELECT 1
+          FROM group_members gm
+         WHERE gm.tenant_id = ${sql.raw(tenantCol)}
+           AND gm.group_id = ${sql.raw(alias)}.grantee_id
+           AND gm.user_id = ${userId}
+      )
+    )
+  )`;
+}
+
+function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
+  const f = sql.raw(folderAlias);
+  return sql<boolean>`(
+    EXISTS (
+      SELECT 1
+        FROM folder_closures fc
+        JOIN folders d
+          ON d.tenant_id = fc.tenant_id
+         AND d.id = fc.descendant_id
+         AND d.deleted_at IS NULL
+       WHERE fc.tenant_id = ${f}.tenant_id
+         AND fc.ancestor_id = ${f}.id
+         AND fc.depth > 0
+         AND EXISTS (
+           SELECT 1
+             FROM permissions p
+            WHERE p.tenant_id = fc.tenant_id
+              AND p.target_type = 'folder'
+              AND p.target_id = d.id
+              AND ${granteeMatchSql('p', 'fc.tenant_id', userId)}
+         )
+    )
+    OR EXISTS (
+      SELECT 1
+        FROM permissions p
+        JOIN files fl
+          ON fl.tenant_id = p.tenant_id
+         AND fl.id = p.target_id
+       WHERE p.tenant_id = ${f}.tenant_id
+         AND p.target_type = 'file'
+         AND p.role IN (${DIRECT_FILE_PREVIEW_ROLES_SQL})
+         AND ${granteeMatchSql('p', 'p.tenant_id', userId)}
+         AND fl.deleted_at IS NULL
+         AND fl.upload_state = 'active'
+         AND fl.folder_id IS NOT NULL
+         AND (
+           fl.folder_id = ${f}.id
+           OR EXISTS (
+             SELECT 1
+               FROM folder_closures fc2
+              WHERE fc2.tenant_id = ${f}.tenant_id
+                AND fc2.ancestor_id = ${f}.id
+                AND fc2.descendant_id = fl.folder_id
+                AND fc2.depth > 0
+           )
+         )
+    )
+  )`;
+}
+
+function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
+  const fl = sql.raw(fileAlias);
+  return sql<boolean>`(
+    EXISTS (
+      SELECT 1
+        FROM permissions p
+       WHERE p.tenant_id = ${fl}.tenant_id
+         AND p.target_type = 'file'
+         AND p.target_id = ${fl}.id
+         AND p.role IN (${DIRECT_FILE_PREVIEW_ROLES_SQL})
+         AND ${granteeMatchSql('p', `${fileAlias}.tenant_id`, userId)}
+    )
+    OR (
+      ${fl}.folder_id IS NOT NULL
+      AND EXISTS (
+        SELECT 1
+          FROM folder_closures fc
+          JOIN permissions p
+            ON p.tenant_id = fc.tenant_id
+           AND p.target_type = 'folder'
+           AND p.target_id = fc.ancestor_id
+         WHERE fc.tenant_id = ${fl}.tenant_id
+           AND fc.descendant_id = ${fl}.folder_id
+           AND p.role IN (${FOLDER_PREVIEW_ROLES_SQL})
+           AND ${granteeMatchSql('p', 'fc.tenant_id', userId)}
+      )
+    )
+  )`;
+}
+
+/**
+ * Single-target RBAC evaluation combining direct permissions and Closure Table
+ * ancestors with non-linear 8-role capability composition.
+ */
+export async function resolveTargetAccess(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  targetType: 'folder' | 'file',
+  targetId: string
+): Promise<TargetMetadata | null> {
+  if (user.status !== 'active') {
+    return null;
+  }
+
+  if (targetType === 'folder') {
+    const res = await sql<{
+      id: string;
+      classification: ClassificationLabel;
+      deleted_at: Date | null;
+      roles: string[] | string | null;
+      path_reachable: boolean;
+    }>`
+      SELECT f.id,
+             f.classification,
+             f.deleted_at,
+             COALESCE((
+               SELECT array_agg(DISTINCT p.role)
+                 FROM folder_closures fc
+                 JOIN permissions p
+                   ON p.tenant_id = fc.tenant_id
+                  AND p.target_type = 'folder'
+                  AND p.target_id = fc.ancestor_id
+                WHERE fc.tenant_id = f.tenant_id
+                  AND fc.descendant_id = f.id
+                  AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
+             ), ARRAY[]::text[]) AS roles,
+             (
+               f.deleted_at IS NULL
+               AND ${folderHasReachableDescendantSql('f', user.id)}
+             ) AS path_reachable
+        FROM folders f
+       WHERE f.tenant_id = ${user.tenantId}
+         AND f.id = ${targetId}
+    `.execute(tx);
+
+    const row = res.rows[0];
+    if (!row) return null;
+
+    const grantedRoles = parsePgRoleArray(row.roles);
+    if (grantedRoles.length > 0) {
+      const access = synthesizeEffectiveAccess(grantedRoles);
+      return {
+        exists: true,
+        targetType: 'folder',
+        targetId: row.id,
+        folderId: row.id,
+        classification: row.classification,
+        deletedAt: row.deleted_at,
+        accessMode: 'full',
+        effectiveRole: access.effectiveRole,
+        capabilities: access.capabilities,
+        grantedRoles,
+      };
+    }
+
+    const pathReachable = Boolean(row.path_reachable) && row.deleted_at === null;
+    return {
+      exists: true,
+      targetType: 'folder',
+      targetId: row.id,
+      folderId: row.id,
+      classification: row.classification,
+      deletedAt: row.deleted_at,
+      accessMode: pathReachable ? 'path' : null,
+      effectiveRole: null,
+      capabilities: pathReachable ? ['folder.traverse'] : [],
+      grantedRoles: [],
+    };
+  }
+
+  const res = await sql<{
+    id: string;
+    folder_id: string | null;
+    classification: ClassificationLabel;
+    deleted_at: Date | null;
+    upload_state: 'pending' | 'active' | 'failed';
+    direct_roles: string[] | string | null;
+    inherited_roles: string[] | string | null;
+  }>`
+    SELECT fl.id,
+           fl.folder_id,
+           fl.classification,
+           fl.deleted_at,
+           fl.upload_state,
+           COALESCE((
+             SELECT array_agg(DISTINCT p.role)
+               FROM permissions p
+              WHERE p.tenant_id = fl.tenant_id
+                AND p.target_type = 'file'
+                AND p.target_id = fl.id
+                AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
+           ), ARRAY[]::text[]) AS direct_roles,
+           COALESCE((
+             SELECT array_agg(DISTINCT p.role)
+               FROM folder_closures fc
+               JOIN permissions p
+                 ON p.tenant_id = fc.tenant_id
+                AND p.target_type = 'folder'
+                AND p.target_id = fc.ancestor_id
+              WHERE fl.folder_id IS NOT NULL
+                AND fc.tenant_id = fl.tenant_id
+                AND fc.descendant_id = fl.folder_id
+                AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
+           ), ARRAY[]::text[]) AS inherited_roles
+      FROM files fl
+     WHERE fl.tenant_id = ${user.tenantId}
+       AND fl.id = ${targetId}
+  `.execute(tx);
+
+  const row = res.rows[0];
+  if (!row) return null;
+
+  const grantedRoles = [
+    ...filterFileTargetRoles(parsePgRoleArray(row.direct_roles)),
+    ...parsePgRoleArray(row.inherited_roles),
+  ];
+  const access = synthesizeEffectiveAccess(grantedRoles);
+  return {
+    exists: true,
+    targetType: 'file',
+    targetId: row.id,
+    folderId: row.folder_id,
+    classification: row.classification,
+    deletedAt: row.deleted_at,
+    uploadState: row.upload_state,
+    accessMode: access.effectiveRole ? 'full' : null,
+    effectiveRole: access.effectiveRole,
+    capabilities: access.capabilities,
+    grantedRoles: [...new Set(grantedRoles)],
+  };
+}
+
+export async function listAuthorizedFolders(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  options?: {
+    parentId?: string | null;
+    limit?: number;
+    cursor?: KeysetCursor | null;
+  }
+): Promise<{
+  items: AuthorizedFolderItem[];
+  totalCount: number;
+  nextCursor: string | null;
+}> {
+  if (user.status !== 'active') {
+    return { items: [], totalCount: 0, nextCursor: null };
+  }
+
+  const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+  const parentFilter =
+    options?.parentId === undefined
+      ? sql`TRUE`
+      : options.parentId === null
+        ? sql`f.parent_id IS NULL`
+        : sql`f.parent_id = ${options.parentId}`;
+
+  const visibilityPredicate = sql<boolean>`(
+    EXISTS (
+      SELECT 1
+        FROM folder_closures fc
+        JOIN permissions p
+          ON p.tenant_id = fc.tenant_id
+         AND p.target_type = 'folder'
+         AND p.target_id = fc.ancestor_id
+       WHERE fc.tenant_id = f.tenant_id
+         AND fc.descendant_id = f.id
+         AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
+    )
+    OR ${folderHasReachableDescendantSql('f', user.id)}
+  )`;
+
+  const countRes = await sql<{ cnt: string }>`
+    SELECT COUNT(*)::text AS cnt
+      FROM folders f
+     WHERE f.tenant_id = ${user.tenantId}
+       AND f.deleted_at IS NULL
+       AND ${parentFilter}
+       AND ${visibilityPredicate}
+  `.execute(tx);
+  const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
+
+  const cursor = options?.cursor ?? null;
+  const cursorSql = cursor
+    ? sql`AND ((lower(f.name) COLLATE "C", f.id COLLATE "C") > (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
+    : sql``;
+
+  const listRes = await sql<{
+    id: string;
+    parent_id: string | null;
+    name: string;
+    depth: number;
+    version: string;
+    is_pinned: boolean;
+    classification: ClassificationLabel;
+    roles: string[] | string | null;
+  }>`
+    SELECT f.id,
+           f.parent_id,
+           f.name,
+           f.depth,
+           f.version::text AS version,
+           f.is_pinned,
+           f.classification,
+           COALESCE((
+             SELECT array_agg(DISTINCT p.role)
+               FROM folder_closures fc
+               JOIN permissions p
+                 ON p.tenant_id = fc.tenant_id
+                AND p.target_type = 'folder'
+                AND p.target_id = fc.ancestor_id
+              WHERE fc.tenant_id = f.tenant_id
+                AND fc.descendant_id = f.id
+                AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
+           ), ARRAY[]::text[]) AS roles
+      FROM folders f
+     WHERE f.tenant_id = ${user.tenantId}
+       AND f.deleted_at IS NULL
+       AND ${parentFilter}
+       AND ${visibilityPredicate}
+       ${cursorSql}
+     ORDER BY lower(f.name) COLLATE "C" ASC, f.id COLLATE "C" ASC
+     LIMIT ${limit + 1}
+  `.execute(tx);
+
+  const hasMore = listRes.rows.length > limit;
+  const slice = hasMore ? listRes.rows.slice(0, limit) : listRes.rows;
+
+  const items: AuthorizedFolderItem[] = slice.map((row) => {
+    const grantedRoles = parsePgRoleArray(row.roles);
+    if (grantedRoles.length > 0) {
+      const access = synthesizeEffectiveAccess(grantedRoles);
+      return {
+        id: row.id,
+        parentId: row.parent_id,
+        name: row.name,
+        depth: row.depth,
+        version: row.version,
+        isPinned: row.is_pinned,
+        classification: row.classification,
+        accessMode: 'full',
+        effectiveRole: access.effectiveRole,
+        capabilities: access.capabilities,
+      };
+    }
+    return {
+      id: row.id,
+      parentId: row.parent_id,
+      name: row.name,
+      depth: row.depth,
+      version: row.version,
+      isPinned: row.is_pinned,
+      classification: row.classification,
+      accessMode: 'path',
+      effectiveRole: null,
+      capabilities: ['folder.traverse'],
+    };
+  });
+
+  const last = items[items.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeKeysetCursor({ sortVal: last.name.toLowerCase(), id: last.id })
+      : null;
+
+  return { items, totalCount, nextCursor };
+}
+
+/**
+ * List/search active files authorized for `item.preview`.
+ *
+ * Uses the exact same closure + non-linear capability predicate as
+ * `resolveTargetAccess(..., 'file', id)` (`can(access, 'item.preview')`) so
+ * single-item authorization, paginated lists, search, and `COUNT(*)` are
+ * mathematically equivalent (`AC-09`).
+ */
+export async function listAndSearchAuthorizedFiles(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  options?: {
+    folderId?: string | null;
+    classification?: ClassificationLabel;
+    query?: string;
+    limit?: number;
+    cursor?: KeysetCursor | null;
+  }
+): Promise<{
+  items: AuthorizedFileItem[];
+  totalCount: number;
+  nextCursor: string | null;
+}> {
+  if (user.status !== 'active') {
+    return { items: [], totalCount: 0, nextCursor: null };
+  }
+
+  const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
+  const folderFilter =
+    options?.folderId === undefined
+      ? sql`TRUE`
+      : options.folderId === null
+        ? sql`fl.folder_id IS NULL`
+        : sql`fl.folder_id = ${options.folderId}`;
+  const classFilter = options?.classification
+    ? sql`fl.classification = ${options.classification}`
+    : sql`TRUE`;
+  const trimmedQuery = options?.query?.trim() ?? '';
+  const queryFilter = trimmedQuery
+    ? sql`fl.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+    : sql`TRUE`;
+
+  const authSql = filePreviewAuthorizedSql('fl', user.id);
+
+  const countRes = await sql<{ cnt: string }>`
+    SELECT COUNT(*)::text AS cnt
+      FROM files fl
+     WHERE fl.tenant_id = ${user.tenantId}
+       AND fl.deleted_at IS NULL
+       AND fl.upload_state = 'active'
+       AND ${folderFilter}
+       AND ${classFilter}
+       AND ${queryFilter}
+       AND ${authSql}
+  `.execute(tx);
+  const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
+
+  const cursor = options?.cursor ?? null;
+  const cursorSql = cursor
+    ? sql`AND ((lower(fl.name) COLLATE "C", fl.id COLLATE "C") > (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
+    : sql``;
+
+  const listRes = await sql<{
+    id: string;
+    folder_id: string | null;
+    name: string;
+    extension: string | null;
+    mime_type: string;
+    size_bytes: string;
+    classification: ClassificationLabel;
+    direct_roles: string[] | string | null;
+    inherited_roles: string[] | string | null;
+  }>`
+    SELECT fl.id,
+           fl.folder_id,
+           fl.name,
+           fl.extension,
+           fl.mime_type,
+           fl.size_bytes::text AS size_bytes,
+           fl.classification,
+           COALESCE((
+             SELECT array_agg(DISTINCT p.role)
+               FROM permissions p
+              WHERE p.tenant_id = fl.tenant_id
+                AND p.target_type = 'file'
+                AND p.target_id = fl.id
+                AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
+           ), ARRAY[]::text[]) AS direct_roles,
+           COALESCE((
+             SELECT array_agg(DISTINCT p.role)
+               FROM folder_closures fc
+               JOIN permissions p
+                 ON p.tenant_id = fc.tenant_id
+                AND p.target_type = 'folder'
+                AND p.target_id = fc.ancestor_id
+              WHERE fl.folder_id IS NOT NULL
+                AND fc.tenant_id = fl.tenant_id
+                AND fc.descendant_id = fl.folder_id
+                AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
+           ), ARRAY[]::text[]) AS inherited_roles
+      FROM files fl
+     WHERE fl.tenant_id = ${user.tenantId}
+       AND fl.deleted_at IS NULL
+       AND fl.upload_state = 'active'
+       AND ${folderFilter}
+       AND ${classFilter}
+       AND ${queryFilter}
+       AND ${authSql}
+       ${cursorSql}
+     ORDER BY lower(fl.name) COLLATE "C" ASC, fl.id COLLATE "C" ASC
+     LIMIT ${limit + 1}
+  `.execute(tx);
+
+  const hasMore = listRes.rows.length > limit;
+  const slice = hasMore ? listRes.rows.slice(0, limit) : listRes.rows;
+
+  const items: AuthorizedFileItem[] = [];
+  for (const row of slice) {
+    const grantedRoles = [
+      ...filterFileTargetRoles(parsePgRoleArray(row.direct_roles)),
+      ...parsePgRoleArray(row.inherited_roles),
+    ];
+    const access = synthesizeEffectiveAccess(grantedRoles);
+    if (!access.effectiveRole || !can(access.capabilities, 'item.preview')) {
+      continue;
+    }
+    items.push({
+      id: row.id,
+      folderId: row.folder_id,
+      name: row.name,
+      extension: row.extension,
+      mimeType: row.mime_type,
+      sizeBytes: row.size_bytes,
+      classification: row.classification,
+      effectiveRole: access.effectiveRole,
+      capabilities: access.capabilities,
+    });
+  }
+
+  const last = slice[slice.length - 1];
+  const nextCursor =
+    hasMore && last
+      ? encodeKeysetCursor({ sortVal: last.name.toLowerCase(), id: last.id })
+      : null;
+
+  return { items, totalCount, nextCursor };
+}
+
+export async function countEffectiveOwners(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  targetType: 'folder' | 'file',
+  targetId: string,
+  folderIdForFile: string | null
+): Promise<number> {
+  if (targetType === 'folder') {
+    const res = await sql<{ cnt: string }>`
+      SELECT COUNT(*)::text AS cnt
+        FROM permissions p
+       WHERE p.tenant_id = ${tenantId}
+         AND p.target_type = 'folder'
+         AND p.role = 'owner'
+         AND p.target_id IN (
+           SELECT fc.ancestor_id
+             FROM folder_closures fc
+            WHERE fc.tenant_id = ${tenantId}
+              AND fc.descendant_id = ${targetId}
+         )
+    `.execute(tx);
+    return Number.parseInt(res.rows[0]?.cnt ?? '0', 10);
+  }
+
+  const res = await sql<{ cnt: string }>`
+    SELECT COUNT(*)::text AS cnt
+      FROM permissions p
+     WHERE p.tenant_id = ${tenantId}
+       AND p.role = 'owner'
+       AND (
+         (p.target_type = 'file' AND p.target_id = ${targetId})
+         OR (
+           p.target_type = 'folder'
+           AND ${folderIdForFile}::text IS NOT NULL
+           AND p.target_id IN (
+             SELECT fc.ancestor_id
+               FROM folder_closures fc
+              WHERE fc.tenant_id = ${tenantId}
+                AND fc.descendant_id = ${folderIdForFile}
+           )
+         )
+       )
+  `.execute(tx);
+  return Number.parseInt(res.rows[0]?.cnt ?? '0', 10);
+}
