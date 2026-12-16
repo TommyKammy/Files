@@ -2715,16 +2715,22 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     expect(canContentEngineExtract('text/plain', 'legacy.ppt')).toBe(false);
   });
 
-  it('Phase 1 hardening (H-1): rejects nested-paren and adjacent polynomial ReDoS patterns while preserving safe patterns', () => {
+  it('Phase 1 hardening (H-1): rejects nested-paren and adjacent polynomial ReDoS patterns while preserving safe and small bounded patterns', () => {
     for (const dangerous of [
       '(a+)+$',
       '((a+))+',
       '((a|aa))+',
       '(.*)*x',
       '(a+){2}',
+      '(a{1,3})+',
+      '(a?)+',
       '\\w+\\w+\\w+\\w+!',
       '\\d+\\d+\\d+X',
       'a+a+b',
+      'a{0,50}a{0,50}b',
+      'a{1,4}a{1,4}a{1,4}a{1,4}a{1,4}',
+      '\\w+[0-9]{2,4}\\w+',
+      '\\w+x?\\w+',
       '.*a.*b',
     ]) {
       expect(validateCustomPattern(dangerous), `expected ReDoS rejection for ${dangerous}`).not.toBeNull();
@@ -2737,6 +2743,9 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       'spec\\.txt',
       '\\qSECRET',
       'TOK-[0-9]{6}',
+      'ID-[A-Z]{2,4}[0-9]{2,4}',
+      '([A-Z]{2,4})([0-9]{2,4})',
+      '[A-Z]{2,4}-[0-9]{2,4}-[A-Z]{2,4}-[0-9]{2,4}',
       '(?:CONFIDENTIAL|SECRET)-[A-Z]{2,8}',
       '[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}',
       'SECRET.*CONFIDENTIAL',
@@ -2744,9 +2753,27 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
       expect(validateCustomPattern(safe), `expected valid pattern for ${safe}`).toBeNull();
     }
 
+    expect(scanText('custom_regex', 'ID-[A-Z]{2,4}[0-9]{2,4}', 'Found ID-AB12 here')).toEqual({
+      matched: true,
+      matchCount: 1,
+    });
+    expect(() => scanLegacyCustomPattern('\\w+\\w+\\w+\\w+!', 'aaaa')).toThrowError(
+      ContentEngineError
+    );
+    expect(() => scanText('custom_regex', '\\w+\\w+\\w+\\w+!', 'aaaa')).toThrowError(
+      ContentEngineError
+    );
+
     // Legacy DB rules containing ReDoS syntax must stay on Rust linear-time DFA, never JS V8 compat
     const partitioned = partitionDlpRulesForEngine(
       [
+        {
+          ruleId: 'bounded-adjacent',
+          ruleName: 'Bounded Adjacent ID',
+          patternType: 'custom_regex',
+          customPattern: 'ID-[A-Z]{2,4}[0-9]{2,4}',
+          action: 'alert',
+        },
         {
           ruleId: 'legacy-poly-redos',
           ruleName: 'Legacy Poly ReDoS',
@@ -2766,9 +2793,133 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     );
     expect(partitioned.legacyZeroLengthRules).toHaveLength(0);
     expect(partitioned.engineRules.map((r) => r.ruleId)).toEqual([
+      'bounded-adjacent',
       'legacy-poly-redos',
       'legacy-nested-redos',
     ]);
+  });
+
+  it('Phase 1 hardening (4954455839): legacy Edge evaluateDlpRulesForFile evaluates bounded adjacent rules and fails explicitly on unsafe stored rules', async () => {
+    const legacyNoEngineEnv = buildTestEnv();
+    const validBoundedRuleId = 'ce-rule-bounded-adjacent';
+    const unsafeLegacyRuleId = 'ce-rule-unsafe-legacy';
+    const unsafeRegex = '\\w+\\w+\\w+\\w+!';
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by)
+         VALUES (?, ?, 'Bounded ID Rule', 'custom_regex', 'ID-[A-Z]{2,4}[0-9]{2,4}', 'escalate_confidential', 1, ?)`
+      ).bind(validBoundedRuleId, TENANT_ID, OWNER_ID),
+      env.DB.prepare("UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'").bind(
+        TENANT_ID
+      ),
+    ]);
+
+    try {
+      // 1. Valid bounded adjacent pattern works on legacy Edge path without Content Engine
+      const cleanBoundedEval = await evaluateDlpRulesForFile(
+        env.DB,
+        TENANT_ID,
+        {
+          fileId: 'ce-file-1',
+          fileName: 'spec.txt',
+          excerpt: 'Customer identifier ID-AB12 must escalate',
+          actorId: OWNER_ID,
+        },
+        { env: legacyNoEngineEnv }
+      );
+      expect(cleanBoundedEval.matchedRuleIds).toEqual([validBoundedRuleId]);
+      expect(cleanBoundedEval.escalated).toBe(true);
+
+      // Reset classification before adding the unsafe stored legacy rule alongside the valid rule
+      await env.DB.batch([
+        env.DB.prepare("UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'").bind(
+          TENANT_ID
+        ),
+        env.DB.prepare("DELETE FROM security_alerts WHERE tenant_id = ? AND target_id = 'ce-file-1'").bind(
+          TENANT_ID
+        ),
+        env.DB.prepare(
+          "DELETE FROM audit_logs WHERE tenant_id = ? AND target_id = 'ce-file-1' AND action = 'dlp.inspection_failed'"
+        ).bind(TENANT_ID),
+        env.DB.prepare(
+          `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by)
+           VALUES (?, ?, 'Legacy Unsafe Rule', 'custom_regex', ?, 'alert', 1, ?)`
+        ).bind(unsafeLegacyRuleId, TENANT_ID, unsafeRegex, OWNER_ID),
+      ]);
+
+      // 2. Stored unsafe rule must fail explicitly (not return silent 0), audit dlp.inspection_failed,
+      //    never leak the raw pattern, and still persist valid sibling rule matches.
+      await expect(
+        evaluateDlpRulesForFile(
+          env.DB,
+          TENANT_ID,
+          {
+            fileId: 'ce-file-1',
+            fileName: 'spec.txt',
+            excerpt: 'Customer identifier ID-AB12 with sibling unsafe rule',
+            actorId: OWNER_ID,
+          },
+          { env: legacyNoEngineEnv }
+        )
+      ).rejects.toMatchObject({ code: 'INVALID_REQUEST', status: 400 });
+
+      const failedAudit = await env.DB.prepare(
+        `SELECT status, metadata_json FROM audit_logs
+         WHERE tenant_id = ? AND target_id = 'ce-file-1' AND action = 'dlp.inspection_failed'
+         ORDER BY created_at DESC LIMIT 1`
+      )
+        .bind(TENANT_ID)
+        .first<{ status: string; metadata_json: string }>();
+      expect(failedAudit).toBeTruthy();
+      expect(failedAudit?.status).toBe('blocked');
+      expect(failedAudit?.metadata_json).toContain(unsafeLegacyRuleId);
+      expect(failedAudit?.metadata_json).toContain('unsafe_custom_pattern');
+      expect(failedAudit?.metadata_json).not.toContain(unsafeRegex);
+
+      const fileRow = await env.DB.prepare(
+        "SELECT classification FROM files WHERE tenant_id = ? AND id = 'ce-file-1'"
+      )
+        .bind(TENANT_ID)
+        .first<{ classification: string }>();
+      expect(fileRow?.classification).toBe('confidential');
+
+      // 3. Queue consumer does not silently ack/skip when legacy Edge DLP fails on an unsafe stored rule
+      const retryOutcome = await handleClassifyFile(
+        {
+          type: 'classify_file',
+          tenantId: TENANT_ID,
+          fileId: 'ce-file-unset',
+          versionId: 'ce-fv-unset',
+          r2ObjectKey: `tenants/${TENANT_ID}/ce/sample.txt`,
+          mimeType: 'text/plain',
+          fileName: 'pending.txt',
+          extension: 'txt',
+        },
+        legacyNoEngineEnv
+      );
+      expect(retryOutcome).toBe('retry');
+    } finally {
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM dlp_rules WHERE tenant_id = ? AND id IN (?, ?)').bind(
+          TENANT_ID,
+          validBoundedRuleId,
+          unsafeLegacyRuleId
+        ),
+        env.DB.prepare("UPDATE files SET classification = 'internal' WHERE tenant_id = ? AND id = 'ce-file-1'").bind(
+          TENANT_ID
+        ),
+        env.DB.prepare("UPDATE files SET classification = 'unset' WHERE tenant_id = ? AND id = 'ce-file-unset'").bind(
+          TENANT_ID
+        ),
+        env.DB.prepare("DELETE FROM security_alerts WHERE tenant_id = ? AND target_id IN ('ce-file-1', 'ce-file-unset')").bind(
+          TENANT_ID
+        ),
+        env.DB.prepare("DELETE FROM audit_logs WHERE tenant_id = ? AND target_id IN ('ce-file-1', 'ce-file-unset')").bind(
+          TENANT_ID
+        ),
+      ]);
+    }
   });
 
   it('Phase 1 hardening (H-2): truncateUtf8ToMaxBytes preserves surrogate pairs and advisory mode scans 4 MiB prefix when oversized', async () => {

@@ -82,7 +82,9 @@ export async function handleClassifyFile(
     if (
       dlpProfileRequired ||
       (err instanceof ContentEngineError &&
-        (err.code === 'INVALID_CONFIG' || env.CONTENT_ENGINE_DLP_PROFILE?.trim() === 'required'))
+        (err.code === 'INVALID_CONFIG' ||
+          err.code === 'INVALID_REQUEST' ||
+          env.CONTENT_ENGINE_DLP_PROFILE?.trim() === 'required'))
     ) {
       return 'retry';
     }

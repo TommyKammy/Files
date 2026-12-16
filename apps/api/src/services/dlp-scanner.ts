@@ -104,24 +104,33 @@ function scanDistinctEmails(text: string): number {
 interface RegexFrame {
   hasQuantifier: boolean;
   hasAlternation: boolean;
-  prevAtomVariableQuantified: boolean;
-  anyBranchEndedVariable: boolean;
+  prevAtomUnboundedQuantified: boolean;
+  anyBranchEndedUnbounded: boolean;
+  adjacentBoundedStates: number;
+  maxBranchEndBoundedStates: number;
   unboundedDotCount: number;
 }
 
 interface ParsedQuantifier {
   nextIndex: number;
   variable: boolean;
+  unboundedOrWide: boolean;
+  span: number;
   optionalOnly: boolean;
   repeating: boolean;
 }
+
+const MAX_BOUNDED_QUANTIFIER_SPAN = 16;
+const MAX_ADJACENT_BOUNDED_STATES = 64;
 
 function makeRegexFrame(): RegexFrame {
   return {
     hasQuantifier: false,
     hasAlternation: false,
-    prevAtomVariableQuantified: false,
-    anyBranchEndedVariable: false,
+    prevAtomUnboundedQuantified: false,
+    anyBranchEndedUnbounded: false,
+    adjacentBoundedStates: 1,
+    maxBranchEndBoundedStates: 1,
     unboundedDotCount: 0,
   };
 }
@@ -131,11 +140,25 @@ function parseRegexQuantifier(pattern: string, start: number): ParsedQuantifier 
   const ch = pattern[start];
   if (ch === '*' || ch === '+') {
     const nextIndex = pattern[start + 1] === '?' ? start + 2 : start + 1;
-    return { nextIndex, variable: true, optionalOnly: false, repeating: true };
+    return {
+      nextIndex,
+      variable: true,
+      unboundedOrWide: true,
+      span: Number.POSITIVE_INFINITY,
+      optionalOnly: false,
+      repeating: true,
+    };
   }
   if (ch === '?') {
     const nextIndex = pattern[start + 1] === '?' ? start + 2 : start + 1;
-    return { nextIndex, variable: false, optionalOnly: true, repeating: false };
+    return {
+      nextIndex,
+      variable: true,
+      unboundedOrWide: false,
+      span: 2,
+      optionalOnly: true,
+      repeating: false,
+    };
   }
   if (ch === '{') {
     const closeIdx = pattern.indexOf('}', start + 1);
@@ -149,12 +172,52 @@ function parseRegexQuantifier(pattern: string, start: number): ParsedQuantifier 
     if (max < min) return null;
     const afterBrace = closeIdx + 1;
     const nextIndex = pattern[afterBrace] === '?' ? afterBrace + 1 : afterBrace;
+    const variable = max > min;
+    const span = max === Number.POSITIVE_INFINITY ? Number.POSITIVE_INFINITY : max - min + 1;
     return {
       nextIndex,
-      variable: max > min,
+      variable,
+      unboundedOrWide:
+        max === Number.POSITIVE_INFINITY || (variable && max - min > MAX_BOUNDED_QUANTIFIER_SPAN),
+      span,
       optionalOnly: min === 0 && max <= 1,
       repeating: max >= 2,
     };
+  }
+  return null;
+}
+
+function applyAtomQuantifier(
+  frame: RegexFrame,
+  quant: ParsedQuantifier | null,
+  isWildcardDot: boolean
+): string | null {
+  if (quant?.unboundedOrWide) {
+    if (isWildcardDot) {
+      frame.unboundedDotCount += 1;
+      if (frame.unboundedDotCount >= 2) {
+        return 'customPattern contains multiple unbounded wildcard quantifiers (ReDoS risk)';
+      }
+    }
+    if (frame.prevAtomUnboundedQuantified) {
+      return 'customPattern contains adjacent unbounded quantifiers (ReDoS risk)';
+    }
+    frame.prevAtomUnboundedQuantified = true;
+    frame.hasQuantifier = true;
+    frame.adjacentBoundedStates = 1;
+    return null;
+  }
+  if (quant?.variable) {
+    frame.hasQuantifier = true;
+    frame.adjacentBoundedStates *= quant.span;
+    if (frame.adjacentBoundedStates > MAX_ADJACENT_BOUNDED_STATES) {
+      return 'customPattern contains excessive consecutive variable quantifiers (ReDoS risk)';
+    }
+    return null;
+  }
+  if (!quant?.optionalOnly) {
+    frame.prevAtomUnboundedQuantified = false;
+    frame.adjacentBoundedStates = 1;
   }
   return null;
 }
@@ -183,15 +246,8 @@ function detectBacktrackingRisk(pattern: string): string | null {
       }
       const quant = parseRegexQuantifier(pattern, j);
       i = quant ? quant.nextIndex : j;
-      if (quant?.variable) {
-        if (frame.prevAtomVariableQuantified) {
-          return 'customPattern contains adjacent variable quantifiers (ReDoS risk)';
-        }
-        frame.prevAtomVariableQuantified = true;
-        frame.hasQuantifier = true;
-      } else if (!quant?.optionalOnly) {
-        frame.prevAtomVariableQuantified = false;
-      }
+      const err = applyAtomQuantifier(frame, quant, false);
+      if (err !== null) return err;
       continue;
     }
 
@@ -217,7 +273,6 @@ function detectBacktrackingRisk(pattern: string): string | null {
       if (!closed) {
         continue;
       }
-      const groupEndsVariable = closed.anyBranchEndedVariable || closed.prevAtomVariableQuantified;
       if (quant?.repeating) {
         if (closed.hasQuantifier) {
           return 'customPattern contains nested quantifiers (ReDoS risk)';
@@ -226,7 +281,7 @@ function detectBacktrackingRisk(pattern: string): string | null {
           return 'customPattern contains a quantified alternation (ReDoS risk)';
         }
       }
-      if (closed.hasQuantifier || quant !== null) {
+      if (closed.hasQuantifier || quant?.variable) {
         parent.hasQuantifier = true;
       }
       if (closed.hasAlternation) {
@@ -237,24 +292,46 @@ function detectBacktrackingRisk(pattern: string): string | null {
         return 'customPattern contains multiple unbounded wildcard quantifiers (ReDoS risk)';
       }
 
-      if (quant?.variable || (!quant && groupEndsVariable)) {
-        if (parent.prevAtomVariableQuantified) {
-          return 'customPattern contains adjacent variable quantifiers (ReDoS risk)';
+      if (quant !== null) {
+        const err = applyAtomQuantifier(parent, quant, false);
+        if (err !== null) return err;
+      } else {
+        const groupEndsUnbounded =
+          closed.anyBranchEndedUnbounded || closed.prevAtomUnboundedQuantified;
+        const groupEndBoundedStates = Math.max(
+          closed.maxBranchEndBoundedStates,
+          closed.adjacentBoundedStates
+        );
+        if (groupEndsUnbounded) {
+          if (parent.prevAtomUnboundedQuantified) {
+            return 'customPattern contains adjacent unbounded quantifiers (ReDoS risk)';
+          }
+          parent.prevAtomUnboundedQuantified = true;
+          parent.adjacentBoundedStates = 1;
+        } else if (groupEndBoundedStates > 1) {
+          parent.adjacentBoundedStates *= groupEndBoundedStates;
+          if (parent.adjacentBoundedStates > MAX_ADJACENT_BOUNDED_STATES) {
+            return 'customPattern contains excessive consecutive variable quantifiers (ReDoS risk)';
+          }
+        } else {
+          parent.prevAtomUnboundedQuantified = false;
+          parent.adjacentBoundedStates = 1;
         }
-        parent.prevAtomVariableQuantified = true;
-        parent.hasQuantifier = true;
-      } else if (!quant?.optionalOnly) {
-        parent.prevAtomVariableQuantified = false;
       }
       continue;
     }
 
     if (ch === '|') {
       frame.hasAlternation = true;
-      if (frame.prevAtomVariableQuantified) {
-        frame.anyBranchEndedVariable = true;
+      if (frame.prevAtomUnboundedQuantified) {
+        frame.anyBranchEndedUnbounded = true;
       }
-      frame.prevAtomVariableQuantified = false;
+      frame.maxBranchEndBoundedStates = Math.max(
+        frame.maxBranchEndBoundedStates,
+        frame.adjacentBoundedStates
+      );
+      frame.prevAtomUnboundedQuantified = false;
+      frame.adjacentBoundedStates = 1;
       frame.unboundedDotCount = 0;
       i += 1;
       continue;
@@ -287,21 +364,8 @@ function detectBacktrackingRisk(pattern: string): string | null {
 
     const quant = parseRegexQuantifier(pattern, atomEnd);
     i = quant ? quant.nextIndex : atomEnd;
-    if (quant?.variable) {
-      if (isWildcardDot) {
-        frame.unboundedDotCount += 1;
-        if (frame.unboundedDotCount >= 2) {
-          return 'customPattern contains multiple unbounded wildcard quantifiers (ReDoS risk)';
-        }
-      }
-      if (frame.prevAtomVariableQuantified) {
-        return 'customPattern contains adjacent variable quantifiers (ReDoS risk)';
-      }
-      frame.prevAtomVariableQuantified = true;
-      frame.hasQuantifier = true;
-    } else if (!quant?.optionalOnly) {
-      frame.prevAtomVariableQuantified = false;
-    }
+    const err = applyAtomQuantifier(frame, quant, isWildcardDot);
+    if (err !== null) return err;
   }
 
   return null;
@@ -542,7 +606,14 @@ export function scanLegacyCustomPattern(
   rawText: string,
   maxScanChars: number | null = null
 ): number {
-  if (validateCustomPatternSafety(pattern) !== null) return 0;
+  const safetyErr = validateCustomPatternSafety(pattern);
+  if (safetyErr !== null) {
+    throw new ContentEngineError(
+      'INVALID_REQUEST',
+      400,
+      `Legacy custom_regex failed safety validation: ${safetyErr}`
+    );
+  }
   const text = maxScanChars === null ? rawText : rawText.slice(0, maxScanChars);
   const re = new RegExp(pattern, 'g');
   let count = 0;
@@ -828,7 +899,15 @@ export async function evaluateDlpRulesForFile(
   if (rules.results.length === 0) return result;
 
   const matches: DlpMatchedRuleRecord[] = [];
+  const rejectedRules: Array<{ ruleId: string; ruleName: string }> = [];
   for (const rule of rules.results) {
+    if (
+      rule.pattern_type === 'custom_regex' &&
+      validateCustomPatternSafety(rule.custom_pattern) !== null
+    ) {
+      rejectedRules.push({ ruleId: rule.id, ruleName: rule.name });
+      continue;
+    }
     const scan = scanText(rule.pattern_type, rule.custom_pattern, text);
     if (!scan.matched) continue;
     result.matchedRuleIds.push(rule.id);
@@ -841,12 +920,43 @@ export async function evaluateDlpRulesForFile(
     });
   }
 
-  if (matches.length === 0) return result;
-  const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
-  if (built.stmts.length > 0) {
-    await db.batch(built.stmts);
+  const stmts: D1PreparedStatement[] = [];
+  if (matches.length > 0) {
+    const built = await buildMatchedDlpStatements(db, tenantId, input, matches, nowIso);
+    stmts.push(...built.stmts);
+    result.escalated = built.escalated;
   }
-  result.escalated = built.escalated;
+  for (const r of rejectedRules) {
+    stmts.push(
+      buildAuditLogStmt(db, {
+        tenantId,
+        actorId: input.actorId,
+        actorEmail: 'dlp-scanner@system',
+        actorIp: 'queue-worker',
+        action: 'dlp.inspection_failed',
+        targetType: 'file',
+        targetId: input.fileId,
+        status: 'blocked',
+        metadata: {
+          mode: 'legacy_edge',
+          reason: 'unsafe_custom_pattern',
+          ruleId: r.ruleId,
+          ruleName: r.ruleName,
+        },
+        nowIso,
+      })
+    );
+  }
+  if (stmts.length > 0) {
+    await db.batch(stmts);
+  }
+  if (rejectedRules.length > 0) {
+    throw new ContentEngineError(
+      'INVALID_REQUEST',
+      400,
+      `Legacy Edge DLP inspection failed: ${rejectedRules.length} stored custom_regex rule(s) failed safety validation`
+    );
+  }
   return result;
 }
 
