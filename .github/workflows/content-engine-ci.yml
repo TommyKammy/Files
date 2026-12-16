@@ -39,8 +39,16 @@ jobs:
       - name: Verify contract JSON schemas
         run: node services/content-engine/scripts/verify-contracts.mjs
 
-      - name: Verify locked Cargo CycloneDX SBOM
+      - name: Verify locked Cargo CycloneDX SBOM & licenses
         run: node services/content-engine/scripts/generate-sbom.mjs --check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Run Rust dependency vulnerability scan
+        run: cargo audit --file services/content-engine/Cargo.lock
 
       - name: Run live TS adapter <-> Rust Content Engine E2E
         run: node services/content-engine/scripts/verify-adapter-e2e.mjs
@@ -50,3 +58,25 @@ jobs:
         with:
           name: files-content-engine-sbom
           path: services/content-engine/sbom.cdx.json
+
+  control-plane-adapter:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck workspace
+        run: pnpm typecheck
+
+      - name: Run API adapter & content delivery Vitest suites
+        run: pnpm --filter @files/api exec vitest run tests/content-engine-adapter.test.ts tests/wopi-host.test.ts tests/dlp-and-security-alerts.test.ts tests/zip-download-and-shared-folders.test.ts tests/ooxml-fts-and-excerpt.test.ts tests/ai-classification.test.ts tests/files-upload.test.ts tests/file-versions.test.ts tests/admin-content.test.ts

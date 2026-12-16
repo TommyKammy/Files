@@ -332,62 +332,112 @@ export function registerPublicShareZipRoutes(routes: Hono<OidcHonoEnv>) {
     const zipEntries: ZipEntryInput[] = [];
     let actualTotalBytes = 0;
     for (const candidate of candidates) {
-      if (dlpProfile === 'required') {
-        if (!canContentEngineExtract(candidate.mimeType, candidate.fileName)) {
-          const formatBlocked = await inspectBufferedDeliveryContentWithDlp({
-            env: c.env,
-            tenantId: link.tenant_id,
-            actor: dlpActor,
-            fileId: candidate.id,
-            intent: 'zip',
-            fileName: candidate.fileName,
-            contentType: candidate.mimeType,
-            classification: candidate.classification,
-            profile: dlpProfile,
-            nowIso,
-            rules: dlpRules,
-          });
-          if (!formatBlocked.ok) {
-            return c.json(formatBlocked.body, formatBlocked.status);
-          }
-        } else {
-          const head = await c.env.BUCKET.head(candidate.r2ObjectKey);
-          if (!head) {
-            return c.json(
-              { error: 'Shared file storage object not found', code: 'TARGET_UNAVAILABLE' },
-              404
-            );
-          }
-          if (head.size > DELIVERY_EXTRACT_MAX_BYTES) {
-            const sizeBlocked = await inspectBufferedDeliveryContentWithDlp({
-              env: c.env,
-              tenantId: link.tenant_id,
-              actor: dlpActor,
-              fileId: candidate.id,
-              intent: 'zip',
-              fileName: candidate.fileName,
-              contentType: candidate.mimeType,
-              classification: candidate.classification,
-              profile: dlpProfile,
-              nowIso,
-              knownByteLength: head.size,
-              rules: dlpRules,
-            });
-            if (!sizeBlocked.ok) {
-              return c.json(sizeBlocked.body, sizeBlocked.status);
-            }
-          }
+      if (dlpProfile === 'required' && !canContentEngineExtract(candidate.mimeType, candidate.fileName)) {
+        const formatBlocked = await inspectBufferedDeliveryContentWithDlp({
+          env: c.env,
+          tenantId: link.tenant_id,
+          actor: dlpActor,
+          fileId: candidate.id,
+          intent: 'zip',
+          fileName: candidate.fileName,
+          contentType: candidate.mimeType,
+          classification: candidate.classification,
+          profile: dlpProfile,
+          nowIso,
+          rules: dlpRules,
+        });
+        if (!formatBlocked.ok) {
+          return c.json(formatBlocked.body, formatBlocked.status);
         }
       }
 
-      const obj = await c.env.BUCKET.get(candidate.r2ObjectKey);
-      if (!obj) {
+      const head = await c.env.BUCKET.head(candidate.r2ObjectKey);
+      if (!head) {
         return c.json(
           { error: 'Shared file storage object not found', code: 'TARGET_UNAVAILABLE' },
           404
         );
       }
-      const data = new Uint8Array(await obj.arrayBuffer());
+      if (actualTotalBytes + head.size > MAX_ZIP_BYTES) {
+        return c.json(
+          {
+            error: 'ZIPダウンロードの上限（最大100ファイル / 100MB）を超えています。',
+            code: 'ZIP_LIMIT_EXCEEDED',
+            maxFiles: MAX_ZIP_FILES,
+            maxBytes: MAX_ZIP_BYTES,
+            actualFiles: candidates.length,
+            actualBytes: actualTotalBytes + head.size,
+          },
+          413
+        );
+      }
+      if (dlpProfile === 'required' && head.size > DELIVERY_EXTRACT_MAX_BYTES) {
+        const sizeBlocked = await inspectBufferedDeliveryContentWithDlp({
+          env: c.env,
+          tenantId: link.tenant_id,
+          actor: dlpActor,
+          fileId: candidate.id,
+          intent: 'zip',
+          fileName: candidate.fileName,
+          contentType: candidate.mimeType,
+          classification: candidate.classification,
+          profile: dlpProfile,
+          nowIso,
+          knownByteLength: head.size,
+          rules: dlpRules,
+        });
+        if (!sizeBlocked.ok) {
+          return c.json(sizeBlocked.body, sizeBlocked.status);
+        }
+      }
+
+      let data: Uint8Array;
+      if (head.size === 0) {
+        data = new Uint8Array(0);
+      } else {
+        const remainingZipBudget = MAX_ZIP_BYTES - actualTotalBytes;
+        const obj = await c.env.BUCKET.get(candidate.r2ObjectKey, {
+          range: { offset: 0, length: remainingZipBudget + 1 },
+        });
+        if (!obj) {
+          return c.json(
+            { error: 'Shared file storage object not found', code: 'TARGET_UNAVAILABLE' },
+            404
+          );
+        }
+        if (dlpProfile === 'required' && head.etag && obj.etag && head.etag !== obj.etag) {
+          await c.env.DB.batch([
+            buildAuditLogStmt(c.env.DB, {
+              tenantId: link.tenant_id,
+              actorId: user?.id ?? null,
+              actorEmail: user?.email ?? null,
+              actorIp: clientIp,
+              action: 'file.content_delivery_blocked',
+              targetType: 'file',
+              targetId: candidate.id,
+              classificationSnapshot: candidate.classification,
+              status: 'blocked',
+              metadata: {
+                linkId: link.id,
+                intent: 'zip',
+                profile: dlpProfile,
+                reason: 'object_etag_changed_during_read',
+                errorCode: 'OBJECT_MODIFIED_AFTER_INSPECTION',
+              },
+              nowIso,
+            }),
+          ]);
+          return c.json(
+            {
+              error: 'File content changed during required security inspection',
+              code: 'OBJECT_MODIFIED_AFTER_INSPECTION',
+            },
+            409
+          );
+        }
+        data = new Uint8Array(await obj.arrayBuffer());
+      }
+
       actualTotalBytes += data.byteLength;
       if (actualTotalBytes > MAX_ZIP_BYTES) {
         return c.json(

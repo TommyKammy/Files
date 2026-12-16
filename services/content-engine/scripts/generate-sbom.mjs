@@ -98,8 +98,123 @@ function buildCycloneDxSbom() {
   };
 }
 
+const ALLOWED_SPDX_LICENSES = new Set([
+  'MIT',
+  'Apache-2.0',
+  'BSD-3-Clause',
+  'BSD-2-Clause',
+  'ISC',
+  '0BSD',
+  'Unlicense',
+  'Zlib',
+  'Unicode-3.0',
+  'CC0-1.0',
+  'BSL-1.0',
+]);
+const ALLOWED_SPDX_EXCEPTIONS = new Set(['LLVM-exception']);
+
+function isAllowedSpdxExpression(rawExpression) {
+  if (typeof rawExpression !== 'string' || !rawExpression.trim()) {
+    return false;
+  }
+  const normalized = rawExpression.trim().replace(/\s*\/\s*/g, ' OR ');
+  const tokens = normalized.match(/\(|\)|[A-Za-z0-9.\-+]+/g);
+  if (!tokens || tokens.length === 0) {
+    return false;
+  }
+
+  let pos = 0;
+  function peek() {
+    return tokens[pos] ?? null;
+  }
+  function consume() {
+    const tok = tokens[pos] ?? null;
+    pos += 1;
+    return tok;
+  }
+
+  function parseOr() {
+    let val = parseAnd();
+    while (peek() === 'OR') {
+      consume();
+      const rhs = parseAnd();
+      val = val || rhs;
+    }
+    return val;
+  }
+
+  function parseAnd() {
+    let val = parsePrimary();
+    while (peek() === 'AND') {
+      consume();
+      const rhs = parsePrimary();
+      val = val && rhs;
+    }
+    return val;
+  }
+
+  function parsePrimary() {
+    const tok = consume();
+    if (!tok) {
+      throw new Error('unexpected end of SPDX expression');
+    }
+    if (tok === '(') {
+      const inner = parseOr();
+      if (consume() !== ')') {
+        throw new Error('unclosed parenthesis in SPDX expression');
+      }
+      return inner;
+    }
+    if (tok === ')' || tok === 'AND' || tok === 'OR' || tok === 'WITH') {
+      throw new Error(`unexpected SPDX token: ${tok}`);
+    }
+    let allowed = ALLOWED_SPDX_LICENSES.has(tok);
+    if (peek() === 'WITH') {
+      consume();
+      const exc = consume();
+      if (!exc) {
+        throw new Error('missing exception after WITH');
+      }
+      allowed = allowed && ALLOWED_SPDX_EXCEPTIONS.has(exc);
+    }
+    return allowed;
+  }
+
+  try {
+    const result = parseOr();
+    return pos === tokens.length && result;
+  } catch {
+    return false;
+  }
+}
+
+function validateSbomLicenses(bom) {
+  const violations = [];
+  for (const comp of bom.components || []) {
+    const expressions = (comp.licenses || []).map((l) => l?.expression).filter(Boolean);
+    if (expressions.length === 0) {
+      violations.push(`${comp.name}@${comp.version}: missing SPDX license expression`);
+      continue;
+    }
+    const ok = expressions.some((expr) => isAllowedSpdxExpression(expr));
+    if (!ok) {
+      violations.push(`${comp.name}@${comp.version}: disallowed license (${expressions.join(', ')})`);
+    }
+  }
+  return violations;
+}
+
 const mode = process.argv[2] ?? '--check';
-const generated = `${JSON.stringify(buildCycloneDxSbom(), null, 2)}\n`;
+const bomObj = buildCycloneDxSbom();
+const licenseViolations = validateSbomLicenses(bomObj);
+if (licenseViolations.length > 0) {
+  console.error('SBOM license allowlist check FAILED:');
+  for (const v of licenseViolations) {
+    console.error(`  - ${v}`);
+  }
+  process.exit(1);
+}
+const generated = `${JSON.stringify(bomObj, null, 2)}\n`;
 
 if (mode === '--write') {
   fs.writeFileSync(sbomPath, generated, 'utf8');
@@ -116,7 +231,7 @@ if (mode === '--write') {
     process.exit(1);
   }
   const parsed = JSON.parse(existing);
-  console.log(`SBOM check passed (${parsed.components.length} components, CycloneDX ${parsed.specVersion})`);
+  console.log(`SBOM & license check passed (${parsed.components.length} components, CycloneDX ${parsed.specVersion})`);
 } else {
   console.error(`Unknown mode: ${mode}. Use --write or --check.`);
   process.exit(2);

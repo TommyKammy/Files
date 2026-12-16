@@ -33,7 +33,7 @@ pub struct DlpLimits {
 impl Default for DlpLimits {
     fn default() -> Self {
         Self {
-            max_scan_bytes: 1024 * 1024,
+            max_scan_bytes: 4 * 1024 * 1024,
             max_regex_size_bytes: 256 * 1024,
             max_matches_per_rule: 1000,
             email_bulk_threshold: 5,
@@ -579,5 +579,34 @@ mod tests {
             ),
             Err(DlpError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn scans_400k_japanese_chars_over_1mib_utf8() {
+        let mut jp_text = "日本語機密仕様テキスト".repeat(40_000);
+        assert!(jp_text.chars().count() >= 400_000);
+        assert!(jp_text.len() > 1024 * 1024);
+        assert!(jp_text.len() < 4 * 1024 * 1024);
+        jp_text.push_str(" カード番号 4111-1111-1111-1111");
+
+        let resp = scan_dlp(
+            &make_req(
+                InspectionProfile::Required,
+                &jp_text,
+                vec![DlpRuleSpec {
+                    rule_id: "cc-jp".to_string(),
+                    rule_name: "CC".to_string(),
+                    pattern_type: DlpPatternType::BuiltinCreditCard,
+                    custom_pattern: None,
+                    action: DlpAction::EscalateConfidential,
+                }],
+            ),
+            &DlpLimits::default(),
+            None,
+        )
+        .expect("400k Japanese chars (~1.2 MiB UTF-8) must scan within 4 MiB default limit");
+        assert!(resp.matched);
+        assert_eq!(resp.outcome, DlpOutcome::Escalate);
+        assert_eq!(resp.findings[0].match_count, 1);
     }
 }

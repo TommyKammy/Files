@@ -22,18 +22,18 @@
 - `crates/server` (`files-content-engine-server` / バイナリ `files-content-engine`): Axum ベースの HTTP / UDS サーバー。
 - `contracts/v1/*.schema.json`: Draft 2020-12 JSON Schema 定義。
 
-## エンドポイント（Issue 1.3 時点）
+## エンドポイント（Phase 1 完了時点）
 
 | Method & Path | 認証 | 現行動作 |
 |---|---|---|
 | `GET /health` | 不要 | `200 OK`（`schemaVersion`, `capabilities: { zip: true, extract: true, dlp: true }`, `limits`） |
-| `POST /v1/zip` | Bearer 必須 | `payloadBase64` 入力に対し `200 OK`（`application/zip`、`x-content-sha256` 封印ヘッダ付き）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Issue 1.4 予定） |
-| `POST /v1/extract` | Bearer 必須 | `payloadBase64` 入力（プレーンテキスト / `.docx` / `.xlsx` / `.pptx` / 非暗号化 PDF）に対し `200 OK`（`ExtractTextResponse`）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Issue 1.4 予定） |
+| `POST /v1/zip` | Bearer 必須 | `payloadBase64` 入力に対し `200 OK`（`application/zip`、`x-content-sha256` 封印ヘッダ付き）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Phase 2 S3/R2 統合予定） |
+| `POST /v1/extract` | Bearer 必須 | `payloadBase64` 入力（プレーンテキスト / `.docx` / `.xlsx` / `.pptx` / 非暗号化 PDF）に対し `200 OK`（`ExtractTextResponse`）。`objectKey` 指定時は `501 NOT_IMPLEMENTED`（Phase 2 S3/R2 統合予定） |
 | `POST /v1/dlp/scan` | Bearer 必須 | `not-required | advisory | required` プロファイルと線形時間 DLP 評価を実行し `200 OK`（`DlpScanResponse`、生 PII 非含有）。`required` 上限超過・不正パターンは fail-closed（`413` / `400`） |
 
 ### 抽出・DLP の運用上限・非対応範囲（`ARC-08`）
 - **テキスト抽出 (`ExtractLimits`)**: 最大入力 20 MiB、OOXML 最大エントリ数 500・単体展開 4 MiB・合計展開 16 MiB・圧縮比上限 100 倍（64 KiB 超で検査）・XML ネスト深さ 64、PDF 最大ストリーム数 256。暗号化 PDF（`/Encrypt`）および未対応バイナリ形式は `422 UNSUPPORTED_FORMAT` で fail-closed 拒否（カスタムフォント CMap 等の高度 PDF レイアウト復元は非対象）。
-- **DLP (`DlpLimits`)**: 最大スキャン 1 MiB、カスタム正規表現コンパイル上限 256 KiB、ルールあたり最大 1,000 件、メール大量検出閾値 5 件（重複排除後）。`not-required` は検査を行わず `outcome: "uninspected"` を返却し、`required` は上限超過・不正正規表現でも自動格下げせずエラー返却する。
+- **DLP (`DlpLimits`)**: 最大スキャン 4 MiB UTF-8 bytes（1,000,000 文字日本語文書対応）、カスタム正規表現コンパイル上限 256 KiB、ルールあたり最大 1,000 件、メール大量検出閾値 5 件（重複排除後）。`not-required` は検査を行わず `outcome: "uninspected"` を返却し、`required` は上限超過・不正正規表現でも自動格下げせずエラー返却する。
 
 ## 環境変数
 
@@ -43,7 +43,7 @@
 | `CONTENT_ENGINE_SOCKET_PATH` | 未設定 | 設定時は Unix Domain Socket（`0600`）で待ち受け |
 | `CONTENT_ENGINE_BIND_ADDR` | `127.0.0.1:8790` | `SOCKET_PATH` 未設定時の TCP バインド先 |
 | `CONTENT_ENGINE_ALLOW_NON_LOOPBACK` | `false` | 非 loopback TCP 許可フラグ（明示的設定なしは起動拒否） |
-| `CONTENT_ENGINE_MAX_BODY_BYTES` | `150994944` (144 MiB) | 最大リクエストボディ（上限 160 MiB。`/v1/extract` は 32 MiB、`/v1/dlp/scan` は 4 MiB で追加制限） |
+| `CONTENT_ENGINE_MAX_BODY_BYTES` | `150994944` (144 MiB) | 最大リクエストボディ（上限 160 MiB。`/v1/extract` は 32 MiB、`/v1/dlp/scan` は 8 MiB で追加制限） |
 | `CONTENT_ENGINE_REQUEST_TIMEOUT_MS` | `15000` | リクエストタイムアウト（`100`〜`300000` ms） |
 | `CONTENT_ENGINE_MAX_CONCURRENCY` | `32` | 同時実行上限（`1`〜`1024`、超過時は `503 SERVICE_BUSY`） |
 
@@ -64,9 +64,9 @@ node services/content-engine/scripts/verify-adapter-e2e.mjs
 
 `apps/api` 側の [content-engine-client.ts](../../apps/api/src/services/content-engine-client.ts) および [content-engine-zip.ts](../../apps/api/src/services/content-engine-zip.ts) が、`CONTENT_ENGINE_BASE_URL`・`CONTENT_ENGINE_INTERNAL_TOKEN`（32 bytes 以上）を通じて Rust `files-content-engine` を呼び出す。運用・障害対応手順は [content-engine-operations.md](../../docs/runbooks/content-engine-operations.md) を参照。
 
-## SBOM（CycloneDX 1.5）
+## SBOM（CycloneDX 1.5）・ライセンス・脆弱性検査
 
-推移的依存を含むロック済みクレート一覧は [sbom.cdx.json](sbom.cdx.json) として生成・保持し、CI で差分検証・アーティファクト保存を行う。`Cargo.lock` 更新時は `node services/content-engine/scripts/generate-sbom.mjs --write` で再生成する。
+推移的依存を含むロック済みクレート一覧は [sbom.cdx.json](sbom.cdx.json) として生成・保持し、`generate-sbom.mjs --check` で差分と SPDX ライセンス許可リストを自動検証する（CI ではあわせて `cargo audit --file services/content-engine/Cargo.lock` を実行し、`sbom.cdx.json` をアーティファクト保存する）。`Cargo.lock` 更新時は `node services/content-engine/scripts/generate-sbom.mjs --write` で再生成する。
 
 ## 直接依存クレート・ライセンス記録（`ENG-02`、`cargo metadata` 実測）
 
@@ -89,7 +89,7 @@ node services/content-engine/scripts/verify-adapter-e2e.mjs
 | クレート | 解決版 | ライセンス | 用途 |
 |---|---|---|---|
 | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | OOXML `DEFLATE`・PDF `/FlateDecode` 展開 |
-| `quick-xml` | `0.37.5` | `MIT` | ストリーミング XML 解析（XXE なし・深さ上限付き） |
+| `quick-xml` | `0.41.0` | `MIT` | ストリーミング XML 解析（XXE なし・深さ上限付き） |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | 入力バイト SHA-256 算出 |
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | 抽出エラー型 |
 
@@ -116,17 +116,17 @@ node services/content-engine/scripts/verify-adapter-e2e.mjs
 | `sha2` (dev) | `0.10.9` | `MIT OR Apache-2.0` | HTTP 応答 SHA-256 検証 |
 | `tempfile` (dev) | `3.27.0` | `MIT OR Apache-2.0` | 一時 UDS ソケット試験 |
 
-## ZIP ベンチマーク比較実測（Issue 1.2、`AC-41`）
+## ZIP ベンチマーク比較実測（`AC-41`）
 
-`node services/content-engine/scripts/bench-zip-compare.mjs` による合成データ比較（Apple Silicon Mac Studio `darwin/arm64`、Node `v26.13.0`、`rustc 1.97.1`、`--release` ビルド、2/3 可圧縮 JSONL + 1/3 非圧縮擬似乱数）：
+`node services/content-engine/scripts/bench-zip-compare.mjs` による合成データ比較（Apple Silicon Mac Studio `darwin/arm64`、Node `v26.13.0`、`rustc 1.97.1`、`--release` ビルド、2/3 可圧縮 JSONL + 1/3 非圧縮擬似乱数、ピーク RSS は TS が Node `resourceUsage().maxRSS`、Rust が `/usr/bin/time -l` 計測値）：
 
-| データセット | 実装 / モード | 所要時間 | スループット | 出力サイズ（圧縮率） |
-|---|---|---|---|---|
-| 50 files × 512 KiB (25 MiB) | TypeScript (`zip-builder.ts`, STORE のみ) | 58.1 ms | 430.3 MiB/s | 26,220,558 bytes (100.0%) |
-| 50 files × 512 KiB (25 MiB) | Rust (`zip-engine`, STORE + SHA-256) | 71.08 ms | 351.73 MiB/s | 26,221,358 bytes (100.0%) |
-| 50 files × 512 KiB (25 MiB) | Rust (`zip-engine`, **DEFLATE + SHA-256**) | 180.67 ms | 138.37 MiB/s | **8,461,793 bytes (32.3%)** |
-| 200 files × 64 KiB (12.5 MiB) | TypeScript (`zip-builder.ts`, STORE のみ) | 27.47 ms | 455.11 MiB/s | 13,131,958 bytes (100.2%) |
-| 200 files × 64 KiB (12.5 MiB) | Rust (`zip-engine`, STORE + SHA-256) | 26.72 ms | 467.76 MiB/s | 13,135,158 bytes (100.2%) |
-| 200 files × 64 KiB (12.5 MiB) | Rust (`zip-engine`, **DEFLATE + SHA-256**) | 63.78 ms | 196 MiB/s | **4,401,602 bytes (33.6%)** |
+| データセット | 実装 / モード | 所要時間 | スループット | ピーク RSS | 出力サイズ（圧縮率） |
+|---|---|---|---|---|---|
+| 50 files × 512 KiB (25 MiB) | TypeScript (`zip-builder.ts`, STORE のみ) | 76.95 ms | 324.91 MiB/s | 120.0 MiB | 26,220,558 bytes (100.0%) |
+| 50 files × 512 KiB (25 MiB) | Rust (`zip-engine`, STORE + SHA-256) | 74.53 ms | 335.44 MiB/s | 52.7 MiB | 26,221,358 bytes (100.0%) |
+| 50 files × 512 KiB (25 MiB) | Rust (`zip-engine`, **DEFLATE + SHA-256**) | 196.27 ms | 127.38 MiB/s | **36.2 MiB** | **8,461,793 bytes (32.3%)** |
+| 200 files × 64 KiB (12.5 MiB) | TypeScript (`zip-builder.ts`, STORE のみ) | 29.86 ms | 418.58 MiB/s | 94.9 MiB | 13,131,958 bytes (100.2%) |
+| 200 files × 64 KiB (12.5 MiB) | Rust (`zip-engine`, STORE + SHA-256) | 26.86 ms | 465.32 MiB/s | 27.8 MiB | 13,135,158 bytes (100.2%) |
+| 200 files × 64 KiB (12.5 MiB) | Rust (`zip-engine`, **DEFLATE + SHA-256**) | 63.74 ms | 196.12 MiB/s | **19.8 MiB** | **4,401,602 bytes (33.6%)** |
 
-- **観測・限界**: Rust `zip-engine` は STORE 相当に加えてアーカイブ全体の SHA-256 算出と `DEFLATE` 圧縮（約 1/3 サイズへの削減）を提供。本計測はローカル Mac Studio 上のオンメモリ単発実行であり、ネットワーク/R2 I/O および本番コンテナ資源下での持続負荷保証ではない。
+- **観測・限界**: Rust `zip-engine` は STORE 相当に加えてアーカイブ全体の SHA-256 算出と `DEFLATE` 圧縮（約 1/3 サイズへの削減）、および単体プロセス実行時の大幅なピーク RSS 削減（約 1/3〜1/5）を確認。本計測はローカル Mac Studio 上のオンメモリ単発実行であり、ネットワーク/R2 I/O・HTTP Base64 JSON 経路・本番コンテナ資源下での持続負荷保証ではない。
