@@ -1,7 +1,8 @@
 use crate::{check_cancelled, read_bounded, ExtractError, ExtractLimits, OoxmlKind};
 use flate2::read::DeflateDecoder;
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::name::ResolveResult;
+use quick_xml::NsReader;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
@@ -57,8 +58,99 @@ fn want_ooxml_entry(kind: OoxmlKind, name: &str) -> bool {
             name == "xl/sharedStrings.xml"
                 || parse_numbered_xml_suffix(name, "xl/worksheets/sheet").is_some()
         }
-        OoxmlKind::Pptx => parse_numbered_xml_suffix(name, "ppt/slides/slide").is_some(),
+        OoxmlKind::Pptx => {
+            let lower = name.to_ascii_lowercase();
+            lower == "ppt/presentation.xml"
+                || lower == "ppt/_rels/presentation.xml.rels"
+                || (lower.starts_with("ppt/slides/") && lower.ends_with(".xml"))
+        }
     }
+}
+
+const WORDPROCESSING_NS_2006: &[u8] =
+    b"http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const WORDPROCESSING_NS_STRICT: &[u8] = b"http://purl.oclc.org/ooxml/wordprocessingml/main";
+const SPREADSHEET_NS_2006: &[u8] = b"http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const SPREADSHEET_NS_STRICT: &[u8] = b"http://purl.oclc.org/ooxml/spreadsheetml/main";
+const PRESENTATION_NS_2006: &[u8] = b"http://schemas.openxmlformats.org/presentationml/2006/main";
+const PRESENTATION_NS_STRICT: &[u8] = b"http://purl.oclc.org/ooxml/presentationml/main";
+const DRAWING_NS_2006: &[u8] = b"http://schemas.openxmlformats.org/drawingml/2006/main";
+const DRAWING_NS_STRICT: &[u8] = b"http://purl.oclc.org/ooxml/drawingml/main";
+const OFFICE_RELS_NS_2006: &[u8] =
+    b"http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const OFFICE_RELS_NS_STRICT: &[u8] = b"http://purl.oclc.org/ooxml/officeDocument/relationships";
+const PKG_RELS_NS_2006: &[u8] = b"http://schemas.openxmlformats.org/package/2006/relationships";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OoxmlNsKind {
+    Word,
+    Spreadsheet,
+    Presentation,
+    Drawing,
+    OfficeRels,
+    PackageRels,
+    Unbound,
+    LegacyPrefix(&'static str),
+    UnsupportedBound,
+    UnknownPrefix,
+}
+
+fn classify_ns(ns: ResolveResult<'_>) -> OoxmlNsKind {
+    match ns {
+        ResolveResult::Bound(uri) => match uri.as_ref() {
+            WORDPROCESSING_NS_2006 | WORDPROCESSING_NS_STRICT => OoxmlNsKind::Word,
+            SPREADSHEET_NS_2006 | SPREADSHEET_NS_STRICT => OoxmlNsKind::Spreadsheet,
+            PRESENTATION_NS_2006 | PRESENTATION_NS_STRICT => OoxmlNsKind::Presentation,
+            DRAWING_NS_2006 | DRAWING_NS_STRICT => OoxmlNsKind::Drawing,
+            OFFICE_RELS_NS_2006 | OFFICE_RELS_NS_STRICT => OoxmlNsKind::OfficeRels,
+            PKG_RELS_NS_2006 => OoxmlNsKind::PackageRels,
+            _ => OoxmlNsKind::UnsupportedBound,
+        },
+        ResolveResult::Unbound => OoxmlNsKind::Unbound,
+        ResolveResult::Unknown(prefix) => match prefix.as_slice() {
+            b"w" => OoxmlNsKind::LegacyPrefix("w"),
+            b"a" => OoxmlNsKind::LegacyPrefix("a"),
+            b"p" => OoxmlNsKind::LegacyPrefix("p"),
+            b"r" => OoxmlNsKind::LegacyPrefix("r"),
+            _ => OoxmlNsKind::UnknownPrefix,
+        },
+    }
+}
+
+fn is_word_ns(kind: OoxmlNsKind) -> bool {
+    matches!(
+        kind,
+        OoxmlNsKind::Word | OoxmlNsKind::Unbound | OoxmlNsKind::LegacyPrefix("w")
+    )
+}
+
+fn is_spreadsheet_ns(kind: OoxmlNsKind) -> bool {
+    matches!(kind, OoxmlNsKind::Spreadsheet | OoxmlNsKind::Unbound)
+}
+
+fn is_presentation_ns(kind: OoxmlNsKind) -> bool {
+    matches!(
+        kind,
+        OoxmlNsKind::Presentation | OoxmlNsKind::Unbound | OoxmlNsKind::LegacyPrefix("p")
+    )
+}
+
+fn is_drawing_ns(kind: OoxmlNsKind) -> bool {
+    matches!(
+        kind,
+        OoxmlNsKind::Drawing | OoxmlNsKind::Unbound | OoxmlNsKind::LegacyPrefix("a")
+    )
+}
+
+fn is_office_rels_ns(kind: OoxmlNsKind) -> bool {
+    matches!(
+        kind,
+        OoxmlNsKind::OfficeRels | OoxmlNsKind::LegacyPrefix("r")
+    )
+}
+
+fn is_pkg_rels_ns(kind: OoxmlNsKind) -> bool {
+    matches!(kind, OoxmlNsKind::PackageRels | OoxmlNsKind::Unbound)
 }
 
 fn parse_numbered_xml_suffix(name: &str, prefix: &str) -> Option<u32> {
@@ -281,7 +373,7 @@ fn extract_docx_xml(
     remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, ExtractError> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
     let mut saw_element = false;
@@ -289,8 +381,14 @@ fn extract_docx_xml(
 
     loop {
         check_cancelled(cancel)?;
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_word_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported DOCX root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
@@ -298,31 +396,44 @@ fn extract_docx_xml(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                match e.name().as_ref() {
-                    b"w:t" | b"t" => in_w_t = true,
-                    b"w:tab" | b"tab" => push_checked_str(&mut out, " ", remaining)?,
-                    b"w:br" | b"br" => push_checked_str(&mut out, "\n", remaining)?,
-                    _ => {}
+                if is_word_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"t" => in_w_t = true,
+                        b"tab" => push_checked_str(&mut out, " ", remaining)?,
+                        b"br" => push_checked_str(&mut out, "\n", remaining)?,
+                        _ => {}
+                    }
                 }
             }
-            Ok(Event::Empty(e)) => {
+            Ok((ns, Event::Empty(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_word_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported DOCX root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                match e.name().as_ref() {
-                    b"w:tab" | b"tab" => push_checked_str(&mut out, " ", remaining)?,
-                    b"w:br" | b"br" => push_checked_str(&mut out, "\n", remaining)?,
-                    _ => {}
+                if is_word_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"tab" => push_checked_str(&mut out, " ", remaining)?,
+                        b"br" => push_checked_str(&mut out, "\n", remaining)?,
+                        _ => {}
+                    }
                 }
             }
-            Ok(Event::End(e)) => {
-                match e.name().as_ref() {
-                    b"w:t" | b"t" => in_w_t = false,
-                    b"w:p" | b"p" | b"w:tr" | b"tr" => push_checked_str(&mut out, "\n", remaining)?,
-                    _ => {}
+            Ok((ns, Event::End(e))) => {
+                let ns_kind = classify_ns(ns);
+                if is_word_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"t" => in_w_t = false,
+                        b"p" | b"tr" => push_checked_str(&mut out, "\n", remaining)?,
+                        _ => {}
+                    }
                 }
                 if depth == 0 {
                     return Err(ExtractError::MalformedInput(
@@ -331,13 +442,13 @@ fn extract_docx_xml(
                 }
                 depth -= 1;
             }
-            Ok(Event::Text(e)) if in_w_t => {
+            Ok((_, Event::Text(e))) if in_w_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
             }
-            Ok(Event::CData(e)) if in_w_t => {
+            Ok((_, Event::CData(e))) if in_w_t => {
                 push_cdata_text(&mut out, &e, remaining)?;
             }
-            Ok(Event::Eof) => {
+            Ok((_, Event::Eof)) => {
                 if !saw_element || depth != 0 || in_w_t {
                     return Err(ExtractError::MalformedInput(
                         "truncated DOCX XML: unexpected EOF with unclosed elements".to_string(),
@@ -363,7 +474,7 @@ fn extract_pptx_slide_xml(
     remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, ExtractError> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
     let mut saw_element = false;
@@ -371,8 +482,14 @@ fn extract_pptx_slide_xml(
 
     loop {
         check_cancelled(cancel)?;
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_presentation_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported PPTX slide root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
@@ -380,28 +497,39 @@ fn extract_pptx_slide_xml(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                match e.name().as_ref() {
-                    b"a:t" => in_a_t = true,
-                    b"a:br" => push_checked_str(&mut out, "\n", remaining)?,
-                    _ => {}
+                if is_drawing_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"t" => in_a_t = true,
+                        b"br" => push_checked_str(&mut out, "\n", remaining)?,
+                        _ => {}
+                    }
                 }
             }
-            Ok(Event::Empty(e)) => {
+            Ok((ns, Event::Empty(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_presentation_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported PPTX slide root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                if e.name().as_ref() == b"a:br" {
+                if is_drawing_ns(ns_kind) && e.local_name().as_ref() == b"br" {
                     push_checked_str(&mut out, "\n", remaining)?;
                 }
             }
-            Ok(Event::End(e)) => {
-                match e.name().as_ref() {
-                    b"a:t" => in_a_t = false,
-                    b"a:p" => push_checked_str(&mut out, "\n", remaining)?,
-                    _ => {}
+            Ok((ns, Event::End(e))) => {
+                let ns_kind = classify_ns(ns);
+                if is_drawing_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"t" => in_a_t = false,
+                        b"p" => push_checked_str(&mut out, "\n", remaining)?,
+                        _ => {}
+                    }
                 }
                 if depth == 0 {
                     return Err(ExtractError::MalformedInput(
@@ -410,13 +538,13 @@ fn extract_pptx_slide_xml(
                 }
                 depth -= 1;
             }
-            Ok(Event::Text(e)) if in_a_t => {
+            Ok((_, Event::Text(e))) if in_a_t => {
                 push_unescaped_text(&mut out, &e, remaining)?;
             }
-            Ok(Event::CData(e)) if in_a_t => {
+            Ok((_, Event::CData(e))) if in_a_t => {
                 push_cdata_text(&mut out, &e, remaining)?;
             }
-            Ok(Event::Eof) => {
+            Ok((_, Event::Eof)) => {
                 if !saw_element || depth != 0 || in_a_t {
                     return Err(ExtractError::MalformedInput(
                         "truncated PPTX XML: unexpected EOF with unclosed elements".to_string(),
@@ -441,7 +569,7 @@ fn parse_shared_strings(
     limits: &ExtractLimits,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<String>, ExtractError> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     let mut strings = Vec::new();
     let mut depth = 0usize;
     let mut saw_element = false;
@@ -452,8 +580,14 @@ fn parse_shared_strings(
 
     loop {
         check_cancelled(cancel)?;
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_spreadsheet_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported XLSX sharedStrings root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
@@ -461,34 +595,45 @@ fn parse_shared_strings(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                match e.name().as_ref() {
-                    b"si" => {
-                        in_si = true;
-                        current_si.clear();
+                if is_spreadsheet_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"si" => {
+                            in_si = true;
+                            current_si.clear();
+                        }
+                        b"t" if in_si => in_t = true,
+                        _ => {}
                     }
-                    b"t" if in_si => in_t = true,
-                    _ => {}
                 }
             }
-            Ok(Event::Empty(e)) => {
+            Ok((ns, Event::Empty(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_spreadsheet_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported XLSX sharedStrings root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                if e.name().as_ref() == b"si" {
+                if is_spreadsheet_ns(ns_kind) && e.local_name().as_ref() == b"si" {
                     strings.push(String::new());
                 }
             }
-            Ok(Event::End(e)) => {
-                match e.name().as_ref() {
-                    b"t" => in_t = false,
-                    b"si" if in_si => {
-                        in_si = false;
-                        strings.push(std::mem::take(&mut current_si));
+            Ok((ns, Event::End(e))) => {
+                let ns_kind = classify_ns(ns);
+                if is_spreadsheet_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"t" => in_t = false,
+                        b"si" if in_si => {
+                            in_si = false;
+                            strings.push(std::mem::take(&mut current_si));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 if depth == 0 {
                     return Err(ExtractError::MalformedInput(
@@ -497,13 +642,13 @@ fn parse_shared_strings(
                 }
                 depth -= 1;
             }
-            Ok(Event::Text(e)) if in_si && in_t => {
+            Ok((_, Event::Text(e))) if in_si && in_t => {
                 push_unescaped_text(&mut current_si, &e, &mut remaining)?;
             }
-            Ok(Event::CData(e)) if in_si && in_t => {
+            Ok((_, Event::CData(e))) if in_si && in_t => {
                 push_cdata_text(&mut current_si, &e, &mut remaining)?;
             }
-            Ok(Event::Eof) => {
+            Ok((_, Event::Eof)) => {
                 if !saw_element || depth != 0 || in_si || in_t {
                     return Err(ExtractError::MalformedInput(
                         "truncated XLSX sharedStrings XML: unexpected EOF with unclosed elements"
@@ -531,7 +676,7 @@ fn extract_xlsx_sheet_xml(
     remaining: &mut usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, ExtractError> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = NsReader::from_str(xml);
     let mut out = String::new();
     let mut depth = 0usize;
     let mut saw_element = false;
@@ -546,8 +691,14 @@ fn extract_xlsx_sheet_xml(
 
     loop {
         check_cancelled(cancel)?;
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_spreadsheet_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported XLSX worksheet root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 depth += 1;
                 if depth > limits.max_xml_depth {
@@ -555,39 +706,52 @@ fn extract_xlsx_sheet_xml(
                         "XML element nesting depth exceeded limit".to_string(),
                     ));
                 }
-                match e.name().as_ref() {
-                    b"row" => {
-                        in_row = true;
-                        row_buf.clear();
-                    }
-                    b"c" if in_row => {
-                        in_cell = true;
-                        cell_type.clear();
-                        cell_buf.clear();
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"t" {
-                                if let Ok(v) = attr.unescape_value() {
-                                    cell_type = v.into_owned();
+                if is_spreadsheet_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"row" => {
+                            in_row = true;
+                            row_buf.clear();
+                        }
+                        b"c" if in_row => {
+                            in_cell = true;
+                            cell_type.clear();
+                            cell_buf.clear();
+                            for attr in e.attributes().flatten() {
+                                if attr.key.local_name().as_ref() == b"t"
+                                    && matches!(
+                                        classify_ns(reader.resolve_attribute(attr.key).0),
+                                        OoxmlNsKind::Unbound
+                                    )
+                                {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        cell_type = v.into_owned();
+                                    }
                                 }
                             }
+                            cell_budget = if cell_type == "inlineStr" || cell_type == "str" {
+                                *remaining
+                            } else {
+                                limits.max_expanded_text_bytes
+                            };
                         }
-                        cell_budget = if cell_type == "inlineStr" || cell_type == "str" {
-                            *remaining
-                        } else {
-                            limits.max_expanded_text_bytes
-                        };
+                        b"v" if in_cell => {
+                            in_v = true;
+                            cell_buf.clear();
+                        }
+                        b"t" if in_cell && cell_type == "inlineStr" => {
+                            in_t = true;
+                        }
+                        _ => {}
                     }
-                    b"v" if in_cell => {
-                        in_v = true;
-                        cell_buf.clear();
-                    }
-                    b"t" if in_cell && cell_type == "inlineStr" => {
-                        in_t = true;
-                    }
-                    _ => {}
                 }
             }
-            Ok(Event::Empty(_)) => {
+            Ok((ns, Event::Empty(_))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_spreadsheet_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported XLSX worksheet root XML namespace".to_string(),
+                    ));
+                }
                 saw_element = true;
                 if depth + 1 > limits.max_xml_depth {
                     return Err(ExtractError::LimitExceeded(
@@ -595,44 +759,47 @@ fn extract_xlsx_sheet_xml(
                     ));
                 }
             }
-            Ok(Event::End(e)) => {
-                match e.name().as_ref() {
-                    b"v" if in_cell => in_v = false,
-                    b"t" if in_cell => in_t = false,
-                    b"c" if in_cell => {
-                        in_cell = false;
-                        match cell_type.as_str() {
-                            "s" => {
-                                if let Ok(idx) = cell_buf.trim().parse::<usize>() {
-                                    if let Some(val) = shared_strings.get(idx) {
-                                        if !val.is_empty() {
-                                            if !row_buf.is_empty() {
-                                                push_checked_str(&mut row_buf, " ", remaining)?;
+            Ok((ns, Event::End(e))) => {
+                let ns_kind = classify_ns(ns);
+                if is_spreadsheet_ns(ns_kind) {
+                    match e.local_name().as_ref() {
+                        b"v" if in_cell => in_v = false,
+                        b"t" if in_cell => in_t = false,
+                        b"c" if in_cell => {
+                            in_cell = false;
+                            match cell_type.as_str() {
+                                "s" => {
+                                    if let Ok(idx) = cell_buf.trim().parse::<usize>() {
+                                        if let Some(val) = shared_strings.get(idx) {
+                                            if !val.is_empty() {
+                                                if !row_buf.is_empty() {
+                                                    push_checked_str(&mut row_buf, " ", remaining)?;
+                                                }
+                                                push_checked_str(&mut row_buf, val, remaining)?;
                                             }
-                                            push_checked_str(&mut row_buf, val, remaining)?;
                                         }
                                     }
                                 }
-                            }
-                            "inlineStr" | "str" if !cell_buf.is_empty() => {
-                                if !row_buf.is_empty() {
-                                    push_checked_str(&mut row_buf, " ", remaining)?;
+                                "inlineStr" | "str" if !cell_buf.is_empty() => {
+                                    if !row_buf.is_empty() {
+                                        push_checked_str(&mut row_buf, " ", remaining)?;
+                                    }
+                                    push_checked_str(&mut row_buf, &cell_buf, remaining)?;
+                                    cell_buf.clear();
                                 }
-                                push_checked_str(&mut row_buf, &cell_buf, remaining)?;
-                                cell_buf.clear();
+                                _ => {}
                             }
-                            _ => {}
                         }
-                    }
-                    b"row" if in_row => {
-                        in_row = false;
-                        if !row_buf.is_empty() {
-                            push_checked_str(&mut row_buf, "\n", remaining)?;
-                            out.push_str(&row_buf);
-                            row_buf.clear();
+                        b"row" if in_row => {
+                            in_row = false;
+                            if !row_buf.is_empty() {
+                                push_checked_str(&mut row_buf, "\n", remaining)?;
+                                out.push_str(&row_buf);
+                                row_buf.clear();
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 if depth == 0 {
                     return Err(ExtractError::MalformedInput(
@@ -641,13 +808,13 @@ fn extract_xlsx_sheet_xml(
                 }
                 depth -= 1;
             }
-            Ok(Event::Text(e)) if in_cell && (in_v || in_t) => {
+            Ok((_, Event::Text(e))) if in_cell && (in_v || in_t) => {
                 push_unescaped_text(&mut cell_buf, &e, &mut cell_budget)?;
             }
-            Ok(Event::CData(e)) if in_cell && (in_v || in_t) => {
+            Ok((_, Event::CData(e))) if in_cell && (in_v || in_t) => {
                 push_cdata_text(&mut cell_buf, &e, &mut cell_budget)?;
             }
-            Ok(Event::Eof) => {
+            Ok((_, Event::Eof)) => {
                 if !saw_element
                     || depth != 0
                     || in_row
@@ -673,6 +840,295 @@ fn extract_xlsx_sheet_xml(
     }
 
     Ok(out)
+}
+
+fn normalize_ooxml_target(base_dir: &str, target: &str) -> Result<String, ExtractError> {
+    if target.is_empty() {
+        return Err(ExtractError::MalformedInput(
+            "empty OOXML relationship target".to_string(),
+        ));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let rel = if let Some(abs) = target.strip_prefix('/') {
+        abs
+    } else {
+        if !base_dir.is_empty() {
+            parts.push(base_dir);
+        }
+        target
+    };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(ExtractError::MalformedInput(
+                        "OOXML relationship target escapes archive root".to_string(),
+                    ));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        return Err(ExtractError::MalformedInput(
+            "empty normalized OOXML relationship target".to_string(),
+        ));
+    }
+    Ok(parts.join("/"))
+}
+
+fn parse_pptx_presentation_rel_ids(
+    xml: &str,
+    limits: &ExtractLimits,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<String>, ExtractError> {
+    let mut reader = NsReader::from_str(xml);
+    let mut rel_ids = Vec::new();
+    let mut depth = 0usize;
+    let mut saw_element = false;
+    let mut in_sld_id_lst = false;
+
+    loop {
+        check_cancelled(cancel)?;
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_presentation_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported PPTX presentation root XML namespace".to_string(),
+                    ));
+                }
+                saw_element = true;
+                depth += 1;
+                if depth > limits.max_xml_depth {
+                    return Err(ExtractError::LimitExceeded(
+                        "XML element nesting depth exceeded limit".to_string(),
+                    ));
+                }
+                if is_presentation_ns(ns_kind) {
+                    let local = e.local_name();
+                    if local.as_ref() == b"sldIdLst" {
+                        in_sld_id_lst = true;
+                    } else if in_sld_id_lst && local.as_ref() == b"sldId" {
+                        let mut rel_id = None;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.local_name().as_ref() == b"id"
+                                && is_office_rels_ns(classify_ns(
+                                    reader.resolve_attribute(attr.key).0,
+                                ))
+                            {
+                                rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
+                                break;
+                            }
+                        }
+                        let Some(rid) = rel_id.filter(|s| !s.is_empty()) else {
+                            return Err(ExtractError::MalformedInput(
+                                "PPTX presentation sldId missing r:id".to_string(),
+                            ));
+                        };
+                        rel_ids.push(rid);
+                    }
+                }
+            }
+            Ok((ns, Event::Empty(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_presentation_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported PPTX presentation root XML namespace".to_string(),
+                    ));
+                }
+                saw_element = true;
+                if depth + 1 > limits.max_xml_depth {
+                    return Err(ExtractError::LimitExceeded(
+                        "XML element nesting depth exceeded limit".to_string(),
+                    ));
+                }
+                if in_sld_id_lst
+                    && is_presentation_ns(ns_kind)
+                    && e.local_name().as_ref() == b"sldId"
+                {
+                    let mut rel_id = None;
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"id"
+                            && is_office_rels_ns(classify_ns(reader.resolve_attribute(attr.key).0))
+                        {
+                            rel_id = attr.unescape_value().ok().map(|v| v.into_owned());
+                            break;
+                        }
+                    }
+                    let Some(rid) = rel_id.filter(|s| !s.is_empty()) else {
+                        return Err(ExtractError::MalformedInput(
+                            "PPTX presentation sldId missing r:id".to_string(),
+                        ));
+                    };
+                    rel_ids.push(rid);
+                }
+            }
+            Ok((ns, Event::End(e))) => {
+                if is_presentation_ns(classify_ns(ns)) && e.local_name().as_ref() == b"sldIdLst" {
+                    in_sld_id_lst = false;
+                }
+                if depth == 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "unexpected XML closing tag".to_string(),
+                    ));
+                }
+                depth -= 1;
+            }
+            Ok((_, Event::Eof)) => {
+                if !saw_element || depth != 0 || in_sld_id_lst {
+                    return Err(ExtractError::MalformedInput(
+                        "truncated PPTX presentation.xml: unexpected EOF with unclosed elements"
+                            .to_string(),
+                    ));
+                }
+                break;
+            }
+            Err(err) => {
+                return Err(ExtractError::MalformedInput(format!(
+                    "XML parse error: {err}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(rel_ids)
+}
+
+fn parse_rels_targets(
+    xml: &str,
+    limits: &ExtractLimits,
+    cancel: Option<&AtomicBool>,
+) -> Result<HashMap<String, (String, bool)>, ExtractError> {
+    let mut reader = NsReader::from_str(xml);
+    let mut rels = HashMap::new();
+    let mut depth = 0usize;
+    let mut saw_element = false;
+
+    loop {
+        check_cancelled(cancel)?;
+        match reader.read_resolved_event() {
+            Ok((ns, Event::Start(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_pkg_rels_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported OOXML relationships root XML namespace".to_string(),
+                    ));
+                }
+                saw_element = true;
+                depth += 1;
+                if depth > limits.max_xml_depth {
+                    return Err(ExtractError::LimitExceeded(
+                        "XML element nesting depth exceeded limit".to_string(),
+                    ));
+                }
+                if is_pkg_rels_ns(ns_kind) && e.local_name().as_ref() == b"Relationship" {
+                    let (id, target, is_external) = read_relationship_attrs(&e, &reader)?;
+                    if let (Some(id), Some(target)) = (id, target) {
+                        rels.insert(id, (target, is_external));
+                    }
+                }
+            }
+            Ok((ns, Event::Empty(e))) => {
+                let ns_kind = classify_ns(ns);
+                if !saw_element && !is_pkg_rels_ns(ns_kind) {
+                    return Err(ExtractError::UnsupportedFormat(
+                        "unsupported OOXML relationships root XML namespace".to_string(),
+                    ));
+                }
+                saw_element = true;
+                if depth + 1 > limits.max_xml_depth {
+                    return Err(ExtractError::LimitExceeded(
+                        "XML element nesting depth exceeded limit".to_string(),
+                    ));
+                }
+                if is_pkg_rels_ns(ns_kind) && e.local_name().as_ref() == b"Relationship" {
+                    let (id, target, is_external) = read_relationship_attrs(&e, &reader)?;
+                    if let (Some(id), Some(target)) = (id, target) {
+                        rels.insert(id, (target, is_external));
+                    }
+                }
+            }
+            Ok((_, Event::End(_))) => {
+                if depth == 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "unexpected XML closing tag".to_string(),
+                    ));
+                }
+                depth -= 1;
+            }
+            Ok((_, Event::Eof)) => {
+                if !saw_element || depth != 0 {
+                    return Err(ExtractError::MalformedInput(
+                        "truncated OOXML relationships XML: unexpected EOF with unclosed elements"
+                            .to_string(),
+                    ));
+                }
+                break;
+            }
+            Err(err) => {
+                return Err(ExtractError::MalformedInput(format!(
+                    "XML parse error: {err}"
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(rels)
+}
+
+fn read_relationship_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+    reader: &NsReader<&[u8]>,
+) -> Result<(Option<String>, Option<String>, bool), ExtractError> {
+    let mut id: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut is_external = false;
+    for attr in e.attributes().flatten() {
+        if !matches!(
+            classify_ns(reader.resolve_attribute(attr.key).0),
+            OoxmlNsKind::Unbound
+        ) {
+            continue;
+        }
+        match attr.key.local_name().as_ref() {
+            b"Id" => {
+                id = attr
+                    .unescape_value()
+                    .ok()
+                    .map(|v| v.into_owned())
+                    .filter(|s| !s.is_empty());
+            }
+            b"Target" => {
+                target = attr
+                    .unescape_value()
+                    .ok()
+                    .map(|v| v.into_owned())
+                    .filter(|s| !s.is_empty());
+            }
+            b"TargetMode" => {
+                if let Ok(mode) = attr.unescape_value() {
+                    is_external = mode.eq_ignore_ascii_case("External");
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((id, target, is_external))
+}
+
+fn find_entry_by_path<'a>(
+    entries: &'a [ZipEntryMeta],
+    by_name: &HashMap<&str, &'a ZipEntryMeta>,
+    path: &str,
+) -> Option<&'a ZipEntryMeta> {
+    if let Some(&exact) = by_name.get(path) {
+        return Some(exact);
+    }
+    entries.iter().find(|e| e.name.eq_ignore_ascii_case(path))
 }
 
 pub fn extract_ooxml_text(
@@ -756,21 +1212,77 @@ pub fn extract_ooxml_text(
             Ok(out)
         }
         OoxmlKind::Pptx => {
-            let mut slides: Vec<(u32, &ZipEntryMeta)> = entries
-                .iter()
-                .filter_map(|e| {
-                    parse_numbered_xml_suffix(&e.name, "ppt/slides/slide").map(|n| (n, e))
-                })
-                .collect();
-            slides.sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
-            if slides.is_empty() {
-                return Err(ExtractError::MalformedInput(
-                    "PPTX archive is missing slide XML parts".to_string(),
-                ));
-            }
+            let presentation = find_entry_by_path(&entries, &by_name, "ppt/presentation.xml");
+            let presentation_rels =
+                find_entry_by_path(&entries, &by_name, "ppt/_rels/presentation.xml.rels");
+
+            let slides: Vec<&ZipEntryMeta> = if let Some(pres_entry) = presentation {
+                let pres_xml =
+                    read_zip_entry_xml(input, pres_entry, &mut total_decompressed, limits, cancel)?;
+                let rel_ids = parse_pptx_presentation_rel_ids(&pres_xml, limits, cancel)?;
+                let rels_map = if let Some(rels_entry) = presentation_rels {
+                    let rels_xml = read_zip_entry_xml(
+                        input,
+                        rels_entry,
+                        &mut total_decompressed,
+                        limits,
+                        cancel,
+                    )?;
+                    parse_rels_targets(&rels_xml, limits, cancel)?
+                } else if !rel_ids.is_empty() {
+                    return Err(ExtractError::MalformedInput(
+                        "PPTX archive is missing ppt/_rels/presentation.xml.rels".to_string(),
+                    ));
+                } else {
+                    HashMap::new()
+                };
+
+                let mut ordered = Vec::with_capacity(rel_ids.len());
+                for rid in rel_ids {
+                    let Some((target, is_external)) = rels_map.get(&rid) else {
+                        return Err(ExtractError::MalformedInput(format!(
+                            "PPTX slide relationship '{rid}' not found"
+                        )));
+                    };
+                    if *is_external {
+                        return Err(ExtractError::UnsupportedFormat(
+                            "external PPTX slide relationship is not supported".to_string(),
+                        ));
+                    }
+                    let resolved_path = normalize_ooxml_target("ppt", target)?;
+                    let Some(slide_entry) = find_entry_by_path(&entries, &by_name, &resolved_path)
+                    else {
+                        return Err(ExtractError::MalformedInput(format!(
+                            "PPTX slide target '{resolved_path}' missing from archive"
+                        )));
+                    };
+                    ordered.push(slide_entry);
+                }
+                ordered
+            } else {
+                if presentation_rels.is_some() {
+                    return Err(ExtractError::MalformedInput(
+                        "PPTX archive is missing ppt/presentation.xml".to_string(),
+                    ));
+                }
+                let mut fallback_slides: Vec<(u32, &ZipEntryMeta)> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        parse_numbered_xml_suffix(&e.name, "ppt/slides/slide").map(|n| (n, e))
+                    })
+                    .collect();
+                fallback_slides
+                    .sort_by(|(na, a), (nb, b)| na.cmp(nb).then_with(|| a.name.cmp(&b.name)));
+                if fallback_slides.is_empty() {
+                    return Err(ExtractError::MalformedInput(
+                        "PPTX archive is missing slide XML parts".to_string(),
+                    ));
+                }
+                fallback_slides.into_iter().map(|(_, e)| e).collect()
+            };
 
             let mut out = String::new();
-            for (_, slide) in slides {
+            for slide in slides {
                 let xml =
                     read_zip_entry_xml(input, slide, &mut total_decompressed, limits, cancel)?;
                 let text = extract_pptx_slide_xml(&xml, limits, &mut expanded_remaining, cancel)?;

@@ -808,6 +808,122 @@ mod tests {
     }
 
     #[test]
+    fn resolves_ooxml_namespaces_and_extracts_pptx_slides_in_presentation_order() {
+        // 1. PPTX slides ordered via ppt/presentation.xml + _rels/presentation.xml.rels (slide2 before slide1),
+        // using custom prefix `d:` bound to the DrawingML namespace and default namespace on DOCX/XLSX.
+        let pres_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <pres:presentation xmlns:pres="http://schemas.openxmlformats.org/presentationml/2006/main"
+                               xmlns:rel="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <pres:sldIdLst>
+                <pres:sldId id="257" rel:id="rId2"/>
+                <pres:sldId id="256" rel:id="rId1"/>
+              </pres:sldIdLst>
+            </pres:presentation>"#;
+        let pres_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="/ppt/slides/slide2.xml"/>
+            </Relationships>"#;
+        let slide1 =
+            br#"<pres:sld xmlns:pres="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                  xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <pres:cSld><pres:spTree><pres:sp><pres:txBody>
+              <d:p><d:r><d:t>Logical Second</d:t></d:r></d:p>
+            </pres:txBody></pres:sp></pres:spTree></pres:cSld></pres:sld>"#;
+        let slide2 =
+            br#"<pres:sld xmlns:pres="http://schemas.openxmlformats.org/presentationml/2006/main"
+                                  xmlns:d="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <pres:cSld><pres:spTree><pres:sp><pres:txBody>
+              <d:p><d:r><d:t>Logical First</d:t></d:r></d:p>
+            </pres:txBody></pres:sp></pres:spTree></pres:cSld></pres:sld>"#;
+
+        let reordered_pptx = build_test_zip(
+            &[
+                ("ppt/presentation.xml", pres_xml),
+                ("ppt/_rels/presentation.xml.rels", pres_rels),
+                ("ppt/slides/slide1.xml", slide1),
+                ("ppt/slides/slide2.xml", slide2),
+            ],
+            ZipCompressionMode::Deflate,
+        );
+        let pptx_res = extract_text(
+            &reordered_pptx,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "reordered.pptx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pptx_res.excerpt, "Logical First\nLogical Second");
+
+        // 2. DOCX & XLSX using arbitrary namespace prefixes extract cleanly
+        let prefixed_docx = build_test_zip(
+            &[(
+                "word/document.xml",
+                br#"<doc:document xmlns:doc="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                    <doc:body><doc:p><doc:r><doc:t>Prefixed DOCX</doc:t></doc:r></doc:p></doc:body>
+                  </doc:document>"#,
+            )],
+            ZipCompressionMode::Deflate,
+        );
+        let docx_res = extract_text(
+            &prefixed_docx,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "prefixed.docx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(docx_res.excerpt, "Prefixed DOCX");
+
+        let prefixed_xlsx = build_test_zip(
+            &[
+                (
+                    "xl/sharedStrings.xml",
+                    br#"<ss:sst xmlns:ss="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><ss:si><ss:t>CellVal</ss:t></ss:si></ss:sst>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    br#"<ss:worksheet xmlns:ss="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><ss:sheetData><ss:row><ss:c t="s"><ss:v>0</ss:v></ss:c></ss:row></ss:sheetData></ss:worksheet>"#,
+                ),
+            ],
+            ZipCompressionMode::Deflate,
+        );
+        let xlsx_res = extract_text(
+            &prefixed_xlsx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "prefixed.xlsx",
+            1000,
+            &ExtractLimits::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(xlsx_res.excerpt, "CellVal");
+
+        // 3. Unsupported bound root namespace must fail closed instead of returning empty excerpt
+        let bad_ns_pptx = build_test_zip(
+            &[(
+                "ppt/slides/slide1.xml",
+                br#"<x:sld xmlns:x="http://example.com/unsupported" xmlns:d="http://example.com/unsupported"><d:p><d:t>Hidden</d:t></d:p></x:sld>"#,
+            )],
+            ZipCompressionMode::Store,
+        );
+        assert!(matches!(
+            extract_text(
+                &bad_ns_pptx,
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "bad-ns.pptx",
+                1000,
+                &ExtractLimits::default(),
+                None,
+            ),
+            Err(ExtractError::UnsupportedFormat(_))
+        ));
+    }
+
+    #[test]
     fn cooperative_cancellation_stops_extraction() {
         let cancel = AtomicBool::new(true);
         assert_eq!(
