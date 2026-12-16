@@ -257,7 +257,7 @@ fn validate_identifier(
     if trimmed.is_empty() {
         return Err(ValidationError::EmptyField { field });
     }
-    if value.len() > max_len {
+    if value.chars().count() > max_len {
         return Err(ValidationError::FieldTooLong {
             field,
             max: max_len,
@@ -275,7 +275,7 @@ fn validate_archive_path(path: &str) -> Result<(), ValidationError> {
             field: "entries[].archivePath",
         });
     }
-    if path.len() > MAX_PATH_LEN {
+    if path.chars().count() > MAX_PATH_LEN {
         return Err(ValidationError::FieldTooLong {
             field: "entries[].archivePath",
             max: MAX_PATH_LEN,
@@ -655,5 +655,61 @@ mod tests {
         assert_eq!(sanitize_correlation_id(Some("bad space")), None);
         let too_long = "a".repeat(MAX_CORRELATION_ID_LEN + 1);
         assert_eq!(sanitize_correlation_id(Some(&too_long)), None);
+    }
+
+    #[test]
+    fn counts_unicode_characters_for_schema_length_bounds() {
+        // 50 Japanese chars = 150 UTF-8 bytes (> MAX_ID_LEN bytes, <= MAX_ID_LEN chars)
+        let mut dlp: DlpScanRequest = serde_json::from_value(valid_dlp_request_json()).unwrap();
+        dlp.rules[0].rule_name = "機密検知ルール".repeat(8) + "あいう"; // 51 chars, 153 bytes
+        assert!(dlp.validate().is_ok());
+
+        dlp.rules[0].rule_name = "あ".repeat(MAX_ID_LEN);
+        assert!(dlp.validate().is_ok());
+        dlp.rules[0].rule_name = "あ".repeat(MAX_ID_LEN + 1);
+        assert!(matches!(
+            dlp.validate(),
+            Err(ValidationError::FieldTooLong {
+                field: "rules[].ruleName",
+                max: MAX_ID_LEN
+            })
+        ));
+
+        let mut ext: ExtractTextRequest =
+            serde_json::from_value(valid_extract_request_json()).unwrap();
+        ext.file_name = "書".repeat(MAX_PATH_LEN);
+        assert!(ext.validate().is_ok());
+        ext.file_name = "書".repeat(MAX_PATH_LEN + 1);
+        assert!(matches!(
+            ext.validate(),
+            Err(ValidationError::FieldTooLong {
+                field: "fileName",
+                max: MAX_PATH_LEN
+            })
+        ));
+
+        let mut zip: ZipBuildRequest = serde_json::from_value(valid_zip_request_json()).unwrap();
+        zip.entries[0].archive_path = "書".repeat(MAX_PATH_LEN);
+        zip.entries[0].object_key = "鍵".repeat(MAX_OBJECT_KEY_LEN);
+        assert!(zip.validate().is_ok());
+
+        zip.entries[0].archive_path = "書".repeat(MAX_PATH_LEN + 1);
+        assert!(matches!(
+            zip.validate(),
+            Err(ValidationError::FieldTooLong {
+                field: "entries[].archivePath",
+                max: MAX_PATH_LEN
+            })
+        ));
+
+        zip.entries[0].archive_path = "docs/ok.txt".to_string();
+        zip.entries[0].object_key = "鍵".repeat(MAX_OBJECT_KEY_LEN + 1);
+        assert!(matches!(
+            zip.validate(),
+            Err(ValidationError::FieldTooLong {
+                field: "entries[].objectKey",
+                max: MAX_OBJECT_KEY_LEN
+            })
+        ));
     }
 }

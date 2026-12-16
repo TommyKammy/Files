@@ -36,10 +36,11 @@ function matchesSchema(value, schema, label = '$') {
   }
 
   if (typeof value === 'string') {
-    if (schema.minLength !== undefined && value.length < schema.minLength) {
+    const charCount = [...value].length;
+    if (schema.minLength !== undefined && charCount < schema.minLength) {
       errors.push(`${label}: shorter than minLength ${schema.minLength}`);
     }
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) {
+    if (schema.maxLength !== undefined && charCount > schema.maxLength) {
       errors.push(`${label}: longer than maxLength ${schema.maxLength}`);
     }
     if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) {
@@ -176,6 +177,17 @@ assert(
   matchesSchema({ ...baseExtract, payloadBase64: 'aGVsbG8=', extra: true }, extractSchema).length >
     0,
   'unknown property must fail schema validation'
+);
+
+// Non-ASCII character boundary matching Rust chars().count()
+assert.deepEqual(
+  matchesSchema({ ...baseExtract, fileName: '書'.repeat(512), payloadBase64: 'aGVsbG8=' }, extractSchema),
+  []
+);
+assert(
+  matchesSchema({ ...baseExtract, fileName: '書'.repeat(513), payloadBase64: 'aGVsbG8=' }, extractSchema)
+    .length > 0,
+  '513-char fileName must fail schema validation'
 );
 
 console.log(`Verified ${files.length} JSON schemas and extract.request exclusivity constraints.`);
