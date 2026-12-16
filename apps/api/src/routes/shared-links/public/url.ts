@@ -307,24 +307,59 @@ export function registerPublicShareUrlRoutes(routes: Hono<OidcHonoEnv>) {
         ? 'text/plain; charset=utf-8'
         : fileRow.mime_type ?? 'application/octet-stream';
 
-    const signed =
-      intent === 'preview' && effectivePreviewOnly
-        ? await issueSingleUsePreviewUrl(c.env, c.env.DB, {
-            objectKey: fileRow.r2_object_key,
-            tenantId: link.tenant_id,
-            disposition: safeDisposition,
-            filename: fileRow.name,
-            contentType: safeContentType,
-          })
-        : await issueSignedStorageUrl(c.env, {
-            method: 'GET',
-            objectKey: fileRow.r2_object_key,
-            tenantId: link.tenant_id,
-            expiresInSeconds: PREVIEW_URL_TTL_SECONDS,
-            disposition: safeDisposition,
-            filename: fileRow.name,
-            contentType: safeContentType,
-          });
+    if (dlpProfile === 'required' && !dlpCheck.inspectedEtag) {
+      await c.env.DB.batch([
+        buildAuditLogStmt(c.env.DB, {
+          tenantId: link.tenant_id,
+          actorId: user?.id ?? null,
+          actorEmail: user?.email ?? null,
+          actorIp: clientIp,
+          action: 'shared_link.download_blocked',
+          targetType: 'file',
+          targetId: fileRow.id,
+          classificationSnapshot: dlpCheck.classification,
+          status: 'blocked',
+          metadata: {
+            linkId: link.id,
+            reason: 'missing_inspected_object_etag',
+            dlpProfile,
+          },
+          nowIso,
+        }),
+      ]);
+      return c.json(
+        {
+          error: 'Unable to bind inspected object identity for required delivery',
+          code: 'UNAVAILABLE',
+        },
+        503
+      );
+    }
+
+    const expectedEtag = dlpProfile === 'required' ? dlpCheck.inspectedEtag : undefined;
+    const useEtagBoundPreviewStream =
+      (intent === 'preview' && effectivePreviewOnly) ||
+      (Boolean(expectedEtag) && c.env.STORAGE_MODE === 's3_presigned');
+
+    const signed = useEtagBoundPreviewStream
+      ? await issueSingleUsePreviewUrl(c.env, c.env.DB, {
+          objectKey: fileRow.r2_object_key,
+          tenantId: link.tenant_id,
+          disposition: safeDisposition,
+          filename: fileRow.name,
+          contentType: safeContentType,
+          expectedEtag,
+        })
+      : await issueSignedStorageUrl(c.env, {
+          method: 'GET',
+          objectKey: fileRow.r2_object_key,
+          tenantId: link.tenant_id,
+          expiresInSeconds: PREVIEW_URL_TTL_SECONDS,
+          disposition: safeDisposition,
+          filename: fileRow.name,
+          contentType: safeContentType,
+          expectedEtag,
+        });
 
     const requireWatermark =
       link.require_watermark === 1 ||

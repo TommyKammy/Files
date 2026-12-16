@@ -148,6 +148,12 @@ export function validateCustomPattern(pattern: unknown): string | null {
   return null;
 }
 
+function hasJsAsciiClassOrBoundary(pattern: string): boolean {
+  // JS RegExp without `/u` treats \b/\B/\w/\W/\d/\D as ASCII, whereas Rust `regex`
+  // enables Unicode properties by default (e.g. `\bSECRET\b` around Japanese text).
+  return /(^|[^\\])(?:\\\\)*\\[bBwWdD]/.test(pattern);
+}
+
 export function partitionDlpRulesForEngine(rules: readonly DlpRuleSpec[]): {
   engineRules: DlpRuleSpec[];
   legacyZeroLengthRules: DlpRuleSpec[];
@@ -159,7 +165,10 @@ export function partitionDlpRulesForEngine(rules: readonly DlpRuleSpec[]): {
       engineRules.push(rule);
       continue;
     }
-    if (validateCustomPattern(rule.customPattern) === null) {
+    if (
+      validateCustomPattern(rule.customPattern) === null &&
+      !hasJsAsciiClassOrBoundary(rule.customPattern ?? '')
+    ) {
       engineRules.push(rule);
     } else if (validateCustomPatternSafety(rule.customPattern) === null) {
       legacyZeroLengthRules.push(rule);

@@ -112,7 +112,7 @@ export type FileContentDeliveryResult =
   | { ok: true; body: FileContentDeliveryBody; effectiveClassification: ClassificationLabel }
   | {
       ok: false;
-      status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
+      status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 502 | 503 | 504;
       body: { error: string; code?: string };
     };
 
@@ -157,10 +157,11 @@ export type DeliveryDlpOutcome =
       dlpProfile: InspectionProfile;
       dlpDegraded: boolean;
       dlpErrorCode?: string;
+      inspectedEtag?: string;
     }
   | {
       ok: false;
-      status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
+      status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 502 | 503 | 504;
       body: { error: string; code?: string };
     };
 
@@ -197,7 +198,7 @@ async function recordDeliveryDlpBlocked(input: {
   classification: ClassificationLabel;
   errorCode: string;
   reason: string;
-  status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504;
+  status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 502 | 503 | 504;
   message: string;
   nowIso: string;
 }): Promise<DeliveryDlpOutcome> {
@@ -263,7 +264,7 @@ export async function inspectBufferedDeliveryContentWithDlp(input: {
   const recordBlocked = (
     errorCode: string,
     reason: string,
-    status: 400 | 403 | 404 | 413 | 422 | 500 | 502 | 503 | 504,
+    status: 400 | 403 | 404 | 409 | 413 | 422 | 500 | 502 | 503 | 504,
     message: string
   ) =>
     recordDeliveryDlpBlocked({
@@ -472,6 +473,7 @@ export async function inspectStorageObjectForDeliveryDlp(input: {
 
   let objBytes: Uint8Array | null = null;
   let knownByteLength: number | null = null;
+  let inspectedEtag: string | undefined;
 
   if (canContentEngineExtract(contentType, fileName)) {
     const head = await env.BUCKET.head(objectKey);
@@ -489,6 +491,7 @@ export async function inspectStorageObjectForDeliveryDlp(input: {
     }
 
     knownByteLength = head.size;
+    inspectedEtag = head.etag;
     if (head.size <= DELIVERY_EXTRACT_MAX_BYTES) {
       if (head.size === 0) {
         objBytes = new Uint8Array(0);
@@ -508,13 +511,30 @@ export async function inspectStorageObjectForDeliveryDlp(input: {
             dlpErrorCode: 'OBJECT_MISSING',
           };
         }
+        if (profile === 'required' && head.etag && obj.etag && head.etag !== obj.etag) {
+          return recordDeliveryDlpBlocked({
+            env,
+            tenantId,
+            actor,
+            fileId,
+            intent,
+            profile,
+            classification,
+            errorCode: 'OBJECT_MODIFIED_AFTER_INSPECTION',
+            reason: 'object_etag_changed_during_read',
+            status: 409,
+            message: 'File content changed during required security inspection',
+            nowIso,
+          });
+        }
+        inspectedEtag = obj.etag || head.etag;
         objBytes = new Uint8Array(await obj.arrayBuffer());
         knownByteLength = objBytes.byteLength;
       }
     }
   }
 
-  return inspectBufferedDeliveryContentWithDlp({
+  const outcome = await inspectBufferedDeliveryContentWithDlp({
     env,
     tenantId,
     actor,
@@ -528,6 +548,13 @@ export async function inspectStorageObjectForDeliveryDlp(input: {
     bytes: objBytes,
     knownByteLength,
   });
+  if (!outcome.ok) {
+    return outcome;
+  }
+  return {
+    ...outcome,
+    ...(inspectedEtag ? { inspectedEtag } : {}),
+  };
 }
 
 async function inspectDeliveryContentWithDlp(input: {
@@ -683,18 +710,53 @@ export async function deliverFileContent(
     ((watermarkIfConfidential || row.require_wm === 1) &&
       dlpCheck.classification === 'confidential');
 
+  if (dlpProfile === 'required' && !dlpCheck.inspectedEtag) {
+    await env.DB.batch([
+      buildAuditLogStmt(env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: dlpCheck.classification,
+        status: 'blocked',
+        metadata: {
+          intent,
+          profile: dlpCheck.dlpProfile,
+          reason: 'missing_inspected_object_etag',
+          errorCode: 'UNAVAILABLE',
+        },
+        nowIso,
+      }),
+    ]);
+    return {
+      ok: false,
+      status: 503,
+      body: {
+        error: 'Unable to bind inspected object identity for required delivery',
+        code: 'UNAVAILABLE',
+      },
+    };
+  }
+
+  const expectedEtag = dlpProfile === 'required' ? dlpCheck.inspectedEtag : undefined;
   const previewStreamOnly =
     intent === 'preview' &&
     (forceWatermark ||
       (watermarkIfConfidential && dlpCheck.classification === 'confidential') ||
       !canDownload);
-  const signedGet = previewStreamOnly
+  const useEtagBoundPreviewStream =
+    previewStreamOnly || (Boolean(expectedEtag) && env.STORAGE_MODE === 's3_presigned');
+  const signedGet = useEtagBoundPreviewStream
     ? await issueSingleUsePreviewUrl(env, env.DB, {
         objectKey: row.r2_object_key,
         tenantId: user.tenantId,
         disposition,
         filename: row.name,
         contentType,
+        expectedEtag,
       })
     : await issueSignedStorageUrl(env, {
         method: 'GET',
@@ -704,6 +766,7 @@ export async function deliverFileContent(
         disposition,
         filename: row.name,
         contentType,
+        expectedEtag,
       });
 
   await env.DB.batch([

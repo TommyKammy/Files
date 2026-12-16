@@ -11,6 +11,10 @@ import {
 
 export const storageProxyRoutes = new Hono<OidcHonoEnv>();
 
+function isR2ObjectBody(obj: R2Object | R2ObjectBody): obj is R2ObjectBody {
+  return 'body' in obj && obj.body !== undefined && obj.body !== null;
+}
+
 async function verifyProxyRequest(
   c: { env: Env; req: { method: string; query: (k: string) => string | undefined } },
   expectedMethod: 'PUT' | 'GET'
@@ -23,6 +27,7 @@ async function verifyProxyRequest(
       disposition: 'inline' | 'attachment';
       filename: string;
       contentType: string;
+      expectedEtag: string | null;
     }
   | { ok: false; status: 400 | 403; error: string }
 > {
@@ -37,6 +42,7 @@ async function verifyProxyRequest(
   const dispositionRaw = c.req.query('disposition') ?? '';
   const filename = c.req.query('filename') ?? '';
   const contentType = c.req.query('contentType') ?? '';
+  const expectedEtag = expectedMethod === 'GET' ? (c.req.query('etag') ?? '') : '';
   const sig = c.req.query('sig') ?? '';
 
   if (!objectKey || !tenantId || !expiresAt || !sig) {
@@ -65,6 +71,7 @@ async function verifyProxyRequest(
     disposition: dispositionRaw,
     filename,
     contentType,
+    ...(expectedEtag ? { expectedEtag } : {}),
   });
   if (!timingSafeEqual(sig, expectedSig)) {
     return { ok: false, status: 403, error: 'Invalid proxy signature' };
@@ -85,6 +92,7 @@ async function verifyProxyRequest(
     disposition,
     filename: filename || objectKey.split('/').pop() || 'file',
     contentType: contentType || 'application/octet-stream',
+    expectedEtag: expectedEtag || null,
   };
 }
 
@@ -164,8 +172,27 @@ storageProxyRoutes.get('/preview-stream', async (c) => {
     );
   }
 
-  const object = await c.env.BUCKET.get(claims.objectKey);
+  const object = claims.expectedEtag
+    ? await c.env.BUCKET.get(claims.objectKey, {
+        onlyIf: { etagMatches: claims.expectedEtag },
+      })
+    : await c.env.BUCKET.get(claims.objectKey);
   if (!object) {
+    return c.json({ error: 'Object not found' }, 404);
+  }
+  if (
+    !isR2ObjectBody(object) ||
+    (claims.expectedEtag && object.etag !== claims.expectedEtag)
+  ) {
+    if (claims.expectedEtag) {
+      return c.json(
+        {
+          error: 'File content changed after required security inspection',
+          code: 'OBJECT_MODIFIED_AFTER_INSPECTION',
+        },
+        409
+      );
+    }
     return c.json({ error: 'Object not found' }, 404);
   }
 
@@ -196,8 +223,27 @@ storageProxyRoutes.get('/proxy', async (c) => {
     return c.json({ error: verified.error }, verified.status);
   }
 
-  const object = await c.env.BUCKET.get(verified.objectKey);
+  const object = verified.expectedEtag
+    ? await c.env.BUCKET.get(verified.objectKey, {
+        onlyIf: { etagMatches: verified.expectedEtag },
+      })
+    : await c.env.BUCKET.get(verified.objectKey);
   if (!object) {
+    return c.json({ error: 'Object not found' }, 404);
+  }
+  if (
+    !isR2ObjectBody(object) ||
+    (verified.expectedEtag && object.etag !== verified.expectedEtag)
+  ) {
+    if (verified.expectedEtag) {
+      return c.json(
+        {
+          error: 'File content changed after required security inspection',
+          code: 'OBJECT_MODIFIED_AFTER_INSPECTION',
+        },
+        409
+      );
+    }
     return c.json({ error: 'Object not found' }, 404);
   }
 

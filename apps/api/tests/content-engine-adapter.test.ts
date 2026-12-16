@@ -22,6 +22,7 @@ import {
 } from '../src/services/content-engine-zip';
 import {
   evaluateDlpRulesForFile,
+  scanText,
   validateCustomPattern,
 } from '../src/services/dlp-scanner';
 import type { OidcEnv } from '../src/types/oidc';
@@ -1668,5 +1669,228 @@ describe('Content Engine Control Plane Adapter & Fault Isolation (Issue 1.4)', (
     );
     expect(evalMixed.matchedRuleIds).toContain('ce-rule-legacy-zero');
     expect(forwardedRuleIds.filter((id) => id === 'ce-rule-legacy-zero')).toEqual([]);
+  });
+
+  it('PR #10 regression: preserves JS custom-regex word-boundary semantics, normalizes Windows drive-like ZIP paths, and binds required URLs to inspected ETag', async () => {
+    // 1. Word-boundary custom regex (`\bSECRET\b`) matches Japanese-adjacent text consistently with scanText
+    expect(scanText('custom_regex', '\\bSECRET\\b', '顧客SECRET情報').matched).toBe(true);
+    await env.DB.prepare(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern_type, custom_pattern, action, enabled, created_by)
+       VALUES ('ce-rule-jp-wb', ?, 'JP Word Boundary', 'custom_regex', '\\bSECRET\\b', 'escalate_confidential', 1, ?)`
+    )
+      .bind(TENANT_ID, OWNER_ID)
+      .run();
+
+    const forwardedRules: string[] = [];
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as {
+        operationId?: string;
+        rules?: Array<{ ruleId: string }>;
+      };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 15,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: '顧客SECRET情報',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      for (const r of reqBody.rules ?? []) {
+        forwardedRules.push(r.ruleId);
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'allow',
+          inputSha256: 'a'.repeat(64),
+          matched: false,
+          findings: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    const reqEnv = buildTestEnv({
+      CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+      CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+      CONTENT_ENGINE_DLP_PROFILE: 'required',
+    });
+
+    const wbOutcome = await evaluateDlpRulesForFile(
+      env.DB,
+      TENANT_ID,
+      { fileId: 'ce-file-1', fileName: 'spec.txt', excerpt: '顧客SECRET情報', actorId: OWNER_ID },
+      { env: reqEnv, profile: 'required' }
+    );
+    expect(wbOutcome.matchedRuleIds).toContain('ce-rule-jp-wb');
+    expect(wbOutcome.escalated).toBe(true);
+    expect(forwardedRules).not.toContain('ce-rule-jp-wb');
+
+    // Reset classification & delete word-boundary rule before testing clean delivery + ETag mutation guard
+    await env.DB.batch([
+      env.DB.prepare("UPDATE files SET classification = 'internal' WHERE id = 'ce-file-1'"),
+      env.DB.prepare("DELETE FROM dlp_rules WHERE id = 'ce-rule-jp-wb'"),
+    ]);
+
+    // 2. Drive-like prefixes (e.g. `Q: report.txt`, `C: folder/sub.txt`) normalize safely before Rust /v1/zip
+    const fakeZip = new TextEncoder().encode('PK\x03\x04colon-path-zip');
+    const fakeZipSha = await sha256Hex(fakeZip);
+    let sentArchivePaths: string[] = [];
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        entries?: Array<{ archivePath: string }>;
+      };
+      sentArchivePaths = (parsed.entries ?? []).map((e) => e.archivePath);
+      return new Response(fakeZip, {
+        status: 200,
+        headers: {
+          'content-type': 'application/zip',
+          'x-content-sha256': fakeZipSha,
+        },
+      });
+    });
+
+    const colonZipRes = await buildZipArchiveWithAdapter(
+      {
+        CONTENT_ENGINE_BASE_URL: ENGINE_URL,
+        CONTENT_ENGINE_INTERNAL_TOKEN: ENGINE_TOKEN,
+        CONTENT_ENGINE_ZIP_MODE: 'required',
+      },
+      {
+        tenantId: TENANT_ID,
+        operationId: 'zip-colon-prefix',
+        maxTotalBytes: 1024 * 1024,
+        entries: [
+          { path: 'Q: report.txt', data: new TextEncoder().encode('ok') },
+          { path: 'C: folder/sub.txt', data: new TextEncoder().encode('ok') },
+        ],
+      }
+    );
+    expect(colonZipRes.usedEngine).toBe(true);
+    expect(sentArchivePaths).toEqual(['Q_ report.txt', 'C_ folder/sub.txt']);
+
+    // 3. Required-profile URLs bind to inspected ETag and fail closed (409, 0 bytes) if R2 object mutates before fetch
+    resetContentEngineClientsForTests();
+    setContentEngineFetchForTests(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const reqBody = JSON.parse(String(init?.body ?? '{}')) as { operationId?: string };
+      if (url.endsWith('/v1/extract')) {
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: reqBody.operationId,
+            extractor: 'plain_text',
+            charCount: 34,
+            truncated: false,
+            inputSha256: '0'.repeat(64),
+            excerpt: 'Normal internal specification text',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          schemaVersion: 1,
+          operationId: reqBody.operationId,
+          profile: 'required',
+          outcome: 'allow',
+          inputSha256: 'a'.repeat(64),
+          matched: false,
+          findings: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    });
+
+    try {
+      const downloadUrlRes = await app.fetch(
+        new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=download', {
+          headers: authHeaders(VIEWER_ID),
+        }),
+        reqEnv
+      );
+      expect(downloadUrlRes.status).toBe(200);
+      const { url: downloadUrl } = (await downloadUrlRes.json()) as { url: string };
+      expect(downloadUrl).toContain('etag=');
+
+      const previewUrlRes = await app.fetch(
+        new Request('http://127.0.0.1:8787/api/files/ce-file-1/content-url?intent=preview', {
+          headers: authHeaders(VIEWER_ID),
+        }),
+        reqEnv
+      );
+      expect(previewUrlRes.status).toBe(200);
+      const { url: previewUrl } = (await previewUrlRes.json()) as { url: string };
+      expect(previewUrl).toContain('etag=');
+
+      const adminInspectRes = await inspectAdminContentFile(
+        reqEnv,
+        {
+          id: OWNER_ID,
+          tenantId: TENANT_ID,
+          email: 'ce-owner@ce.example.com',
+          displayName: 'CE Owner',
+          role: 'sys_admin',
+          userType: 'member',
+          ipAddress: '127.0.0.1',
+        },
+        'ce-file-1',
+        'verify preview stream etag binding'
+      );
+      expect(adminInspectRes.url).toContain('/api/storage/preview-stream');
+
+      // Fetching download URL before object mutation succeeds with inspected content
+      const validFetch = await app.fetch(
+        new Request(`http://127.0.0.1:8787${downloadUrl}`),
+        reqEnv
+      );
+      expect(validFetch.status).toBe(200);
+      expect(await validFetch.text()).toBe('Normal internal specification text');
+
+      // Mutate R2 object after inspection (simulating stale PUT URL overwrite)
+      await env.BUCKET.put(
+        `tenants/${TENANT_ID}/ce/sample.txt`,
+        new TextEncoder().encode('MUTATED UNINSPECTED 4111-1111-1111-1111 PAYLOAD')
+      );
+
+      const staleDownloadFetch = await app.fetch(
+        new Request(`http://127.0.0.1:8787${downloadUrl}`),
+        reqEnv
+      );
+      expect(staleDownloadFetch.status).toBe(409);
+      const staleDlBody = (await staleDownloadFetch.json()) as { code?: string };
+      expect(staleDlBody.code).toBe('OBJECT_MODIFIED_AFTER_INSPECTION');
+
+      const stalePreviewProxyFetch = await app.fetch(
+        new Request(`http://127.0.0.1:8787${previewUrl}`),
+        reqEnv
+      );
+      expect(stalePreviewProxyFetch.status).toBe(409);
+      const stalePvProxyBody = (await stalePreviewProxyFetch.json()) as { code?: string };
+      expect(stalePvProxyBody.code).toBe('OBJECT_MODIFIED_AFTER_INSPECTION');
+
+      const stalePreviewStreamFetch = await app.fetch(
+        new Request(`http://127.0.0.1:8787${adminInspectRes.url}`),
+        reqEnv
+      );
+      expect(stalePreviewStreamFetch.status).toBe(409);
+      const stalePvStreamBody = (await stalePreviewStreamFetch.json()) as { code?: string };
+      expect(stalePvStreamBody.code).toBe('OBJECT_MODIFIED_AFTER_INSPECTION');
+    } finally {
+      await env.BUCKET.put(
+        `tenants/${TENANT_ID}/ce/sample.txt`,
+        new TextEncoder().encode('Normal internal specification text')
+      );
+    }
   });
 });

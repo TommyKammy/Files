@@ -10,6 +10,14 @@ import { buildZipArchive, type ZipEntryInput } from './zip-builder';
 
 export const CONTENT_ENGINE_MAX_ARCHIVE_PATH_LEN = 8192;
 
+export function normalizeEngineArchivePath(rawPath: string): string {
+  const normalized = rawPath.replace(/\\/g, '/');
+  if (/^[A-Za-z]:/.test(normalized)) {
+    return `${normalized[0]}_${normalized.slice(2)}`;
+  }
+  return normalized;
+}
+
 export interface AdapterZipBuildInput {
   tenantId: string;
   operationId: string;
@@ -58,7 +66,7 @@ export async function buildZipArchiveWithAdapter(
     compression: 'deflate' as const,
     maxTotalBytes: input.maxTotalBytes,
     entries: input.entries.map((entry) => ({
-      archivePath: entry.path,
+      archivePath: normalizeEngineArchivePath(entry.path),
       data: entry.data,
       modifiedAt: entry.lastModified,
     })),
