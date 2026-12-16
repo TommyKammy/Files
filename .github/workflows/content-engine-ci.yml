@@ -1,0 +1,55 @@
+name: Content Engine CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  rust-content-engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/content-engine
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path services/content-engine/Cargo.toml --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked
+
+      - name: Verify contract JSON schemas
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          node -e '
+          const fs = require("fs");
+          const path = require("path");
+          const dir = "services/content-engine/contracts/v1";
+          const files = fs.readdirSync(dir).filter(f => f.endsWith(".schema.json"));
+          if (files.length < 6) throw new Error("Expected at least 6 schema files");
+          for (const f of files) {
+            const schema = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+            if (schema.$schema !== "https://json-schema.org/draft/2020-12/schema") {
+              throw new Error(`Unexpected $schema in ${f}: ${schema.$schema}`);
+            }
+            if (f.includes(".request.") && schema.additionalProperties !== false) {
+              throw new Error(`Request schema ${f} must set additionalProperties: false`);
+            }
+          }
+          console.log("Verified schemas:", files.join(", "));
+          '

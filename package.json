@@ -13,7 +13,10 @@
     "db:migrate:local": "pnpm --filter @files/api exec wrangler d1 migrations apply files-local --local",
     "db:seed:local": "pnpm --filter @files/api exec wrangler d1 execute files-local --local --file scripts/seed-local.sql",
     "db:seed:1m": "node scripts/seed-d1-1m.mjs",
-    "db:bench": "node scripts/run-d1-benchmark.mjs"
+    "db:bench": "node scripts/run-d1-benchmark.mjs",
+    "rust:fmt:check": "cargo fmt --manifest-path services/content-engine/Cargo.toml --all -- --check",
+    "rust:clippy": "cargo clippy --manifest-path services/content-engine/Cargo.toml --workspace --all-targets -- -D warnings",
+    "rust:test": "cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

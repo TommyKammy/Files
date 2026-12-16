@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://files.example.invalid/schemas/content-engine/v1/health.response.schema.json",
+  "title": "ContentEngineHealthResponse",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "service",
+    "contractVersion",
+    "status",
+    "capabilities",
+    "limits"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "service": {
+      "type": "string",
+      "const": "files-content-engine"
+    },
+    "contractVersion": {
+      "type": "string",
+      "const": "1"
+    },
+    "status": {
+      "type": "string",
+      "minLength": 1
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["zip", "extract", "dlp"],
+      "properties": {
+        "zip": { "type": "boolean" },
+        "extract": { "type": "boolean" },
+        "dlp": { "type": "boolean" }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxBodyBytes", "requestTimeoutMs", "maxConcurrency"],
+      "properties": {
+        "maxBodyBytes": { "type": "integer", "minimum": 1 },
+        "requestTimeoutMs": { "type": "integer", "minimum": 100 },
+        "maxConcurrency": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}
