@@ -81,7 +81,7 @@ async fn health_returns_200_without_auth() {
     let health: HealthResponse = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(health.schema_version, SCHEMA_VERSION);
     assert_eq!(health.status, "ok");
-    assert!(!health.capabilities.zip);
+    assert!(health.capabilities.zip);
     assert!(!health.capabilities.extract);
     assert!(!health.capabilities.dlp);
     assert_eq!(health.limits.max_body_bytes, 1024 * 1024);
@@ -454,4 +454,186 @@ async fn unix_socket_refuses_to_unlink_active_listener_and_cleans_stale_socket()
     let _ = tx3.send(());
     handle3.await.unwrap().unwrap();
     assert!(!sock_path.exists());
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn v1_zip_builds_deflate_and_store_archives_with_sha256_seal() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+    let text_a = "Hello Enterprise Files! ".repeat(200);
+    let text_b = "日本語ドキュメント本文\n".repeat(50);
+
+    for compression in ["deflate", "store"] {
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "tenant-1",
+            "operationId": format!("op-zip-{compression}"),
+            "compression": compression,
+            "maxTotalBytes": 1024 * 1024,
+            "entries": [
+                {
+                    "archivePath": "docs/hello.txt",
+                    "sizeBytes": text_a.len(),
+                    "modifiedAt": "2026-12-16T09:00:00+09:00",
+                    "payloadBase64": B64.encode(text_a.as_bytes())
+                },
+                {
+                    "archivePath": "設計書/メモ.txt",
+                    "sizeBytes": text_b.len(),
+                    "payloadBase64": B64.encode(text_b.as_bytes())
+                },
+                {
+                    "archivePath": "empty.txt",
+                    "sizeBytes": 0,
+                    "payloadBase64": ""
+                }
+            ]
+        });
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/zip")
+                    .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(CORRELATION_ID_HEADER, format!("zip-{compression}-1"))
+                    .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/zip"
+        );
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(resp.headers().get("x-zip-entry-count").unwrap(), "3");
+        assert_eq!(
+            resp.headers().get("x-zip-compression").unwrap(),
+            compression
+        );
+        let header_sha = resp
+            .headers()
+            .get("x-content-sha256")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(body_bytes.starts_with(b"PK\x03\x04"));
+        assert_eq!(sha256_hex(&body_bytes), header_sha);
+        if compression == "deflate" {
+            assert!(body_bytes.len() < text_a.len() + text_b.len());
+        }
+    }
+}
+
+#[tokio::test]
+async fn v1_zip_rejects_invalid_base64_size_mismatch_zip_slip_and_bad_timestamp() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
+    let app = build_router(AppState::new(make_config(1024 * 1024, 8)));
+
+    let invalid_cases = [
+        serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "t1",
+            "operationId": "op-bad-b64",
+            "compression": "deflate",
+            "maxTotalBytes": 1024,
+            "entries": [{
+                "archivePath": "a.txt",
+                "sizeBytes": 3,
+                "payloadBase64": "!!!not-base64!!!"
+            }]
+        }),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "t1",
+            "operationId": "op-size-mismatch",
+            "compression": "deflate",
+            "maxTotalBytes": 1024,
+            "entries": [{
+                "archivePath": "a.txt",
+                "sizeBytes": 999,
+                "payloadBase64": B64.encode(b"abc")
+            }]
+        }),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "t1",
+            "operationId": "op-zip-slip",
+            "compression": "store",
+            "maxTotalBytes": 1024,
+            "entries": [{
+                "archivePath": "../escape.txt",
+                "sizeBytes": 3,
+                "payloadBase64": B64.encode(b"abc")
+            }]
+        }),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "t1",
+            "operationId": "op-bad-ts",
+            "compression": "store",
+            "maxTotalBytes": 1024,
+            "entries": [{
+                "archivePath": "a.txt",
+                "sizeBytes": 3,
+                "modifiedAt": "not-an-iso-timestamp",
+                "payloadBase64": B64.encode(b"abc")
+            }]
+        }),
+        serde_json::json!({
+            "schemaVersion": 1,
+            "tenantId": "t1",
+            "operationId": "op-non-ascii-ts",
+            "compression": "store",
+            "maxTotalBytes": 1024,
+            "entries": [{
+                "archivePath": "a.txt",
+                "sizeBytes": 3,
+                "modifiedAt": "2026-01-01T00:00:0éZ",
+                "payloadBase64": B64.encode(b"abc")
+            }]
+        }),
+    ];
+
+    for bad in invalid_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/zip")
+                    .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&bad).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: ApiErrorResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(err.code, "INVALID_REQUEST");
+    }
 }

@@ -292,6 +292,143 @@ assert(
   'builtin rule with non-null customPattern must fail schema validation'
 );
 
+// ZIP request schema entry source exclusivity and bounds
+const zipSchema = JSON.parse(
+  fs.readFileSync(path.join(schemaDir, 'zip.request.schema.json'), 'utf8')
+);
+const baseZip = {
+  schemaVersion: 1,
+  tenantId: 'tenant-1',
+  operationId: 'op-zip-1',
+  compression: 'deflate',
+  maxTotalBytes: 4096,
+};
+
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [
+        {
+          archivePath: '設計書/仕様.txt',
+          sizeBytes: 5,
+          payloadBase64: 'aGVsbG8=',
+        },
+      ],
+    },
+    zipSchema
+  ),
+  []
+);
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [
+        {
+          archivePath: 'docs/readme.txt',
+          sizeBytes: 128,
+          objectKey: 'tenants/t1/files/f1',
+          payloadBase64: null,
+        },
+      ],
+    },
+    zipSchema
+  ),
+  []
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: 'docs/a.txt', sizeBytes: 5 }],
+    },
+    zipSchema
+  ).length > 0,
+  'zip entry with neither source must fail'
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [
+        {
+          archivePath: 'docs/a.txt',
+          sizeBytes: 5,
+          payloadBase64: 'aGVsbG8=',
+          objectKey: 'tenants/t1/files/f1',
+        },
+      ],
+    },
+    zipSchema
+  ).length > 0,
+  'zip entry with both sources must fail'
+);
+assert.deepEqual(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [
+        {
+          archivePath: '設計書/empty.txt',
+          sizeBytes: 0,
+          payloadBase64: '',
+        },
+      ],
+    },
+    zipSchema
+  ),
+  []
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: 'docs/a.txt', sizeBytes: 5, payloadBase64: '' }],
+    },
+    zipSchema
+  ).length > 0,
+  'non-zero sizeBytes with empty payloadBase64 must fail'
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: 'docs/a.txt', sizeBytes: 0, payloadBase64: '   ' }],
+    },
+    zipSchema
+  ).length > 0,
+  'zero-byte entry with whitespace payloadBase64 must fail'
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: 'docs/a.txt', sizeBytes: 5, payloadBase64: '   ' }],
+    },
+    zipSchema
+  ).length > 0,
+  'zip entry with whitespace payloadBase64 must fail'
+);
+assert(
+  matchesSchema({ ...baseZip, maxTotalBytes: 0, entries: [{ archivePath: 'a.txt', sizeBytes: 1, payloadBase64: 'YQ==' }] }, zipSchema).length > 0,
+  'maxTotalBytes=0 must fail'
+);
+assert(
+  matchesSchema({ ...baseZip, entries: [] }, zipSchema).length > 0,
+  'empty entries must fail'
+);
+assert(
+  matchesSchema(
+    {
+      ...baseZip,
+      entries: [{ archivePath: '書'.repeat(513), sizeBytes: 5, payloadBase64: 'aGVsbG8=' }],
+    },
+    zipSchema
+  ).length > 0,
+  '513-char archivePath must fail'
+);
+
 console.log(
-  `Verified ${files.length} JSON schemas, extract.request exclusivity, and dlp-scan.request rule constraints.`
+  `Verified ${files.length} JSON schemas, extract.request, dlp-scan.request, and zip.request constraints.`
 );
