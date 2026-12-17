@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import { SpanKind, SpanStatusCode, isSpanContextValid } from '@opentelemetry/api';
 import { Hono } from 'hono';
 import type { Kysely } from 'kysely';
 import { sql } from 'kysely';
@@ -13,7 +15,23 @@ import {
   can,
   type ClassificationLabel,
 } from './domain/capabilities.js';
+import {
+  AuditCapacityExceededError,
+  type OutboxCapacityPolicy,
+} from './observability/audit-types.js';
+import type { OltpTelemetry } from './observability/otel.js';
+import type { RetracedPublisher } from './observability/retraced-publisher.js';
+import {
+  normalizeHttpRoute,
+  resolveSafeCorrelationId,
+} from './observability/telemetry-sanitizer.js';
 import { recordAuditLog } from './outbox/outbox-service.js';
+import {
+  decodeAuditCursor,
+  getAuthorizedAuditBacklog,
+  issueAuthorizedRetracedViewerToken,
+  listAuthorizedAuditEvents,
+} from './repositories/audit-repository.js';
 import {
   decodeKeysetCursor,
   listAndSearchAuthorizedFiles,
@@ -70,6 +88,9 @@ export interface OltpAppOptions {
    * Disabled by default; fail-closed unless explicitly enabled or custom `authenticate` is passed.
    */
   allowTestHeaderAuth?: boolean;
+  telemetry?: OltpTelemetry;
+  retracedPublisher?: RetracedPublisher;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -208,10 +229,96 @@ function sendWriteEnforcementResult(result: WriteEnforcement): Response {
 }
 
 export function createOltpApp(options: OltpAppOptions): Hono<{
-  Variables: { authUser: OltpAuthUser };
+  Variables: { authUser: OltpAuthUser; correlationId: string };
 }> {
-  const app = new Hono<{ Variables: { authUser: OltpAuthUser } }>();
-  const { db, boss } = options;
+  const app = new Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>();
+  const { db, boss, telemetry, retracedPublisher, auditCapacityPolicy } = options;
+
+  app.onError((err, c) => {
+    if (err instanceof AuditCapacityExceededError) {
+      c.header('Cache-Control', 'private, no-store');
+      return c.json(
+        {
+          error: err.message,
+          code: err.code,
+          haltReason: err.haltReason,
+        },
+        503
+      );
+    }
+    return c.json({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500);
+  });
+
+  app.use('*', async (c, next) => {
+    const startMs = Date.now();
+    const correlationId =
+      resolveSafeCorrelationId(c.req.header('x-request-id')) ?? crypto.randomUUID();
+    c.set('correlationId', correlationId);
+
+    const routeTemplate = normalizeHttpRoute(c.req.method, c.req.path);
+    const parentCtx = telemetry?.extractContext(c.req.raw.headers);
+    const spanHandle = telemetry?.startSpan(
+      `HTTP ${c.req.method} ${routeTemplate}`,
+      {
+        'http.method': c.req.method,
+        'http.route': routeTemplate,
+        'correlation.id': correlationId,
+      },
+      parentCtx,
+      SpanKind.SERVER
+    );
+
+    try {
+      await next();
+    } catch (err) {
+      if (spanHandle) {
+        telemetry?.recordExceptionSafe(spanHandle.span, err);
+      }
+      throw err;
+    } finally {
+      const durationMs = Math.max(0, Date.now() - startMs);
+      const statusCode = c.res?.status ?? 500;
+      try {
+        c.header('X-Request-Id', correlationId);
+        const spanCtx = spanHandle?.span.spanContext();
+        if (spanCtx && isSpanContextValid(spanCtx)) {
+          c.header('X-Trace-Id', spanCtx.traceId);
+        }
+      } catch {
+        // Ignore immutable response headers if any.
+      }
+      if (spanHandle) {
+        if (statusCode >= 500) {
+          spanHandle.span.setStatus({ code: SpanStatusCode.ERROR });
+        }
+        spanHandle.span.setAttribute('http.status_code', statusCode);
+        spanHandle.span.end();
+      }
+      telemetry?.recordHttpRequest({
+        method: c.req.method,
+        routeTemplate,
+        statusCode,
+        durationMs,
+      });
+      const spanCtx = spanHandle?.span.spanContext();
+      telemetry?.log(
+        statusCode >= 500 ? 'error' : statusCode >= 400 ? 'warn' : 'info',
+        'http.request',
+        {
+          correlationId,
+          ...(spanCtx && isSpanContextValid(spanCtx)
+            ? { traceId: spanCtx.traceId, spanId: spanCtx.spanId }
+            : {}),
+          fields: {
+            'http.method': c.req.method,
+            'http.route': routeTemplate,
+            'http.status_code': statusCode,
+            'duration.ms': durationMs,
+          },
+        }
+      );
+    }
+  });
 
   app.get('/health', async (c) => {
     try {
@@ -461,6 +568,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             name: body.name as string,
             classification,
             idempotencyKey,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
           },
           boss
         );
@@ -478,6 +587,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             targetType: denied.targetType,
             targetId: denied.targetId,
             status: 'blocked',
+            correlationId: c.get('correlationId'),
             metadata: { reason: denied.reason },
           })
         );
@@ -628,6 +738,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             targetParentId,
             expectedVersion,
             idempotencyKey,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
           },
           boss
         );
@@ -645,6 +757,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             targetType: denied.targetType,
             targetId: denied.targetId,
             status: 'blocked',
+            correlationId: c.get('correlationId'),
             metadata: { reason: denied.reason },
           })
         );
@@ -802,6 +915,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             audience,
             bodyText: bodyObj.text,
             actorDisplayName: user.email,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
           },
           boss
         )
@@ -859,7 +974,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
     try {
       const updated = await withTenantTransaction(db, user.tenantId, (tx) =>
-        editTimelineComment(tx, user, { entryId, bodyText: rawBody.body }, boss)
+        editTimelineComment(
+          tx,
+          user,
+          {
+            entryId,
+            bodyText: rawBody.body,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
       );
       return c.json(updated);
     } catch (err) {
@@ -880,7 +1005,16 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
     try {
       const deleted = await withTenantTransaction(db, user.tenantId, (tx) =>
-        deleteTimelineComment(tx, user, { entryId }, boss)
+        deleteTimelineComment(
+          tx,
+          user,
+          {
+            entryId,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
       );
       return c.json(deleted);
     } catch (err) {
@@ -923,6 +1057,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       callerExpectedEpoch,
       boss,
       signal: c.req.raw.signal,
+      correlationId: c.get('correlationId'),
+      auditCapacityPolicy,
     });
     return sendWriteEnforcementResult(result);
   });
@@ -960,6 +1096,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       callerExpectedEpoch,
       boss,
       signal: c.req.raw.signal,
+      correlationId: c.get('correlationId'),
+      auditCapacityPolicy,
     });
     return sendWriteEnforcementResult(result);
   });
@@ -987,6 +1125,130 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       );
     }
     return sendReadEnforcementResult(result.enforcement);
+  });
+
+  app.get('/v1/oltp/audit/events', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const rawCursor = c.req.query('cursor');
+    const cursor = decodeAuditCursor(rawCursor);
+    if (rawCursor && !cursor) {
+      return c.json({ error: 'Invalid pagination cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+
+    const limitRaw = c.req.query('limit');
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
+    }
+
+    const rawClass = c.req.query('classification');
+    if (rawClass && !VALID_CLASSIFICATIONS.has(rawClass as ClassificationLabel)) {
+      return c.json({ error: 'Invalid classification filter', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const page = await listAuthorizedAuditEvents(db, {
+        user,
+        callerExpectedEpoch,
+        action: c.req.query('action')?.trim() || undefined,
+        targetType: c.req.query('targetType')?.trim() || undefined,
+        targetId: c.req.query('targetId')?.trim() || undefined,
+        classification: rawClass || undefined,
+        limit,
+        cursor,
+      });
+      return c.json(page);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/audit/viewer-token', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const rawBody = (await c.req.json().catch(() => ({}))) as {
+      targetType?: unknown;
+      targetId?: unknown;
+      ttlSeconds?: unknown;
+    } | null;
+
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const targetType =
+      typeof rawBody.targetType === 'string' && rawBody.targetType.trim().length > 0
+        ? rawBody.targetType.trim()
+        : undefined;
+    const targetId =
+      typeof rawBody.targetId === 'string' && rawBody.targetId.trim().length > 0
+        ? rawBody.targetId.trim()
+        : undefined;
+    const ttlSeconds =
+      typeof rawBody.ttlSeconds === 'number' && Number.isFinite(rawBody.ttlSeconds)
+        ? rawBody.ttlSeconds
+        : undefined;
+
+    try {
+      const issued = await issueAuthorizedRetracedViewerToken(db, {
+        user,
+        callerExpectedEpoch,
+        targetType,
+        targetId,
+        ttlSeconds,
+        retracedPublisher,
+        correlationId: c.get('correlationId'),
+        boss,
+        auditCapacityPolicy,
+      });
+      return c.json(issued, 201);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/audit/backlog', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+
+    try {
+      const stats = await getAuthorizedAuditBacklog(db, {
+        user,
+        callerExpectedEpoch,
+        capacityPolicy: auditCapacityPolicy,
+      });
+      return c.json(stats);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
   });
 
   return app;

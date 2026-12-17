@@ -72,6 +72,7 @@ describe.skipIf(!ADMIN_URL)(
           '0001_oltp_core_and_rls',
           '0002_timeline_projections',
           '0003_governance_and_accesskit',
+          '0004_audit_observability',
         ]);
       }
 

@@ -126,6 +126,8 @@ export interface AuditLogsTable {
   target_id: string | null;
   status: Generated<AuditStatus>;
   metadata_json: Generated<Record<string, unknown>>;
+  scope_snapshot_json: Generated<Record<string, unknown>>;
+  correlation_id: string | null;
   created_at: Generated<Date>;
 }
 
@@ -143,6 +145,8 @@ export interface OutboxEventsTable {
   lease_expires_at: Date | null;
   available_at: Generated<Date>;
   last_error: string | null;
+  scope_snapshot_json: Generated<Record<string, unknown>>;
+  delivered_ref: string | null;
   created_at: Generated<Date>;
   delivered_at: Date | null;
 }

@@ -14,7 +14,12 @@ import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import type { OltpDatabase } from '../db/types.js';
 import { can, type ClassificationLabel, type ResourceRole } from '../domain/capabilities.js';
-import { enqueueOutboxEvent, recordAuditLog } from '../outbox/outbox-service.js';
+import {
+  type AuditScopeSnapshot,
+  enqueueOutboxEvent,
+  type OutboxCapacityPolicy,
+  recordAuditLog,
+} from '../outbox/outbox-service.js';
 import {
   resolveAuthzEpoch,
   resolveTargetAccess,
@@ -648,6 +653,8 @@ export async function submitTimelineComment(
     bodyText: unknown;
     actorDisplayName?: string;
     actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
 ): Promise<SubmissionStatus> {
@@ -809,6 +816,14 @@ export async function submitTimelineComment(
     .where('item_id', '=', input.itemId)
     .execute();
 
+  const commentScopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: input.itemType,
+    targetId: input.itemId,
+    classification: authz.access.classification,
+    capturedAt: committedAt.toISOString(),
+  };
+
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
     operationId,
@@ -819,6 +834,8 @@ export async function submitTimelineComment(
     targetType: input.itemType,
     targetId: input.itemId,
     status: 'allowed',
+    scopeSnapshot: commentScopeSnapshot,
+    correlationId: input.correlationId ?? null,
     metadata: {
       entryId,
       submissionId: input.submissionId,
@@ -834,6 +851,7 @@ export async function submitTimelineComment(
       operationId,
       eventType: 'comment.created',
       sink: 'retraced',
+      scopeSnapshot: commentScopeSnapshot,
       payload: {
         itemType: input.itemType,
         itemId: input.itemId,
@@ -842,7 +860,8 @@ export async function submitTimelineComment(
         actorId: user.id,
       },
     },
-    boss
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
   );
 
   const result: SubmissionStatus = {
@@ -933,6 +952,8 @@ export async function editTimelineComment(
     entryId: string;
     bodyText: unknown;
     actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
 ): Promise<{ entryId: string; projectionVersion: number; updatedAt: string }> {
@@ -993,6 +1014,14 @@ export async function editTimelineComment(
   `.execute(tx);
 
   const operationId = crypto.randomUUID();
+  const editScopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: existing.item_type,
+    targetId: existing.item_id,
+    classification: authz.access.classification,
+    capturedAt: now.toISOString(),
+  };
+
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
     operationId,
@@ -1003,6 +1032,8 @@ export async function editTimelineComment(
     targetType: existing.item_type,
     targetId: existing.item_id,
     status: 'allowed',
+    scopeSnapshot: editScopeSnapshot,
+    correlationId: input.correlationId ?? null,
     metadata: {
       entryId: existing.id,
       projectionVersion: nextVersion,
@@ -1017,14 +1048,17 @@ export async function editTimelineComment(
       operationId,
       eventType: 'comment.updated',
       sink: 'retraced',
+      scopeSnapshot: editScopeSnapshot,
       payload: {
         itemType: existing.item_type,
         itemId: existing.item_id,
         entryId: existing.id,
         projectionVersion: nextVersion,
+        actorId: user.id,
       },
     },
-    boss
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
   );
 
   return {
@@ -1040,6 +1074,8 @@ export async function deleteTimelineComment(
   input: {
     entryId: string;
     actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
 ): Promise<{ ok: true; entryId: string; projectionVersion: number }> {
@@ -1102,6 +1138,14 @@ export async function deleteTimelineComment(
   `.execute(tx);
 
   const operationId = crypto.randomUUID();
+  const deleteScopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: existing.item_type,
+    targetId: existing.item_id,
+    classification: authz.access.classification,
+    capturedAt: now.toISOString(),
+  };
+
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
     operationId,
@@ -1112,6 +1156,8 @@ export async function deleteTimelineComment(
     targetType: existing.item_type,
     targetId: existing.item_id,
     status: 'allowed',
+    scopeSnapshot: deleteScopeSnapshot,
+    correlationId: input.correlationId ?? null,
     metadata: {
       entryId: existing.id,
       projectionVersion: nextVersion,
@@ -1126,14 +1172,17 @@ export async function deleteTimelineComment(
       operationId,
       eventType: 'comment.deleted',
       sink: 'retraced',
+      scopeSnapshot: deleteScopeSnapshot,
       payload: {
         itemType: existing.item_type,
         itemId: existing.item_id,
         entryId: existing.id,
         projectionVersion: nextVersion,
+        actorId: user.id,
       },
     },
-    boss
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
   );
 
   return {

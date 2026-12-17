@@ -19,7 +19,10 @@ import { withTenantTransaction } from '../db/connection.js';
 import type { OltpDatabase } from '../db/types.js';
 import { can } from '../domain/capabilities.js';
 import {
+  AuditCapacityExceededError,
+  type AuditScopeSnapshot,
   enqueueOutboxEvent,
+  type OutboxCapacityPolicy,
   recordAuditLog,
 } from '../outbox/outbox-service.js';
 import {
@@ -410,6 +413,8 @@ export async function enforceTenantPolicyUpdate(
     boss?: PgBoss;
     signal?: AbortSignal;
     hooks?: GovernanceSubjectHook;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   }
 ): Promise<WriteEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
@@ -425,7 +430,8 @@ export async function enforceTenantPolicyUpdate(
     return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
   }
 
-  return enforceWrite({
+  let capacityError: AuditCapacityExceededError | undefined;
+  const result = await enforceWrite({
     compiled: bundle.compiled,
     resourceType: 'tenant_policy',
     action: 'tenant_policy_update',
@@ -547,6 +553,12 @@ export async function enforceTenantPolicyUpdate(
 
         const operationId = crypto.randomUUID();
         const changedFields = Object.keys(changes).sort();
+        const scopeSnapshot: AuditScopeSnapshot = {
+          tenantId: params.user.tenantId,
+          targetType: 'tenant_policy',
+          targetId: params.user.tenantId,
+          capturedAt: new Date().toISOString(),
+        };
         await recordAuditLog(tx, {
           tenantId: params.user.tenantId,
           operationId,
@@ -556,28 +568,40 @@ export async function enforceTenantPolicyUpdate(
           targetType: 'tenant_policy',
           targetId: params.user.tenantId,
           status: 'allowed',
+          scopeSnapshot,
+          correlationId: params.correlationId ?? null,
           metadata: {
             changedFields,
             previousVersion: String(policyRow.version),
             newVersion: String(updated.version),
           },
         });
-        await enqueueOutboxEvent(
-          tx,
-          {
-            tenantId: params.user.tenantId,
-            operationId,
-            eventType: 'governance.tenant_policy.update',
-            sink: 'retraced',
-            payload: {
-              targetType: 'tenant_policy',
-              targetId: params.user.tenantId,
-              changedFields,
-              version: String(updated.version),
+        try {
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: params.user.tenantId,
+              operationId,
+              eventType: 'governance.tenant_policy.update',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                targetType: 'tenant_policy',
+                targetId: params.user.tenantId,
+                actorId: params.user.id,
+                changedFields,
+                version: String(updated.version),
+              },
             },
-          },
-          params.boss
-        );
+            params.boss,
+            { capacityPolicy: params.auditCapacityPolicy }
+          );
+        } catch (err) {
+          if (err instanceof AuditCapacityExceededError) {
+            capacityError = err;
+          }
+          throw err;
+        }
 
         return {
           status: 'committed' as const,
@@ -614,6 +638,10 @@ export async function enforceTenantPolicyUpdate(
       },
     },
   });
+  if (capacityError) {
+    throw capacityError;
+  }
+  return result;
 }
 
 export async function enforceDlpRuleRead(
@@ -716,6 +744,8 @@ export async function enforceDlpRuleUpdate(
     boss?: PgBoss;
     signal?: AbortSignal;
     hooks?: GovernanceSubjectHook;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   }
 ): Promise<WriteEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
@@ -736,7 +766,8 @@ export async function enforceDlpRuleUpdate(
     return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
   }
 
-  return enforceWrite({
+  let capacityError: AuditCapacityExceededError | undefined;
+  const result = await enforceWrite({
     compiled: bundle.compiled,
     resourceType: 'dlp_rule',
     action: 'dlp_rule_update',
@@ -880,6 +911,12 @@ export async function enforceDlpRuleUpdate(
 
         const operationId = crypto.randomUUID();
         const changedFields = Object.keys(changes).sort();
+        const scopeSnapshot: AuditScopeSnapshot = {
+          tenantId: params.user.tenantId,
+          targetType: 'dlp_rule',
+          targetId: params.ruleId,
+          capturedAt: new Date().toISOString(),
+        };
         await recordAuditLog(tx, {
           tenantId: params.user.tenantId,
           operationId,
@@ -889,28 +926,40 @@ export async function enforceDlpRuleUpdate(
           targetType: 'dlp_rule',
           targetId: params.ruleId,
           status: 'allowed',
+          scopeSnapshot,
+          correlationId: params.correlationId ?? null,
           metadata: {
             changedFields,
             previousVersion: String(ruleRow.version),
             newVersion: String(updated.version),
           },
         });
-        await enqueueOutboxEvent(
-          tx,
-          {
-            tenantId: params.user.tenantId,
-            operationId,
-            eventType: 'governance.dlp_rule.update',
-            sink: 'retraced',
-            payload: {
-              targetType: 'dlp_rule',
-              targetId: params.ruleId,
-              changedFields,
-              version: String(updated.version),
+        try {
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: params.user.tenantId,
+              operationId,
+              eventType: 'governance.dlp_rule.update',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                targetType: 'dlp_rule',
+                targetId: params.ruleId,
+                actorId: params.user.id,
+                changedFields,
+                version: String(updated.version),
+              },
             },
-          },
-          params.boss
-        );
+            params.boss,
+            { capacityPolicy: params.auditCapacityPolicy }
+          );
+        } catch (err) {
+          if (err instanceof AuditCapacityExceededError) {
+            capacityError = err;
+          }
+          throw err;
+        }
 
         return {
           status: 'committed' as const,
@@ -950,6 +999,10 @@ export async function enforceDlpRuleUpdate(
       },
     },
   });
+  if (capacityError) {
+    throw capacityError;
+  }
+  return result;
 }
 
 export type FileGovernanceReadResult =

@@ -1,8 +1,25 @@
 import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
-import { sql, type Transaction } from 'kysely';
+import { sql, type Kysely, type Transaction } from 'kysely';
 import { kyselyTxAsBossDb } from '../db/connection.js';
 import type { AuditStatus, OltpDatabase, OutboxEventRow } from '../db/types.js';
+import {
+  AuditCapacityExceededError,
+  DEFAULT_OUTBOX_CAPACITY_POLICY,
+  type AuditScopeSnapshot,
+  type OutboxBacklogStats,
+  type OutboxCapacityPolicy,
+  type OutboxHaltReason,
+} from '../observability/audit-types.js';
+
+export {
+  AuditCapacityExceededError,
+  DEFAULT_OUTBOX_CAPACITY_POLICY,
+  type AuditScopeSnapshot,
+  type OutboxBacklogStats,
+  type OutboxCapacityPolicy,
+  type OutboxHaltReason,
+};
 
 export const OLTP_OUTBOX_QUEUE = 'oltp.outbox.dispatch';
 
@@ -12,6 +29,7 @@ export interface EnqueueOutboxInput {
   eventType: string;
   sink: string;
   payload: Record<string, unknown>;
+  scopeSnapshot?: AuditScopeSnapshot;
   maxAttempts?: number;
   availableAt?: Date;
 }
@@ -28,6 +46,8 @@ export interface AuditLogInput {
   targetId?: string | null;
   status?: AuditStatus;
   metadata?: Record<string, unknown>;
+  scopeSnapshot?: AuditScopeSnapshot;
+  correlationId?: string | null;
 }
 
 export async function recordAuditLog(
@@ -35,6 +55,13 @@ export async function recordAuditLog(
   input: AuditLogInput
 ): Promise<string> {
   const id = input.id ?? crypto.randomUUID();
+  const scopeSnapshot: AuditScopeSnapshot = input.scopeSnapshot ?? {
+    tenantId: input.tenantId,
+    targetType: input.targetType ?? 'tenant',
+    targetId: input.targetId ?? input.tenantId,
+    capturedAt: new Date().toISOString(),
+  };
+
   await tx
     .insertInto('audit_logs')
     .values({
@@ -49,9 +76,145 @@ export async function recordAuditLog(
       target_id: input.targetId ?? null,
       status: input.status ?? 'allowed',
       metadata_json: input.metadata ?? {},
+      scope_snapshot_json: { ...scopeSnapshot },
+      correlation_id: input.correlationId ?? null,
     })
     .execute();
   return id;
+}
+
+export async function getOutboxBacklogStats(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  options?: { sink?: string; policy?: Partial<OutboxCapacityPolicy> }
+): Promise<OutboxBacklogStats> {
+  const sink = options?.sink ?? 'retraced';
+  const policy: OutboxCapacityPolicy = {
+    ...DEFAULT_OUTBOX_CAPACITY_POLICY,
+    ...options?.policy,
+  };
+
+  const sinkFilter = options?.sink ? sql`AND sink = ${options.sink}` : sql``;
+  const res = await sql<{
+    pending_count: string;
+    processing_count: string;
+    dead_letter_count: string;
+    oldest_pending_at: Date | string | null;
+    oldest_pending_age_ms: string | null;
+  }>`
+    SELECT
+      COUNT(*) FILTER (WHERE status = 'pending')::text AS pending_count,
+      COUNT(*) FILTER (WHERE status = 'processing')::text AS processing_count,
+      COUNT(*) FILTER (WHERE status = 'dead_letter')::text AS dead_letter_count,
+      MIN(created_at) FILTER (WHERE status IN ('pending', 'processing')) AS oldest_pending_at,
+      FLOOR(
+        GREATEST(
+          0,
+          COALESCE(
+            EXTRACT(
+              EPOCH FROM (now() - MIN(created_at) FILTER (WHERE status IN ('pending', 'processing')))
+            ) * 1000,
+            0
+          )
+        )
+      )::text AS oldest_pending_age_ms
+    FROM outbox_events
+    WHERE tenant_id = ${tenantId}
+      ${sinkFilter}
+      AND status IN ('pending', 'processing', 'dead_letter')
+  `.execute(tx);
+
+  const row = res.rows[0];
+  const pendingCount = Number(row?.pending_count ?? 0);
+  const processingCount = Number(row?.processing_count ?? 0);
+  const deadLetterCount = Number(row?.dead_letter_count ?? 0);
+  const oldestPendingAgeMs = Number(row?.oldest_pending_age_ms ?? 0);
+  const oldestRaw = row?.oldest_pending_at ?? null;
+  const oldestPendingAt =
+    oldestRaw instanceof Date
+      ? oldestRaw.toISOString()
+      : typeof oldestRaw === 'string'
+        ? new Date(oldestRaw).toISOString()
+        : null;
+
+  const totalOpen = pendingCount + processingCount;
+  let haltReason: OutboxHaltReason | null = null;
+  if (totalOpen >= policy.maxPendingCount) {
+    haltReason = 'pending_limit';
+  } else if (deadLetterCount >= policy.maxDeadLetterCount) {
+    haltReason = 'dead_letter_limit';
+  } else if (totalOpen > 0 && oldestPendingAgeMs >= policy.maxOldestPendingAgeMs) {
+    haltReason = 'age_limit';
+  }
+
+  return {
+    tenantId,
+    sink,
+    pendingCount,
+    processingCount,
+    deadLetterCount,
+    oldestPendingAt,
+    oldestPendingAgeMs,
+    capacityExceeded: haltReason !== null,
+    haltReason,
+  };
+}
+
+export interface SinkOutboxBacklogSummary {
+  sink: string;
+  pendingCount: number;
+  processingCount: number;
+  deadLetterCount: number;
+  oldestPendingAgeMs: number;
+}
+
+/**
+ * Reads aggregate sink-wide outbox backlog counts (including `dead_letter`)
+ * across all tenants via the `SECURITY DEFINER` summary function, without
+ * leaking tenant identifiers or row payloads.
+ */
+export async function getSinkOutboxBacklogSummary(
+  db: Kysely<OltpDatabase>
+): Promise<SinkOutboxBacklogSummary[]> {
+  const res = await sql<{
+    sink: string;
+    pending_count: string;
+    processing_count: string;
+    dead_letter_count: string;
+    oldest_pending_age_ms: string;
+  }>`
+    SELECT sink,
+           pending_count::text AS pending_count,
+           processing_count::text AS processing_count,
+           dead_letter_count::text AS dead_letter_count,
+           oldest_pending_age_ms::text AS oldest_pending_age_ms
+      FROM public.get_outbox_sink_backlog_summary()
+  `.execute(db);
+
+  return res.rows.map((row) => ({
+    sink: row.sink,
+    pendingCount: Number(row.pending_count ?? 0),
+    processingCount: Number(row.processing_count ?? 0),
+    deadLetterCount: Number(row.dead_letter_count ?? 0),
+    oldestPendingAgeMs: Number(row.oldest_pending_age_ms ?? 0),
+  }));
+}
+
+export async function assertAuditCapacityAvailable(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  policy?: Partial<OutboxCapacityPolicy>,
+  sink = 'retraced'
+): Promise<OutboxBacklogStats> {
+  const resolved: OutboxCapacityPolicy = {
+    ...DEFAULT_OUTBOX_CAPACITY_POLICY,
+    ...policy,
+  };
+  const stats = await getOutboxBacklogStats(tx, tenantId, { sink, policy: resolved });
+  if (resolved.enforceWriteHalt && stats.capacityExceeded && stats.haltReason) {
+    throw new AuditCapacityExceededError(stats.haltReason, stats);
+  }
+  return stats;
 }
 
 /**
@@ -62,10 +225,36 @@ export async function recordAuditLog(
 export async function enqueueOutboxEvent(
   tx: Transaction<OltpDatabase>,
   input: EnqueueOutboxInput,
-  boss?: PgBoss
+  boss?: PgBoss,
+  options?: { capacityPolicy?: Partial<OutboxCapacityPolicy> }
 ): Promise<{ outboxEventId: string; bossJobId: string | null }> {
+  if (input.sink === 'retraced') {
+    await assertAuditCapacityAvailable(
+      tx,
+      input.tenantId,
+      options?.capacityPolicy,
+      'retraced'
+    );
+  }
+
   const outboxEventId = crypto.randomUUID();
   const maxAttempts = Math.max(1, input.maxAttempts ?? 5);
+  const scopeSnapshot: AuditScopeSnapshot = input.scopeSnapshot ?? {
+    tenantId: input.tenantId,
+    targetType:
+      typeof input.payload.targetType === 'string'
+        ? input.payload.targetType
+        : typeof input.payload.folderId === 'string'
+          ? 'folder'
+          : 'tenant',
+    targetId:
+      typeof input.payload.targetId === 'string'
+        ? input.payload.targetId
+        : typeof input.payload.folderId === 'string'
+          ? input.payload.folderId
+          : input.tenantId,
+    capturedAt: new Date().toISOString(),
+  };
 
   await tx
     .insertInto('outbox_events')
@@ -76,6 +265,7 @@ export async function enqueueOutboxEvent(
       event_type: input.eventType,
       sink: input.sink,
       payload_json: input.payload,
+      scope_snapshot_json: { ...scopeSnapshot },
       status: 'pending',
       attempts: 0,
       max_attempts: maxAttempts,
@@ -174,6 +364,7 @@ export async function completeOutboxEvent(
     tenantId: string;
     eventId: string;
     leaseToken: string;
+    deliveredRef?: string | null;
   }
 ): Promise<boolean> {
   const res = await tx
@@ -183,6 +374,7 @@ export async function completeOutboxEvent(
       lease_token: null,
       lease_expires_at: null,
       delivered_at: new Date(),
+      delivered_ref: input.deliveredRef ?? null,
       last_error: null,
     })
     .where('tenant_id', '=', input.tenantId)
@@ -197,7 +389,7 @@ export async function completeOutboxEvent(
 
 /**
  * Fencing failure handler: returns `false` if lease was already stolen by a newer
- * worker. Moves to `dead_letter` when `attempts >= max_attempts`.
+ * worker. Moves to `dead_letter` when `attempts >= max_attempts` or `deadLetterImmediately`.
  */
 export async function failOutboxEvent(
   tx: Transaction<OltpDatabase>,
@@ -207,6 +399,7 @@ export async function failOutboxEvent(
     leaseToken: string;
     errorMessage: string;
     retryBackoffMs?: number;
+    deadLetterImmediately?: boolean;
   }
 ): Promise<{ applied: boolean; deadLettered: boolean }> {
   const row = await tx
@@ -221,7 +414,7 @@ export async function failOutboxEvent(
     return { applied: false, deadLettered: false };
   }
 
-  const deadLettered = row.attempts >= row.max_attempts;
+  const deadLettered = Boolean(input.deadLetterImmediately) || row.attempts >= row.max_attempts;
   const backoffMs = Math.max(0, input.retryBackoffMs ?? 1_000);
 
   await sql`
@@ -237,6 +430,34 @@ export async function failOutboxEvent(
   `.execute(tx);
 
   return { applied: true, deadLettered };
+}
+
+/**
+ * Releases an in-flight claimed event back to `pending` when a worker stops gracefully
+ * before delivery completes, avoiding false dead-lettering or wasted attempts.
+ */
+export async function releaseOutboxEvent(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    eventId: string;
+    leaseToken: string;
+  }
+): Promise<boolean> {
+  const res = await sql<{ id: string }>`
+    UPDATE outbox_events
+       SET status = 'pending',
+           attempts = GREATEST(0, attempts - 1),
+           lease_token = NULL,
+           lease_expires_at = NULL
+     WHERE tenant_id = ${input.tenantId}
+       AND id = ${input.eventId}
+       AND status = 'processing'
+       AND lease_token = ${input.leaseToken}
+    RETURNING id
+  `.execute(tx);
+
+  return res.rows.length > 0;
 }
 
 /**

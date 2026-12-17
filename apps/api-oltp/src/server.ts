@@ -2,8 +2,68 @@ import { serve } from '@hono/node-server';
 import { PgBoss } from 'pg-boss';
 import { createOltpApp } from './app.js';
 import { createOltpDb } from './db/connection.js';
+import {
+  DEFAULT_OUTBOX_CAPACITY_POLICY,
+  type OutboxCapacityPolicy,
+} from './observability/audit-types.js';
+import { createOltpTelemetry } from './observability/otel.js';
+import {
+  createRetracedPublisher,
+  type RetracedPublisher,
+} from './observability/retraced-publisher.js';
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
-import { OutboxWorker } from './outbox/outbox-worker.js';
+import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
+
+function parsePositiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`Invalid positive integer env ${name}: ${raw}`);
+  }
+  return parsed;
+}
+
+function parseCapacityPolicyFromEnv(): Partial<OutboxCapacityPolicy> {
+  return {
+    maxPendingCount: parsePositiveIntEnv(
+      'OLTP_AUDIT_MAX_PENDING',
+      DEFAULT_OUTBOX_CAPACITY_POLICY.maxPendingCount
+    ),
+    maxOldestPendingAgeMs: parsePositiveIntEnv(
+      'OLTP_AUDIT_MAX_AGE_MS',
+      DEFAULT_OUTBOX_CAPACITY_POLICY.maxOldestPendingAgeMs
+    ),
+    maxDeadLetterCount: parsePositiveIntEnv(
+      'OLTP_AUDIT_MAX_DEAD_LETTER',
+      DEFAULT_OUTBOX_CAPACITY_POLICY.maxDeadLetterCount
+    ),
+    enforceWriteHalt: process.env.OLTP_AUDIT_ENFORCE_WRITE_HALT !== 'false',
+  };
+}
+
+function createRetracedPublisherFromEnv(): RetracedPublisher | undefined {
+  const baseUrl = process.env.RETRACED_BASE_URL?.trim();
+  const projectId = process.env.RETRACED_PROJECT_ID?.trim();
+  const token = process.env.RETRACED_PUBLISHER_TOKEN?.trim();
+  if (!baseUrl && !projectId && !token) {
+    return undefined;
+  }
+  if (!baseUrl || !projectId || !token) {
+    throw new Error(
+      'Partial Retraced configuration: RETRACED_BASE_URL, RETRACED_PROJECT_ID, and RETRACED_PUBLISHER_TOKEN must all be set together'
+    );
+  }
+  return createRetracedPublisher({
+    baseUrl,
+    projectId,
+    token,
+    timeoutMs: parsePositiveIntEnv('RETRACED_TIMEOUT_MS', 5_000),
+    maxConcurrent: parsePositiveIntEnv('RETRACED_MAX_CONCURRENT', 4),
+    component: 'files-api-oltp',
+    version: process.env.OTEL_SERVICE_VERSION?.trim() || '0.1.0',
+  });
+}
 
 function parseBindAddr(): { hostname: string; port: number } {
   const hostname = process.env.OLTP_HOST?.trim() || '127.0.0.1';
@@ -30,6 +90,35 @@ async function main(): Promise<void> {
   const { hostname, port } = parseBindAddr();
   const dbHandle = createOltpDb(databaseUrl);
 
+  const sampleRatioRaw = process.env.OTEL_TRACES_SAMPLE_RATIO?.trim();
+  const traceSampleRatio = sampleRatioRaw ? Number.parseFloat(sampleRatioRaw) : 1;
+  const telemetry = createOltpTelemetry({
+    serviceName: process.env.OTEL_SERVICE_NAME?.trim() || 'files-api-oltp',
+    serviceVersion: process.env.OTEL_SERVICE_VERSION?.trim() || '0.1.0',
+    otlpEndpoint: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() || undefined,
+    traceSampleRatio: Number.isFinite(traceSampleRatio) ? traceSampleRatio : 1,
+    exportTimeoutMs: parsePositiveIntEnv('OTEL_EXPORTER_OTLP_TIMEOUT_MS', 2_000),
+  });
+
+  const retracedPublisher = createRetracedPublisherFromEnv();
+  const auditCapacityPolicy = parseCapacityPolicyFromEnv();
+  const allowNoopSink = process.env.RETRACED_ALLOW_NOOP_SINK === 'true';
+
+  const retracedSink: OutboxSinkHandler = retracedPublisher
+    ? retracedPublisher.asOutboxSink()
+    : allowNoopSink
+      ? async (event) => {
+          telemetry.log('info', 'outbox.retraced.noop', {
+            operationId: event.operation_id,
+            fields: {
+              'outbox.sink': event.sink,
+              'outbox.event_type': event.event_type,
+            },
+          });
+          return { status: 'delivered' };
+        }
+      : async () => ({ status: 'retry', reason: 'sink_unconfigured' });
+
   const startWorker = process.env.OLTP_OUTBOX_WORKER_ENABLED !== 'false';
   const supervise = process.env.OLTP_PG_BOSS_SUPERVISE !== 'false';
   const boss = new PgBoss({
@@ -40,7 +129,7 @@ async function main(): Promise<void> {
   });
 
   boss.on('error', (err) => {
-    console.error('[api-oltp] pg-boss error:', err.message);
+    telemetry.log('error', 'pgboss.error', { fields: { error: err.message } });
   });
 
   await boss.start();
@@ -56,24 +145,21 @@ async function main(): Promise<void> {
     worker = new OutboxWorker({
       db: dbHandle.db,
       boss,
+      telemetry,
       sinks: {
-        retraced: async (event) => {
-          // Phase 2 Issue 2.4 connects Retraced delivery here.
-          console.info(
-            JSON.stringify({
-              component: 'outbox-worker',
-              sink: event.sink,
-              eventType: event.event_type,
-              operationId: event.operation_id,
-            })
-          );
-        },
+        retraced: retracedSink,
       },
     });
     await worker.start();
   }
 
-  const app = createOltpApp({ db: dbHandle.db, boss });
+  const app = createOltpApp({
+    db: dbHandle.db,
+    boss,
+    telemetry,
+    retracedPublisher,
+    auditCapacityPolicy,
+  });
   const server = serve(
     {
       fetch: app.fetch,
@@ -97,6 +183,7 @@ async function main(): Promise<void> {
       await worker.stop();
     }
     await boss.stop({ graceful: true, timeout: 5_000 });
+    await telemetry.shutdown(3_000);
     await dbHandle.close();
     process.exit(0);
   };
