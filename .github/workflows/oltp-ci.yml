@@ -35,6 +35,9 @@ jobs:
           node-version: "22"
           cache: "pnpm"
 
+      - name: Verify vendored TimelineKit tarballs checksum
+        run: (cd vendor/timelinekit && sha256sum -c SHA256SUMS)
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -50,3 +53,10 @@ jobs:
         env:
           OLTP_PG_ADMIN_URL: postgres://files_migrator:ci_migrator_password@127.0.0.1:5432/files_oltp_ci
         run: pnpm --filter @files/api-oltp test:pg
+
+      - name: Typecheck & test @files/api TimelineKit projection & @files/web UI
+        run: |
+          pnpm --filter @files/api typecheck
+          pnpm --filter @files/api exec vitest run tests/comments-and-activity.test.ts
+          pnpm --filter @files/web typecheck
+          pnpm --filter @files/web test

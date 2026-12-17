@@ -64,6 +64,7 @@ export function WorkspaceInspectorDrawer({
   isPrivilegedAdmin,
   lock,
   currentUserId = null,
+  tenantId = null,
   initialTab = 'details',
   syncStore,
   onClose,
@@ -91,6 +92,7 @@ export function WorkspaceInspectorDrawer({
   isPrivilegedAdmin: boolean;
   lock?: FileLockInfo | null;
   currentUserId?: string | null;
+  tenantId?: string | null;
   initialTab?: InspectorTab;
   syncStore: WorkspaceSyncStore;
   onClose: () => void;
@@ -245,13 +247,22 @@ export function WorkspaceInspectorDrawer({
         <InspectorCommentsPanel
           itemType={itemType}
           itemId={item.id}
+          tenantId={tenantId}
           currentUserId={currentUserId}
+          effectiveRole={itemRole}
           isPrivilegedAdmin={isPrivilegedAdmin}
         />
       )}
 
       {activeTab === 'activity' && (
-        <InspectorActivityPanel itemType={itemType} itemId={item.id} />
+        <InspectorActivityPanel
+          itemType={itemType}
+          itemId={item.id}
+          tenantId={tenantId}
+          currentUserId={currentUserId}
+          effectiveRole={itemRole}
+          isPrivilegedAdmin={isPrivilegedAdmin}
+        />
       )}
 
       {activeTab === 'tasks' && (

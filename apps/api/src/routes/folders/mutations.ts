@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { buildAuditLogStmt } from '../../services/audit';
+import { recordItemTimelineActivity } from '../../services/timeline-projection';
 import {
   getAuthenticatedUser,
   resolveTargetAccess,
@@ -72,6 +73,18 @@ export function registerFolderMutationRoutes(routes: Hono<OidcHonoEnv>) {
         tenantId: user.tenantId,
         eventKind: 'folder.create',
         scopeFolderIds: [folder.parent_id, folder.id],
+      });
+      await recordItemTimelineActivity(c.env.DB, {
+        tenantId: user.tenantId,
+        itemType: 'folder',
+        itemId: folder.id,
+        eventType: 'folder.create',
+        actorKind: 'user',
+        actorId: user.id,
+        actorLabel: user.displayName ?? user.email,
+        summary: `フォルダ「${folder.name}」を作成しました`,
+        metadata: { name: folder.name },
+        sourceEventId: `folder.create:${folder.id}`,
       });
       return c.json({ folder }, 201);
     } catch (err) {
@@ -309,6 +322,24 @@ export function registerFolderMutationRoutes(routes: Hono<OidcHonoEnv>) {
         eventKind: 'folder.update',
         scopeFolderIds,
       });
+      if (hasFolderFieldUpdate) {
+        await recordItemTimelineActivity(c.env.DB, {
+          tenantId: user.tenantId,
+          itemType: 'folder',
+          itemId: folderId,
+          eventType: existing.name !== nextName ? 'folder.rename' : 'folder.update',
+          actorKind: 'user',
+          actorId: user.id,
+          actorLabel: user.displayName ?? user.email,
+          summary:
+            existing.name !== nextName
+              ? `フォルダ名を「${nextName}」に変更しました`
+              : `フォルダ「${nextName}」を更新しました`,
+          metadata: { name: nextName, isPinned: nextPinned === 1 },
+          sourceEventId: `folder.update:${folderId}:${existing.version + 1}`,
+          nowIso,
+        });
+      }
 
       return c.json({
         folder: {
@@ -357,6 +388,17 @@ export function registerFolderMutationRoutes(routes: Hono<OidcHonoEnv>) {
         tenantId: user.tenantId,
         eventKind: 'folder.move',
         scopeFolderIds: [c.req.param('id'), body.targetParentId],
+      });
+      await recordItemTimelineActivity(c.env.DB, {
+        tenantId: user.tenantId,
+        itemType: 'folder',
+        itemId: c.req.param('id'),
+        eventType: 'folder.move',
+        actorKind: 'user',
+        actorId: user.id,
+        actorLabel: user.displayName ?? user.email,
+        summary: 'フォルダを移動しました',
+        sourceEventId: `folder.move:${c.req.param('id')}:${Date.now()}`,
       });
       return c.json(result);
     } catch (err) {

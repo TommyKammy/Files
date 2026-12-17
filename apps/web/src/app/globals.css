@@ -266,3 +266,23 @@ dialog.modal-shell:focus {
     visibility: hidden !important;
   }
 }
+
+/* Linear light theme adapter for TimelineKit Web Component (<timeline-kit>) */
+.files-timeline-host {
+  display: block;
+  width: 100%;
+  --timeline-background: var(--surface-raised);
+  --timeline-surface: var(--surface);
+  --timeline-text: var(--text);
+  --timeline-muted: var(--text-muted);
+  --timeline-border: var(--border);
+  --timeline-control-border: #d7d7dc;
+  --timeline-accent: #5e6ad2;
+  --timeline-on-accent: #ffffff;
+  --timeline-internal-background: #fdf6e9;
+  --timeline-font-family: var(--font-sans);
+  --timeline-radius: 8px;
+  --timeline-content-font-size: 0.75rem;
+  --timeline-meta-font-size: 0.6875rem;
+  --timeline-composer-min-height: 4.5rem;
+}

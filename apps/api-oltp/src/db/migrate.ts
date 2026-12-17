@@ -8,6 +8,7 @@ import { Pool, type PoolClient } from 'pg';
 import { getConstructionPlans, PgBoss } from 'pg-boss';
 import { OLTP_OUTBOX_QUEUE } from '../outbox/outbox-service.js';
 import * as migration0001 from './migrations/0001_oltp_core_and_rls.js';
+import * as migration0002 from './migrations/0002_timeline_projections.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -15,6 +16,7 @@ class StaticMigrationProvider implements MigrationProvider {
   async getMigrations(): Promise<Record<string, Migration>> {
     return {
       '0001_oltp_core_and_rls': migration0001,
+      '0002_timeline_projections': migration0002,
     };
   }
 }

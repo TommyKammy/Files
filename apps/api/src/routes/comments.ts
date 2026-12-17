@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { LIMITS } from '@timelinekit/core';
 import { sessionAuthMiddleware } from '../middleware/session-auth';
 import { buildAuditLogStmt } from '../services/audit';
 import { getAuthenticatedUser } from '../services/authorization';
@@ -9,6 +10,19 @@ import {
   type ItemTargetType,
 } from '../services/item-target-access';
 import { createUserNotification } from '../services/notifications';
+import {
+  allocateEdgeTimelineSeq,
+  bumpTimelineProjectionEpoch,
+  canUserViewInternalTimeline,
+  EDGE_MAX_COMMENT_BYTES,
+  getItemTimelineSubmissionStatus,
+  listItemTimelineActivities,
+  listItemTimelinePage,
+  normalizePlainCommentBodyForTimeline,
+  sha256Hex,
+  TimelineProjectionError,
+  validateValidatedSubmissionStatus,
+} from '../services/timeline-projection';
 import type { OidcHonoEnv } from '../types/oidc';
 
 interface CommentRow {
@@ -32,56 +46,16 @@ interface TenantUserRow {
   display_name: string | null;
 }
 
-interface ActivityAuditRow {
-  id: string;
-  actor_id: string | null;
-  actor_email: string | null;
-  action: string;
-  target_type: string;
-  target_id: string;
-  status: string;
-  metadata_json: string | null;
-  created_at: string;
-  actor_display_name: string | null;
-}
-
 const MAX_COMMENT_LENGTH = 2000;
 const DEFAULT_COMMENTS_LIMIT = 50;
 const MAX_COMMENTS_LIMIT = 100;
 const ACTIVITY_LIMIT = 50;
-
-const ACTION_LABELS: Record<string, string> = {
-  'comment.create': 'コメントを投稿',
-  'file.upload': 'ファイルをアップロード',
-  'file.upload_complete': 'ファイルをアップロード',
-  'file.version_upload': '新しい版をアップロード',
-  'file.download': 'ファイルをダウンロード',
-  'file.preview': 'ファイルをプレビュー',
-  'file.rename': 'ファイル名を変更',
-  'file.move': 'ファイルを移動',
-  'file.copy': 'ファイルを複製',
-  'file.delete': 'ファイルをゴミ箱へ移動',
-  'file.restore': 'ファイルを復元',
-  'file.classification_update': '機密区分を変更',
-  'file.lock': 'ファイルをロック',
-  'file.unlock': 'ロックを解除',
-  'folder.create': 'フォルダを作成',
-  'folder.rename': 'フォルダ名を変更',
-  'folder.move': 'フォルダを移動',
-  'folder.copy': 'フォルダを複製',
-  'folder.delete': 'フォルダをゴミ箱へ移動',
-  'folder.restore': 'フォルダを復元',
-  'permission.grant': 'アクセス権を付与',
-  'permission.update': 'アクセス権を更新',
-  'permission.revoke': 'アクセス権を削除',
-  'share_link.create': '共有リンクを作成',
-  'share_link.revoke': '共有リンクを無効化',
-  'task.create': 'タスクを作成',
-  'task.update': 'タスクを更新',
-};
-
-const SENSITIVE_KEY_PATTERN =
-  /ip|ua|user_?agent|token|secret|password|hash|cipher|key|auth|cookie|session/i;
+const TIMELINE_COMMENT_KEYS = new Set([
+  'submissionId',
+  'audience',
+  'body',
+]);
+const TIMELINE_PLAIN_BODY_KEYS = new Set(['format', 'text']);
 
 function parseCommentBody(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -163,37 +137,6 @@ async function resolveMentionedUserIds(
     }
   }
   return Array.from(resolved);
-}
-
-function sanitizeActivityMetadata(
-  rawJson: string | null,
-  isAdmin: boolean
-): Record<string, unknown> | null {
-  if (!rawJson) return null;
-  try {
-    const parsed = JSON.parse(rawJson) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    const safe: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (!isAdmin && SENSITIVE_KEY_PATTERN.test(key)) {
-        continue;
-      }
-      if (
-        typeof value === 'string' ||
-        typeof value === 'number' ||
-        typeof value === 'boolean' ||
-        (Array.isArray(value) &&
-          value.every((v) => typeof v === 'string' || typeof v === 'number'))
-      ) {
-        safe[key] = value;
-      }
-    }
-    return Object.keys(safe).length > 0 ? safe : null;
-  } catch {
-    return null;
-  }
 }
 
 function formatComment(row: CommentRow) {
@@ -318,6 +261,14 @@ itemCommentsRoutes.post('/:itemType/:itemId/comments', async (c) => {
   const commentId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
   const mentionsJson = JSON.stringify(mentionedUserIds);
+  const seq = await allocateEdgeTimelineSeq(
+    c.env.DB,
+    user.tenantId,
+    itemType,
+    itemId,
+    nowIso
+  );
+  const actorLabel = user.displayName ?? user.email;
 
   await c.env.DB.batch([
     c.env.DB.prepare(
@@ -332,6 +283,26 @@ itemCommentsRoutes.post('/:itemType/:itemId/comments', async (c) => {
       user.id,
       body,
       mentionsJson,
+      nowIso,
+      nowIso
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO item_timeline_entries (
+         id, tenant_id, item_type, item_id, seq, projection_version,
+         family, event_type, audience, content_state,
+         actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
+         source_name, source_event_id, recorded_at, occurred_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 1, 'comment', 'comment.created', 'participants', 'visible', 'user', ?, ?, 'コメントを投稿しました', ?, NULL, NULL, 'files-api', ?, ?, NULL, ?)`
+    ).bind(
+      commentId,
+      user.tenantId,
+      itemType,
+      itemId,
+      seq,
+      user.id,
+      actorLabel,
+      body,
+      commentId,
       nowIso,
       nowIso
     ),
@@ -395,8 +366,9 @@ itemCommentsRoutes.post('/:itemType/:itemId/comments', async (c) => {
   );
 });
 
-/** GET /api/items/:itemType/:itemId/activity */
+/** GET /api/items/:itemType/:itemId/activity — projected user feed (`OBS-01`: never reads audit_logs) */
 itemCommentsRoutes.get('/:itemType/:itemId/activity', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
   const user = getAuthenticatedUser(c);
   const itemType = parseItemTargetType(c.req.param('itemType'));
   if (!itemType) {
@@ -418,35 +390,395 @@ itemCommentsRoutes.get('/:itemType/:itemId/activity', async (c) => {
     return c.json({ error: authz.error }, authz.status);
   }
 
-  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
-  const rows = await c.env.DB.prepare(
-    `SELECT a.id, a.actor_id, a.actor_email, a.action, a.target_type, a.target_id,
-            a.status, a.metadata_json, a.created_at,
-            u.display_name AS actor_display_name
-       FROM audit_logs a
-       LEFT JOIN users u ON u.id = a.actor_id AND u.tenant_id = a.tenant_id
-      WHERE a.tenant_id = ?
-        AND a.target_type = ?
-        AND a.target_id = ?
-      ORDER BY a.created_at DESC
-      LIMIT ?`
-  )
-    .bind(user.tenantId, itemType, itemId, ACTIVITY_LIMIT)
-    .all<ActivityAuditRow>();
+  const activities = await listItemTimelineActivities(
+    c.env.DB,
+    user,
+    authz.access,
+    itemType,
+    itemId,
+    ACTIVITY_LIMIT
+  );
 
-  return c.json({
-    activities: rows.results.map((row) => ({
-      id: row.id,
-      actorDisplayName:
-        row.actor_display_name ?? row.actor_email ?? 'システム',
-      action: row.action,
-      actionLabel: ACTION_LABELS[row.action] ?? row.action,
-      status: row.status,
-      createdAt: row.created_at,
-      metadata: sanitizeActivityMetadata(row.metadata_json, isAdmin),
-    })),
-  });
+  return c.json({ activities });
 });
+
+/** GET /api/items/:itemType/:itemId/timeline — TimelineKit paginated page */
+itemCommentsRoutes.get('/:itemType/:itemId/timeline', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const itemType = parseItemTargetType(c.req.param('itemType'));
+  if (!itemType) {
+    return c.json({ error: 'Invalid itemType' }, 400);
+  }
+  const itemId = normalizeTargetId(c.req.param('itemId'));
+  if (!itemId) {
+    return c.json({ error: 'Invalid itemId' }, 400);
+  }
+
+  const authz = await verifyItemTargetAccess(
+    c.env.DB,
+    user,
+    itemType,
+    itemId,
+    'read'
+  );
+  if (!authz.ok) {
+    return c.json({ error: authz.error }, authz.status);
+  }
+
+  const limitRaw = c.req.query('limit');
+  const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+  const cursor = c.req.query('cursor');
+  const eventTypes = c.req.queries('eventType') ?? [];
+  const filter = eventTypes.length > 0 ? { eventTypes } : undefined;
+
+  try {
+    const page = await listItemTimelinePage(c.env.DB, user, authz.access, {
+      itemType,
+      itemId,
+      limit,
+      cursor,
+      filter,
+    });
+    return c.json(page);
+  } catch (err) {
+    if (err instanceof TimelineProjectionError) {
+      return c.json({ error: err.message, code: err.code }, err.status);
+    }
+    throw err;
+  }
+});
+
+/** POST /api/items/:itemType/:itemId/timeline/comments — TimelineKit idempotent comment submission */
+itemCommentsRoutes.post('/:itemType/:itemId/timeline/comments', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const itemType = parseItemTargetType(c.req.param('itemType'));
+  if (!itemType) {
+    return c.json({ error: 'Invalid itemType' }, 400);
+  }
+  const itemId = normalizeTargetId(c.req.param('itemId'));
+  if (!itemId) {
+    return c.json({ error: 'Invalid itemId' }, 400);
+  }
+
+  const rawBody = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+    return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+  }
+  for (const key of Object.keys(rawBody)) {
+    if (!TIMELINE_COMMENT_KEYS.has(key)) {
+      return c.json(
+        { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
+        422
+      );
+    }
+  }
+  const { submissionId, audience, body } = rawBody;
+  if (
+    typeof submissionId !== 'string' ||
+    submissionId.trim().length === 0 ||
+    submissionId.length > LIMITS.identifierCharsMax ||
+    (audience !== 'participants' && audience !== 'internal')
+  ) {
+    return c.json({ error: 'Invalid timeline comment payload', code: 'INVALID_REQUEST' }, 400);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'body must be a PlainBody object', code: 'INVALID_REQUEST' }, 400);
+  }
+  const bodyObj = body as Record<string, unknown>;
+  for (const key of Object.keys(bodyObj)) {
+    if (!TIMELINE_PLAIN_BODY_KEYS.has(key)) {
+      return c.json(
+        { error: `Unknown property "body.${key}"`, code: 'UNKNOWN_PROPERTY' },
+        422
+      );
+    }
+  }
+  if (bodyObj.format !== 'plain' || typeof bodyObj.text !== 'string') {
+    return c.json(
+      { error: 'body must be { format: "plain", text: string }', code: 'INVALID_REQUEST' },
+      400
+    );
+  }
+
+  let normalizedBody: string;
+  try {
+    normalizedBody = normalizePlainCommentBodyForTimeline(bodyObj.text);
+  } catch (err) {
+    if (err instanceof TimelineProjectionError) {
+      return c.json({ error: err.message, code: err.code }, err.status);
+    }
+    throw err;
+  }
+
+  const authz = await verifyItemTargetAccess(
+    c.env.DB,
+    user,
+    itemType,
+    itemId,
+    'read'
+  );
+  if (!authz.ok) {
+    return c.json({ error: authz.error }, authz.status);
+  }
+  const canViewInternal = canUserViewInternalTimeline(user, authz.access.effectiveRole);
+  if (audience === 'internal' && !canViewInternal) {
+    return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+  }
+
+  const payloadHash = await sha256Hex(
+    JSON.stringify([user.tenantId, itemType, itemId, audience, 'plain', normalizedBody])
+  );
+
+  const existingSub = await c.env.DB.prepare(
+    `SELECT submission_id, item_type, item_id, audience, payload_hash, status,
+            entry_id, committed_at, rejection_code, rejection_message
+       FROM item_timeline_submissions
+      WHERE tenant_id = ? AND actor_id = ? AND submission_id = ?`
+  )
+    .bind(user.tenantId, user.id, submissionId)
+    .first<{
+      submission_id: string;
+      item_type: ItemTargetType;
+      item_id: string;
+      audience: 'participants' | 'internal';
+      payload_hash: string;
+      status: 'committed' | 'pending' | 'rejected';
+      entry_id: string | null;
+      committed_at: string | null;
+      rejection_code: string | null;
+      rejection_message: string | null;
+    }>();
+
+  if (existingSub) {
+    if (
+      existingSub.item_type !== itemType ||
+      existingSub.item_id !== itemId ||
+      existingSub.audience !== audience ||
+      existingSub.payload_hash !== payloadHash
+    ) {
+      return c.json(
+        {
+          error: 'submissionId reused with different scope, audience, or body',
+          code: 'IDEMPOTENCY_CONFLICT',
+        },
+        409
+      );
+    }
+    if (existingSub.status === 'committed' && existingSub.entry_id && existingSub.committed_at) {
+      return c.json(
+        validateValidatedSubmissionStatus(
+          {
+            status: 'committed',
+            receipt: {
+              submissionId: existingSub.submission_id,
+              scope: {
+                tenantId: user.tenantId,
+                subject: { type: itemType, id: itemId },
+              },
+              entryId: existingSub.entry_id,
+              committedAt: existingSub.committed_at,
+              projection: 'ready',
+            },
+          },
+          user.tenantId,
+          itemType,
+          itemId,
+          submissionId
+        )
+      );
+    }
+    if (existingSub.status === 'rejected') {
+      return c.json({
+        status: 'rejected',
+        code: existingSub.rejection_code ?? 'REJECTED',
+        message: existingSub.rejection_message ?? 'コメント投稿が拒否されました',
+      });
+    }
+    return c.json({ status: 'pending', retryAfterMs: 1000 });
+  }
+
+  const nowIso = new Date().toISOString();
+  const entryId = crypto.randomUUID();
+  const actorLabel = user.displayName ?? user.email;
+  const mentionedUserIds =
+    audience === 'participants'
+      ? await resolveMentionedUserIds(c.env.DB, user.tenantId, normalizedBody)
+      : [];
+  const mentionsJson = JSON.stringify(mentionedUserIds);
+  const seq = await allocateEdgeTimelineSeq(
+    c.env.DB,
+    user.tenantId,
+    itemType,
+    itemId,
+    nowIso
+  );
+
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `INSERT INTO item_timeline_entries (
+         id, tenant_id, item_type, item_id, seq, projection_version,
+         family, event_type, audience, content_state,
+         actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
+         source_name, source_event_id, recorded_at, occurred_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 1, 'comment', 'comment.created', ?, 'visible', 'user', ?, ?, ?, ?, NULL, NULL, 'files-api', ?, ?, NULL, ?)`
+    ).bind(
+      entryId,
+      user.tenantId,
+      itemType,
+      itemId,
+      seq,
+      audience,
+      user.id,
+      actorLabel,
+      audience === 'internal' ? '内部メモを投稿しました' : 'コメントを投稿しました',
+      normalizedBody,
+      submissionId,
+      nowIso,
+      nowIso
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO item_timeline_submissions (
+         tenant_id, actor_id, submission_id, item_type, item_id, audience,
+         body_format, payload_hash, status, entry_id, committed_at, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, 'plain', ?, 'committed', ?, ?, ?)`
+    ).bind(
+      user.tenantId,
+      user.id,
+      submissionId,
+      itemType,
+      itemId,
+      audience,
+      payloadHash,
+      entryId,
+      nowIso,
+      nowIso
+    ),
+    buildAuditLogStmt(c.env.DB, {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: c.req.header('CF-Connecting-IP') ?? null,
+      action: 'comment.create',
+      targetType: itemType,
+      targetId: itemId,
+      classificationSnapshot: authz.classification,
+      metadata: {
+        commentId: entryId,
+        submissionId,
+        audience,
+        mentionedUserIds,
+        maxBytes: EDGE_MAX_COMMENT_BYTES,
+      },
+      nowIso,
+    }),
+  ];
+
+  if (audience === 'participants' && normalizedBody.length <= MAX_COMMENT_LENGTH) {
+    stmts.unshift(
+      c.env.DB.prepare(
+        `INSERT INTO item_comments (
+           id, tenant_id, item_type, item_id, author_id, body, mentions_json, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        entryId,
+        user.tenantId,
+        itemType,
+        itemId,
+        user.id,
+        normalizedBody,
+        mentionsJson,
+        nowIso,
+        nowIso
+      )
+    );
+  }
+
+  await c.env.DB.batch(stmts);
+
+  if (mentionedUserIds.length > 0) {
+    await Promise.all(
+      mentionedUserIds.map((mentionedUserId) =>
+        createUserNotification(
+          c.env.DB,
+          {
+            tenantId: user.tenantId,
+            userId: mentionedUserId,
+            type: 'mention',
+            title: `${actorLabel} さんがあなたをメンションしました`,
+            body: normalizedBody.slice(0, 140),
+            targetType: itemType,
+            targetId: itemId,
+            actorId: user.id,
+            nowIso,
+          },
+          c.env
+        )
+      )
+    );
+  }
+
+  return c.json(
+    validateValidatedSubmissionStatus(
+      {
+        status: 'committed',
+        receipt: {
+          submissionId,
+          scope: {
+            tenantId: user.tenantId,
+            subject: { type: itemType, id: itemId },
+          },
+          entryId,
+          committedAt: nowIso,
+          projection: 'ready',
+        },
+      },
+      user.tenantId,
+      itemType,
+      itemId,
+      submissionId
+    )
+  );
+});
+
+/** GET /api/items/:itemType/:itemId/timeline/submissions/:submissionId */
+itemCommentsRoutes.get(
+  '/:itemType/:itemId/timeline/submissions/:submissionId',
+  async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = getAuthenticatedUser(c);
+    const itemType = parseItemTargetType(c.req.param('itemType'));
+    if (!itemType) {
+      return c.json({ error: 'Invalid itemType' }, 400);
+    }
+    const itemId = normalizeTargetId(c.req.param('itemId'));
+    if (!itemId) {
+      return c.json({ error: 'Invalid itemId' }, 400);
+    }
+    const submissionId = c.req.param('submissionId');
+
+    const authz = await verifyItemTargetAccess(
+      c.env.DB,
+      user,
+      itemType,
+      itemId,
+      'read'
+    );
+    if (!authz.ok) {
+      return c.json({ error: authz.error }, authz.status);
+    }
+
+    const status = await getItemTimelineSubmissionStatus(
+      c.env.DB,
+      user,
+      itemType,
+      itemId,
+      submissionId
+    );
+    return c.json(status);
+  }
+);
 
 export const commentRoutes = new Hono<OidcHonoEnv>();
 commentRoutes.use('*', sessionAuthMiddleware({ required: true }));
@@ -459,7 +791,7 @@ commentRoutes.patch('/:commentId', async (c) => {
     return c.json({ error: 'Invalid commentId' }, 400);
   }
 
-  const existing = await c.env.DB.prepare(
+  const existingComment = await c.env.DB.prepare(
     `SELECT c.id, c.tenant_id, c.item_type, c.item_id, c.author_id,
             c.body, c.mentions_json, c.created_at, c.updated_at, c.deleted_at,
             u.display_name AS author_display_name, u.email AS author_email
@@ -472,12 +804,55 @@ commentRoutes.patch('/:commentId', async (c) => {
     .bind(commentId, user.tenantId)
     .first<CommentRow>();
 
-  if (!existing) {
+  const existingTimeline = await c.env.DB.prepare(
+    `SELECT id, item_type, item_id, actor_id, actor_label, audience, body_text, recorded_at, updated_at
+       FROM item_timeline_entries
+      WHERE id = ?
+        AND tenant_id = ?
+        AND family = 'comment'
+        AND content_state = 'visible'`
+  )
+    .bind(commentId, user.tenantId)
+    .first<{
+      id: string;
+      item_type: ItemTargetType;
+      item_id: string;
+      actor_id: string | null;
+      actor_label: string;
+      audience: 'participants' | 'internal';
+      body_text: string | null;
+      recorded_at: string;
+      updated_at: string;
+    }>();
+
+  if (!existingComment && !existingTimeline) {
     return c.json({ error: 'Comment not found' }, 404);
   }
 
+  const targetItemType = existingComment?.item_type ?? existingTimeline!.item_type;
+  const targetItemId = existingComment?.item_id ?? existingTimeline!.item_id;
+  const authorId = existingComment?.author_id ?? existingTimeline!.actor_id;
+
+  // Re-verify active target item access (`AC-04`) before author/admin checks.
+  const authz = await verifyItemTargetAccess(
+    c.env.DB,
+    user,
+    targetItemType,
+    targetItemId,
+    'read'
+  );
+  if (!authz.ok) {
+    return c.json({ error: authz.error }, authz.status);
+  }
+  if (
+    existingTimeline?.audience === 'internal' &&
+    !canUserViewInternalTimeline(user, authz.access.effectiveRole)
+  ) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
   const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
-  if (existing.author_id !== user.id && !isAdmin) {
+  if (authorId !== user.id && !isAdmin) {
     return c.json({ error: 'Forbidden' }, 403);
   }
 
@@ -500,21 +875,65 @@ commentRoutes.patch('/:commentId', async (c) => {
   const nowIso = new Date().toISOString();
   const mentionsJson = JSON.stringify(mentionedUserIds);
 
-  await c.env.DB.prepare(
-    `UPDATE item_comments
-        SET body = ?, mentions_json = ?, updated_at = ?
-      WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`
-  )
-    .bind(body, mentionsJson, nowIso, commentId, user.tenantId)
-    .run();
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `UPDATE item_timeline_entries
+          SET body_text = ?, projection_version = projection_version + 1, updated_at = ?
+        WHERE id = ? AND tenant_id = ? AND family = 'comment' AND content_state = 'visible'`
+    ).bind(body, nowIso, commentId, user.tenantId),
+    buildAuditLogStmt(c.env.DB, {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: c.req.header('CF-Connecting-IP') ?? null,
+      action: 'comment.update',
+      targetType: targetItemType,
+      targetId: targetItemId,
+      classificationSnapshot: authz.classification,
+      metadata: { commentId, mentionedUserIds },
+      nowIso,
+    }),
+  ];
+
+  if (existingComment) {
+    stmts.unshift(
+      c.env.DB.prepare(
+        `UPDATE item_comments
+            SET body = ?, mentions_json = ?, updated_at = ?
+          WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`
+      ).bind(body, mentionsJson, nowIso, commentId, user.tenantId)
+    );
+  }
+
+  await c.env.DB.batch(stmts);
+  await bumpTimelineProjectionEpoch(
+    c.env.DB,
+    user.tenantId,
+    targetItemType,
+    targetItemId,
+    nowIso
+  );
 
   return c.json({
-    comment: {
-      ...formatComment(existing),
-      body,
-      mentions: mentionedUserIds,
-      updatedAt: nowIso,
-    },
+    comment: existingComment
+      ? {
+          ...formatComment(existingComment),
+          body,
+          mentions: mentionedUserIds,
+          updatedAt: nowIso,
+        }
+      : {
+          id: commentId,
+          itemType: targetItemType,
+          itemId: targetItemId,
+          authorId: authorId ?? '',
+          authorDisplayName: existingTimeline!.actor_label,
+          authorEmail: null,
+          body,
+          mentions: mentionedUserIds,
+          createdAt: existingTimeline!.recorded_at,
+          updatedAt: nowIso,
+        },
     mentionedUserIds,
   });
 });
@@ -527,32 +946,108 @@ commentRoutes.delete('/:commentId', async (c) => {
     return c.json({ error: 'Invalid commentId' }, 400);
   }
 
-  const existing = await c.env.DB.prepare(
-    `SELECT id, author_id
+  const existingComment = await c.env.DB.prepare(
+    `SELECT id, item_type, item_id, author_id
        FROM item_comments
       WHERE id = ?
         AND tenant_id = ?
         AND deleted_at IS NULL`
   )
     .bind(commentId, user.tenantId)
-    .first<{ id: string; author_id: string }>();
+    .first<{ id: string; item_type: ItemTargetType; item_id: string; author_id: string }>();
 
-  if (!existing) {
+  const existingTimeline = await c.env.DB.prepare(
+    `SELECT id, item_type, item_id, actor_id, audience
+       FROM item_timeline_entries
+      WHERE id = ?
+        AND tenant_id = ?
+        AND family = 'comment'
+        AND content_state = 'visible'`
+  )
+    .bind(commentId, user.tenantId)
+    .first<{
+      id: string;
+      item_type: ItemTargetType;
+      item_id: string;
+      actor_id: string | null;
+      audience: 'participants' | 'internal';
+    }>();
+
+  if (!existingComment && !existingTimeline) {
     return c.json({ error: 'Comment not found' }, 404);
   }
 
-  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
-  if (existing.author_id !== user.id && !isAdmin) {
+  const targetItemType = existingComment?.item_type ?? existingTimeline!.item_type;
+  const targetItemId = existingComment?.item_id ?? existingTimeline!.item_id;
+  const authorId = existingComment?.author_id ?? existingTimeline!.actor_id;
+
+  // Re-verify active target item access (`AC-04`) before author/admin checks.
+  const authz = await verifyItemTargetAccess(
+    c.env.DB,
+    user,
+    targetItemType,
+    targetItemId,
+    'read'
+  );
+  if (!authz.ok) {
+    return c.json({ error: authz.error }, authz.status);
+  }
+  if (
+    existingTimeline?.audience === 'internal' &&
+    !canUserViewInternalTimeline(user, authz.access.effectiveRole)
+  ) {
     return c.json({ error: 'Forbidden' }, 403);
   }
 
-  await c.env.DB.prepare(
-    `UPDATE item_comments
-        SET deleted_at = datetime('now'), updated_at = datetime('now')
-      WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`
-  )
-    .bind(commentId, user.tenantId)
-    .run();
+  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
+  if (authorId !== user.id && !isAdmin) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  const nowIso = new Date().toISOString();
+  const stmts: D1PreparedStatement[] = [
+    c.env.DB.prepare(
+      `UPDATE item_timeline_entries
+          SET content_state = 'deleted',
+              body_text = NULL,
+              changes_json = NULL,
+              summary = '削除されたコメント',
+              projection_version = projection_version + 1,
+              updated_at = ?
+        WHERE id = ? AND tenant_id = ? AND family = 'comment' AND content_state = 'visible'`
+    ).bind(nowIso, commentId, user.tenantId),
+    buildAuditLogStmt(c.env.DB, {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: c.req.header('CF-Connecting-IP') ?? null,
+      action: 'comment.delete',
+      targetType: targetItemType,
+      targetId: targetItemId,
+      classificationSnapshot: authz.classification,
+      metadata: { commentId },
+      nowIso,
+    }),
+  ];
+
+  if (existingComment) {
+    stmts.unshift(
+      c.env.DB.prepare(
+        `UPDATE item_comments
+            SET deleted_at = ?, updated_at = ?
+          WHERE id = ? AND tenant_id = ? AND deleted_at IS NULL`
+      ).bind(nowIso, nowIso, commentId, user.tenantId)
+    );
+  }
+
+  await c.env.DB.batch(stmts);
+  await bumpTimelineProjectionEpoch(
+    c.env.DB,
+    user.tenantId,
+    targetItemType,
+    targetItemId,
+    nowIso
+  );
 
   return c.json({ ok: true, id: commentId });
 });

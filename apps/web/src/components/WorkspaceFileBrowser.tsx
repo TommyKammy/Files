@@ -1073,6 +1073,7 @@ export function WorkspaceFileBrowser() {
                     ? getEffectiveFileLock(inspectorTarget.file.id)
                     : null,
                 currentUserId: user?.id ?? null,
+                tenantId: user?.tenantId ?? null,
                 isPrivilegedAdmin,
                 initialTab: inspectorInitialTab,
                 open: inspectorOpen,

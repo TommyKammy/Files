@@ -156,6 +156,81 @@ export interface OperationIdempotencyTable {
   created_at: Generated<Date>;
 }
 
+export interface TimelineScopesTable {
+  tenant_id: string;
+  item_type: 'file' | 'folder';
+  item_id: string;
+  next_seq: Generated<string>;
+  projection_epoch: Generated<string>;
+  updated_at: Generated<Date>;
+}
+
+export interface TimelineEntriesTable {
+  id: string;
+  tenant_id: string;
+  item_type: 'file' | 'folder';
+  item_id: string;
+  seq: string;
+  projection_version: Generated<number>;
+  family: 'comment' | 'change' | 'activity';
+  event_type: string;
+  audience: 'participants' | 'internal';
+  content_state: 'visible' | 'redacted' | 'deleted';
+  actor_kind: 'user' | 'service' | 'system';
+  actor_id: string | null;
+  actor_label: string;
+  summary: string;
+  body_text: string | null;
+  changes_json: Record<string, unknown>[] | null;
+  source_name: string;
+  source_event_id: string | null;
+  recorded_at: Generated<Date>;
+  occurred_at: Date | null;
+  updated_at: Generated<Date>;
+}
+
+export interface TimelineSourceDedupTable {
+  tenant_id: string;
+  item_type: 'file' | 'folder';
+  item_id: string;
+  source_name: string;
+  source_event_id: string;
+  entry_id: string;
+  created_at: Generated<Date>;
+}
+
+export interface TimelineSubmissionsTable {
+  tenant_id: string;
+  actor_id: string;
+  submission_id: string;
+  item_type: 'file' | 'folder';
+  item_id: string;
+  audience: 'participants' | 'internal';
+  body_format: Generated<'plain'>;
+  payload_hash: string;
+  status: 'committed' | 'pending' | 'rejected';
+  entry_id: string | null;
+  committed_at: Date | null;
+  rejection_code: string | null;
+  rejection_message: string | null;
+  created_at: Generated<Date>;
+}
+
+export interface TimelineCursorsTable {
+  token: string;
+  tenant_id: string;
+  viewer_id: string;
+  item_type: 'file' | 'folder';
+  item_id: string;
+  filter_hash: string;
+  view_id: string;
+  access_version: string;
+  upper_seq: string;
+  last_seq: string;
+  expires_at: Date;
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -169,6 +244,11 @@ export interface OltpDatabase {
   audit_logs: AuditLogsTable;
   outbox_events: OutboxEventsTable;
   operation_idempotency: OperationIdempotencyTable;
+  timeline_scopes: TimelineScopesTable;
+  timeline_entries: TimelineEntriesTable;
+  timeline_source_dedup: TimelineSourceDedupTable;
+  timeline_submissions: TimelineSubmissionsTable;
+  timeline_cursors: TimelineCursorsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;

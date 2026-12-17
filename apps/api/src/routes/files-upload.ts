@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { sessionAuthMiddleware } from '../middleware/session-auth';
 import { buildAuditLogStmt } from '../services/audit';
+import { recordItemTimelineActivity } from '../services/timeline-projection';
 import { buildRootFolderDeltaByFolderStmts } from '../services/root-folder-stats';
 import { assertFileNotLocked, FileLockedError } from '../services/file-lock';
 import {
@@ -184,6 +185,18 @@ filesUploadRoutes.post('/upload-complete', async (c) => {
       tenantId: user.tenantId,
       eventKind: 'file.upload_complete',
       scopeFolderIds: [result.file.folder_id],
+    });
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: result.file.id,
+      eventType: 'file.upload_complete',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `「${result.file.name}」をアップロードしました`,
+      metadata: { fileName: result.file.name },
+      sourceEventId: `upload:${result.file.id}:${body.versionId}`,
     });
     await recordGuestAccess(
       c.env.DB,

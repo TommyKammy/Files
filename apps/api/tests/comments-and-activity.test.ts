@@ -1,7 +1,9 @@
 import { applyD1Migrations } from 'cloudflare:test';
+import { validateSubmissionStatus, validateTimelinePage } from '@timelinekit/core';
 import { env } from 'cloudflare:workers';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../src/index';
+import { recordItemTimelineActivity } from '../src/services/timeline-projection';
 import type { OidcEnv } from '../src/types/oidc';
 
 const TENANT_ID = 'tenant-ca';
@@ -246,7 +248,21 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
     expect(listBody.total).toBe(1);
     expect(listBody.comments[0]?.id).toBe(created.comment.id);
 
-    // Admin can delete any comment
+    // Admin without item grant cannot delete -> 403 (`AC-04`); admin WITH target item access can delete -> 200
+    const adminNoGrantDelete = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${created.comment.id}`, {
+        method: 'DELETE',
+        headers: authHeaders('ca-admin', 'sys_admin'),
+      }),
+      testEnv
+    );
+    expect(adminNoGrantDelete.status).toBe(403);
+
+    await env.DB.prepare(
+      `INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+       VALUES ('perm-ca-admin-sub-tmp', 'tenant-ca', 'folder', 'ca-fld-sub', 'user', 'ca-admin', 'viewer', 'ca-owner')`
+    ).run();
+
     const adminDelete = await app.fetch(
       new Request(`http://127.0.0.1/api/comments/${created.comment.id}`, {
         method: 'DELETE',
@@ -255,6 +271,8 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
       testEnv
     );
     expect(adminDelete.status).toBe(200);
+
+    await env.DB.prepare("DELETE FROM permissions WHERE id = 'perm-ca-admin-sub-tmp'").run();
 
     // Deleted comment no longer appears
     const afterDeleteRes = await app.fetch(
@@ -271,8 +289,31 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
     expect(afterDelete.comments).toEqual([]);
   });
 
-  it('returns user-safe activity feed without leaking raw IP or secret tokens', async () => {
+  it('OBS-01 / AC-26: separates user-safe activity/timeline projections from raw audit_logs', async () => {
     const testEnv = buildTestEnv();
+
+    // Record a projected upload event into item_timeline_entries (separate from audit_logs `ca-audit-1`).
+    await recordItemTimelineActivity(env.DB, {
+      tenantId: TENANT_ID,
+      itemType: 'file',
+      itemId: 'ca-file-1',
+      eventType: 'file.upload',
+      actorKind: 'user',
+      actorId: 'ca-owner',
+      actorLabel: 'CA Owner',
+      summary: 'Spec.pdf をアップロードしました',
+      metadata: { fileName: 'Spec.pdf', ip: '203.0.113.9', secretToken: 'shh' },
+      sourceEventId: 'op-projected-upload-1',
+      nowIso: '2026-11-21T00:00:00.000Z',
+    });
+
+    // Also insert an audit-only record that MUST NEVER appear in user activity/timeline.
+    await env.DB.prepare(
+      `INSERT INTO audit_logs (id, tenant_id, actor_id, actor_email, actor_ip, action, target_type, target_id, status, metadata_json, created_at)
+       VALUES ('ca-audit-only', ?, 'ca-owner', 'ca-owner@ca.example.com', '198.51.100.77', 'audit.internal_only', 'file', 'ca-file-1', 'blocked', '{"secretToken":"never-expose"}', '2026-12-01T00:00:00.000Z')`
+    )
+      .bind(TENANT_ID)
+      .run();
 
     const actRes = await app.fetch(
       new Request('http://127.0.0.1/api/items/file/ca-file-1/activity', {
@@ -281,6 +322,8 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
       testEnv
     );
     expect(actRes.status).toBe(200);
+    expect(actRes.headers.get('cache-control')).toBe('private, no-store');
+
     const actBody = (await actRes.json()) as {
       activities: Array<{
         id: string;
@@ -290,16 +333,191 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
         metadata: Record<string, unknown> | null;
       }>;
     };
-    expect(actBody.activities.length).toBeGreaterThanOrEqual(2);
-    // Most recent first (comment.create from previous test, then file.upload)
-    expect(actBody.activities[0]?.action).toBe('comment.create');
-    expect(actBody.activities[0]?.actionLabel).toBe('コメントを投稿');
+    expect(actBody.activities.some((a) => a.action === 'audit.internal_only')).toBe(false);
+    expect(JSON.stringify(actBody)).not.toContain('203.0.113.9');
+    expect(JSON.stringify(actBody)).not.toContain('198.51.100.77');
+    expect(JSON.stringify(actBody)).not.toContain('shh');
+    expect(JSON.stringify(actBody)).not.toContain('never-expose');
 
     const uploadEntry = actBody.activities.find((a) => a.action === 'file.upload');
     expect(uploadEntry).toBeDefined();
     expect(uploadEntry?.actionLabel).toBe('ファイルをアップロード');
     expect(uploadEntry?.metadata).toEqual({ fileName: 'Spec.pdf' });
-    expect(JSON.stringify(uploadEntry)).not.toContain('203.0.113.9');
-    expect(JSON.stringify(uploadEntry)).not.toContain('shh');
+  });
+
+  it('AC-04 / AC-23: re-verifies target access on PATCH/DELETE and enforces TimelineKit cursor, accessVersion, and submissionId idempotency', async () => {
+    const testEnv = buildTestEnv();
+
+    // 1. Admin without folder grant cannot delete/edit or read timeline; grant viewer to admin on ca-fld-sub for legitimate moderation later.
+    const subId = crypto.randomUUID();
+
+    // Closed DTO rejects actor spoofing with 422
+    const spoofRes = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-previewer'),
+        body: JSON.stringify({
+          submissionId: subId,
+          audience: 'participants',
+          body: { format: 'plain', text: 'spoof test' },
+          actor: { id: 'ca-owner' },
+        }),
+      }),
+      testEnv
+    );
+    expect(spoofRes.status).toBe(422);
+
+    // Owner posts internal note (participants previewer cannot see it or post internal)
+    const ownerInternal = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({
+          submissionId: crypto.randomUUID(),
+          audience: 'internal',
+          body: { format: 'plain', text: 'Internal legal review note' },
+        }),
+      }),
+      testEnv
+    );
+    expect(ownerInternal.status).toBe(200);
+
+    const previewerInternalDenied = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-previewer'),
+        body: JSON.stringify({
+          submissionId: crypto.randomUUID(),
+          audience: 'internal',
+          body: { format: 'plain', text: 'Cannot post internal' },
+        }),
+      }),
+      testEnv
+    );
+    expect(previewerInternalDenied.status).toBe(403);
+
+    // Previewer submits participant comment via TimelineKit endpoint with CRLF preservation + submissionId idempotency.
+    const submitBody = {
+      submissionId: subId,
+      audience: 'participants',
+      body: { format: 'plain', text: '  Hello\r\nTimeline  ' },
+    };
+    const subRes1 = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-previewer'),
+        body: JSON.stringify(submitBody),
+      }),
+      testEnv
+    );
+    expect(subRes1.status).toBe(200);
+    const status1 = (await subRes1.json()) as {
+      status: string;
+      receipt: { entryId: string };
+    };
+    expect(validateSubmissionStatus(status1).ok).toBe(true);
+    expect(status1.status).toBe('committed');
+
+    // Replay returns identical committed receipt; mismatched body returns 409 IDEMPOTENCY_CONFLICT.
+    const subRes2 = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-previewer'),
+        body: JSON.stringify(submitBody),
+      }),
+      testEnv
+    );
+    expect(subRes2.status).toBe(200);
+    expect(await subRes2.json()).toEqual(status1);
+
+    const subConflict = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-previewer'),
+        body: JSON.stringify({
+          submissionId: subId,
+          audience: 'participants',
+          body: { format: 'plain', text: 'Different text' },
+        }),
+      }),
+      testEnv
+    );
+    expect(subConflict.status).toBe(409);
+
+    const lookupRes = await app.fetch(
+      new Request(`http://127.0.0.1/api/items/file/ca-file-1/timeline/submissions/${subId}`, {
+        headers: authHeaders('ca-previewer'),
+      }),
+      testEnv
+    );
+    expect(lookupRes.status).toBe(200);
+    expect(await lookupRes.json()).toEqual(status1);
+
+    // Fetch /timeline as previewer -> valid TimelinePage without internal note.
+    const tlRes = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-1/timeline?limit=1', {
+        headers: authHeaders('ca-previewer'),
+      }),
+      testEnv
+    );
+    expect(tlRes.status).toBe(200);
+    expect(tlRes.headers.get('cache-control')).toBe('private, no-store');
+    const tlPage1 = (await tlRes.json()) as { nextCursor: string | null; entries: unknown[] };
+    expect(validateTimelinePage(tlPage1).ok).toBe(true);
+    expect(JSON.stringify(tlPage1)).not.toContain('Internal legal review note');
+    expect(tlPage1.nextCursor).not.toBeNull();
+
+    // Owner cannot reuse previewer's cursor -> 409 CURSOR_EXPIRED.
+    const wrongViewerCursor = await app.fetch(
+      new Request(
+        `http://127.0.0.1/api/items/file/ca-file-1/timeline?limit=1&cursor=${encodeURIComponent(tlPage1.nextCursor!)}`,
+        { headers: authHeaders('ca-owner') }
+      ),
+      testEnv
+    );
+    expect(wrongViewerCursor.status).toBe(409);
+
+    // Admin without item grant CANNOT PATCH/DELETE comment even as sys_admin (`AC-04`).
+    const adminNoGrantDelete = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${status1.receipt.entryId}`, {
+        method: 'DELETE',
+        headers: authHeaders('ca-admin', 'sys_admin'),
+      }),
+      testEnv
+    );
+    expect(adminNoGrantDelete.status).toBe(403);
+
+    // Temporarily revoke previewer permission -> author cannot PATCH or DELETE their own comment (`403`).
+    await env.DB.prepare("DELETE FROM permissions WHERE id = 'perm-ca-prev-sub'").run();
+
+    const revokedPatch = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${status1.receipt.entryId}`, {
+        method: 'PATCH',
+        headers: authHeaders('ca-previewer'),
+        body: JSON.stringify({ body: 'Revoked edit attempt' }),
+      }),
+      testEnv
+    );
+    expect(revokedPatch.status).toBe(403);
+
+    const revokedDelete = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${status1.receipt.entryId}`, {
+        method: 'DELETE',
+        headers: authHeaders('ca-previewer'),
+      }),
+      testEnv
+    );
+    expect(revokedDelete.status).toBe(403);
+
+    // Soft-delete target file -> PATCH/DELETE returns 404 even if user has permission.
+    await env.DB.prepare("UPDATE files SET deleted_at = datetime('now') WHERE id = 'ca-file-1'").run();
+    const deletedTargetDelete = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${status1.receipt.entryId}`, {
+        method: 'DELETE',
+        headers: authHeaders('ca-owner'),
+      }),
+      testEnv
+    );
+    expect(deletedTargetDelete.status).toBe(404);
   });
 });

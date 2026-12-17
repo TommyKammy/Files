@@ -28,8 +28,24 @@ import {
   type CreateFolderResult,
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
+import {
+  deleteTimelineComment,
+  editTimelineComment,
+  getTimelineSubmissionStatus,
+  listTimelinePage,
+  submitTimelineComment,
+  type TimelineItemType,
+} from './repositories/timeline-repository.js';
 
 const TRASH_CAPABILITIES = new Set(['trash.restore', 'trash.purge']);
+const TIMELINE_COMMENT_KEYS = new Set([
+  'itemType',
+  'itemId',
+  'submissionId',
+  'audience',
+  'body',
+]);
+const TIMELINE_PLAIN_BODY_KEYS = new Set(['format', 'text']);
 
 export type RequestAuthenticator = (headers: Headers) => Promise<OltpAuthUser | null>;
 
@@ -548,6 +564,191 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof StaleCursorError) {
         return c.json({ error: err.message, code: err.code }, 409);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/timeline', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const itemType = c.req.query('itemType');
+    const itemId = c.req.query('itemId')?.trim();
+    if ((itemType !== 'file' && itemType !== 'folder') || !itemId) {
+      return c.json({ error: 'itemType and itemId are required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const cursor = c.req.query('cursor');
+    const limitRaw = c.req.query('limit');
+    const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+    const rawEventTypes = c.req.queries('eventType') ?? [];
+    const filter = rawEventTypes.length > 0 ? { eventTypes: rawEventTypes } : undefined;
+
+    try {
+      const page = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listTimelinePage(tx, user, {
+          itemType: itemType as TimelineItemType,
+          itemId,
+          cursor,
+          limit,
+          filter,
+        })
+      );
+      return c.json(page);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/timeline/comments', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const rawBody = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    for (const key of Object.keys(rawBody)) {
+      if (!TIMELINE_COMMENT_KEYS.has(key)) {
+        return c.json(
+          { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
+          422
+        );
+      }
+    }
+    const { itemType, itemId, submissionId, audience, body } = rawBody;
+    if (
+      (itemType !== 'file' && itemType !== 'folder') ||
+      typeof itemId !== 'string' ||
+      itemId.trim().length === 0 ||
+      typeof submissionId !== 'string' ||
+      (audience !== 'participants' && audience !== 'internal')
+    ) {
+      return c.json({ error: 'Invalid timeline comment payload', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'body must be a PlainBody object', code: 'INVALID_REQUEST' }, 400);
+    }
+    const bodyObj = body as Record<string, unknown>;
+    for (const key of Object.keys(bodyObj)) {
+      if (!TIMELINE_PLAIN_BODY_KEYS.has(key)) {
+        return c.json(
+          { error: `Unknown property "body.${key}"`, code: 'UNKNOWN_PROPERTY' },
+          422
+        );
+      }
+    }
+    if (bodyObj.format !== 'plain' || typeof bodyObj.text !== 'string') {
+      return c.json(
+        { error: 'body must be { format: "plain", text: string }', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+
+    try {
+      const status = await withTenantTransaction(db, user.tenantId, (tx) =>
+        submitTimelineComment(
+          tx,
+          user,
+          {
+            itemType,
+            itemId: itemId.trim(),
+            submissionId,
+            audience,
+            bodyText: bodyObj.text,
+            actorDisplayName: user.email,
+          },
+          boss
+        )
+      );
+      return c.json(status, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/timeline/submissions/:submissionId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const submissionId = c.req.param('submissionId');
+    const itemType = c.req.query('itemType');
+    const itemId = c.req.query('itemId')?.trim();
+    if ((itemType !== 'file' && itemType !== 'folder') || !itemId) {
+      return c.json({ error: 'itemType and itemId are required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const status = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getTimelineSubmissionStatus(tx, user, {
+          itemType,
+          itemId,
+          submissionId,
+        })
+      );
+      return c.json(status);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/v1/oltp/timeline/comments/:entryId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const entryId = c.req.param('entryId');
+    const rawBody = (await c.req.json().catch(() => null)) as { body?: unknown } | null;
+    if (!rawBody || typeof rawBody.body !== 'string') {
+      return c.json({ error: 'body string is required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const updated = await withTenantTransaction(db, user.tenantId, (tx) =>
+        editTimelineComment(tx, user, { entryId, bodyText: rawBody.body }, boss)
+      );
+      return c.json(updated);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/v1/oltp/timeline/comments/:entryId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const entryId = c.req.param('entryId');
+
+    try {
+      const deleted = await withTenantTransaction(db, user.tenantId, (tx) =>
+        deleteTimelineComment(tx, user, { entryId }, boss)
+      );
+      return c.json(deleted);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
