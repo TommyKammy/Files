@@ -12,6 +12,7 @@ import {
   validateCommentBody,
   validateTimelineCommentBody,
 } from '@/lib/files-api/comments-activity';
+import { mapTimelineHttpFailureToProviderError } from '@/lib/files-api/timeline-provider-errors';
 
 test('parseMentionSegments splits @mentions safely without HTML injection', () => {
   assert.deepEqual(parseMentionSegments(''), []);
@@ -123,4 +124,27 @@ test('comments and activity API client functions call expected endpoints', async
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('mapTimelineHttpFailureToProviderError distinguishes VIEW_CHANGED from CURSOR_EXPIRED and ACCESS_DENIED', () => {
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, 'VIEW_CHANGED', 'Access version changed').code,
+    'VIEW_CHANGED'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, 'CURSOR_EXPIRED', 'Cursor expired').code,
+    'CURSOR_EXPIRED'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, undefined, 'Fallback').code,
+    'CURSOR_EXPIRED'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, 'IDEMPOTENCY_CONFLICT', 'Conflict').code,
+    'IDEMPOTENCY_CONFLICT'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(403, undefined, 'Denied').code,
+    'ACCESS_DENIED'
+  );
 });

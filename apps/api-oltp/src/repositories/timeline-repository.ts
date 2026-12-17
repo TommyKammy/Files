@@ -496,10 +496,22 @@ export async function listTimelinePage(
       cursorRow.viewer_id !== user.id ||
       cursorRow.item_type !== params.itemType ||
       cursorRow.item_id !== params.itemId ||
-      cursorRow.filter_hash !== filterHash ||
-      cursorRow.access_version !== authz.accessVersion ||
-      new Date(cursorRow.expires_at).getTime() <= Date.now()
+      cursorRow.filter_hash !== filterHash
     ) {
+      throw new OltpDomainError(
+        'CURSOR_EXPIRED',
+        409,
+        'Timeline cursor is expired or no longer valid for this viewer and scope'
+      );
+    }
+    if (cursorRow.access_version !== authz.accessVersion) {
+      throw new OltpDomainError(
+        'VIEW_CHANGED',
+        409,
+        'Timeline access state changed; reload the timeline view'
+      );
+    }
+    if (new Date(cursorRow.expires_at).getTime() <= Date.now()) {
       throw new OltpDomainError(
         'CURSOR_EXPIRED',
         409,

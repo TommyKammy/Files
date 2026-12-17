@@ -57,6 +57,7 @@ export function TimelineKitPanel({
   }, []);
 
   const viewerKey = `${currentUserId ?? 'anonymous'}:${effectiveRole ?? 'none'}:${isPrivilegedAdmin ? 'admin' : 'member'}`;
+  const hasTenant = Boolean(tenantId);
   const contextValue = useMemo(
     () =>
       tenantId
@@ -123,6 +124,11 @@ export function TimelineKitPanel({
     [mode, isPrivilegedAdmin, currentUserId]
   );
 
+  const latestContextRef = useRef(contextValue);
+  const appliedContextRef = useRef<typeof contextValue>(null);
+  const latestEntryActionsRef = useRef(entryActionsResolver);
+  const appliedEntryActionsRef = useRef<typeof entryActionsResolver | null>(null);
+
   // Immediately clear host edit drafts, transient errors, and fence in-flight edit/delete
   // mutations on scope/viewer/mode change (`AC-34`).
   useEffect(() => {
@@ -130,7 +136,7 @@ export function TimelineKitPanel({
   }, [tenantId, itemType, itemId, viewerKey, mode, invalidateHostMutations]);
 
   useEffect(() => {
-    if (!contextValue || !hostRef.current) return;
+    if (!hasTenant || !hostRef.current) return;
     let cancelled = false;
     let mountedEl: TimelineKitElement | null = null;
     let unsubscribeController: (() => void) | null = null;
@@ -197,14 +203,16 @@ export function TimelineKitPanel({
     async function mount() {
       await import('@timelinekit/element/define');
       const { ja } = await import('@timelinekit/element/locales/ja');
-      if (cancelled || !container) return;
+      const latestContext = latestContextRef.current;
+      const latestEntryActions = latestEntryActionsRef.current;
+      if (cancelled || !container || !latestContext) return;
 
       const el = document.createElement('timeline-kit') as TimelineKitElement;
       el.className = 'files-timeline-host';
       el.setAttribute('data-testid', `timeline-kit-${mode}`);
       el.configure({
         provider: providerRef.current,
-        context: contextValue!,
+        context: latestContext,
         createSubmissionId: () => crypto.randomUUID(),
         filter: mode === 'comments' ? { eventTypes: ['comment.created'] } : {},
         dictionary: ja,
@@ -241,7 +249,7 @@ export function TimelineKitPanel({
               }
             : undefined,
       });
-      el.entryActions = entryActionsResolver;
+      el.entryActions = latestEntryActions;
       el.addEventListener('timeline-ready', syncControllerSubscription);
       el.addEventListener('timeline-state-change', syncControllerSubscription);
       el.addEventListener('timeline-error', onTimelineError);
@@ -249,6 +257,8 @@ export function TimelineKitPanel({
       container.replaceChildren(el);
       elementRef.current = el;
       mountedEl = el;
+      appliedContextRef.current = latestContext;
+      appliedEntryActionsRef.current = latestEntryActions;
       syncControllerSubscription();
       setReady(true);
     }
@@ -258,6 +268,8 @@ export function TimelineKitPanel({
     return () => {
       cancelled = true;
       generationRef.current += 1;
+      appliedContextRef.current = null;
+      appliedEntryActionsRef.current = null;
       setReady(false);
       unsubscribeController?.();
       unsubscribeController = null;
@@ -273,22 +285,29 @@ export function TimelineKitPanel({
         elementRef.current = null;
       }
     };
-    // Intentionally recreate custom element only when switching comments/activity mode.
-    // Scope/viewer switches update the existing element via `setContext()` below (`AC-34`).
+    // Intentionally recreate custom element only when switching comments/activity mode or tenant availability.
+    // Scope/viewer switches update the existing element via `setContext()` below (`AC-34`), and `mount()`
+    // reads `latestContextRef` / `latestEntryActionsRef` after async imports complete.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode]);
+  }, [mode, hasTenant]);
 
   useEffect(() => {
+    latestContextRef.current = contextValue;
     const el = elementRef.current;
     if (!el || !contextValue) return;
+    if (appliedContextRef.current === contextValue) return;
+    appliedContextRef.current = contextValue;
     el.setContext(contextValue);
-  }, [contextValue]);
+  }, [contextValue, ready]);
 
   useEffect(() => {
+    latestEntryActionsRef.current = entryActionsResolver;
     const el = elementRef.current;
     if (!el) return;
+    if (appliedEntryActionsRef.current === entryActionsResolver) return;
+    appliedEntryActionsRef.current = entryActionsResolver;
     el.entryActions = entryActionsResolver;
-  }, [entryActionsResolver]);
+  }, [entryActionsResolver, ready]);
 
   const handleSaveEdit = async () => {
     if (!editingEntry) return;

@@ -10,78 +10,13 @@ import {
 import type {
   CommentingTimelineProvider,
   GetSubmissionStatusRequest,
-  ProviderErrorCode,
   SubmitCommentRequest,
   TimelineListRequest,
-  TimelineProviderError,
 } from '@timelinekit/core/controller';
-import { runAuthPurgeHooks } from './core';
-
-function createProviderError(
-  code: ProviderErrorCode,
-  message: string,
-  retryAfterMs?: number
-): TimelineProviderError {
-  return {
-    name: 'TimelineProviderError',
-    code,
-    message,
-    ...(typeof retryAfterMs === 'number' ? { retryAfterMs } : {}),
-  };
-}
-
-function mapHttpFailureToProviderError(
-  status: number,
-  code?: string,
-  message?: string,
-  retryAfterHeader?: string | null
-): TimelineProviderError {
-  if (status === 401) {
-    void runAuthPurgeHooks();
-    return createProviderError(
-      'SESSION_EXPIRED',
-      message || 'セッションの有効期限が切れました。'
-    );
-  }
-  if (status === 403 || status === 404) {
-    return createProviderError(
-      'ACCESS_DENIED',
-      message || 'このアイテムの履歴を閲覧または操作する権限がありません。'
-    );
-  }
-  if (status === 409) {
-    if (code === 'IDEMPOTENCY_CONFLICT') {
-      return createProviderError(
-        'IDEMPOTENCY_CONFLICT',
-        message || '同じ投稿 ID で異なる内容が送信されました。'
-      );
-    }
-    return createProviderError(
-      'CURSOR_EXPIRED',
-      message || '表示位置の有効期限が切れました。最新の履歴を再読み込みしてください。'
-    );
-  }
-  if (status === 429) {
-    const parsedRetry = retryAfterHeader ? Number.parseInt(retryAfterHeader, 10) : NaN;
-    const retryAfterMs =
-      Number.isFinite(parsedRetry) && parsedRetry > 0 ? parsedRetry * 1000 : 2000;
-    return createProviderError(
-      'RATE_LIMITED',
-      message || 'リクエストが多すぎます。少し待ってから再試行してください。',
-      retryAfterMs
-    );
-  }
-  if (status === 400 || status === 422) {
-    return createProviderError(
-      'CONTRACT_INVALID',
-      message || '入力または契約形式が正しくありません。'
-    );
-  }
-  return createProviderError(
-    'UNAVAILABLE',
-    message || 'タイムラインの取得または保存に失敗しました。'
-  );
-}
+import {
+  createTimelineProviderError,
+  mapTimelineHttpFailureToProviderError,
+} from './timeline-provider-errors';
 
 async function readErrorPayload(res: Response): Promise<{ code?: string; message?: string }> {
   try {
@@ -129,12 +64,12 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
         });
       } catch (err) {
         if (request.signal.aborted) throw err;
-        throw createProviderError('UNAVAILABLE', 'タイムラインサーバーに接続できません。');
+        throw createTimelineProviderError('UNAVAILABLE', 'タイムラインサーバーに接続できません。');
       }
 
       if (!res.ok) {
         const errPayload = await readErrorPayload(res);
-        throw mapHttpFailureToProviderError(
+        throw mapTimelineHttpFailureToProviderError(
           res.status,
           errPayload.code,
           errPayload.message,
@@ -146,14 +81,14 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
       try {
         rawJson = await res.json();
       } catch {
-        throw createProviderError('CONTRACT_INVALID', 'タイムライン応答の解析に失敗しました。');
+        throw createTimelineProviderError('CONTRACT_INVALID', 'タイムライン応答の解析に失敗しました。');
       }
 
       const validated = validateTimelinePage(rawJson, {
         expectedScope: request.scope,
       });
       if (!validated.ok) {
-        throw createProviderError(
+        throw createTimelineProviderError(
           'CONTRACT_INVALID',
           'タイムライン応答が契約仕様を満たしていません。'
         );
@@ -179,12 +114,12 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
         });
       } catch (err) {
         if (request.signal.aborted) throw err;
-        throw createProviderError('UNAVAILABLE', 'コメント送信に失敗しました。');
+        throw createTimelineProviderError('UNAVAILABLE', 'コメント送信に失敗しました。');
       }
 
       if (!res.ok) {
         const errPayload = await readErrorPayload(res);
-        throw mapHttpFailureToProviderError(
+        throw mapTimelineHttpFailureToProviderError(
           res.status,
           errPayload.code,
           errPayload.message,
@@ -196,7 +131,7 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
       try {
         rawJson = await res.json();
       } catch {
-        throw createProviderError('CONTRACT_INVALID', '送信結果の解析に失敗しました。');
+        throw createTimelineProviderError('CONTRACT_INVALID', '送信結果の解析に失敗しました。');
       }
 
       const validated = validateSubmissionStatus(rawJson, {
@@ -204,7 +139,7 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
         expectedSubmissionId: request.submissionId,
       });
       if (!validated.ok) {
-        throw createProviderError('CONTRACT_INVALID', '送信結果が契約仕様を満たしていません。');
+        throw createTimelineProviderError('CONTRACT_INVALID', '送信結果が契約仕様を満たしていません。');
       }
       return validated.value as unknown as SubmissionStatus & ReadonlySubmissionStatus;
     },
@@ -224,12 +159,12 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
         });
       } catch (err) {
         if (request.signal.aborted) throw err;
-        throw createProviderError('UNAVAILABLE', '送信状態の確認に失敗しました。');
+        throw createTimelineProviderError('UNAVAILABLE', '送信状態の確認に失敗しました。');
       }
 
       if (!res.ok) {
         const errPayload = await readErrorPayload(res);
-        throw mapHttpFailureToProviderError(
+        throw mapTimelineHttpFailureToProviderError(
           res.status,
           errPayload.code,
           errPayload.message,
@@ -241,7 +176,7 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
       try {
         rawJson = await res.json();
       } catch {
-        throw createProviderError('CONTRACT_INVALID', '送信状態の解析に失敗しました。');
+        throw createTimelineProviderError('CONTRACT_INVALID', '送信状態の解析に失敗しました。');
       }
 
       const validated = validateSubmissionStatus(rawJson, {
@@ -249,7 +184,7 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
         expectedSubmissionId: request.submissionId,
       });
       if (!validated.ok) {
-        throw createProviderError('CONTRACT_INVALID', '送信状態が契約仕様を満たしていません。');
+        throw createTimelineProviderError('CONTRACT_INVALID', '送信状態が契約仕様を満たしていません。');
       }
       return validated.value as unknown as SubmissionStatus & ReadonlySubmissionStatus;
     },

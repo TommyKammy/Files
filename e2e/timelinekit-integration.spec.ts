@@ -219,4 +219,210 @@ test.describe('Phase 2 Issue 2.2: TimelineKit integration & OBS-01 separation', 
     await expect(member.page.locator('body')).not.toContainText(liveDraft);
     expect(fileA.id).toBeTruthy();
   });
+
+  test('Finding 4955881156: lazy-mounted <timeline-kit> configures with latest context when item selection changes mid-import', async ({
+    as,
+    cleanup,
+  }) => {
+    const admin = await as('sys_admin');
+    const member = await as('member');
+
+    const root = await createFolder(admin, {
+      parentId: null,
+      name: uniqueName('tl-lazy-mount'),
+      classification: 'internal',
+    });
+    cleanup.registerFolder(root.id);
+
+    await grantPermission(admin, {
+      targetType: 'folder',
+      targetId: root.id,
+      granteeType: 'user',
+      granteeId: DEV_USERS.member.id,
+      role: 'viewer',
+    });
+
+    const fileAName = `lazyA-${shortToken()}.txt`;
+    const fileBName = `lazyB-${shortToken()}.txt`;
+    await uploadFile(admin, {
+      folderId: root.id,
+      name: fileAName,
+      mimeType: 'text/plain',
+      content: 'Lazy mount file A',
+    });
+    await uploadFile(admin, {
+      folderId: root.id,
+      name: fileBName,
+      mimeType: 'text/plain',
+      content: 'Lazy mount file B',
+    });
+
+    await member.page.goto(`/workspace?folderId=${encodeURIComponent(root.id)}`);
+    const main = member.page.getByRole('main');
+    const fileABtn = main.getByRole('button', { name: fileAName, exact: true });
+    const fileBBtn = main.getByRole('button', { name: fileBName, exact: true });
+    await expect(fileABtn).toBeVisible();
+    await expect(fileBBtn).toBeVisible();
+
+    let markLocaleChunkHeld!: () => void;
+    const localeChunkHeld = new Promise<void>((resolve) => {
+      markLocaleChunkHeld = resolve;
+    });
+    let releaseLocaleChunk!: () => void;
+    const localeChunkReleased = new Promise<void>((resolve) => {
+      releaseLocaleChunk = resolve;
+    });
+    let markLocaleChunkFulfilled!: () => void;
+    const localeChunkFulfilled = new Promise<void>((resolve) => {
+      markLocaleChunkFulfilled = resolve;
+    });
+    let heldOnce = false;
+
+    await member.page.route('**/_next/static/chunks/**', async (route) => {
+      const response = await route.fetch();
+      const body = await response.text();
+      let isHeldChunk = false;
+      if (!heldOnce && body.includes('timeline.status.unconfigured')) {
+        heldOnce = true;
+        isHeldChunk = true;
+        markLocaleChunkHeld();
+        await localeChunkReleased;
+      }
+      try {
+        await route.fulfill({ response, body });
+      } finally {
+        if (isHeldChunk) {
+          markLocaleChunkFulfilled();
+        }
+      }
+    });
+
+    // Open Activity via context menu on File A so TimelineKitPanel mounts & starts lazy imports.
+    await fileABtn.click({ button: 'right' });
+    const contextMenu = member.page.getByRole('menu', { name: 'コンテキストメニュー' });
+    await expect(contextMenu).toBeVisible();
+    await contextMenu.getByRole('menuitem', { name: '詳細', exact: true }).hover();
+    await member.page.getByRole('menuitem', { name: 'アクティビティ', exact: true }).click();
+    await localeChunkHeld;
+
+    // Switch selection to File B before the @timelinekit/element/locales/ja dynamic import resolves.
+    await fileBBtn.click();
+
+    releaseLocaleChunk();
+    await localeChunkFulfilled;
+    await member.page.unroute('**/_next/static/chunks/**');
+
+    const tlActivityHost = member.page.getByTestId('timeline-kit-activity');
+    await expect(tlActivityHost).toBeVisible();
+    await expect(tlActivityHost).toContainText(fileBName);
+    await expect(tlActivityHost).not.toContainText(fileAName);
+
+    // Explicitly calling refresh() must still fetch File B's activity, not stale File A.
+    await tlActivityHost.evaluate((el) => {
+      (el as unknown as { refresh?: () => void }).refresh?.();
+    });
+    await expect(tlActivityHost).toContainText(fileBName);
+    await expect(tlActivityHost).not.toContainText(fileAName);
+  });
+
+  test('Finding 4955881163: live <timeline-kit> clears internal notes via 409 VIEW_CHANGED when role downgrades before loadMore', async ({
+    as,
+    cleanup,
+  }) => {
+    const admin = await as('sys_admin');
+    const member = await as('member');
+
+    const root = await createFolder(admin, {
+      parentId: null,
+      name: uniqueName('tl-view-changed'),
+      classification: 'internal',
+    });
+    cleanup.registerFolder(root.id);
+
+    const coOwnerPerm = await grantPermission(admin, {
+      targetType: 'folder',
+      targetId: root.id,
+      granteeType: 'user',
+      granteeId: DEV_USERS.member.id,
+      role: 'co_owner',
+    });
+
+    const file = await uploadFile(admin, {
+      folderId: root.id,
+      name: `viewchange-${shortToken()}.txt`,
+      mimeType: 'text/plain',
+      content: 'View changed downgrade test',
+    });
+
+    const publicComment = `PublicComment-${shortToken()}`;
+    const secretInternalNote = `SecretInternalNote-${shortToken()}`;
+
+    const pubRes = await admin.api.post(`/api/items/file/${file.id}/timeline/comments`, {
+      data: {
+        submissionId: randomUUID(),
+        audience: 'participants',
+        body: { format: 'plain', text: publicComment },
+      },
+    });
+    expect(pubRes.ok()).toBe(true);
+
+    const intRes = await admin.api.post(`/api/items/file/${file.id}/timeline/comments`, {
+      data: {
+        submissionId: randomUUID(),
+        audience: 'internal',
+        body: { format: 'plain', text: secretInternalNote },
+      },
+    });
+    expect(intRes.ok()).toBe(true);
+
+    let limitRewritten = false;
+    await member.page.route(`**/api/items/file/${file.id}/timeline?*`, async (route) => {
+      if (!limitRewritten) {
+        const url = new URL(route.request().url());
+        if (!url.searchParams.has('cursor')) {
+          limitRewritten = true;
+          url.searchParams.set('limit', '1');
+          const response = await route.fetch({ url: url.toString() });
+          await route.fulfill({ response });
+          return;
+        }
+      }
+      await route.continue();
+    });
+
+    await member.page.goto(`/workspace?folderId=${encodeURIComponent(root.id)}`);
+    const main = member.page.getByRole('main');
+    const fileBtn = main.getByRole('button', { name: file.name, exact: true });
+    await expect(fileBtn).toBeVisible();
+    await fileBtn.click();
+    await member.page.keyboard.press('i');
+    await member.page.getByTestId('inspector-tab-comments').click();
+
+    const tlHost = member.page.getByTestId('timeline-kit-comments');
+    await expect(tlHost).toContainText(secretInternalNote);
+    const loadOlderBtn = tlHost.getByRole('button', { name: 'さらに古い履歴を表示' });
+    await expect(loadOlderBtn).toBeVisible();
+
+    // Prevent background LiveSync folder refetch so panel props remain on stale co_owner role
+    // while backend role downgrades (testing the race where props have not yet updated).
+    await member.page.route(`**/api/folders/${root.id}/children*`, (route) => route.abort());
+
+    // Downgrade member from co_owner to participant-only viewer in-place via POST /api/permissions UPSERT.
+    const downgradedPerm = await grantPermission(admin, {
+      targetType: 'folder',
+      targetId: root.id,
+      granteeType: 'user',
+      granteeId: DEV_USERS.member.id,
+      role: 'viewer',
+    });
+    expect(downgradedPerm.id).toBe(coOwnerPerm.id);
+
+    // Clicking loadOlder sends the pre-downgrade cursor; backend returns 409 VIEW_CHANGED,
+    // causing TimelineKit controller to discard the internal note and reload participant view.
+    await loadOlderBtn.click();
+    await expect(tlHost).not.toContainText(secretInternalNote);
+    await expect(tlHost).toContainText(publicComment);
+    await member.page.unroute(`**/api/folders/${root.id}/children*`);
+    await member.page.unroute(`**/api/items/file/${file.id}/timeline?*`);
+  });
 });

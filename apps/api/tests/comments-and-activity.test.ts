@@ -476,6 +476,7 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
       testEnv
     );
     expect(wrongViewerCursor.status).toBe(409);
+    expect(((await wrongViewerCursor.json()) as { code?: string }).code).toBe('CURSOR_EXPIRED');
 
     // Admin without item grant CANNOT PATCH/DELETE comment even as sys_admin (`AC-04`).
     const adminNoGrantDelete = await app.fetch(
@@ -736,6 +737,51 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
           (e) => e.id === actor1Json.receipt.entryId || e.id === actor2Json.receipt.entryId
         )
       ).toHaveLength(2);
+    }
+
+    // 6. Finding 4955881163: Downgrading role while retaining read access must return 409 VIEW_CHANGED
+    // when paginating with a pre-downgrade cursor so clients discard stale internal notes immediately.
+    const ownerInternalRes = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({
+          submissionId: crypto.randomUUID(),
+          audience: 'internal',
+          body: { format: 'plain', text: 'Internal note prior to role downgrade' },
+        }),
+      }),
+      testEnv
+    );
+    expect(ownerInternalRes.status).toBe(200);
+
+    const preDowngradePageRes = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline?limit=1', {
+        headers: authHeaders('ca-owner'),
+      }),
+      testEnv
+    );
+    expect(preDowngradePageRes.status).toBe(200);
+    const preDowngradePage = (await preDowngradePageRes.json()) as { nextCursor: string | null };
+    expect(preDowngradePage.nextCursor).not.toBeNull();
+
+    await env.DB.prepare(
+      "UPDATE permissions SET role = 'viewer' WHERE id = 'perm-ca-owner-root'"
+    ).run();
+    try {
+      const downgradedCursorRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/api/items/file/ca-file-2/timeline?limit=1&cursor=${encodeURIComponent(preDowngradePage.nextCursor!)}`,
+          { headers: authHeaders('ca-owner') }
+        ),
+        testEnv
+      );
+      expect(downgradedCursorRes.status).toBe(409);
+      expect(((await downgradedCursorRes.json()) as { code?: string }).code).toBe('VIEW_CHANGED');
+    } finally {
+      await env.DB.prepare(
+        "UPDATE permissions SET role = 'owner' WHERE id = 'perm-ca-owner-root'"
+      ).run();
     }
   });
 });

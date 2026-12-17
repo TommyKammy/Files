@@ -442,6 +442,36 @@ describe.skipIf(!ADMIN_URL)(
         )
       );
       expect(hijackedCursorRes.status).toBe(409);
+      expect(((await hijackedCursorRes.json()) as { code?: string }).code).toBe('CURSOR_EXPIRED');
+
+      // Downgrading Owner to participant-only viewer while retaining read access -> 409 VIEW_CHANGED on stale cursor.
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .updateTable('permissions')
+          .set({ role: 'viewer' })
+          .where('tenant_id', '=', tenantId)
+          .where('grantee_id', '=', ownerId)
+          .execute();
+      });
+      try {
+        const downgradedCursorRes = await app.fetch(
+          new Request(
+            `http://127.0.0.1/v1/oltp/timeline?itemType=file&itemId=${fileId}&limit=1&cursor=${encodeURIComponent(ownerPage1.nextCursor!)}`,
+            { headers: ownerHeaders }
+          )
+        );
+        expect(downgradedCursorRes.status).toBe(409);
+        expect(((await downgradedCursorRes.json()) as { code?: string }).code).toBe('VIEW_CHANGED');
+      } finally {
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          await tx
+            .updateTable('permissions')
+            .set({ role: 'owner' })
+            .where('tenant_id', '=', tenantId)
+            .where('grantee_id', '=', ownerId)
+            .execute();
+        });
+      }
 
       // Admin without folder ACL grant cannot edit/delete Viewer's comment -> 403 (`AC-04`).
       const adminNoGrantDelete = await app.fetch(

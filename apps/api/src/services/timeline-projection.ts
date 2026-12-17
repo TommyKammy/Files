@@ -722,10 +722,22 @@ export async function listItemTimelinePage(
       cursorRow.viewer_id !== user.id ||
       cursorRow.item_type !== params.itemType ||
       cursorRow.item_id !== params.itemId ||
-      cursorRow.filter_hash !== filterHash ||
-      cursorRow.access_version !== rev.accessVersion ||
-      new Date(cursorRow.expires_at).getTime() <= Date.now()
+      cursorRow.filter_hash !== filterHash
     ) {
+      throw new TimelineProjectionError(
+        409,
+        'CURSOR_EXPIRED',
+        'Timeline cursor is expired or no longer valid'
+      );
+    }
+    if (cursorRow.access_version !== rev.accessVersion) {
+      throw new TimelineProjectionError(
+        409,
+        'VIEW_CHANGED',
+        'Timeline access state changed; reload the timeline view'
+      );
+    }
+    if (new Date(cursorRow.expires_at).getTime() <= Date.now()) {
       throw new TimelineProjectionError(
         409,
         'CURSOR_EXPIRED',
