@@ -1,0 +1,981 @@
+import crypto from 'node:crypto';
+import { sql, type Kysely, type Transaction } from 'kysely';
+import type { PgBoss } from 'pg-boss';
+import type { ResourceSnapshot } from '@accesskit/core';
+import {
+  enforceRead,
+  enforceWrite,
+  type LoadedResource,
+  type ReadEnforcement,
+  type Subject,
+  type WriteEnforcement,
+} from '@accesskit/enforcement';
+import { withTenantTransaction } from '../db/connection.js';
+import type { OltpDatabase } from '../db/types.js';
+import { can } from '../domain/capabilities.js';
+import {
+  enqueueOutboxEvent,
+  recordAuditLog,
+} from '../outbox/outbox-service.js';
+import {
+  compileTenantAccessKitBundle,
+  formatAccessEpoch,
+  toPrincipalSnapshot,
+} from '../security/accesskit-policy.js';
+import {
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './authorization-repository.js';
+
+export interface GovernanceSubjectHook {
+  onBeforeFinalCheck?: () => Promise<void> | void;
+}
+
+export async function loadPrincipalSubject(
+  db: Kysely<OltpDatabase>,
+  tenantId: string,
+  userId: string
+): Promise<Subject | undefined> {
+  return withTenantTransaction(db, tenantId, async (tx) => {
+    return loadPrincipalSubjectInTx(tx, tenantId, userId);
+  });
+}
+
+async function loadPrincipalSubjectInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string
+): Promise<Subject | undefined> {
+  const row = await tx
+    .selectFrom('users as u')
+    .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+    .select([
+      'u.id',
+      'u.tenant_id',
+      'u.email',
+      'u.role',
+      'u.user_type',
+      'u.status',
+      'u.permission_epoch',
+      't.authz_epoch',
+    ])
+    .where('u.tenant_id', '=', tenantId)
+    .where('u.id', '=', userId)
+    .executeTakeFirst();
+
+  if (!row) return undefined;
+
+  const accessEpoch = formatAccessEpoch(row.authz_epoch, row.permission_epoch);
+  const authUser: OltpAuthUser = {
+    id: row.id,
+    tenantId: row.tenant_id,
+    email: row.email,
+    role: row.role,
+    userType: row.user_type,
+    status: row.status,
+  };
+  return {
+    principal: toPrincipalSnapshot(authUser, accessEpoch),
+    expectedAccessEpoch: accessEpoch,
+  };
+}
+
+export async function bumpUserPermissionEpoch(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string
+): Promise<string> {
+  const res = await tx
+    .updateTable('users')
+    .set({
+      permission_epoch: sql<string>`permission_epoch + 1`,
+      updated_at: new Date(),
+    })
+    .where('tenant_id', '=', tenantId)
+    .where('id', '=', userId)
+    .returning('permission_epoch')
+    .executeTakeFirstOrThrow();
+  return res.permission_epoch;
+}
+
+export async function bumpTenantAuthzEpoch(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<string> {
+  const res = await tx
+    .updateTable('tenants')
+    .set({
+      authz_epoch: sql<string>`authz_epoch + 1`,
+      updated_at: new Date(),
+    })
+    .where('id', '=', tenantId)
+    .returning('authz_epoch')
+    .executeTakeFirstOrThrow();
+  return res.authz_epoch;
+}
+
+function toLoadedTenantPolicy(row: {
+  tenant_id: string;
+  advanced_roles_enabled: boolean;
+  enforce_company_only_links: boolean;
+  require_watermark_confidential: boolean;
+  max_link_expiration_days: number;
+  trash_retention_days: number;
+  version: string;
+  updated_by: string | null;
+  siem_hmac_key_encrypted: string | null;
+}): LoadedResource {
+  const versionNum = Number.parseInt(row.version, 10);
+  const resource: ResourceSnapshot = {
+    type: 'tenant_policy',
+    id: row.tenant_id,
+    tenantId: row.tenant_id,
+    version: String(row.version),
+    attributes: {
+      locked: false,
+    },
+  };
+  return {
+    resource,
+    values: {
+      tenantId: row.tenant_id,
+      advancedRolesEnabled: row.advanced_roles_enabled,
+      enforceCompanyOnlyLinks: row.enforce_company_only_links,
+      requireWatermarkConfidential: row.require_watermark_confidential,
+      maxLinkExpirationDays: row.max_link_expiration_days,
+      trashRetentionDays: row.trash_retention_days,
+      updatedBy: row.updated_by ?? '',
+      version: Number.isSafeInteger(versionNum) ? versionNum : 1,
+      // Intentionally present in raw row values to verify hardProhibitedFields filtering.
+      siemHmacKeyEncrypted: row.siem_hmac_key_encrypted ?? '',
+    },
+  };
+}
+
+function toDlpRuleResourceSnapshot(row: {
+  id: string;
+  tenant_id: string;
+  enabled: boolean;
+  severity: 'low' | 'medium' | 'high';
+  system_managed: boolean;
+  owner_id: string;
+  version: string;
+}): ResourceSnapshot {
+  return {
+    type: 'dlp_rule',
+    id: row.id,
+    tenantId: row.tenant_id,
+    version: String(row.version),
+    attributes: {
+      enabled: row.enabled,
+      severity: row.severity,
+      systemManaged: row.system_managed,
+      ownerId: row.owner_id,
+    },
+  };
+}
+
+function toLoadedDlpRule(row: {
+  id: string;
+  tenant_id: string;
+  name: string;
+  pattern: string;
+  action: 'alert' | 'quarantine' | 'block';
+  severity: 'low' | 'medium' | 'high';
+  enabled: boolean;
+  system_managed: boolean;
+  owner_id: string;
+  diagnostic_hint: string;
+  webhook_secret_hash: string;
+  version: string;
+}): LoadedResource {
+  const versionNum = Number.parseInt(row.version, 10);
+  return {
+    resource: toDlpRuleResourceSnapshot(row),
+    values: {
+      id: row.id,
+      name: row.name,
+      pattern: row.pattern,
+      action: row.action,
+      severity: row.severity,
+      enabled: row.enabled,
+      systemManaged: row.system_managed,
+      ownerId: row.owner_id,
+      diagnosticHint: row.diagnostic_hint,
+      version: Number.isSafeInteger(versionNum) ? versionNum : 1,
+      // Intentionally present to assert hardProhibitedFields withholding.
+      webhookSecretHash: row.webhook_secret_hash,
+    },
+  };
+}
+
+export async function enforceTenantPolicyRead(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    callerExpectedEpoch?: string;
+    signal?: AbortSignal;
+    hooks?: GovernanceSubjectHook;
+  }
+): Promise<ReadEnforcement> {
+  const bundle = compileTenantAccessKitBundle(params.user.tenantId);
+  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
+  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
+  const principal =
+    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
+  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+
+  return enforceRead({
+    compiled: bundle.compiled,
+    protection: bundle.tenantPolicyReadProtection,
+    resourceId: params.user.tenantId,
+    principal,
+    expectedAccessEpoch: expectedEpoch,
+    signal: params.signal,
+    load: async () => {
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const row = await tx
+          .selectFrom('tenant_policies')
+          .select([
+            'tenant_id',
+            'advanced_roles_enabled',
+            'enforce_company_only_links',
+            'require_watermark_confidential',
+            'max_link_expiration_days',
+            'trash_retention_days',
+            'version',
+            'updated_by',
+            'siem_hmac_key_encrypted',
+          ])
+          .where('tenant_id', '=', params.user.tenantId)
+          .executeTakeFirst();
+        return row ? toLoadedTenantPolicy(row) : undefined;
+      });
+    },
+    refreshPrincipal: async () =>
+      loadPrincipalSubject(db, params.user.tenantId, params.user.id),
+    finalCheck: async (ctx) => {
+      await params.hooks?.onBeforeFinalCheck?.();
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const state = await tx
+          .selectFrom('users as u')
+          .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+          .innerJoin('tenant_policies as tp', 'tp.tenant_id', 't.id')
+          .select([
+            'u.status',
+            'u.permission_epoch',
+            't.authz_epoch',
+            'tp.version as policy_version',
+          ])
+          .where('u.tenant_id', '=', params.user.tenantId)
+          .where('u.id', '=', params.user.id)
+          .executeTakeFirst();
+
+        if (!state || state.status !== 'active') return false;
+        const latestEpoch = formatAccessEpoch(state.authz_epoch, state.permission_epoch);
+        if (latestEpoch !== ctx.accessEpoch) return 'stale';
+        if (String(state.policy_version) !== ctx.resourceVersion) return 'stale';
+        return true;
+      });
+    },
+  });
+}
+
+export async function enforceTenantPolicyUpdate(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    input: unknown;
+    callerExpectedEpoch?: string;
+    boss?: PgBoss;
+    signal?: AbortSignal;
+    hooks?: GovernanceSubjectHook;
+  }
+): Promise<WriteEnforcement> {
+  const bundle = compileTenantAccessKitBundle(params.user.tenantId);
+  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
+  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
+  const principal =
+    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
+  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+
+  return enforceWrite({
+    compiled: bundle.compiled,
+    resourceType: 'tenant_policy',
+    action: 'tenant_policy_update',
+    resourceId: params.user.tenantId,
+    principal,
+    expectedAccessEpoch: expectedEpoch,
+    input: params.input,
+    signal: params.signal,
+    load: async () => {
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const row = await tx
+          .selectFrom('tenant_policies')
+          .select(['tenant_id', 'version'])
+          .where('tenant_id', '=', params.user.tenantId)
+          .executeTakeFirst();
+        if (!row) return undefined;
+        return {
+          type: 'tenant_policy',
+          id: row.tenant_id,
+          tenantId: row.tenant_id,
+          version: String(row.version),
+          attributes: { locked: false },
+        } satisfies ResourceSnapshot;
+      });
+    },
+    refreshPrincipal: async () =>
+      loadPrincipalSubject(db, params.user.tenantId, params.user.id),
+    commit: async (command) => {
+      await params.hooks?.onBeforeFinalCheck?.();
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const tenantRow = await tx
+          .selectFrom('tenants')
+          .select(['id', 'authz_epoch'])
+          .where('id', '=', params.user.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+
+        const userRow = await tx
+          .selectFrom('users')
+          .select(['id', 'status', 'permission_epoch'])
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.user.id)
+          .forUpdate()
+          .executeTakeFirst();
+
+        const policyRow = await tx
+          .selectFrom('tenant_policies')
+          .selectAll()
+          .where('tenant_id', '=', params.user.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+
+        if (!tenantRow || !userRow || !policyRow || userRow.status !== 'active') {
+          return { status: 'rejected' } as const;
+        }
+
+        const latestEpoch = formatAccessEpoch(
+          tenantRow.authz_epoch,
+          userRow.permission_epoch
+        );
+        if (
+          latestEpoch !== command.accessEpoch ||
+          String(policyRow.version) !== command.target.version
+        ) {
+          return { status: 'rejected' } as const;
+        }
+
+        const changes = command.changes;
+        if (Object.keys(changes).length === 0) {
+          return { status: 'rejected' } as const;
+        }
+        if (
+          changes.maxLinkExpirationDays !== undefined &&
+          (typeof changes.maxLinkExpirationDays !== 'number' ||
+            !Number.isSafeInteger(changes.maxLinkExpirationDays) ||
+            changes.maxLinkExpirationDays < 1 ||
+            changes.maxLinkExpirationDays > 3650)
+        ) {
+          return { status: 'rejected' } as const;
+        }
+        if (
+          changes.trashRetentionDays !== undefined &&
+          (typeof changes.trashRetentionDays !== 'number' ||
+            !Number.isSafeInteger(changes.trashRetentionDays) ||
+            changes.trashRetentionDays < 1 ||
+            changes.trashRetentionDays > 365)
+        ) {
+          return { status: 'rejected' } as const;
+        }
+
+        const nextValues: Record<string, unknown> = {
+          updated_by: params.user.id,
+          updated_at: new Date(),
+          version: sql<string>`version + 1`,
+        };
+        if (typeof changes.advancedRolesEnabled === 'boolean') {
+          nextValues.advanced_roles_enabled = changes.advancedRolesEnabled;
+        }
+        if (typeof changes.enforceCompanyOnlyLinks === 'boolean') {
+          nextValues.enforce_company_only_links = changes.enforceCompanyOnlyLinks;
+        }
+        if (typeof changes.requireWatermarkConfidential === 'boolean') {
+          nextValues.require_watermark_confidential =
+            changes.requireWatermarkConfidential;
+        }
+        if (typeof changes.maxLinkExpirationDays === 'number') {
+          nextValues.max_link_expiration_days = changes.maxLinkExpirationDays;
+        }
+        if (typeof changes.trashRetentionDays === 'number') {
+          nextValues.trash_retention_days = changes.trashRetentionDays;
+        }
+
+        const updated = await tx
+          .updateTable('tenant_policies')
+          .set(nextValues)
+          .where('tenant_id', '=', params.user.tenantId)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+
+        const operationId = crypto.randomUUID();
+        const changedFields = Object.keys(changes).sort();
+        await recordAuditLog(tx, {
+          tenantId: params.user.tenantId,
+          operationId,
+          actorId: params.user.id,
+          actorEmail: params.user.email,
+          action: 'governance.tenant_policy.update',
+          targetType: 'tenant_policy',
+          targetId: params.user.tenantId,
+          status: 'allowed',
+          metadata: {
+            changedFields,
+            previousVersion: String(policyRow.version),
+            newVersion: String(updated.version),
+          },
+        });
+        await enqueueOutboxEvent(
+          tx,
+          {
+            tenantId: params.user.tenantId,
+            operationId,
+            eventType: 'governance.tenant_policy.update',
+            sink: 'retraced',
+            payload: {
+              targetType: 'tenant_policy',
+              targetId: params.user.tenantId,
+              changedFields,
+              version: String(updated.version),
+            },
+          },
+          params.boss
+        );
+
+        return {
+          status: 'committed' as const,
+          after: toLoadedTenantPolicy(updated),
+        };
+      });
+    },
+    respond: {
+      protection: bundle.tenantPolicyReadProtection,
+      finalCheck: async (ctx) => {
+        return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+          const state = await tx
+            .selectFrom('users as u')
+            .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+            .innerJoin('tenant_policies as tp', 'tp.tenant_id', 't.id')
+            .select([
+              'u.status',
+              'u.permission_epoch',
+              't.authz_epoch',
+              'tp.version as policy_version',
+            ])
+            .where('u.tenant_id', '=', params.user.tenantId)
+            .where('u.id', '=', params.user.id)
+            .executeTakeFirst();
+          if (!state || state.status !== 'active') return false;
+          const latestEpoch = formatAccessEpoch(
+            state.authz_epoch,
+            state.permission_epoch
+          );
+          if (latestEpoch !== ctx.accessEpoch) return 'stale';
+          if (String(state.policy_version) !== ctx.resourceVersion) return 'stale';
+          return true;
+        });
+      },
+    },
+  });
+}
+
+export async function enforceDlpRuleRead(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    ruleId: string;
+    callerExpectedEpoch?: string;
+    signal?: AbortSignal;
+    hooks?: GovernanceSubjectHook;
+  }
+): Promise<ReadEnforcement> {
+  const bundle = compileTenantAccessKitBundle(params.user.tenantId);
+  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
+  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
+  const principal =
+    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
+  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+
+  return enforceRead({
+    compiled: bundle.compiled,
+    protection: bundle.dlpRuleReadProtection,
+    resourceId: params.ruleId,
+    principal,
+    expectedAccessEpoch: expectedEpoch,
+    signal: params.signal,
+    load: async () => {
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const row = await tx
+          .selectFrom('dlp_rules')
+          .selectAll()
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.ruleId)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst();
+        return row ? toLoadedDlpRule(row) : undefined;
+      });
+    },
+    refreshPrincipal: async () =>
+      loadPrincipalSubject(db, params.user.tenantId, params.user.id),
+    finalCheck: async (ctx) => {
+      await params.hooks?.onBeforeFinalCheck?.();
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const state = await tx
+          .selectFrom('users as u')
+          .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+          .select(['u.status', 'u.permission_epoch', 't.authz_epoch'])
+          .where('u.tenant_id', '=', params.user.tenantId)
+          .where('u.id', '=', params.user.id)
+          .executeTakeFirst();
+        if (!state || state.status !== 'active') return false;
+
+        const rule = await tx
+          .selectFrom('dlp_rules')
+          .select(['version', 'deleted_at'])
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.ruleId)
+          .executeTakeFirst();
+        if (!rule || rule.deleted_at !== null) return false;
+
+        const latestEpoch = formatAccessEpoch(state.authz_epoch, state.permission_epoch);
+        if (latestEpoch !== ctx.accessEpoch) return 'stale';
+        if (String(rule.version) !== ctx.resourceVersion) return 'stale';
+        return true;
+      });
+    },
+  });
+}
+
+export async function enforceDlpRuleUpdate(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    ruleId: string;
+    input: unknown;
+    callerExpectedEpoch?: string;
+    boss?: PgBoss;
+    signal?: AbortSignal;
+    hooks?: GovernanceSubjectHook;
+  }
+): Promise<WriteEnforcement> {
+  const bundle = compileTenantAccessKitBundle(params.user.tenantId);
+  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
+  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
+  const principal =
+    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
+  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+
+  return enforceWrite({
+    compiled: bundle.compiled,
+    resourceType: 'dlp_rule',
+    action: 'dlp_rule_update',
+    resourceId: params.ruleId,
+    principal,
+    expectedAccessEpoch: expectedEpoch,
+    input: params.input,
+    signal: params.signal,
+    load: async () => {
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const row = await tx
+          .selectFrom('dlp_rules')
+          .select([
+            'id',
+            'tenant_id',
+            'enabled',
+            'severity',
+            'system_managed',
+            'owner_id',
+            'version',
+          ])
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.ruleId)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst();
+        return row ? toDlpRuleResourceSnapshot(row) : undefined;
+      });
+    },
+    refreshPrincipal: async () =>
+      loadPrincipalSubject(db, params.user.tenantId, params.user.id),
+    commit: async (command) => {
+      await params.hooks?.onBeforeFinalCheck?.();
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const tenantRow = await tx
+          .selectFrom('tenants')
+          .select(['id', 'authz_epoch'])
+          .where('id', '=', params.user.tenantId)
+          .forUpdate()
+          .executeTakeFirst();
+
+        const userRow = await tx
+          .selectFrom('users')
+          .select(['id', 'status', 'permission_epoch'])
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.user.id)
+          .forUpdate()
+          .executeTakeFirst();
+
+        const ruleRow = await tx
+          .selectFrom('dlp_rules')
+          .selectAll()
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.ruleId)
+          .where('deleted_at', 'is', null)
+          .forUpdate()
+          .executeTakeFirst();
+
+        if (!tenantRow || !userRow || !ruleRow || userRow.status !== 'active') {
+          return { status: 'rejected' } as const;
+        }
+
+        const latestEpoch = formatAccessEpoch(
+          tenantRow.authz_epoch,
+          userRow.permission_epoch
+        );
+        if (
+          latestEpoch !== command.accessEpoch ||
+          String(ruleRow.version) !== command.target.version
+        ) {
+          return { status: 'rejected' } as const;
+        }
+
+        const changes = command.changes;
+        if (Object.keys(changes).length === 0) {
+          return { status: 'rejected' } as const;
+        }
+        if (
+          changes.name !== undefined &&
+          (typeof changes.name !== 'string' ||
+            changes.name.trim().length === 0 ||
+            changes.name.length > 255)
+        ) {
+          return { status: 'rejected' } as const;
+        }
+        if (
+          changes.pattern !== undefined &&
+          (typeof changes.pattern !== 'string' ||
+            changes.pattern.trim().length === 0 ||
+            changes.pattern.length > 1024)
+        ) {
+          return { status: 'rejected' } as const;
+        }
+        if (
+          changes.action !== undefined &&
+          changes.action !== 'alert' &&
+          changes.action !== 'quarantine' &&
+          changes.action !== 'block'
+        ) {
+          return { status: 'rejected' } as const;
+        }
+        if (
+          changes.severity !== undefined &&
+          changes.severity !== 'low' &&
+          changes.severity !== 'medium' &&
+          changes.severity !== 'high'
+        ) {
+          return { status: 'rejected' } as const;
+        }
+
+        const nextValues: Record<string, unknown> = {
+          updated_at: new Date(),
+          version: sql<string>`version + 1`,
+        };
+        if (typeof changes.name === 'string') nextValues.name = changes.name;
+        if (typeof changes.pattern === 'string') nextValues.pattern = changes.pattern;
+        if (
+          changes.action === 'alert' ||
+          changes.action === 'quarantine' ||
+          changes.action === 'block'
+        ) {
+          nextValues.action = changes.action;
+        }
+        if (
+          changes.severity === 'low' ||
+          changes.severity === 'medium' ||
+          changes.severity === 'high'
+        ) {
+          nextValues.severity = changes.severity;
+        }
+        if (typeof changes.enabled === 'boolean') {
+          nextValues.enabled = changes.enabled;
+        }
+
+        const updated = await tx
+          .updateTable('dlp_rules')
+          .set(nextValues)
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.ruleId)
+          .returningAll()
+          .executeTakeFirstOrThrow();
+
+        const operationId = crypto.randomUUID();
+        const changedFields = Object.keys(changes).sort();
+        await recordAuditLog(tx, {
+          tenantId: params.user.tenantId,
+          operationId,
+          actorId: params.user.id,
+          actorEmail: params.user.email,
+          action: 'governance.dlp_rule.update',
+          targetType: 'dlp_rule',
+          targetId: params.ruleId,
+          status: 'allowed',
+          metadata: {
+            changedFields,
+            previousVersion: String(ruleRow.version),
+            newVersion: String(updated.version),
+          },
+        });
+        await enqueueOutboxEvent(
+          tx,
+          {
+            tenantId: params.user.tenantId,
+            operationId,
+            eventType: 'governance.dlp_rule.update',
+            sink: 'retraced',
+            payload: {
+              targetType: 'dlp_rule',
+              targetId: params.ruleId,
+              changedFields,
+              version: String(updated.version),
+            },
+          },
+          params.boss
+        );
+
+        return {
+          status: 'committed' as const,
+          after: toLoadedDlpRule(updated),
+        };
+      });
+    },
+    respond: {
+      protection: bundle.dlpRuleReadProtection,
+      finalCheck: async (ctx) => {
+        return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+          const state = await tx
+            .selectFrom('users as u')
+            .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+            .select(['u.status', 'u.permission_epoch', 't.authz_epoch'])
+            .where('u.tenant_id', '=', params.user.tenantId)
+            .where('u.id', '=', params.user.id)
+            .executeTakeFirst();
+          if (!state || state.status !== 'active') return false;
+
+          const rule = await tx
+            .selectFrom('dlp_rules')
+            .select(['version', 'deleted_at'])
+            .where('tenant_id', '=', params.user.tenantId)
+            .where('id', '=', params.ruleId)
+            .executeTakeFirst();
+          if (!rule || rule.deleted_at !== null) return false;
+
+          const latestEpoch = formatAccessEpoch(
+            state.authz_epoch,
+            state.permission_epoch
+          );
+          if (latestEpoch !== ctx.accessEpoch) return 'stale';
+          if (String(rule.version) !== ctx.resourceVersion) return 'stale';
+          return true;
+        });
+      },
+    },
+  });
+}
+
+export type FileGovernanceReadResult =
+  | { status: 'not_found' }
+  | { status: 'acl_denied'; reason: string }
+  | { status: 'accesskit'; enforcement: ReadEnforcement };
+
+/**
+ * AND Composition (ADR-0003):
+ * 1) Files hierarchical Closure Table + 8-role capability check (`resolveTargetAccess`)
+ * 2) AccessKit `enforceRead` (mandatory denies + bound projection + `finalCheck` epoch/ACL recheck)
+ * Both gates MUST allow before sealed bytes are delivered.
+ */
+export async function enforceFileGovernanceRead(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    fileId: string;
+    callerExpectedEpoch?: string;
+    signal?: AbortSignal;
+    hooks?: GovernanceSubjectHook;
+  }
+): Promise<FileGovernanceReadResult> {
+  const preAcl = await withTenantTransaction(db, params.user.tenantId, async (tx) => {
+    const access = await resolveTargetAccess(
+      tx,
+      params.user,
+      'file',
+      params.fileId
+    );
+    if (!access || access.deletedAt !== null) {
+      return { kind: 'not_found' as const };
+    }
+    if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
+      await recordAuditLog(tx, {
+        tenantId: params.user.tenantId,
+        actorId: params.user.id,
+        actorEmail: params.user.email,
+        action: 'file.governance.read',
+        targetType: 'file',
+        targetId: params.fileId,
+        status: 'blocked',
+        metadata: { reason: 'FILES_CLOSURE_ACL_DENIED' },
+      });
+      return { kind: 'acl_denied' as const };
+    }
+    return { kind: 'allowed' as const };
+  });
+
+  if (preAcl.kind === 'not_found') {
+    return { status: 'not_found' };
+  }
+  if (preAcl.kind === 'acl_denied') {
+    return {
+      status: 'acl_denied',
+      reason: 'Files Closure ACL denied metadata access',
+    };
+  }
+
+  const bundle = compileTenantAccessKitBundle(params.user.tenantId);
+  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
+  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
+  const principal =
+    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
+  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+
+  const enforcement = await enforceRead({
+    compiled: bundle.compiled,
+    protection: bundle.fileGovernanceReadProtection,
+    resourceId: params.fileId,
+    principal,
+    expectedAccessEpoch: expectedEpoch,
+    signal: params.signal,
+    load: async () => {
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const access = await resolveTargetAccess(
+          tx,
+          params.user,
+          'file',
+          params.fileId
+        );
+        if (
+          !access ||
+          access.deletedAt !== null ||
+          access.accessMode !== 'full' ||
+          !can(access.capabilities, 'item.preview') ||
+          !access.effectiveRole
+        ) {
+          return undefined;
+        }
+        const fileRow = await tx
+          .selectFrom('files')
+          .select([
+            'id',
+            'tenant_id',
+            'folder_id',
+            'name',
+            'classification',
+            'size_bytes',
+            'upload_state',
+            'current_version_id',
+            'version',
+            'deleted_at',
+          ])
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.fileId)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst();
+        if (!fileRow) return undefined;
+
+        const sizeNum = Number.parseInt(fileRow.size_bytes, 10);
+        const verNum = Number.parseInt(fileRow.version, 10);
+        return {
+          resource: {
+            type: 'file_governance_record',
+            id: fileRow.id,
+            tenantId: fileRow.tenant_id,
+            version: String(fileRow.version),
+            attributes: {
+              classification: fileRow.classification,
+              uploadState: fileRow.upload_state,
+            },
+          },
+          values: {
+            id: fileRow.id,
+            folderId: fileRow.folder_id ?? '',
+            name: fileRow.name,
+            classification: fileRow.classification,
+            sizeBytes: Number.isSafeInteger(sizeNum) ? sizeNum : 0,
+            uploadState: fileRow.upload_state,
+            effectiveRole: access.effectiveRole,
+            version: Number.isSafeInteger(verNum) ? verNum : 1,
+            // Intentionally present to prove hardProhibitedFields filtering.
+            r2ObjectKey: `tenants/${fileRow.tenant_id}/objects/${fileRow.id}`,
+            internalSha256: fileRow.current_version_id ?? 'none',
+          },
+        } satisfies LoadedResource;
+      });
+    },
+    refreshPrincipal: async () =>
+      loadPrincipalSubject(db, params.user.tenantId, params.user.id),
+    finalCheck: async (ctx) => {
+      await params.hooks?.onBeforeFinalCheck?.();
+      return withTenantTransaction(db, params.user.tenantId, async (tx) => {
+        const state = await tx
+          .selectFrom('users as u')
+          .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+          .select(['u.status', 'u.permission_epoch', 't.authz_epoch'])
+          .where('u.tenant_id', '=', params.user.tenantId)
+          .where('u.id', '=', params.user.id)
+          .executeTakeFirst();
+        if (!state || state.status !== 'active') return false;
+
+        const access = await resolveTargetAccess(
+          tx,
+          params.user,
+          'file',
+          params.fileId
+        );
+        if (
+          !access ||
+          access.deletedAt !== null ||
+          access.accessMode !== 'full' ||
+          !can(access.capabilities, 'item.preview')
+        ) {
+          return false;
+        }
+
+        const fileRow = await tx
+          .selectFrom('files')
+          .select(['version', 'deleted_at'])
+          .where('tenant_id', '=', params.user.tenantId)
+          .where('id', '=', params.fileId)
+          .executeTakeFirst();
+        if (!fileRow || fileRow.deleted_at !== null) return false;
+
+        const latestEpoch = formatAccessEpoch(
+          state.authz_epoch,
+          state.permission_epoch
+        );
+        if (latestEpoch !== ctx.accessEpoch) return 'stale';
+        if (String(fileRow.version) !== ctx.resourceVersion) return 'stale';
+        return true;
+      });
+    },
+  });
+
+  return { status: 'accesskit', enforcement };
+}

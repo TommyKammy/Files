@@ -1,0 +1,516 @@
+import crypto from 'node:crypto';
+import {
+  compilePolicy,
+  SEMANTICS_VERSION,
+  type CatalogDefinition,
+  type CatalogRef,
+  type CompiledPolicy,
+  type PolicyDefinition,
+  type PolicyRef,
+  type PrincipalSnapshot,
+} from '@accesskit/core';
+import { createOwner, type Owner } from '@accesskit/enforcement';
+import {
+  compileProtectionProfile,
+  type CompiledProtection,
+} from '@accesskit/protector-json';
+import { createCaslProvider } from '@accesskit/provider-casl';
+import type { OltpAuthUser } from '../repositories/authorization-repository.js';
+
+export const GOVERNANCE_MAX_OUTPUT_BYTES = 64 * 1024;
+
+export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
+  catalogVersion: 1,
+  id: 'files-governance-catalog',
+  revision: 1,
+  roles: [
+    { id: 'sys_admin' },
+    { id: 'sec_admin' },
+    { id: 'member' },
+    { id: 'guest' },
+    { id: 'service_governance' },
+  ],
+  resourceTypes: [
+    {
+      type: 'tenant_policy',
+      attributes: [{ name: 'locked', type: 'boolean' }],
+      fields: [
+        { name: 'tenantId', type: 'string' },
+        { name: 'advancedRolesEnabled', type: 'boolean' },
+        { name: 'enforceCompanyOnlyLinks', type: 'boolean' },
+        { name: 'requireWatermarkConfidential', type: 'boolean' },
+        { name: 'maxLinkExpirationDays', type: 'integer' },
+        { name: 'trashRetentionDays', type: 'integer' },
+        { name: 'updatedBy', type: 'string' },
+        { name: 'version', type: 'integer' },
+        { name: 'siemHmacKeyEncrypted', type: 'string' },
+      ],
+      hardProhibitedFields: ['siemHmacKeyEncrypted'],
+      actions: [
+        {
+          id: 'tenant_policy_read',
+          direction: 'read',
+          fields: [
+            'tenantId',
+            'advancedRolesEnabled',
+            'enforceCompanyOnlyLinks',
+            'requireWatermarkConfidential',
+            'maxLinkExpirationDays',
+            'trashRetentionDays',
+            'updatedBy',
+            'version',
+          ],
+        },
+        {
+          id: 'tenant_policy_update',
+          direction: 'write',
+          fields: [
+            'advancedRolesEnabled',
+            'enforceCompanyOnlyLinks',
+            'requireWatermarkConfidential',
+            'maxLinkExpirationDays',
+            'trashRetentionDays',
+          ],
+        },
+      ],
+    },
+    {
+      type: 'dlp_rule',
+      attributes: [
+        { name: 'enabled', type: 'boolean' },
+        { name: 'severity', type: 'string' },
+        { name: 'systemManaged', type: 'boolean' },
+        { name: 'ownerId', type: 'string' },
+      ],
+      fields: [
+        { name: 'id', type: 'string' },
+        { name: 'name', type: 'string' },
+        { name: 'pattern', type: 'string' },
+        { name: 'action', type: 'string' },
+        { name: 'severity', type: 'string' },
+        { name: 'enabled', type: 'boolean' },
+        { name: 'systemManaged', type: 'boolean' },
+        { name: 'ownerId', type: 'string' },
+        { name: 'diagnosticHint', type: 'string' },
+        { name: 'version', type: 'integer' },
+        { name: 'webhookSecretHash', type: 'string' },
+      ],
+      hardProhibitedFields: ['webhookSecretHash'],
+      actions: [
+        {
+          id: 'dlp_rule_read',
+          direction: 'read',
+          fields: [
+            'id',
+            'name',
+            'pattern',
+            'action',
+            'severity',
+            'enabled',
+            'systemManaged',
+            'ownerId',
+            'diagnosticHint',
+            'version',
+          ],
+        },
+        {
+          id: 'dlp_rule_update',
+          direction: 'write',
+          fields: ['name', 'pattern', 'action', 'severity', 'enabled'],
+        },
+      ],
+    },
+    {
+      type: 'file_governance_record',
+      attributes: [
+        { name: 'classification', type: 'string' },
+        { name: 'uploadState', type: 'string' },
+      ],
+      fields: [
+        { name: 'id', type: 'string' },
+        { name: 'folderId', type: 'string' },
+        { name: 'name', type: 'string' },
+        { name: 'classification', type: 'string' },
+        { name: 'sizeBytes', type: 'integer' },
+        { name: 'uploadState', type: 'string' },
+        { name: 'effectiveRole', type: 'string' },
+        { name: 'version', type: 'integer' },
+        { name: 'r2ObjectKey', type: 'string' },
+        { name: 'internalSha256', type: 'string' },
+      ],
+      hardProhibitedFields: ['r2ObjectKey', 'internalSha256'],
+      actions: [
+        {
+          id: 'file_governance_read',
+          direction: 'read',
+          fields: [
+            'id',
+            'folderId',
+            'name',
+            'classification',
+            'sizeBytes',
+            'uploadState',
+            'effectiveRole',
+            'version',
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+function computeDigest(value: unknown): string {
+  const json = JSON.stringify(value);
+  return `sha256:${crypto.createHash('sha256').update(json, 'utf8').digest('hex')}`;
+}
+
+export const FILES_CATALOG_REF: CatalogRef = Object.freeze({
+  id: FILES_ACCESSKIT_CATALOG.id,
+  revision: FILES_ACCESSKIT_CATALOG.revision,
+  digest: computeDigest(FILES_ACCESSKIT_CATALOG),
+});
+
+export interface TenantAccessKitBundle {
+  readonly tenantId: string;
+  readonly policy: PolicyDefinition;
+  readonly policyRef: PolicyRef;
+  readonly catalogRef: CatalogRef;
+  readonly compiled: CompiledPolicy;
+  readonly tenantPolicyReadProtection: CompiledProtection;
+  readonly dlpRuleReadProtection: CompiledProtection;
+  readonly fileGovernanceReadProtection: CompiledProtection;
+}
+
+const compiledBundleCache = new Map<string, TenantAccessKitBundle>();
+
+export function clearCompiledAccessKitCache(): void {
+  compiledBundleCache.clear();
+}
+
+export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition {
+  return {
+    schemaVersion: 1,
+    semanticsVersion: SEMANTICS_VERSION,
+    id: 'files-governance-policy',
+    tenantId,
+    revision: 1,
+    mandatoryDenies: [
+      {
+        id: 'deny_guest_tenant_policy_read',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'tenant_policy_read',
+        subjectType: 'tenant_policy',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_tenant_policy_update',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'tenant_policy_update',
+        subjectType: 'tenant_policy',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_dlp_rule_read',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'dlp_rule_read',
+        subjectType: 'dlp_rule',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_dlp_rule_update',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'dlp_rule_update',
+        subjectType: 'dlp_rule',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_confidential_file_governance',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'file_governance_read',
+        subjectType: 'file_governance_record',
+        conditions: [{ field: 'classification', op: 'eq', value: 'confidential' }],
+      },
+      {
+        id: 'deny_system_managed_dlp_rule_update',
+        principalKinds: ['human', 'service'],
+        roles: [],
+        action: 'dlp_rule_update',
+        subjectType: 'dlp_rule',
+        conditions: [{ field: 'systemManaged', op: 'eq', value: true }],
+      },
+      {
+        id: 'deny_locked_tenant_policy_update',
+        principalKinds: ['human', 'service'],
+        roles: [],
+        action: 'tenant_policy_update',
+        subjectType: 'tenant_policy',
+        conditions: [{ field: 'locked', op: 'eq', value: true }],
+      },
+    ],
+    grants: [
+      {
+        id: 'grant_sys_admin_tenant_policy_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin'],
+        action: 'tenant_policy_read',
+        subjectType: 'tenant_policy',
+        conditions: [],
+        fields: [
+          'tenantId',
+          'advancedRolesEnabled',
+          'enforceCompanyOnlyLinks',
+          'requireWatermarkConfidential',
+          'maxLinkExpirationDays',
+          'trashRetentionDays',
+          'updatedBy',
+          'version',
+        ],
+      },
+      {
+        id: 'grant_sys_admin_tenant_policy_update',
+        principalKinds: ['human'],
+        roles: ['sys_admin'],
+        action: 'tenant_policy_update',
+        subjectType: 'tenant_policy',
+        conditions: [],
+        fields: [
+          'advancedRolesEnabled',
+          'enforceCompanyOnlyLinks',
+          'requireWatermarkConfidential',
+          'maxLinkExpirationDays',
+          'trashRetentionDays',
+        ],
+      },
+      {
+        id: 'grant_sec_admin_tenant_policy_read',
+        principalKinds: ['human'],
+        roles: ['sec_admin'],
+        action: 'tenant_policy_read',
+        subjectType: 'tenant_policy',
+        conditions: [],
+        fields: [
+          'tenantId',
+          'advancedRolesEnabled',
+          'enforceCompanyOnlyLinks',
+          'requireWatermarkConfidential',
+          'maxLinkExpirationDays',
+          'trashRetentionDays',
+          'updatedBy',
+          'version',
+        ],
+      },
+      {
+        id: 'grant_sys_admin_dlp_rule_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin'],
+        action: 'dlp_rule_read',
+        subjectType: 'dlp_rule',
+        conditions: [],
+        // Omit `pattern` for sys_admin to preserve sec_admin-only regex secrecy.
+        fields: [
+          'id',
+          'name',
+          'action',
+          'severity',
+          'enabled',
+          'systemManaged',
+          'ownerId',
+          'diagnosticHint',
+          'version',
+        ],
+      },
+      {
+        id: 'grant_sec_admin_dlp_rule_read',
+        principalKinds: ['human'],
+        roles: ['sec_admin'],
+        action: 'dlp_rule_read',
+        subjectType: 'dlp_rule',
+        conditions: [],
+        fields: [
+          'id',
+          'name',
+          'pattern',
+          'action',
+          'severity',
+          'enabled',
+          'systemManaged',
+          'ownerId',
+          'diagnosticHint',
+          'version',
+        ],
+      },
+      {
+        id: 'grant_sec_admin_dlp_rule_update',
+        principalKinds: ['human'],
+        roles: ['sec_admin'],
+        action: 'dlp_rule_update',
+        subjectType: 'dlp_rule',
+        conditions: [],
+        fields: ['name', 'pattern', 'action', 'severity', 'enabled'],
+      },
+      {
+        id: 'grant_service_governance_dlp_rule_read',
+        principalKinds: ['service'],
+        roles: ['service_governance'],
+        action: 'dlp_rule_read',
+        subjectType: 'dlp_rule',
+        conditions: [],
+        fields: ['id', 'name', 'severity', 'enabled', 'version'],
+      },
+      {
+        id: 'grant_human_file_governance_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member', 'guest'],
+        action: 'file_governance_read',
+        subjectType: 'file_governance_record',
+        conditions: [],
+        fields: [
+          'id',
+          'folderId',
+          'name',
+          'classification',
+          'sizeBytes',
+          'uploadState',
+          'effectiveRole',
+          'version',
+        ],
+      },
+    ],
+  };
+}
+
+export function compileTenantAccessKitBundle(
+  tenantId: string,
+  options?: { bypassCache?: boolean }
+): TenantAccessKitBundle {
+  if (!options?.bypassCache) {
+    const cached = compiledBundleCache.get(tenantId);
+    if (cached) return cached;
+  }
+
+  const policy = buildTenantGovernancePolicy(tenantId);
+  const policyRef: PolicyRef = {
+    id: policy.id,
+    revision: policy.revision,
+    digest: computeDigest(policy),
+    semanticsVersion: SEMANTICS_VERSION,
+  };
+
+  const compileRes = compilePolicy(
+    policy,
+    policyRef,
+    FILES_ACCESSKIT_CATALOG,
+    FILES_CATALOG_REF,
+    createCaslProvider()
+  );
+  if (compileRes.status !== 'ok') {
+    throw new Error(
+      `AccessKit policy compile failed: ${compileRes.reasonCode} (${compileRes.stage})`
+    );
+  }
+
+  const tenantPolicyReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-tenant-policy-read-v1',
+      revision: 1,
+      resourceType: 'tenant_policy',
+      action: 'tenant_policy_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (tenantPolicyReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `tenant_policy protection compile failed: ${tenantPolicyReadProtectionRes.detail}`
+    );
+  }
+
+  const dlpRuleReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-dlp-rule-read-v1',
+      revision: 1,
+      resourceType: 'dlp_rule',
+      action: 'dlp_rule_read',
+      mask: '[REDACTED]',
+      rules: [{ field: 'diagnosticHint', effect: 'mask' }],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (dlpRuleReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `dlp_rule protection compile failed: ${dlpRuleReadProtectionRes.detail}`
+    );
+  }
+
+  const fileGovernanceReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-file-governance-read-v1',
+      revision: 1,
+      resourceType: 'file_governance_record',
+      action: 'file_governance_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (fileGovernanceReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `file_governance protection compile failed: ${fileGovernanceReadProtectionRes.detail}`
+    );
+  }
+
+  const bundle: TenantAccessKitBundle = Object.freeze({
+    tenantId,
+    policy,
+    policyRef,
+    catalogRef: FILES_CATALOG_REF,
+    compiled: compileRes.compiled,
+    tenantPolicyReadProtection: tenantPolicyReadProtectionRes.protection,
+    dlpRuleReadProtection: dlpRuleReadProtectionRes.protection,
+    fileGovernanceReadProtection: fileGovernanceReadProtectionRes.protection,
+  });
+
+  if (!options?.bypassCache) {
+    compiledBundleCache.set(tenantId, bundle);
+  }
+  return bundle;
+}
+
+export function formatAccessEpoch(
+  tenantAuthzEpoch: string | bigint,
+  userPermissionEpoch: string | bigint
+): string {
+  return `${tenantAuthzEpoch.toString()}:${userPermissionEpoch.toString()}`;
+}
+
+export function toPrincipalSnapshot(
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'userType' | 'status'>,
+  accessEpoch: string
+): PrincipalSnapshot {
+  const isActive = user.status === 'active';
+  const roles = user.userType === 'guest' ? ['guest'] : [user.role];
+  return {
+    id: user.id,
+    kind: 'human',
+    tenantId: user.tenantId,
+    active: isActive,
+    membershipActive: isActive,
+    roles,
+    accessEpoch,
+  };
+}
+
+/**
+ * Host view coordinator backed by `@accesskit/enforcement`'s `createOwner()`
+ * so stale in-flight governance fetches cannot overwrite newer viewer/scope state (`AC-12`).
+ */
+export function createGovernanceViewCoordinator(): Owner {
+  return createOwner();
+}

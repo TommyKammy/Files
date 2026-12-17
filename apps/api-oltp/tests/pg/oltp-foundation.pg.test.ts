@@ -71,6 +71,7 @@ describe.skipIf(!ADMIN_URL)(
         expect(firstMig.appliedMigrations).toEqual([
           '0001_oltp_core_and_rls',
           '0002_timeline_projections',
+          '0003_governance_and_accesskit',
         ]);
       }
 
@@ -130,8 +131,8 @@ describe.skipIf(!ADMIN_URL)(
            AND c.relkind = 'r'
            AND c.relname NOT LIKE 'kysely_migration%'
       `);
-      // 12 core tables (0001) + 5 timeline projection tables (0002), all FORCE RLS.
-      expect(rlsFlags.rows.length).toBe(17);
+      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003), all FORCE RLS.
+      expect(rlsFlags.rows.length).toBe(18);
       for (const row of rlsFlags.rows) {
         expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
         expect(row.relforcerowsecurity, `${row.relname} must FORCE RLS`).toBe(true);

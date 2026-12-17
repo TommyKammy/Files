@@ -1,0 +1,608 @@
+import crypto from 'node:crypto';
+import { Pool } from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createOltpApp } from '../../src/app.js';
+import {
+  createOltpDb,
+  withTenantTransaction,
+  type OltpDbHandle,
+} from '../../src/db/connection.js';
+import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
+import { createFolder } from '../../src/repositories/folder-repository.js';
+import {
+  bumpUserPermissionEpoch,
+  enforceTenantPolicyRead,
+  enforceTenantPolicyUpdate,
+} from '../../src/repositories/governance-repository.js';
+import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
+
+const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
+const APP_ROLE = 'files_app_governance';
+const APP_PASSWORD = `app_${crypto.randomBytes(12).toString('hex')}`;
+
+function buildRoleUrl(adminUrl: string, roleName: string, password: string): string {
+  const url = new URL(adminUrl);
+  url.username = roleName;
+  url.password = password;
+  return url.toString();
+}
+
+function headersFor(tenantId: string, userId: string, extra?: Record<string, string>) {
+  return {
+    'Content-Type': 'application/json',
+    'X-Oltp-Tenant-Id': tenantId,
+    'X-Oltp-User-Id': userId,
+    ...extra,
+  };
+}
+
+describe.skipIf(!ADMIN_URL)(
+  'Phase 2 Issue 2.3: AccessKit PG Integration, AND Composition, Projection, & Epoch/TOCTOU',
+  () => {
+    let adminPool: Pool;
+    let appDbHandle: OltpDbHandle;
+
+    beforeAll(async () => {
+      adminPool = new Pool({ connectionString: ADMIN_URL! });
+      await runOltpMigrations(adminPool, { installPgBoss: true });
+      await provisionAppRuntimeRole(adminPool, {
+        roleName: APP_ROLE,
+        password: APP_PASSWORD,
+      });
+      appDbHandle = createOltpDb(buildRoleUrl(ADMIN_URL!, APP_ROLE, APP_PASSWORD), {
+        max: 5,
+      });
+    });
+
+    afterAll(async () => {
+      await appDbHandle?.close();
+      await adminPool?.end();
+    });
+
+    it('AC-05 / AC-11 / AC-21: enforces flat admin authz, allow-list DTO projection, masking, and FORCE RLS isolation on tenant_policies & dlp_rules', async () => {
+      const tenantA = `tenant-gova-${crypto.randomUUID().slice(0, 8)}`;
+      const tenantB = `tenant-govb-${crypto.randomUUID().slice(0, 8)}`;
+      const sysAdminId = 'u-sysadmin';
+      const secAdminId = 'u-secadmin';
+      const memberId = 'u-member';
+      const guestId = 'u-guest';
+      const otherTenantSecId = 'u-other-sec';
+      const customRuleId = crypto.randomUUID();
+      const systemRuleId = crypto.randomUUID();
+
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantA, name: 'Gov Org A', slug: tenantA })
+          .execute();
+        await tx
+          .insertInto('tenant_policies')
+          .values({
+            tenant_id: tenantA,
+            advanced_roles_enabled: true,
+            enforce_company_only_links: false,
+            require_watermark_confidential: true,
+            max_link_expiration_days: 30,
+            trash_retention_days: 30,
+            siem_hmac_key_encrypted: 'cipher-secret-do-not-expose',
+          })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: sysAdminId,
+              tenant_id: tenantA,
+              email: 'sys@gova.test',
+              display_name: 'Sys Admin',
+              role: 'sys_admin',
+              user_type: 'member',
+            },
+            {
+              id: secAdminId,
+              tenant_id: tenantA,
+              email: 'sec@gova.test',
+              display_name: 'Sec Admin',
+              role: 'sec_admin',
+              user_type: 'member',
+            },
+            {
+              id: memberId,
+              tenant_id: tenantA,
+              email: 'member@gova.test',
+              display_name: 'Member',
+              role: 'member',
+              user_type: 'member',
+            },
+            {
+              id: guestId,
+              tenant_id: tenantA,
+              email: 'guest@gova.test',
+              display_name: 'Guest',
+              role: 'member',
+              user_type: 'guest',
+            },
+          ])
+          .execute();
+
+        await tx
+          .insertInto('dlp_rules')
+          .values([
+            {
+              id: customRuleId,
+              tenant_id: tenantA,
+              name: 'Custom Token Rule',
+              pattern: 'tok_[A-Za-z0-9]{24}',
+              action: 'block',
+              severity: 'high',
+              enabled: true,
+              system_managed: false,
+              owner_id: secAdminId,
+              diagnostic_hint: 'internal-bucket-77',
+              webhook_secret_hash: 'sha256:hidden-webhook-secret',
+            },
+            {
+              id: systemRuleId,
+              tenant_id: tenantA,
+              name: 'System MyNumber Rule',
+              pattern: '\\d{12}',
+              action: 'quarantine',
+              severity: 'high',
+              enabled: true,
+              system_managed: true,
+              owner_id: 'system',
+              diagnostic_hint: 'system-preset-hint',
+              webhook_secret_hash: 'sha256:system-secret',
+            },
+          ])
+          .execute();
+      });
+
+      await withTenantTransaction(appDbHandle.db, tenantB, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantB, name: 'Gov Org B', slug: tenantB })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values({
+            id: otherTenantSecId,
+            tenant_id: tenantB,
+            email: 'sec@govb.test',
+            display_name: 'Other Sec',
+            role: 'sec_admin',
+            user_type: 'member',
+          })
+          .execute();
+      });
+
+      // Missing app.tenant_id fails closed under FORCE RLS on dlp_rules
+      const noCtxRules = await appDbHandle.db.selectFrom('dlp_rules').selectAll().execute();
+      expect(noCtxRules).toHaveLength(0);
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+
+      // 1. sys_admin reads & updates tenant_policy; sealed DTO omits siemHmacKeyEncrypted
+      const sysPolicyRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantA, sysAdminId),
+        })
+      );
+      expect(sysPolicyRes.status).toBe(200);
+      const sysPolicyBody = (await sysPolicyRes.json()) as Record<string, unknown>;
+      expect(sysPolicyBody.tenantId).toBe(tenantA);
+      expect(sysPolicyBody.maxLinkExpirationDays).toBe(30);
+      expect(sysPolicyBody).not.toHaveProperty('siemHmacKeyEncrypted');
+      expect(JSON.stringify(sysPolicyBody)).not.toContain('cipher-secret-do-not-expose');
+
+      // sec_admin can read tenant_policy but CANNOT update it
+      const secPolicyRead = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantA, secAdminId),
+        })
+      );
+      expect(secPolicyRead.status).toBe(200);
+
+      const secPolicyWrite = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          method: 'PATCH',
+          headers: headersFor(tenantA, secAdminId),
+          body: JSON.stringify({ maxLinkExpirationDays: 7 }),
+        })
+      );
+      expect(secPolicyWrite.status).toBe(403);
+
+      // member & guest cannot read tenant_policy
+      for (const uid of [memberId, guestId]) {
+        const res = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+            headers: headersFor(tenantA, uid),
+          })
+        );
+        expect(res.status).toBe(403);
+      }
+
+      // sys_admin valid update succeeds and writes atomic audit + outbox
+      const sysPolicyPatch = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          method: 'PATCH',
+          headers: headersFor(tenantA, sysAdminId),
+          body: JSON.stringify({ maxLinkExpirationDays: 14, enforceCompanyOnlyLinks: true }),
+        })
+      );
+      expect(sysPolicyPatch.status).toBe(200);
+      const patchedPolicy = (await sysPolicyPatch.json()) as Record<string, unknown>;
+      expect(patchedPolicy.maxLinkExpirationDays).toBe(14);
+      expect(patchedPolicy.enforceCompanyOnlyLinks).toBe(true);
+      expect(patchedPolicy.version).toBe(2);
+
+      // Unknown, non-writable, and hard-prohibited write fields rejected (422)
+      for (const badBody of [
+        { unknownField: 1 },
+        { tenantId: 'evil-tenant' },
+        { siemHmacKeyEncrypted: 'overwrite' },
+      ]) {
+        const badRes = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+            method: 'PATCH',
+            headers: headersFor(tenantA, sysAdminId),
+            body: JSON.stringify(badBody),
+          })
+        );
+        expect(badRes.status).toBe(422);
+      }
+
+      // Out-of-range CHECK domain value rejected cleanly without 500 or DB mutation
+      const outOfRangePolicy = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          method: 'PATCH',
+          headers: headersFor(tenantA, sysAdminId),
+          body: JSON.stringify({ maxLinkExpirationDays: 0 }),
+        })
+      );
+      expect(outOfRangePolicy.status).toBe(409);
+
+      // 2. DLP rules: sys_admin omits `pattern`, sec_admin sees `pattern`, both get masked `diagnosticHint` and zero `webhookSecretHash`
+      const sysRuleRead = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+          headers: headersFor(tenantA, sysAdminId),
+        })
+      );
+      expect(sysRuleRead.status).toBe(200);
+      const sysRuleJson = (await sysRuleRead.json()) as Record<string, unknown>;
+      expect(sysRuleJson.diagnosticHint).toBe('[REDACTED]');
+      expect(sysRuleJson).not.toHaveProperty('pattern');
+      expect(sysRuleJson).not.toHaveProperty('webhookSecretHash');
+
+      const secRuleRead = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+          headers: headersFor(tenantA, secAdminId),
+        })
+      );
+      expect(secRuleRead.status).toBe(200);
+      const secRuleJson = (await secRuleRead.json()) as Record<string, unknown>;
+      expect(secRuleJson.pattern).toBe('tok_[A-Za-z0-9]{24}');
+      expect(secRuleJson.diagnosticHint).toBe('[REDACTED]');
+      expect(secRuleJson).not.toHaveProperty('webhookSecretHash');
+
+      // sec_admin updates custom rule cleanly, but mandatory deny blocks updating systemManaged rule
+      const secRulePatchOk = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+          method: 'PATCH',
+          headers: headersFor(tenantA, secAdminId),
+          body: JSON.stringify({ severity: 'medium', enabled: false }),
+        })
+      );
+      expect(secRulePatchOk.status).toBe(200);
+      expect(((await secRulePatchOk.json()) as Record<string, unknown>).severity).toBe('medium');
+
+      // Invalid enum values rejected by commit CAS (409); empty payload rejected by validateWrite (422)
+      for (const invalidEnumBody of [
+        { action: 'invalid_action' },
+        { severity: 'critical' },
+      ]) {
+        const invalidRuleRes = await app.fetch(
+          new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+            method: 'PATCH',
+            headers: headersFor(tenantA, secAdminId),
+            body: JSON.stringify(invalidEnumBody),
+          })
+        );
+        expect(invalidRuleRes.status).toBe(409);
+      }
+
+      const emptyRuleRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+          method: 'PATCH',
+          headers: headersFor(tenantA, secAdminId),
+          body: JSON.stringify({}),
+        })
+      );
+      expect(emptyRuleRes.status).toBe(422);
+
+      // Verify custom rule remained untouched by invalid enum / empty updates
+      const verifyUnchangedRule = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+          headers: headersFor(tenantA, secAdminId),
+        })
+      );
+      expect(verifyUnchangedRule.status).toBe(200);
+      const unchangedJson = (await verifyUnchangedRule.json()) as Record<string, unknown>;
+      expect(unchangedJson.action).toBe('block');
+      expect(unchangedJson.severity).toBe('medium');
+      expect(unchangedJson.version).toBe(2);
+
+      const sysManagedPatch = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${systemRuleId}`, {
+          method: 'PATCH',
+          headers: headersFor(tenantA, secAdminId),
+          body: JSON.stringify({ enabled: false }),
+        })
+      );
+      expect(sysManagedPatch.status).toBe(403);
+      expect(((await sysManagedPatch.json()) as { code?: string }).code).toBe('MANDATORY_DENY');
+
+      // Cross-tenant RLS prevents tenant B sec_admin from seeing tenant A's rule
+      const crossTenantRule = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
+          headers: headersFor(tenantB, otherTenantSecId),
+        })
+      );
+      expect(crossTenantRule.status).toBe(404);
+    });
+
+    it('AND composition + AC-12 / AC-13: enforces Files Closure ACL AND AccessKit, epoch retry/revocation, finalCheck race, and transactional write CAS', async () => {
+      const tenantId = `tenant-and-${crypto.randomUUID().slice(0, 8)}`;
+      const ownerId = 'u-and-owner';
+      const sysAdminNoGrantId = 'u-and-sysadmin';
+      const guestId = 'u-and-guest';
+      const memberId = 'u-and-member';
+
+      const publicFileId = crypto.randomUUID();
+      const confidentialFileId = crypto.randomUUID();
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'AND Org', slug: tenantId }).execute();
+        await tx
+          .insertInto('tenant_policies')
+          .values({ tenant_id: tenantId })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: ownerId,
+              tenant_id: tenantId,
+              email: 'owner@and.test',
+              display_name: 'Owner',
+              role: 'member',
+              user_type: 'member',
+            },
+            {
+              id: sysAdminNoGrantId,
+              tenant_id: tenantId,
+              email: 'sysadmin@and.test',
+              display_name: 'SysAdmin NoGrant',
+              role: 'sys_admin',
+              user_type: 'member',
+            },
+            {
+              id: guestId,
+              tenant_id: tenantId,
+              email: 'guest@and.test',
+              display_name: 'Guest',
+              role: 'member',
+              user_type: 'guest',
+            },
+            {
+              id: memberId,
+              tenant_id: tenantId,
+              email: 'member@and.test',
+              display_name: 'Member',
+              role: 'member',
+              user_type: 'member',
+            },
+          ])
+          .execute();
+
+        const folder = await createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@and.test',
+          parentId: null,
+          name: 'GovFolder',
+        });
+
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: folder.folderId,
+              grantee_type: 'user',
+              grantee_id: guestId,
+              role: 'viewer',
+              granted_by: ownerId,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: folder.folderId,
+              grantee_type: 'user',
+              grantee_id: memberId,
+              role: 'viewer',
+              granted_by: ownerId,
+            },
+          ])
+          .execute();
+
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: publicFileId,
+              tenant_id: tenantId,
+              folder_id: folder.folderId,
+              name: 'PublicGuide.pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '2048',
+              upload_state: 'active',
+              classification: 'public',
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
+            {
+              id: confidentialFileId,
+              tenant_id: tenantId,
+              folder_id: folder.folderId,
+              name: 'BoardSecrets.pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '4096',
+              upload_state: 'active',
+              classification: 'confidential',
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
+          ])
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+
+      // 1. Both allow: member reads confidential file governance record; prohibited internal keys stripped
+      const memberOk = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/files/${confidentialFileId}/governance`, {
+          headers: headersFor(tenantId, memberId),
+        })
+      );
+      expect(memberOk.status).toBe(200);
+      const memberDto = (await memberOk.json()) as Record<string, unknown>;
+      expect(memberDto.name).toBe('BoardSecrets.pdf');
+      expect(memberDto.effectiveRole).toBe('viewer');
+      expect(memberDto).not.toHaveProperty('r2ObjectKey');
+      expect(memberDto).not.toHaveProperty('internalSha256');
+
+      // 2. Files ACL denies -> 403 even though AccessKit policy allows sys_admin
+      const sysAdminDenied = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/files/${publicFileId}/governance`, {
+          headers: headersFor(tenantId, sysAdminNoGrantId),
+        })
+      );
+      expect(sysAdminDenied.status).toBe(403);
+      expect(((await sysAdminDenied.json()) as { code?: string }).code).toBe('FILES_ACL_DENIED');
+
+      // 3. AccessKit mandatory deny blocks guest on confidential file even though Files Closure ACL allows viewer!
+      const guestPublicOk = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/files/${publicFileId}/governance`, {
+          headers: headersFor(tenantId, guestId),
+        })
+      );
+      expect(guestPublicOk.status).toBe(200);
+
+      const guestConfidentialDenied = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/files/${confidentialFileId}/governance`, {
+          headers: headersFor(tenantId, guestId),
+        })
+      );
+      expect(guestConfidentialDenied.status).toBe(403);
+      expect(((await guestConfidentialDenied.json()) as { code?: string }).code).toBe(
+        'MANDATORY_DENY'
+      );
+
+      // 4. Stale expectedAccessEpoch retries once and recovers when sys_admin still authorized, then denies after downgrade!
+      const staleOkRetry = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantId, sysAdminNoGrantId, {
+            'X-AccessKit-Expected-Epoch': '0:0',
+          }),
+        })
+      );
+      expect(staleOkRetry.status).toBe(200);
+
+      // Race test: demote sys_adminNoGrantId -> member and bump permission_epoch between load and finalCheck
+      const staleSysAdminSnapshot: OltpAuthUser = {
+        id: sysAdminNoGrantId,
+        tenantId,
+        email: 'sysadmin@and.test',
+        role: 'sys_admin',
+        userType: 'member',
+        status: 'active',
+      };
+
+      const finalCheckRefused = await enforceTenantPolicyRead(appDbHandle.db, {
+        user: staleSysAdminSnapshot,
+        hooks: {
+          onBeforeFinalCheck: async () => {
+            await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+              await tx
+                .updateTable('users')
+                .set({ role: 'member' })
+                .where('tenant_id', '=', tenantId)
+                .where('id', '=', sysAdminNoGrantId)
+                .execute();
+              await bumpUserPermissionEpoch(tx, tenantId, sysAdminNoGrantId);
+            });
+          },
+        },
+      });
+      // finalCheck returned 'stale' -> retried once with refreshed principal (`role: 'member'`) -> refused!
+      expect(finalCheckRefused.status).toBe('refused');
+      expect(finalCheckRefused.staleRetry).toBe(true);
+
+      // Promote a second admin for write CAS race test (`AC-13`)
+      const writerAdminId = 'u-writer-admin';
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values({
+            id: writerAdminId,
+            tenant_id: tenantId,
+            email: 'writer@and.test',
+            display_name: 'Writer Admin',
+            role: 'sys_admin',
+            user_type: 'member',
+          })
+          .execute();
+      });
+
+      const writerUser: OltpAuthUser = {
+        id: writerAdminId,
+        tenantId,
+        email: 'writer@and.test',
+        role: 'sys_admin',
+        userType: 'member',
+        status: 'active',
+      };
+
+      let bumped = false;
+      const writeCasRejected = await enforceTenantPolicyUpdate(appDbHandle.db, {
+        user: writerUser,
+        input: { maxLinkExpirationDays: 5 },
+        hooks: {
+          onBeforeFinalCheck: async () => {
+            if (bumped) return;
+            bumped = true;
+            await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+              await bumpUserPermissionEpoch(tx, tenantId, writerAdminId);
+            });
+          },
+        },
+      });
+      expect(writeCasRejected.status).toBe('rejected');
+
+      // Confirm DB value stayed at default 30 (zero mutation on CAS rejection).
+      const afterRejectedRead = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantId, writerAdminId),
+        })
+      );
+      expect(afterRejectedRead.status).toBe(200);
+      expect(((await afterRejectedRead.json()) as { maxLinkExpirationDays: number }).maxLinkExpirationDays).toBe(
+        30
+      );
+    });
+  }
+);

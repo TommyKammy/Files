@@ -38,6 +38,9 @@ jobs:
       - name: Verify vendored TimelineKit tarballs checksum
         run: (cd vendor/timelinekit && sha256sum -c SHA256SUMS)
 
+      - name: Verify vendored AccessKit tarballs checksum
+        run: (cd vendor/accesskit && sha256sum -c SHA256SUMS)
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

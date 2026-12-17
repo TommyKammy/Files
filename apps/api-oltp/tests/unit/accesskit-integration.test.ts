@@ -1,0 +1,636 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { describe, expect, it } from 'vitest';
+import {
+  authorize,
+  compilePolicy,
+  type PrincipalSnapshot,
+  type ResourceSnapshot,
+  type RuleMatchProvider,
+} from '@accesskit/core';
+import { compileDlpProfile, createScanner } from '@accesskit/dlp';
+import { enforceRead, enforceWrite } from '@accesskit/enforcement';
+import {
+  compileProtectionProfile,
+  projectRead,
+  protectRead,
+  validateWrite,
+} from '@accesskit/protector-json';
+import {
+  buildTenantGovernancePolicy,
+  compileTenantAccessKitBundle,
+  createGovernanceViewCoordinator,
+  FILES_ACCESSKIT_CATALOG,
+  FILES_CATALOG_REF,
+} from '../../src/security/accesskit-policy.js';
+
+const require = createRequire(import.meta.url);
+
+function makePrincipal(
+  overrides: Partial<PrincipalSnapshot> = {}
+): PrincipalSnapshot {
+  return {
+    id: 'user-1',
+    kind: 'human',
+    tenantId: 'tenant-1',
+    active: true,
+    membershipActive: true,
+    roles: ['sec_admin'],
+    accessEpoch: '1:1',
+    ...overrides,
+  };
+}
+
+function makeDlpRuleResource(
+  overrides: Partial<ResourceSnapshot> = {}
+): ResourceSnapshot {
+  return {
+    type: 'dlp_rule',
+    id: 'rule-1',
+    tenantId: 'tenant-1',
+    version: '1',
+    attributes: {
+      enabled: true,
+      severity: 'high',
+      systemManaged: false,
+      ownerId: 'user-1',
+    },
+    ...overrides,
+  };
+}
+
+describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protector-json, enforcement, and DLP separation', () => {
+  it('AC-03 / AC-40: imports real vendored @accesskit/* packages with pure zero-third-party core/protector/enforcement/dlp boundaries', () => {
+    const purePackages = [
+      '@accesskit/core',
+      '@accesskit/protector-json',
+      '@accesskit/dlp',
+      '@accesskit/enforcement',
+    ];
+    for (const pkgName of purePackages) {
+      const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
+      const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        license?: string;
+      };
+      expect(pkgJson.license).toBe('MIT');
+      expect(Object.keys(pkgJson.dependencies ?? {})).toEqual([]);
+      expect(pkgJsonPath).toContain(path.join('node_modules', '@accesskit'));
+    }
+
+    const caslPkgJson = JSON.parse(
+      fs.readFileSync(require.resolve('@accesskit/provider-casl/package.json'), 'utf8')
+    ) as { dependencies?: Record<string, string>; license?: string };
+    expect(caslPkgJson.license).toBe('MIT');
+    expect(Object.keys(caslPkgJson.dependencies ?? {})).toEqual(['@casl/ability']);
+  });
+
+  it('AC-05: enforces default-deny and fail-closed on cross-tenant, inactive principal/membership, unknown role/action, missing/wrong attribute, mandatory deny override, principalKind, and throwing provider', () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+
+    // Cross-tenant principal
+    const crossTenant = authorize(bundle.compiled, {
+      principal: makePrincipal({ tenantId: 'tenant-2' }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(crossTenant.outcome).toBe('deny');
+
+    // Inactive user
+    const inactiveUser = authorize(bundle.compiled, {
+      principal: makePrincipal({ active: false }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(inactiveUser.outcome).toBe('deny');
+
+    // Inactive membership
+    const inactiveMember = authorize(bundle.compiled, {
+      principal: makePrincipal({ membershipActive: false }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(inactiveMember.outcome).toBe('deny');
+
+    // Unknown role
+    const unknownRole = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['super_root'] }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(unknownRole.outcome).toBe('deny');
+
+    // Unknown action
+    const unknownAction = authorize(bundle.compiled, {
+      principal: makePrincipal(),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_delete_forever',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(unknownAction.outcome).not.toBe('allow');
+
+    // Missing attribute needed by mandatory deny on systemManaged:
+    // Sec admin grant still matches, wait — test wrong attribute type on rule!
+    const wrongAttrType = authorize(bundle.compiled, {
+      principal: makePrincipal(),
+      resource: makeDlpRuleResource({
+        attributes: {
+          enabled: true,
+          severity: 'high',
+          // Catalog declares systemManaged as boolean; string must fail closed.
+          systemManaged: 'true',
+          ownerId: 'user-1',
+        },
+      }),
+      action: 'dlp_rule_update',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(wrongAttrType.outcome).toBe('error');
+
+    // Missing required attribute under a condition fails closed when evaluating rule with condition
+    const missingAttrDeny = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['guest'] }),
+      resource: {
+        type: 'file_governance_record',
+        id: 'file-1',
+        tenantId: 'tenant-1',
+        version: '1',
+        attributes: {
+          // Unknown key not in catalog triggers strict attribute check failure
+          unregisteredKey: 'val',
+        },
+      },
+      action: 'file_governance_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(missingAttrDeny.outcome).not.toBe('allow');
+
+    // Mandatory deny overrides grant: systemManaged=true blocks sec_admin dlp_rule_update
+    const mandatoryDeny = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sec_admin'] }),
+      resource: makeDlpRuleResource({
+        attributes: {
+          enabled: true,
+          severity: 'high',
+          systemManaged: true,
+          ownerId: 'user-1',
+        },
+      }),
+      action: 'dlp_rule_update',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(mandatoryDeny.outcome).toBe('deny');
+    if (mandatoryDeny.outcome === 'deny') {
+      expect(mandatoryDeny.reasonCode).toBe('MANDATORY_DENY');
+    }
+
+    // principalKind isolation: human cannot use service_governance grant, service cannot use sec_admin grant
+    const humanAsService = authorize(bundle.compiled, {
+      principal: makePrincipal({ kind: 'human', roles: ['service_governance'] }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(humanAsService.outcome).toBe('deny');
+
+    const serviceAsHuman = authorize(bundle.compiled, {
+      principal: makePrincipal({ kind: 'service', roles: ['sec_admin'] }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_update',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(serviceAsHuman.outcome).toBe('deny');
+
+    const serviceAllowed = authorize(bundle.compiled, {
+      principal: makePrincipal({ kind: 'service', roles: ['service_governance'] }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(serviceAllowed.outcome).toBe('allow');
+
+    // Throwing RuleMatchProvider fails closed at compile and/or evaluation time
+    const throwingProvider: RuleMatchProvider = {
+      version: '1.0.0',
+      prepare() {
+        throw new Error('simulated provider crash');
+      },
+      matchRules() {
+        return { status: 'ok', matchedRuleIds: [] };
+      },
+    };
+    const policy = buildTenantGovernancePolicy('tenant-1');
+    const failedCompile = compilePolicy(
+      policy,
+      bundle.policyRef,
+      FILES_ACCESSKIT_CATALOG,
+      FILES_CATALOG_REF,
+      throwingProvider
+    );
+    expect(failedCompile.status).toBe('error');
+
+    const evalThrowingProvider: RuleMatchProvider = {
+      version: '1.0.0',
+      prepare() {
+        return { status: 'ok', handle: {} };
+      },
+      matchRules() {
+        throw new Error('boom during match');
+      },
+    };
+    const compiledWithBoom = compilePolicy(
+      policy,
+      bundle.policyRef,
+      FILES_ACCESSKIT_CATALOG,
+      FILES_CATALOG_REF,
+      evalThrowingProvider
+    );
+    expect(compiledWithBoom.status).toBe('ok');
+    if (compiledWithBoom.status === 'ok') {
+      const boomDecision = authorize(compiledWithBoom.compiled, {
+        principal: makePrincipal(),
+        resource: makeDlpRuleResource(),
+        action: 'dlp_rule_read',
+        expectedAccessEpoch: '1:1',
+      });
+      expect(boomDecision.outcome).toBe('error');
+    }
+  });
+
+  it('AC-11: projects allow-list DTOs, strips unknown & hardProhibitedFields, masks read-only fields, enforces maxOutputBytes, returns defensive bytes, and rejects non-writable write fields', () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+
+    // sys_admin dlp_rule_read omits `pattern`, masks `diagnosticHint`, strips `webhookSecretHash` and unknown fields
+    const sysAdminDecision = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sys_admin'] }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(sysAdminDecision.outcome).toBe('allow');
+    if (sysAdminDecision.outcome !== 'allow') return;
+
+    const rawCatalogValues = {
+      id: 'rule-1',
+      name: 'Credit Card Rule',
+      pattern: '\\d{16}',
+      action: 'block',
+      severity: 'high',
+      enabled: true,
+      systemManaged: false,
+      ownerId: 'user-1',
+      diagnosticHint: 'Matches internal regex bucket 42',
+      version: 1,
+      webhookSecretHash: 'super-secret-hash',
+    };
+
+    // Unregistered keys in source.values fail closed with INVALID_SOURCE
+    const invalidSourceProj = projectRead(bundle.compiled, sysAdminDecision, {
+      type: 'dlp_rule',
+      id: 'rule-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      values: {
+        ...rawCatalogValues,
+        unknownShadowColumn: 'must-never-leak',
+      },
+    });
+    expect(invalidSourceProj).toEqual({ status: 'error', reasonCode: 'INVALID_SOURCE' });
+
+    const proj = projectRead(bundle.compiled, sysAdminDecision, {
+      type: 'dlp_rule',
+      id: 'rule-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      values: rawCatalogValues,
+    });
+    expect(proj.status).toBe('ok');
+    if (proj.status === 'ok') {
+      expect(proj.dto).not.toHaveProperty('pattern');
+      expect(proj.dto).not.toHaveProperty('webhookSecretHash');
+    }
+
+    const prot = protectRead(bundle.dlpRuleReadProtection, sysAdminDecision, {
+      type: 'dlp_rule',
+      id: 'rule-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      values: rawCatalogValues,
+    });
+    expect(prot.status).toBe('protected');
+    if (prot.status === 'protected') {
+      const bytes1 = prot.response.copyBytes();
+      const parsed = JSON.parse(Buffer.from(bytes1).toString('utf8')) as Record<string, unknown>;
+      expect(parsed.diagnosticHint).toBe('[REDACTED]');
+      expect(parsed).not.toHaveProperty('pattern');
+      expect(parsed).not.toHaveProperty('webhookSecretHash');
+
+      // Defensive copy guarantee
+      bytes1[0] = 0;
+      const bytes2 = prot.response.copyBytes();
+      expect(() => JSON.parse(Buffer.from(bytes2).toString('utf8'))).not.toThrow();
+    }
+
+    // maxOutputBytes limit enforcement
+    const tinyProtCompile = compileProtectionProfile(
+      bundle.compiled,
+      {
+        profileId: 'tiny-dlp-rule-read',
+        revision: 1,
+        resourceType: 'dlp_rule',
+        action: 'dlp_rule_read',
+        rules: [{ field: 'diagnosticHint', effect: 'remove' }],
+      },
+      { maxOutputBytes: 16 }
+    );
+    expect(tinyProtCompile.status).toBe('ok');
+    if (tinyProtCompile.status === 'ok') {
+      const tooBig = protectRead(tinyProtCompile.protection, sysAdminDecision, {
+        type: 'dlp_rule',
+        id: 'rule-1',
+        tenantId: 'tenant-1',
+        version: '1',
+        values: rawCatalogValues,
+      });
+      expect(tooBig.status).toBe('error');
+      if (tooBig.status !== 'protected') {
+        expect(tooBig.reasonCode).toBe('LIMIT_EXCEEDED');
+      }
+    }
+
+    // validateWrite rejects unknown, non-writable, and hardProhibited fields
+    const secAdminWrite = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sec_admin'] }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_update',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(secAdminWrite.outcome).toBe('allow');
+    if (secAdminWrite.outcome !== 'allow') return;
+
+    const target = {
+      type: 'dlp_rule',
+      id: 'rule-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      action: 'dlp_rule_update',
+    } as const;
+
+    expect(
+      validateWrite(bundle.compiled, secAdminWrite, target, { unknownField: 'x' })
+    ).toMatchObject({ status: 'error', reasonCode: 'UNKNOWN_FIELD' });
+
+    expect(
+      validateWrite(bundle.compiled, secAdminWrite, target, { ownerId: 'attacker' })
+    ).toMatchObject({ status: 'error', reasonCode: 'FIELD_NOT_ALLOWED' });
+
+    expect(
+      validateWrite(bundle.compiled, secAdminWrite, target, { diagnosticHint: 'hijack' })
+    ).toMatchObject({ status: 'error', reasonCode: 'FIELD_NOT_ALLOWED' });
+
+    expect(
+      validateWrite(bundle.compiled, secAdminWrite, target, { webhookSecretHash: 'hijack' })
+    ).toMatchObject({ status: 'error', reasonCode: 'FIELD_NOT_ALLOWED' });
+  });
+
+  it('AC-12: createOwner discards stale/out-of-order completions & supports re-entrant settle; enforceRead bounds STALE_CONTEXT retry to once', async () => {
+    const owner = createGovernanceViewCoordinator();
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+
+    const claim1 = owner.claim(() => ac1.abort());
+    expect(claim1.isCurrent()).toBe(true);
+
+    const claim2 = owner.claim(() => ac2.abort());
+    expect(ac1.signal.aborted).toBe(true);
+    expect(claim1.isCurrent()).toBe(false);
+    expect(claim2.isCurrent()).toBe(true);
+
+    let applied1 = 0;
+    expect(owner.settle(claim1, () => { applied1 += 1; })).toBe(false);
+    expect(applied1).toBe(0);
+
+    let applied2 = 0;
+    expect(
+      owner.settle(claim2, () => {
+        applied2 += 1;
+        // Re-entrant settle inside apply must be ignored.
+        owner.settle(claim2, () => {
+          applied2 += 100;
+        });
+      })
+    ).toBe(true);
+    expect(applied2).toBe(1);
+
+    const ac3 = new AbortController();
+    owner.claim(() => ac3.abort());
+    owner.release();
+    expect(ac3.signal.aborted).toBe(true);
+
+    // enforceRead limits STALE_CONTEXT refresh retries to 1
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+    let refreshCalls = 0;
+    const readAlwaysStale = await enforceRead({
+      compiled: bundle.compiled,
+      protection: bundle.tenantPolicyReadProtection,
+      resourceId: 'tenant-1',
+      principal: makePrincipal({ roles: ['sys_admin'], accessEpoch: '1:1' }),
+      expectedAccessEpoch: '0:0',
+      load: () => ({
+        resource: {
+          type: 'tenant_policy',
+          id: 'tenant-1',
+          tenantId: 'tenant-1',
+          version: '1',
+          attributes: { locked: false },
+        },
+        values: {
+          tenantId: 'tenant-1',
+          advancedRolesEnabled: false,
+          enforceCompanyOnlyLinks: false,
+          requireWatermarkConfidential: true,
+          maxLinkExpirationDays: 30,
+          trashRetentionDays: 30,
+          updatedBy: 'user-1',
+          version: 1,
+        },
+      }),
+      refreshPrincipal: () => {
+        refreshCalls += 1;
+        // Return mismatched epoch again -> must stop after 1 retry.
+        return {
+          principal: makePrincipal({ roles: ['sys_admin'], accessEpoch: '2:1' }),
+          expectedAccessEpoch: '1:1',
+        };
+      },
+    });
+    expect(refreshCalls).toBe(1);
+    expect(readAlwaysStale.status).toBe('refused');
+    if (readAlwaysStale.status === 'refused') {
+      expect(readAlwaysStale.staleRetry).toBe(true);
+      expect(readAlwaysStale.reasonCode).toBe('STALE_CONTEXT');
+    }
+  });
+
+  it('AC-15: keeps authorization independent of DLP while enforcing standalone @accesskit/dlp and required fail-closed read/write DLP', async () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+    const ac = new AbortController();
+
+    // 1. Authz + enforceRead succeeds with zero DLP scanner
+    const readWithoutDlp = await enforceRead({
+      compiled: bundle.compiled,
+      protection: bundle.tenantPolicyReadProtection,
+      resourceId: 'tenant-1',
+      principal: makePrincipal({ roles: ['sys_admin'], accessEpoch: '1:1' }),
+      expectedAccessEpoch: '1:1',
+      signal: ac.signal,
+      load: () => ({
+        resource: {
+          type: 'tenant_policy',
+          id: 'tenant-1',
+          tenantId: 'tenant-1',
+          version: '1',
+          attributes: { locked: false },
+        },
+        values: {
+          tenantId: 'tenant-1',
+          advancedRolesEnabled: false,
+          enforceCompanyOnlyLinks: false,
+          requireWatermarkConfidential: true,
+          maxLinkExpirationDays: 30,
+          trashRetentionDays: 30,
+          updatedBy: 'user-1',
+          version: 1,
+        },
+      }),
+    });
+    expect(readWithoutDlp.status).toBe('deliver');
+
+    // 2. Standalone @accesskit/dlp works without @accesskit/core authz
+    const outProfileRes = compileDlpProfile({
+      profileId: 'files-out-dlp',
+      revision: 1,
+      direction: 'output',
+      detectors: [{ id: 'secret-det', version: '1.0.0', required: true }],
+      classifications: { 'pii.secret': 'redact', 'pii.blocked': 'block' },
+      mask: '[MASKED]',
+    });
+    expect(outProfileRes.status).toBe('ok');
+    if (outProfileRes.status !== 'ok') return;
+
+    const failingScanner = createScanner(outProfileRes.profile, [
+      {
+        id: 'secret-det',
+        version: '1.0.0',
+        port: {
+          async detect() {
+            return { status: 'error', code: 'DETECTOR_DOWN' };
+          },
+        },
+      },
+    ]);
+    const standaloneBlocked = await failingScanner.scan('some sensitive text', {
+      signal: ac.signal,
+    });
+    expect(standaloneBlocked.status).toBe('blocked');
+    expect(standaloneBlocked.evidence.outcome).toBe('blocked');
+
+    // 3. Required DLP failure inside enforceRead refuses delivery with 0 bytes
+    const readBlockedByDlp = await enforceRead({
+      compiled: bundle.compiled,
+      protection: bundle.tenantPolicyReadProtection,
+      resourceId: 'tenant-1',
+      principal: makePrincipal({ roles: ['sys_admin'], accessEpoch: '1:1' }),
+      expectedAccessEpoch: '1:1',
+      signal: ac.signal,
+      dlp: failingScanner,
+      load: () => ({
+        resource: {
+          type: 'tenant_policy',
+          id: 'tenant-1',
+          tenantId: 'tenant-1',
+          version: '1',
+          attributes: { locked: false },
+        },
+        values: {
+          tenantId: 'tenant-1',
+          advancedRolesEnabled: false,
+          enforceCompanyOnlyLinks: false,
+          requireWatermarkConfidential: true,
+          maxLinkExpirationDays: 30,
+          trashRetentionDays: 30,
+          updatedBy: 'user-1',
+          version: 1,
+        },
+      }),
+    });
+    expect(readBlockedByDlp.status).toBe('refused');
+    if (readBlockedByDlp.status === 'refused') {
+      expect(readBlockedByDlp.stage).toBe('dlp_output');
+      expect(readBlockedByDlp.reasonCode).toBe('DETECTOR_FAILED');
+    }
+
+    // 4. Write input DLP redaction/blocking respects writable field contract (0 bytes committed on required failure)
+    const inProfileRes = compileDlpProfile({
+      profileId: 'files-in-dlp',
+      revision: 1,
+      direction: 'input',
+      detectors: [{ id: 'secret-det', version: '1.0.0', required: true }],
+      classifications: { 'pii.secret': 'block' },
+      mask: '[MASKED]',
+    });
+    expect(inProfileRes.status).toBe('ok');
+    if (inProfileRes.status !== 'ok') return;
+
+    let commitCalled = 0;
+    const inputScanner = createScanner(inProfileRes.profile, [
+      {
+        id: 'secret-det',
+        version: '1.0.0',
+        port: {
+          async detect(text) {
+            if (text.includes('AKIA_SECRET')) {
+              return {
+                status: 'ok',
+                findings: [
+                  {
+                    detectorId: 'secret-det',
+                    detectorVersion: '1.0.0',
+                    classification: 'pii.secret',
+                    start: 0,
+                    end: text.length,
+                  },
+                ],
+              };
+            }
+            return { status: 'ok', findings: [] };
+          },
+        },
+      },
+    ]);
+
+    const blockedWrite = await enforceWrite({
+      compiled: bundle.compiled,
+      resourceType: 'dlp_rule',
+      action: 'dlp_rule_update',
+      resourceId: 'rule-1',
+      principal: makePrincipal({ roles: ['sec_admin'], accessEpoch: '1:1' }),
+      expectedAccessEpoch: '1:1',
+      input: { name: 'AKIA_SECRET' },
+      signal: ac.signal,
+      inputDlp: inputScanner,
+      load: () => makeDlpRuleResource(),
+      commit: () => {
+        commitCalled += 1;
+        return { status: 'committed' };
+      },
+    });
+    expect(blockedWrite.status).toBe('refused');
+    expect(commitCalled).toBe(0);
+  });
+});
