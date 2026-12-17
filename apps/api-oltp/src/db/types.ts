@@ -15,6 +15,7 @@ export interface TenantsTable {
   name: string;
   slug: string;
   storage_quota_bytes: Generated<string>;
+  authz_epoch: Generated<string>;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
 }

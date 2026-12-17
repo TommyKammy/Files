@@ -1,10 +1,10 @@
-import { Kysely, PostgresDialect } from 'kysely';
+import { Kysely, PostgresDialect, type PostgresPool } from 'kysely';
 import {
   Migrator,
   type Migration,
   type MigrationProvider,
 } from 'kysely/migration';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { getConstructionPlans, PgBoss } from 'pg-boss';
 import { OLTP_OUTBOX_QUEUE } from '../outbox/outbox-service.js';
 import * as migration0001 from './migrations/0001_oltp_core_and_rls.js';
@@ -42,8 +42,34 @@ export async function runOltpMigrations(
   try {
     await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
 
+    // Serialize all migration and pg-boss queries over the single reserved client
+    // so callers passing a bounded `max: 1` pool never deadlock waiting on a 2nd slot.
+    let queryTail: Promise<unknown> = Promise.resolve();
+    const runOnReservedClient = <R extends Record<string, unknown> = Record<string, unknown>>(
+      text: string,
+      values?: ReadonlyArray<unknown>
+    ) => {
+      const exec = queryTail.then(() =>
+        values ? client.query<R>(text, [...values]) : client.query<R>(text)
+      );
+      queryTail = exec.catch(() => {});
+      return exec;
+    };
+
+    const singleClientPool: PostgresPool = {
+      options: {},
+      async connect() {
+        return {
+          query: ((sqlText: string, params?: ReadonlyArray<unknown>) =>
+            runOnReservedClient(sqlText, params)) as unknown as PoolClient['query'],
+          release: () => {},
+        };
+      },
+      async end() {},
+    };
+
     const adminDb = new Kysely<unknown>({
-      dialect: new PostgresDialect({ pool: adminPool }),
+      dialect: new PostgresDialect({ pool: singleClientPool }),
     });
 
     const migrator = new Migrator({
@@ -58,20 +84,20 @@ export async function runOltpMigrations(
 
     if (options?.installPgBoss !== false) {
       const schema = options?.pgBossSchema ?? 'pgboss';
-      const existsRes = await client.query<{ reg: string | null }>(
+      const existsRes = await runOnReservedClient<{ reg: string | null }>(
         'SELECT to_regclass($1)::text AS reg',
         [`${schema}.job`]
       );
       if (!existsRes.rows[0]?.reg) {
         const ddl = getConstructionPlans(schema);
-        await client.query(ddl);
+        await runOnReservedClient(ddl);
       }
 
       // Ensure the outbox dispatch queue exists before runtime roles start.
       const bossAdmin = new PgBoss({
         db: {
           async executeSql(text, values) {
-            const res = await adminPool.query(text, values ? [...values] : []);
+            const res = await runOnReservedClient(text, values);
             if (Array.isArray(res)) {
               return { rows: res.flatMap((r) => r.rows ?? []) };
             }

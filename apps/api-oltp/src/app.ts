@@ -14,6 +14,7 @@ import {
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
   resolveTargetAccess,
+  StaleCursorError,
   type OltpAuthUser,
 } from './repositories/authorization-repository.js';
 import {
@@ -171,10 +172,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
     }
 
-    const list = await withTenantTransaction(db, user.tenantId, (tx) =>
-      listAuthorizedFolders(tx, user, { parentId, limit, cursor })
-    );
-    return c.json(list);
+    try {
+      const list = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listAuthorizedFolders(tx, user, { parentId, limit, cursor })
+      );
+      return c.json(list);
+    } catch (err) {
+      if (err instanceof StaleCursorError) {
+        return c.json({ error: err.message, code: err.code }, 409);
+      }
+      throw err;
+    }
   });
 
   app.post('/v1/oltp/folders', async (c) => {
@@ -470,16 +478,23 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
     }
 
-    const result = await withTenantTransaction(db, user.tenantId, (tx) =>
-      listAndSearchAuthorizedFiles(tx, user, {
-        folderId,
-        classification,
-        query: c.req.query('q'),
-        limit,
-        cursor,
-      })
-    );
-    return c.json(result);
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listAndSearchAuthorizedFiles(tx, user, {
+          folderId,
+          classification,
+          query: c.req.query('q'),
+          limit,
+          cursor,
+        })
+      );
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof StaleCursorError) {
+        return c.json({ error: err.message, code: err.code }, 409);
+      }
+      throw err;
+    }
   });
 
   return app;

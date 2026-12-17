@@ -21,6 +21,7 @@ export async function up(db: Kysely<unknown>): Promise<void> {
       name TEXT NOT NULL,
       slug TEXT NOT NULL UNIQUE,
       storage_quota_bytes BIGINT NOT NULL DEFAULT 109951162777600 CHECK (storage_quota_bytes >= 0),
+      authz_epoch BIGINT NOT NULL DEFAULT 1 CHECK (authz_epoch >= 1),
       created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )

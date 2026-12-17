@@ -7,6 +7,21 @@
  */
 
 export type ClassificationLabel = 'unset' | 'confidential' | 'internal' | 'public';
+
+export const CLASSIFICATION_RANK: Record<ClassificationLabel, number> = {
+  unset: 0,
+  public: 1,
+  internal: 2,
+  confidential: 3,
+};
+
+export function pickStricterClassification(
+  a: ClassificationLabel,
+  b: ClassificationLabel
+): ClassificationLabel {
+  return CLASSIFICATION_RANK[a] >= CLASSIFICATION_RANK[b] ? a : b;
+}
+
 export type UserRole = 'sys_admin' | 'sec_admin' | 'member';
 export type UserType = 'member' | 'guest';
 

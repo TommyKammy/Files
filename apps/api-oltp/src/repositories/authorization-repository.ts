@@ -62,9 +62,20 @@ export interface AuthorizedFileItem {
   capabilities: Capability[];
 }
 
+export class StaleCursorError extends Error {
+  readonly code = 'STALE_CURSOR';
+  readonly status = 409;
+
+  constructor(message = 'Pagination cursor is stale due to an authorization generation change') {
+    super(message);
+    this.name = 'StaleCursorError';
+  }
+}
+
 export interface KeysetCursor {
   sortVal: string;
   id: string;
+  authzEpoch: string;
 }
 
 export function encodeKeysetCursor(cursor: KeysetCursor): string {
@@ -75,13 +86,39 @@ export function decodeKeysetCursor(raw: string | undefined | null): KeysetCursor
   if (!raw) return null;
   try {
     const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<KeysetCursor>;
-    if (typeof parsed.sortVal !== 'string' || typeof parsed.id !== 'string' || parsed.id.length === 0) {
+    if (
+      typeof parsed.sortVal !== 'string' ||
+      typeof parsed.id !== 'string' ||
+      parsed.id.length === 0 ||
+      typeof parsed.authzEpoch !== 'string' ||
+      parsed.authzEpoch.length === 0
+    ) {
       return null;
     }
-    return { sortVal: parsed.sortVal, id: parsed.id };
+    return { sortVal: parsed.sortVal, id: parsed.id, authzEpoch: parsed.authzEpoch };
   } catch {
     return null;
   }
+}
+
+export async function resolveAuthzEpoch(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string
+): Promise<string> {
+  const res = await sql<{ tenant_epoch: string; user_epoch: string | null }>`
+    SELECT t.authz_epoch::text AS tenant_epoch,
+           (
+             SELECT u.permission_epoch::text
+               FROM users u
+              WHERE u.tenant_id = t.id
+                AND u.id = ${userId}
+           ) AS user_epoch
+      FROM tenants t
+     WHERE t.id = ${tenantId}
+  `.execute(tx);
+  const row = res.rows[0];
+  return `${row?.tenant_epoch ?? '1'}:${row?.user_epoch ?? '1'}`;
 }
 
 function parsePgRoleArray(raw: string[] | string | null | undefined): ResourceRole[] {
@@ -366,6 +403,12 @@ export async function listAuthorizedFolders(
     return { items: [], totalCount: 0, nextCursor: null };
   }
 
+  const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const cursor = options?.cursor ?? null;
+  if (cursor && cursor.authzEpoch !== currentAuthzEpoch) {
+    throw new StaleCursorError();
+  }
+
   const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
   const parentFilter =
     options?.parentId === undefined
@@ -399,7 +442,6 @@ export async function listAuthorizedFolders(
   `.execute(tx);
   const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
 
-  const cursor = options?.cursor ?? null;
   const cursorSql = cursor
     ? sql`AND ((lower(f.name) COLLATE "C", f.id COLLATE "C") > (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
     : sql``;
@@ -481,7 +523,11 @@ export async function listAuthorizedFolders(
   const lastRow = slice[slice.length - 1];
   const nextCursor =
     hasMore && lastRow
-      ? encodeKeysetCursor({ sortVal: lastRow.sort_key, id: lastRow.id })
+      ? encodeKeysetCursor({
+          sortVal: lastRow.sort_key,
+          id: lastRow.id,
+          authzEpoch: currentAuthzEpoch,
+        })
       : null;
 
   return { items, totalCount, nextCursor };
@@ -514,6 +560,12 @@ export async function listAndSearchAuthorizedFiles(
     return { items: [], totalCount: 0, nextCursor: null };
   }
 
+  const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const cursor = options?.cursor ?? null;
+  if (cursor && cursor.authzEpoch !== currentAuthzEpoch) {
+    throw new StaleCursorError();
+  }
+
   const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
   const folderFilter =
     options?.folderId === undefined
@@ -544,7 +596,6 @@ export async function listAndSearchAuthorizedFiles(
   `.execute(tx);
   const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
 
-  const cursor = options?.cursor ?? null;
   const cursorSql = cursor
     ? sql`AND ((lower(fl.name) COLLATE "C", fl.id COLLATE "C") > (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
     : sql``;
@@ -631,7 +682,11 @@ export async function listAndSearchAuthorizedFiles(
   const last = slice[slice.length - 1];
   const nextCursor =
     hasMore && last
-      ? encodeKeysetCursor({ sortVal: last.sort_key, id: last.id })
+      ? encodeKeysetCursor({
+          sortVal: last.sort_key,
+          id: last.id,
+          authzEpoch: currentAuthzEpoch,
+        })
       : null;
 
   return { items, totalCount, nextCursor };

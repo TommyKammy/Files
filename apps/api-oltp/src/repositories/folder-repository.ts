@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
 import { sql, type Transaction } from 'kysely';
 import type { FolderRow, OltpDatabase } from '../db/types.js';
-import type { ClassificationLabel } from '../domain/capabilities.js';
+import {
+  CLASSIFICATION_RANK,
+  pickStricterClassification,
+  type ClassificationLabel,
+} from '../domain/capabilities.js';
 import { enqueueOutboxEvent, recordAuditLog } from '../outbox/outbox-service.js';
 
 export const MAX_FOLDER_DEPTH = 20;
@@ -175,9 +179,9 @@ export async function createFolder(
         `Folder depth cannot exceed ${MAX_FOLDER_DEPTH}`
       );
     }
-    if (parent.classification === 'confidential') {
-      effectiveClass = 'confidential';
-    }
+    effectiveClass = input.classification
+      ? pickStricterClassification(parent.classification, input.classification)
+      : parent.classification;
   }
 
   const folderId = crypto.randomUUID();
@@ -431,7 +435,9 @@ export async function moveFolderSubtree(
   }
 
   const depthDelta = newRootDepth - source.depth;
-  const escalateConfidential = target?.classification === 'confidential';
+  const targetFloor: ClassificationLabel = target?.classification ?? 'unset';
+  const targetFloorRank = CLASSIFICATION_RANK[targetFloor];
+  const applyClassificationFloor = targetFloorRank > 0;
 
   // Detach old proper ancestors from every node in the moving subtree,
   // keeping internal closure paths intact.
@@ -452,7 +458,8 @@ export async function moveFolderSubtree(
        )
   `.execute(tx);
 
-  // Re-attach new ancestors from targetParentId.
+  // Re-attach new ancestors from targetParentId, or establish direct owner
+  // when promoting an inherited-owned nested folder to workspace root.
   if (input.targetParentId !== null) {
     await sql`
       INSERT INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
@@ -466,6 +473,13 @@ export async function moveFolderSubtree(
          AND anc.descendant_id = ${input.targetParentId}
          AND desc_sub.tenant_id = ${input.tenantId}
          AND desc_sub.ancestor_id = ${input.folderId}
+    `.execute(tx);
+  } else if (source.parent_id !== null) {
+    await sql`
+      INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+      VALUES (${crypto.randomUUID()}, ${input.tenantId}, 'folder', ${input.folderId}, 'user', ${input.actorId}, 'owner', ${input.actorId})
+      ON CONFLICT (tenant_id, target_type, target_id, grantee_type, grantee_id)
+      DO UPDATE SET role = 'owner', updated_at = now()
     `.execute(tx);
   }
 
@@ -493,14 +507,10 @@ export async function moveFolderSubtree(
     throw err;
   }
 
-  if (depthDelta !== 0 || escalateConfidential) {
+  if (depthDelta !== 0) {
     await sql`
       UPDATE folders f
          SET depth = f.depth + ${depthDelta},
-             classification = CASE
-               WHEN ${escalateConfidential} THEN 'confidential'
-               ELSE f.classification
-             END,
              updated_at = now()
        WHERE f.tenant_id = ${input.tenantId}
          AND f.id IN (
@@ -512,19 +522,63 @@ export async function moveFolderSubtree(
     `.execute(tx);
   }
 
-  if (escalateConfidential) {
-    await sql`
+  let escalateConfidential = false;
+  if (applyClassificationFloor) {
+    const raisedFolders = await sql<{ id: string }>`
+      UPDATE folders f
+         SET classification = ${targetFloor},
+             updated_at = now()
+       WHERE f.tenant_id = ${input.tenantId}
+         AND f.id IN (
+           SELECT fc.descendant_id
+             FROM folder_closures fc
+            WHERE fc.tenant_id = ${input.tenantId}
+              AND fc.ancestor_id = ${input.folderId}
+         )
+         AND (
+           CASE f.classification
+             WHEN 'confidential' THEN 3
+             WHEN 'internal' THEN 2
+             WHEN 'public' THEN 1
+             ELSE 0
+           END
+         ) < ${targetFloorRank}
+      RETURNING f.id
+    `.execute(tx);
+
+    const raisedFiles = await sql<{ id: string }>`
       UPDATE files fl
-         SET classification = 'confidential',
+         SET classification = ${targetFloor},
              updated_at = now()
        WHERE fl.tenant_id = ${input.tenantId}
-         AND fl.classification <> 'confidential'
          AND fl.folder_id IN (
            SELECT fc.descendant_id
              FROM folder_closures fc
             WHERE fc.tenant_id = ${input.tenantId}
               AND fc.ancestor_id = ${input.folderId}
          )
+         AND (
+           CASE fl.classification
+             WHEN 'confidential' THEN 3
+             WHEN 'internal' THEN 2
+             WHEN 'public' THEN 1
+             ELSE 0
+           END
+         ) < ${targetFloorRank}
+      RETURNING fl.id
+    `.execute(tx);
+
+    escalateConfidential =
+      raisedFolders.rows.length > 0 || raisedFiles.rows.length > 0;
+  }
+
+  // Advance tenant authorization generation whenever subtree ancestry changes so stale cursors are rejected.
+  if (source.parent_id !== input.targetParentId) {
+    await sql`
+      UPDATE tenants
+         SET authz_epoch = authz_epoch + 1,
+             updated_at = now()
+       WHERE id = ${input.tenantId}
     `.execute(tx);
   }
 

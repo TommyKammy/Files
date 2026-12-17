@@ -1455,5 +1455,224 @@ describe.skipIf(!ADMIN_URL)(
         expect(new Set(seenFiles)).toEqual(new Set(['ΟΣ.txt', 'Ωmega.txt', 'αβγ.txt']));
       });
     });
+
+    it('PR #12 Codex round-3 regressions: preserves owner on root promotion, rejects stale cursors after authz_epoch advance, enforces full classification floor, and runs migrations on max:1 pool', async () => {
+      // 1. Finding 4955132815: runOltpMigrations must not deadlock on a bounded max:1 admin pool.
+      const singleAdminPool = new Pool({
+        connectionString: ADMIN_URL!,
+        max: 1,
+        connectionTimeoutMillis: 3_000,
+      });
+      try {
+        const res = await runOltpMigrations(singleAdminPool, { installPgBoss: true });
+        expect(res.appliedMigrations).toEqual([]);
+      } finally {
+        await singleAdminPool.end();
+      }
+
+      const tenantId = `tenant-codex3-${crypto.randomUUID().slice(0, 8)}`;
+      const adminId = 'u-c3-admin';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Codex3 Tenant', slug: tenantId }).execute();
+        await tx
+          .insertInto('users')
+          .values({
+            id: adminId,
+            tenant_id: tenantId,
+            email: 'admin@c3.test',
+            display_name: 'Admin C3',
+            role: 'sys_admin',
+          })
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+      const headers = {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': adminId,
+      };
+
+      // 2. Finding 4955132784: Promoting an inherited-owned nested folder to workspace root preserves direct owner grant.
+      const parentRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ parentId: null, name: 'InternalParent', classification: 'internal' }),
+        })
+      );
+      expect(parentRes.status).toBe(201);
+      const internalParent = (await parentRes.json()) as { folderId: string; classification: string };
+      expect(internalParent.classification).toBe('internal');
+
+      // 3. Finding 4955132802: Child under internal inherits internal even when omitted or requested weaker (`public`).
+      const childOmittedRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ parentId: internalParent.folderId, name: 'InheritedChild' }),
+        })
+      );
+      expect(childOmittedRes.status).toBe(201);
+      const inheritedChild = (await childOmittedRes.json()) as { folderId: string; classification: string };
+      expect(inheritedChild.classification).toBe('internal');
+
+      const childWeakerRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            parentId: internalParent.folderId,
+            name: 'PublicAttemptChild',
+            classification: 'public',
+          }),
+        })
+      );
+      expect(childWeakerRes.status).toBe(201);
+      const weakerChild = (await childWeakerRes.json()) as { folderId: string; classification: string };
+      expect(weakerChild.classification).toBe('internal');
+
+      // Move a public subtree (`PublicRoot` + child + file) under `InternalParent` -> escalates subtree to `internal`.
+      const publicSubtree = await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const pubRoot = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: null,
+          name: 'PublicRoot',
+          classification: 'public',
+        });
+        const pubChild = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          parentId: pubRoot.folderId,
+          name: 'PublicNested',
+          classification: 'public',
+        });
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: `file-pub-${pubChild.folderId}`,
+              tenant_id: tenantId,
+              folder_id: pubChild.folderId,
+              name: 'PublicDoc1.txt',
+              mime_type: 'text/plain',
+              created_by: adminId,
+              updated_by: adminId,
+              classification: 'public',
+            },
+            {
+              id: `file-pub2-${pubChild.folderId}`,
+              tenant_id: tenantId,
+              folder_id: pubChild.folderId,
+              name: 'PublicDoc2.txt',
+              mime_type: 'text/plain',
+              created_by: adminId,
+              updated_by: adminId,
+              classification: 'public',
+            },
+          ])
+          .execute();
+        return { pubRoot, pubChild };
+      });
+
+      // Capture page-1 cursors BEFORE move (so we can test cursor staleness on 4955132796).
+      const folderPage1Res = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders?limit=1', { headers })
+      );
+      expect(folderPage1Res.status).toBe(200);
+      const folderPage1 = (await folderPage1Res.json()) as { nextCursor: string | null };
+      expect(folderPage1.nextCursor).not.toBeNull();
+
+      const filePage1Res = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/files/search?limit=1', { headers })
+      );
+      expect(filePage1Res.status).toBe(200);
+      const filePage1 = (await filePage1Res.json()) as { nextCursor: string | null };
+      expect(filePage1.nextCursor).not.toBeNull();
+
+      // Move PublicRoot under InternalParent -> tests full internal floor escalation + authz_epoch bump.
+      const moveUnderInternalRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${publicSubtree.pubRoot.folderId}/move`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ targetParentId: internalParent.folderId }),
+        })
+      );
+      expect(moveUnderInternalRes.status).toBe(200);
+      expect(
+        ((await moveUnderInternalRes.json()) as { classificationEscalated: boolean }).classificationEscalated
+      ).toBe(true);
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const escalatedFolder = await tx
+          .selectFrom('folders')
+          .select('classification')
+          .where('id', '=', publicSubtree.pubChild.folderId)
+          .executeTakeFirst();
+        const escalatedFiles = await tx
+          .selectFrom('files')
+          .select('classification')
+          .where('folder_id', '=', publicSubtree.pubChild.folderId)
+          .execute();
+        expect(escalatedFolder?.classification).toBe('internal');
+        expect(escalatedFiles.map((f) => f.classification)).toEqual(['internal', 'internal']);
+      });
+
+      // 4. Finding 4955132796: Stale cursors minted before move are rejected with 409 STALE_CURSOR.
+      const staleFolderRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/folders?limit=1&cursor=${encodeURIComponent(folderPage1.nextCursor!)}`,
+          { headers }
+        )
+      );
+      expect(staleFolderRes.status).toBe(409);
+      expect(((await staleFolderRes.json()) as { code?: string }).code).toBe('STALE_CURSOR');
+
+      const staleFileRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/files/search?limit=1&cursor=${encodeURIComponent(filePage1.nextCursor!)}`,
+          { headers }
+        )
+      );
+      expect(staleFileRes.status).toBe(409);
+      expect(((await staleFileRes.json()) as { code?: string }).code).toBe('STALE_CURSOR');
+
+      // Now promote `inheritedChild` (which has NO direct permission row, only inherited owner from InternalParent)
+      // to workspace root -> creator MUST retain owner access after promotion!
+      const promoteRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${inheritedChild.folderId}/move`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ targetParentId: null }),
+        })
+      );
+      expect(promoteRes.status).toBe(200);
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const accessAfterPromote = await resolveTargetAccess(
+          tx,
+          { id: adminId, tenantId, status: 'active' },
+          'folder',
+          inheritedChild.folderId
+        );
+        expect(accessAfterPromote?.effectiveRole).toBe('owner');
+        expect(accessAfterPromote?.accessMode).toBe('full');
+      });
+
+      const rootsAfterPromoteRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders?parentId=null', { headers })
+      );
+      expect(rootsAfterPromoteRes.status).toBe(200);
+      const rootsJson = (await rootsAfterPromoteRes.json()) as {
+        items: Array<{ id: string; effectiveRole: string | null }>;
+      };
+      expect(rootsJson.items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: inheritedChild.folderId, effectiveRole: 'owner' }),
+        ])
+      );
+    });
   }
 );

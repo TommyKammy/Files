@@ -6,6 +6,7 @@ import {
   FILE_PREVIEW_FOLDER_ROLES,
   filterFileTargetRoles,
   joinRoles,
+  pickStricterClassification,
   synthesizeEffectiveAccess,
 } from '../../src/domain/capabilities.js';
 
@@ -35,5 +36,12 @@ describe('@files/api-oltp 8-role capability model', () => {
     expect(FILE_PREVIEW_FOLDER_ROLES).toContain('previewer_uploader');
     expect(FILE_PREVIEW_DIRECT_FILE_ROLES).not.toContain('viewer_uploader');
     expect(FILE_PREVIEW_DIRECT_FILE_ROLES).toContain('previewer');
+  });
+
+  it('enforces full classification floor order unset < public < internal < confidential', () => {
+    expect(pickStricterClassification('unset', 'public')).toBe('public');
+    expect(pickStricterClassification('internal', 'public')).toBe('internal');
+    expect(pickStricterClassification('internal', 'confidential')).toBe('confidential');
+    expect(pickStricterClassification('public', 'unset')).toBe('public');
   });
 });
