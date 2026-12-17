@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
-import { sql, type Transaction } from 'kysely';
+import { sql, type Kysely, type Transaction } from 'kysely';
 import { kyselyTxAsBossDb } from '../db/connection.js';
 import type { AuditStatus, OltpDatabase, OutboxEventRow } from '../db/types.js';
 import {
@@ -158,6 +158,46 @@ export async function getOutboxBacklogStats(
     capacityExceeded: haltReason !== null,
     haltReason,
   };
+}
+
+export interface SinkOutboxBacklogSummary {
+  sink: string;
+  pendingCount: number;
+  processingCount: number;
+  deadLetterCount: number;
+  oldestPendingAgeMs: number;
+}
+
+/**
+ * Reads aggregate sink-wide outbox backlog counts (including `dead_letter`)
+ * across all tenants via the `SECURITY DEFINER` summary function, without
+ * leaking tenant identifiers or row payloads.
+ */
+export async function getSinkOutboxBacklogSummary(
+  db: Kysely<OltpDatabase>
+): Promise<SinkOutboxBacklogSummary[]> {
+  const res = await sql<{
+    sink: string;
+    pending_count: string;
+    processing_count: string;
+    dead_letter_count: string;
+    oldest_pending_age_ms: string;
+  }>`
+    SELECT sink,
+           pending_count::text AS pending_count,
+           processing_count::text AS processing_count,
+           dead_letter_count::text AS dead_letter_count,
+           oldest_pending_age_ms::text AS oldest_pending_age_ms
+      FROM public.get_outbox_sink_backlog_summary()
+  `.execute(db);
+
+  return res.rows.map((row) => ({
+    sink: row.sink,
+    pendingCount: Number(row.pending_count ?? 0),
+    processingCount: Number(row.processing_count ?? 0),
+    deadLetterCount: Number(row.dead_letter_count ?? 0),
+    oldestPendingAgeMs: Number(row.oldest_pending_age_ms ?? 0),
+  }));
 }
 
 export async function assertAuditCapacityAvailable(

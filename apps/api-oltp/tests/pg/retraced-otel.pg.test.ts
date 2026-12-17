@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics';
 import { sql } from 'kysely';
 import { Pool } from 'pg';
 import { PgBoss } from 'pg-boss';
@@ -962,6 +967,72 @@ describe.skipIf(!ADMIN_URL)(
         });
 
         await unsampledTelemetry.shutdown(300);
+
+        // 4) Restart seeding: even with 0 pending jobs / 0 dispatches, pre-existing DLQ rows
+        // are seeded on worker.start() so monitoring never loses dead-letter visibility.
+        const dlqEventId = crypto.randomUUID();
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          await tx
+            .insertInto('outbox_events')
+            .values({
+              id: dlqEventId,
+              tenant_id: tenantId,
+              operation_id: crypto.randomUUID(),
+              event_type: 'folder.created',
+              sink: 'retraced',
+              payload_json: { folderId: 'fld-dlq', actorId: adminId },
+              scope_snapshot_json: {
+                tenantId,
+                targetType: 'folder',
+                targetId: 'fld-dlq',
+                capturedAt: new Date().toISOString(),
+              },
+              status: 'dead_letter',
+              attempts: 5,
+              max_attempts: 5,
+              last_error: 'simulated dlq error',
+            })
+            .execute();
+        });
+
+        const dlqMetricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+        const dlqTelemetry = createOltpTelemetry({
+          metricReaders: [
+            new PeriodicExportingMetricReader({
+              exporter: dlqMetricExporter,
+              exportIntervalMillis: 60_000,
+            }),
+          ],
+        });
+        const dlqBoss = new PgBoss({
+          connectionString: appUrl,
+          migrate: false,
+          createSchema: false,
+          supervise: false,
+        });
+        await dlqBoss.start();
+        const dlqWorker = new OutboxWorker({
+          db: appDbHandle.db,
+          boss: dlqBoss,
+          telemetry: dlqTelemetry,
+          backlogRefreshIntervalMs: 60_000,
+          sinks: { retraced: async () => ({ status: 'delivered' }) },
+        });
+        try {
+          await dlqWorker.start();
+          await dlqTelemetry.forceFlush(1_000);
+
+          const metrics = dlqMetricExporter
+            .getMetrics()
+            .flatMap((rm) => rm.scopeMetrics)
+            .flatMap((sm) => sm.metrics);
+          const dlqMetric = metrics.find((m) => m.descriptor.name === 'oltp.outbox.dead_letter');
+          expect(Number(dlqMetric?.dataPoints[0]?.value ?? 0)).toBeGreaterThanOrEqual(1);
+        } finally {
+          await dlqWorker.stop();
+          await dlqBoss.stop({ graceful: false });
+          await dlqTelemetry.shutdown(300);
+        }
       } finally {
         await collector.close();
       }

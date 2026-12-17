@@ -88,6 +88,10 @@ export interface OltpTelemetry {
   recordHttpRequest(input: HttpRequestTelemetryInput): void;
   recordOutboxDelivery(input: OutboxDeliveryTelemetryInput): void;
   recordOutboxBacklog(input: OutboxBacklogTelemetryInput): void;
+  setOutboxSinkBacklogSnapshot(
+    sink: string,
+    stats: Omit<OutboxBacklogTelemetryInput, 'sink' | 'tenantId'>
+  ): void;
   log(level: StructuredLogInput['level'], event: string, fields?: Omit<StructuredLogInput, 'level' | 'event'>): void;
   extractContext(headers: Headers): Context;
   forceFlush(timeoutMs?: number): Promise<void>;
@@ -421,12 +425,29 @@ export function createOltpTelemetry(config: OltpTelemetryConfig = {}): OltpTelem
           byTenant = new Map();
           backlogBySinkTenant.set(safeSink, byTenant);
         }
+        byTenant.delete('__sink_total__');
         byTenant.set(tenantKey, {
           pending: Math.max(0, input.pending),
           processing: Math.max(0, input.processing),
           deadLetter: Math.max(0, input.deadLetter),
           oldestPendingAgeMs: Math.max(0, input.oldestPendingAgeMs),
         });
+      } catch {
+        // ignore
+      }
+    },
+
+    setOutboxSinkBacklogSnapshot(sink, stats) {
+      try {
+        const safeSink = sanitizeMetricLabels({ 'outbox.sink': sink })['outbox.sink'] ?? 'other';
+        const byTenant = new Map<string, Omit<OutboxBacklogTelemetryInput, 'sink' | 'tenantId'>>();
+        byTenant.set('__sink_total__', {
+          pending: Math.max(0, stats.pending),
+          processing: Math.max(0, stats.processing),
+          deadLetter: Math.max(0, stats.deadLetter),
+          oldestPendingAgeMs: Math.max(0, stats.oldestPendingAgeMs),
+        });
+        backlogBySinkTenant.set(safeSink, byTenant);
       } catch {
         // ignore
       }

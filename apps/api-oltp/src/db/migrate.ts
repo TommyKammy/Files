@@ -182,6 +182,15 @@ export async function provisionAppRuntimeRole(
   await adminPool.query(
     `REVOKE ALL ON TABLE public.kysely_migration, public.kysely_migration_lock FROM ${roleIdent}`
   );
+  await adminPool.query(`
+    DO $$
+    BEGIN
+      IF to_regprocedure('public.get_outbox_sink_backlog_summary()') IS NOT NULL THEN
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.get_outbox_sink_backlog_summary() TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+    END
+    $$;
+  `);
 
   const schemaExists = await adminPool.query<{ exists: boolean }>(
     'SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1) AS exists',
