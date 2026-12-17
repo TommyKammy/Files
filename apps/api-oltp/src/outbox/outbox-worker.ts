@@ -2,27 +2,50 @@ import type { Kysely, Transaction } from 'kysely';
 import type { Job, PgBoss } from 'pg-boss';
 import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
 import type { OltpDatabase, OutboxEventRow } from '../db/types.js';
+import type { OutboxSinkResult } from '../observability/audit-types.js';
+import type { OltpTelemetry } from '../observability/otel.js';
+import { extractImmutableScopeSnapshot } from '../observability/retraced-publisher.js';
 import {
   claimOutboxEvent,
   completeOutboxEvent,
   failOutboxEvent,
+  getOutboxBacklogStats,
   OLTP_OUTBOX_QUEUE,
+  releaseOutboxEvent,
 } from './outbox-service.js';
+
+export type { OutboxSinkResult };
 
 export interface OutboxDispatchPayload {
   tenantId: string;
   outboxEventId?: string;
 }
 
-export type OutboxSinkHandler = (event: OutboxEventRow) => Promise<void>;
+export type OutboxSinkHandler = (
+  event: OutboxEventRow,
+  ctx?: { signal?: AbortSignal }
+) => Promise<void | OutboxSinkResult>;
 
 export interface OutboxWorkerOptions {
   db: Kysely<OltpDatabase>;
   boss: PgBoss;
   sinks: Record<string, OutboxSinkHandler>;
   leaseMs?: number;
+  deliveryTimeoutMs?: number;
   retryBackoffMs?: number;
+  maxRetryBackoffMs?: number;
   pollingIntervalSeconds?: number;
+  maxConcurrentDeliveries?: number;
+  telemetry?: OltpTelemetry;
+  random?: () => number;
+}
+
+const STOPPED = Symbol('stopped');
+
+function isValidSinkResult(value: unknown): value is OutboxSinkResult {
+  if (typeof value !== 'object' || value === null) return false;
+  const status = (value as { status?: unknown }).status;
+  return status === 'delivered' || status === 'retry' || status === 'rejected';
 }
 
 export class OutboxWorker {
@@ -30,40 +53,73 @@ export class OutboxWorker {
   private readonly boss: PgBoss;
   private readonly sinks: Record<string, OutboxSinkHandler>;
   private readonly leaseMs: number;
+  private readonly deliveryTimeoutMs: number;
   private readonly retryBackoffMs: number;
+  private readonly maxRetryBackoffMs: number;
   private readonly pollingIntervalSeconds: number;
+  private readonly maxConcurrentDeliveries: number;
+  private readonly telemetry?: OltpTelemetry;
+  private readonly random: () => number;
   private workerId: string | null = null;
+  private stopController: AbortController = new AbortController();
 
   constructor(options: OutboxWorkerOptions) {
     this.db = options.db;
     this.boss = options.boss;
     this.sinks = options.sinks;
-    this.leaseMs = options.leaseMs ?? 30_000;
-    this.retryBackoffMs = options.retryBackoffMs ?? 1_000;
+    this.leaseMs = Math.max(200, options.leaseMs ?? 30_000);
+    const requestedTimeout = options.deliveryTimeoutMs ?? 10_000;
+    this.deliveryTimeoutMs = Math.min(
+      Math.max(100, requestedTimeout),
+      Math.max(100, Math.floor(this.leaseMs * 0.8))
+    );
+    this.retryBackoffMs = Math.max(0, options.retryBackoffMs ?? 1_000);
+    this.maxRetryBackoffMs = Math.max(this.retryBackoffMs, options.maxRetryBackoffMs ?? 60_000);
     this.pollingIntervalSeconds = options.pollingIntervalSeconds ?? 0.5;
+    this.maxConcurrentDeliveries = Math.max(1, options.maxConcurrentDeliveries ?? 4);
+    this.telemetry = options.telemetry;
+    this.random = options.random ?? Math.random;
   }
 
   async start(): Promise<string> {
+    this.stopController = new AbortController();
     this.workerId = await this.boss.work<OutboxDispatchPayload>(
       OLTP_OUTBOX_QUEUE,
       {
-        batchSize: 1,
+        batchSize: this.maxConcurrentDeliveries,
         pollingIntervalSeconds: this.pollingIntervalSeconds,
       },
       async (jobs: Job<OutboxDispatchPayload>[]) => {
-        for (const job of jobs) {
-          await this.processSingleDispatch(job.data);
+        if (jobs.length <= 1) {
+          for (const job of jobs) {
+            await this.processSingleDispatch(job.data);
+          }
+          return;
         }
+        await Promise.all(jobs.map((job) => this.processSingleDispatch(job.data)));
       }
     );
     return this.workerId;
   }
 
   async stop(): Promise<void> {
+    this.stopController.abort();
     if (this.workerId) {
       await this.boss.offWork(OLTP_OUTBOX_QUEUE, { id: this.workerId, wait: true });
       this.workerId = null;
     }
+  }
+
+  private computeRetryDelayMs(attempts: number, retryAfterMs?: number): number {
+    if (this.retryBackoffMs === 0 && !retryAfterMs) {
+      return 0;
+    }
+    const exp = Math.min(
+      this.maxRetryBackoffMs,
+      Math.max(1, this.retryBackoffMs) * 2 ** Math.min(Math.max(0, attempts - 1), 16)
+    );
+    const jittered = Math.floor(exp / 2 + this.random() * (exp / 2));
+    return Math.max(jittered, Math.min(retryAfterMs ?? 0, this.maxRetryBackoffMs));
   }
 
   private async scheduleRetryDispatchInTx(
@@ -90,7 +146,59 @@ export class OutboxWorker {
     );
   }
 
-  async processSingleDispatch(data: OutboxDispatchPayload): Promise<'delivered' | 'retried' | 'dead_letter' | 'empty'> {
+  private async invokeSinkWithTimeout(
+    handler: OutboxSinkHandler,
+    event: OutboxEventRow
+  ): Promise<OutboxSinkResult> {
+    const stopSignal = this.stopController.signal;
+    const deadline = AbortSignal.any([
+      stopSignal,
+      AbortSignal.timeout(this.deliveryTimeoutMs),
+    ]);
+
+    const invokePromise = Promise.resolve().then(() => handler(event, { signal: deadline }));
+    invokePromise.catch(() => {});
+
+    let onAbort: (() => void) | undefined;
+    const abortedPromise = new Promise<typeof STOPPED>((resolve) => {
+      onAbort = () => resolve(STOPPED);
+      if (deadline.aborted) {
+        onAbort();
+      } else {
+        deadline.addEventListener('abort', onAbort, { once: true });
+      }
+    });
+
+    try {
+      const raw = await Promise.race([invokePromise, abortedPromise]);
+      if (raw === STOPPED) {
+        return {
+          status: 'retry',
+          reason: stopSignal.aborted ? 'aborted' : 'timeout',
+        };
+      }
+      if (raw === undefined) {
+        return { status: 'delivered' };
+      }
+      if (isValidSinkResult(raw)) {
+        return raw;
+      }
+      return { status: 'retry', reason: 'unknown_response' };
+    } catch {
+      return {
+        status: 'retry',
+        reason: stopSignal.aborted ? 'aborted' : 'sink_error',
+      };
+    } finally {
+      if (onAbort) {
+        deadline.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  async processSingleDispatch(
+    data: OutboxDispatchPayload
+  ): Promise<'delivered' | 'retried' | 'dead_letter' | 'empty' | 'released'> {
     const claimed = await withTenantTransaction(this.db, data.tenantId, (tx) =>
       claimOutboxEvent(tx, {
         tenantId: data.tenantId,
@@ -122,51 +230,160 @@ export class OutboxWorker {
     }
 
     const { event, leaseToken } = claimed;
+    const startMs = Date.now();
+    const spanHandle = this.telemetry?.startSpan('outbox.deliver', {
+      'outbox.sink': event.sink,
+      'outbox.event_type': event.event_type,
+      'operation.id': event.operation_id,
+      'outbox.attempt': event.attempts,
+    });
+
+    const finalizeTelemetry = async (
+      outcome: 'delivered' | 'duplicate' | 'retry' | 'dead_letter' | 'released' | 'rejected' | 'claim_lost',
+      reason?: string
+    ) => {
+      const durationMs = Math.max(0, Date.now() - startMs);
+      this.telemetry?.recordOutboxDelivery({
+        sink: event.sink,
+        outcome,
+        reason,
+        durationMs,
+      });
+      this.telemetry?.log(
+        outcome === 'dead_letter' ? 'error' : outcome === 'retry' ? 'warn' : 'info',
+        `outbox.${outcome}`,
+        {
+          operationId: event.operation_id,
+          fields: {
+            'outbox.sink': event.sink,
+            'outbox.event_type': event.event_type,
+            'outbox.attempt': event.attempts,
+            ...(reason ? { 'outbox.reason': reason } : {}),
+          },
+        }
+      );
+      try {
+        const stats = await withTenantTransaction(this.db, data.tenantId, (tx) =>
+          getOutboxBacklogStats(tx, data.tenantId, { sink: event.sink })
+        );
+        this.telemetry?.recordOutboxBacklog({
+          sink: event.sink,
+          pending: stats.pendingCount,
+          processing: stats.processingCount,
+          deadLetter: stats.deadLetterCount,
+          oldestPendingAgeMs: stats.oldestPendingAgeMs,
+        });
+      } catch {
+        // backlog gauge update is best-effort only
+      }
+      spanHandle?.span.end();
+    };
+
+    const scopeCheck = extractImmutableScopeSnapshot(event);
+    if (!scopeCheck.ok) {
+      const failOutcome = await withTenantTransaction(this.db, data.tenantId, (tx) =>
+        failOutboxEvent(tx, {
+          tenantId: data.tenantId,
+          eventId: event.id,
+          leaseToken,
+          errorMessage: scopeCheck.reason,
+          deadLetterImmediately: true,
+        })
+      );
+      await finalizeTelemetry(failOutcome.applied ? 'dead_letter' : 'claim_lost', scopeCheck.reason);
+      return 'dead_letter';
+    }
+
     const handler = this.sinks[event.sink];
     if (!handler) {
       const errMessage = `No registered sink handler for sink=${event.sink}`;
+      const delayMs = this.computeRetryDelayMs(event.attempts);
       const failOutcome = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
         const res = await failOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
           errorMessage: errMessage,
-          retryBackoffMs: this.retryBackoffMs,
+          retryBackoffMs: delayMs,
         });
         if (res.applied && !res.deadLettered) {
-          await this.scheduleRetryDispatchInTx(tx, event, this.retryBackoffMs);
+          await this.scheduleRetryDispatchInTx(tx, event, delayMs);
         }
         return res;
       });
-      return failOutcome.deadLettered ? 'dead_letter' : 'retried';
+      const outcome = failOutcome.deadLettered ? 'dead_letter' : 'retried';
+      await finalizeTelemetry(
+        failOutcome.deadLettered ? 'dead_letter' : 'retry',
+        'sink_unconfigured'
+      );
+      return outcome;
     }
 
-    try {
-      await handler(event);
-      await withTenantTransaction(this.db, data.tenantId, (tx) =>
+    const sinkResult = await this.invokeSinkWithTimeout(handler, event);
+
+    if (sinkResult.status === 'delivered') {
+      const completed = await withTenantTransaction(this.db, data.tenantId, (tx) =>
         completeOutboxEvent(tx, {
+          tenantId: data.tenantId,
+          eventId: event.id,
+          leaseToken,
+          deliveredRef: sinkResult.receiptId ?? null,
+        })
+      );
+      await finalizeTelemetry(
+        completed ? (sinkResult.duplicate ? 'duplicate' : 'delivered') : 'claim_lost'
+      );
+      return 'delivered';
+    }
+
+    if (sinkResult.status === 'retry' && this.stopController.signal.aborted) {
+      const released = await withTenantTransaction(this.db, data.tenantId, (tx) =>
+        releaseOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
         })
       );
-      return 'delivered';
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const failOutcome = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
-        const res = await failOutboxEvent(tx, {
+      await finalizeTelemetry(released ? 'released' : 'claim_lost', sinkResult.reason);
+      return 'released';
+    }
+
+    if (sinkResult.status === 'rejected') {
+      const failOutcome = await withTenantTransaction(this.db, data.tenantId, (tx) =>
+        failOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
-          errorMessage: message,
-          retryBackoffMs: this.retryBackoffMs,
-        });
-        if (res.applied && !res.deadLettered) {
-          await this.scheduleRetryDispatchInTx(tx, event, this.retryBackoffMs);
-        }
-        return res;
-      });
-      return failOutcome.deadLettered ? 'dead_letter' : 'retried';
+          errorMessage: sinkResult.reason,
+          deadLetterImmediately: true,
+        })
+      );
+      await finalizeTelemetry(
+        failOutcome.applied ? 'dead_letter' : 'claim_lost',
+        sinkResult.reason
+      );
+      return 'dead_letter';
     }
+
+    const delayMs = this.computeRetryDelayMs(event.attempts, sinkResult.retryAfterMs);
+    const failOutcome = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
+      const res = await failOutboxEvent(tx, {
+        tenantId: data.tenantId,
+        eventId: event.id,
+        leaseToken,
+        errorMessage: sinkResult.reason,
+        retryBackoffMs: delayMs,
+      });
+      if (res.applied && !res.deadLettered) {
+        await this.scheduleRetryDispatchInTx(tx, event, delayMs);
+      }
+      return res;
+    });
+    const outcome = failOutcome.deadLettered ? 'dead_letter' : 'retried';
+    await finalizeTelemetry(
+      failOutcome.deadLettered ? 'dead_letter' : 'retry',
+      sinkResult.reason
+    );
+    return outcome;
   }
 }

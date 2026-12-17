@@ -7,7 +7,12 @@ import {
   pickStricterClassification,
   type ClassificationLabel,
 } from '../domain/capabilities.js';
-import { enqueueOutboxEvent, recordAuditLog } from '../outbox/outbox-service.js';
+import {
+  type AuditScopeSnapshot,
+  enqueueOutboxEvent,
+  type OutboxCapacityPolicy,
+  recordAuditLog,
+} from '../outbox/outbox-service.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 
 export const MAX_FOLDER_DEPTH = 20;
@@ -151,6 +156,8 @@ export interface CreateFolderInput {
   name: string;
   classification?: ClassificationLabel;
   idempotencyKey?: string;
+  correlationId?: string;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   /** Fault-injection hook for atomicity tests before commit. */
   beforeCommitHook?: (tx: Transaction<OltpDatabase>) => Promise<void>;
 }
@@ -284,6 +291,15 @@ export async function createFolder(
       .execute();
   }
 
+  const folderScopeSnapshot: AuditScopeSnapshot = {
+    tenantId: input.tenantId,
+    targetType: 'folder',
+    targetId: folderId,
+    classification: effectiveClass,
+    parentId: input.parentId,
+    capturedAt: new Date().toISOString(),
+  };
+
   await recordAuditLog(tx, {
     tenantId: input.tenantId,
     operationId,
@@ -294,6 +310,8 @@ export async function createFolder(
     targetType: 'folder',
     targetId: folderId,
     status: 'allowed',
+    scopeSnapshot: folderScopeSnapshot,
+    correlationId: input.correlationId ?? null,
     metadata: {
       parentId: input.parentId,
       name: trimmedName,
@@ -309,6 +327,7 @@ export async function createFolder(
       operationId,
       eventType: 'folder.created',
       sink: 'retraced',
+      scopeSnapshot: folderScopeSnapshot,
       payload: {
         folderId,
         parentId: input.parentId,
@@ -317,7 +336,8 @@ export async function createFolder(
         actorId: input.actorId,
       },
     },
-    boss
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
   );
 
   await ingestSourceActivityEvent(tx, {
@@ -377,6 +397,8 @@ export interface MoveFolderInput {
   targetParentId: string | null;
   expectedVersion?: number;
   idempotencyKey?: string;
+  correlationId?: string;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   beforeCommitHook?: (tx: Transaction<OltpDatabase>) => Promise<void>;
 }
 
@@ -639,6 +661,15 @@ export async function moveFolderSubtree(
   }
 
   const operationId = crypto.randomUUID();
+  const moveScopeSnapshot: AuditScopeSnapshot = {
+    tenantId: input.tenantId,
+    targetType: 'folder',
+    targetId: input.folderId,
+    classification: escalateConfidential ? targetFloor : source.classification,
+    parentId: input.targetParentId,
+    capturedAt: new Date().toISOString(),
+  };
+
   await recordAuditLog(tx, {
     tenantId: input.tenantId,
     operationId,
@@ -649,6 +680,8 @@ export async function moveFolderSubtree(
     targetType: 'folder',
     targetId: input.folderId,
     status: 'allowed',
+    scopeSnapshot: moveScopeSnapshot,
+    correlationId: input.correlationId ?? null,
     metadata: {
       fromParentId: source.parent_id,
       toParentId: input.targetParentId,
@@ -665,6 +698,7 @@ export async function moveFolderSubtree(
       operationId,
       eventType: 'folder.moved',
       sink: 'retraced',
+      scopeSnapshot: moveScopeSnapshot,
       payload: {
         folderId: input.folderId,
         fromParentId: source.parent_id,
@@ -672,7 +706,8 @@ export async function moveFolderSubtree(
         classificationEscalated: escalateConfidential,
       },
     },
-    boss
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
   );
 
   await ingestSourceActivityEvent(tx, {

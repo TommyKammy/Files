@@ -1,0 +1,459 @@
+import { describe, expect, it } from 'vitest';
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics';
+import {
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+  type SpanExporter,
+} from '@opentelemetry/sdk-trace';
+import type { OutboxEventRow } from '../../src/db/types.js';
+import { createOltpTelemetry } from '../../src/observability/otel.js';
+import {
+  buildRetracedEventPayload,
+  createRetracedPublisher,
+  resolveRetracedCrud,
+  retracedTargetIdOf,
+} from '../../src/observability/retraced-publisher.js';
+import {
+  normalizeHttpRoute,
+  sanitizeMetricLabels,
+  sanitizeStructuredLogEntry,
+  sanitizeTelemetryAttributes,
+} from '../../src/observability/telemetry-sanitizer.js';
+
+function makeOutboxRow(overrides: Partial<OutboxEventRow> = {}): OutboxEventRow {
+  return {
+    id: 'evt-1',
+    tenant_id: 'tenant-alpha',
+    operation_id: 'op-1',
+    event_type: 'folder.created',
+    sink: 'retraced',
+    payload_json: {
+      folderId: 'fld-1',
+      actorId: 'u-admin',
+      actorEmail: 'admin@example.com',
+      changedFields: ['name'],
+      secretToken: 'super-secret-value',
+    },
+    scope_snapshot_json: {
+      tenantId: 'tenant-alpha',
+      targetType: 'folder',
+      targetId: 'fld-1',
+      classification: 'confidential',
+      capturedAt: '2026-12-17T00:00:00.000Z',
+    },
+    status: 'processing',
+    attempts: 1,
+    max_attempts: 5,
+    lease_token: 'lease-1',
+    lease_expires_at: new Date('2026-12-17T00:05:00.000Z'),
+    available_at: new Date('2026-12-17T00:00:00.000Z'),
+    last_error: null,
+    delivered_ref: null,
+    created_at: new Date('2026-12-17T00:00:00.000Z'),
+    delivered_at: null,
+    ...overrides,
+  };
+}
+
+describe('Telemetry sanitization & metric cardinality guards (OBS-03 / AC-28)', () => {
+  it('strips sensitive keys and redacts SQL, JWT, email, and card/MyNumber values', () => {
+    const scrubbed = sanitizeTelemetryAttributes({
+      authorization: 'Bearer secret-jwt',
+      cookie: 'session=abc',
+      token: 'tok_live_123',
+      siem_hmac_key_encrypted: 'encrypted-hmac',
+      email: 'alice@example.com',
+      'db.statement': 'SELECT * FROM users',
+      sql: 'DELETE FROM files',
+      pattern: 'secret-regex-pattern',
+      safeRoute: '/v1/oltp/folders',
+      safeStatus: 200,
+      noteJwt: 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1LTEifQ.sig123456',
+      noteContact: 'contact bob@corp.example for details',
+      noteStatement: 'SELECT id, email FROM users WHERE id = 1',
+      noteDigits: 'card 4111-1111-1111-1111 detected',
+      safeBoolean: true,
+    });
+
+    expect(scrubbed).not.toHaveProperty('authorization');
+    expect(scrubbed).not.toHaveProperty('cookie');
+    expect(scrubbed).not.toHaveProperty('token');
+    expect(scrubbed).not.toHaveProperty('siem_hmac_key_encrypted');
+    expect(scrubbed).not.toHaveProperty('email');
+    expect(scrubbed).not.toHaveProperty('db.statement');
+    expect(scrubbed).not.toHaveProperty('sql');
+    expect(scrubbed).not.toHaveProperty('pattern');
+
+    expect(scrubbed.safeRoute).toBe('/v1/oltp/folders');
+    expect(scrubbed.safeStatus).toBe(200);
+    expect(scrubbed.safeBoolean).toBe(true);
+    expect(scrubbed.noteJwt).toBe('[REDACTED]');
+    expect(scrubbed.noteContact).toBe('[REDACTED]');
+    expect(scrubbed.noteStatement).toBe('[REDACTED]');
+    expect(scrubbed.noteDigits).toBe('[REDACTED]');
+  });
+
+  it('normalizes HTTP routes to templates and enforces strict low-cardinality metric labels', () => {
+    expect(normalizeHttpRoute('GET', '/v1/oltp/files/search?q=secret')).toBe(
+      '/v1/oltp/files/search'
+    );
+    expect(normalizeHttpRoute('GET', '/v1/oltp/timeline?itemType=folder&itemId=123')).toBe(
+      '/v1/oltp/timeline'
+    );
+    expect(normalizeHttpRoute('POST', '/v1/oltp/folders/550e8400-e29b-41d4/move')).toBe(
+      '/v1/oltp/folders/:folderId/move'
+    );
+    expect(normalizeHttpRoute('GET', '/v1/oltp/audit/events')).toBe('/v1/oltp/audit/events');
+    expect(normalizeHttpRoute('GET', '/v1/oltp/unknown/999')).toBe('other');
+
+    const labels = sanitizeMetricLabels({
+      'http.route': '/v1/oltp/audit/events',
+      'http.method': 'get',
+      'http.status_class': '2xx',
+      'outbox.sink': 'retraced',
+      'outbox.outcome': 'delivered',
+      'outbox.reason': 'rate_limited',
+      tenant_id: 'tenant-secret',
+      user_id: 'user-123',
+      file_id: 'file-456',
+      operation_id: 'op-789',
+      request_id: 'req-abc',
+      correlation_id: 'corr-xyz',
+    });
+
+    expect(labels).toEqual({
+      'http.route': '/v1/oltp/audit/events',
+      'http.method': 'GET',
+      'http.status_class': '2xx',
+      'outbox.sink': 'retraced',
+      'outbox.outcome': 'delivered',
+      'outbox.reason': 'rate_limited',
+    });
+
+    const coerced = sanitizeMetricLabels({
+      'http.route': '/v1/oltp/folders/12345-raw-uuid',
+      'http.method': 'WEIRD',
+      'http.status_class': '9xx',
+      'outbox.sink': 'custom_sink',
+      'outbox.reason': 'Bearer tokensecret1234',
+    });
+    expect(coerced).toEqual({
+      'http.route': 'other',
+      'http.method': 'other',
+      'http.status_class': 'other',
+      'outbox.sink': 'other',
+      'outbox.reason': 'other',
+    });
+  });
+
+  it('keeps correlation/trace IDs on structured logs while scrubbing secret fields', () => {
+    const entry = sanitizeStructuredLogEntry({
+      level: 'info',
+      event: 'http.request',
+      correlationId: 'req-corr-01',
+      traceId: '0123456789abcdef0123456789abcdef',
+      spanId: '0123456789abcdef',
+      operationId: 'op-123',
+      fields: {
+        authorization: 'Bearer secret',
+        'http.route': '/v1/oltp/folders',
+      },
+    });
+    expect(entry.correlationId).toBe('req-corr-01');
+    expect(entry.traceId).toBe('0123456789abcdef0123456789abcdef');
+    expect(entry.operationId).toBe('op-123');
+    expect(entry).not.toHaveProperty('authorization');
+    expect(entry['http.route']).toBe('/v1/oltp/folders');
+  });
+});
+
+describe('Retraced event builder & publisher HTTP contract (OBS-02 / AC-27 / AC-29)', () => {
+  it('qualifies target IDs with tenant + type and enforces immutable scope snapshot consistency', () => {
+    expect(
+      retracedTargetIdOf({
+        tenantId: 'org/a%1',
+        targetType: 'folder',
+        targetId: 'fld/100',
+      })
+    ).toBe('org%2Fa%251/folder/fld%2F100');
+
+    expect(resolveRetracedCrud('folder.created')).toBe('c');
+    expect(resolveRetracedCrud('audit.viewer_token.issue')).toBe('c');
+    expect(resolveRetracedCrud('governance.dlp_rule.update')).toBe('u');
+    expect(resolveRetracedCrud('comment.deleted')).toBe('d');
+    expect(resolveRetracedCrud('unknown.action')).toBeUndefined();
+
+    const built = buildRetracedEventPayload(makeOutboxRow());
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.payload.external_id).toBe('evt-1');
+      expect(built.payload.fields.eventId).toBe('evt-1');
+      expect(built.payload.fields.operationId).toBe('op-1');
+      expect(built.payload.group.id).toBe('tenant-alpha');
+      expect(built.payload.actor).toEqual({ id: 'u-admin', name: 'u-admin' });
+      expect(built.payload.target).toEqual({
+        id: 'tenant-alpha/folder/fld-1',
+        type: 'folder',
+      });
+      const serialized = JSON.stringify(built.payload);
+      expect(serialized).not.toContain('admin@example.com');
+      expect(serialized).not.toContain('super-secret-value');
+    }
+
+    const tampered = buildRetracedEventPayload(
+      makeOutboxRow({
+        tenant_id: 'tenant-alpha',
+        scope_snapshot_json: {
+          tenantId: 'tenant-evil',
+          targetType: 'folder',
+          targetId: 'fld-1',
+        },
+      })
+    );
+    expect(tampered).toEqual({ ok: false, reason: 'stored_invalid_scope' });
+  });
+
+  it('classifies HTTP 201, >64KiB receipt, 409 duplicate, 429 Retry-After, 5xx, 4xx, redirect, timeout, and concurrency cap', async () => {
+    const tokenSecret = 'pub_token_super_secret';
+    let currentInFlight = 0;
+    let maxObservedInFlight = 0;
+
+    const mockFetch: typeof globalThis.fetch = async (url, init) => {
+      expect(init?.redirect).toBe('error');
+      const headers = init?.headers as Record<string, string>;
+      expect(headers.Authorization).toBe(`token=${tokenSecret}`);
+
+      const urlStr = String(url);
+      if (urlStr.includes('/event')) {
+        const body = JSON.parse(String(init?.body)) as { fields: { status?: string } };
+        const mode = body.fields.status;
+        if (mode === 'created') {
+          return new Response(JSON.stringify({ id: 'rcpt-123', hash: 'sha-abc' }), {
+            status: 201,
+          });
+        }
+        if (mode === 'huge') {
+          return new Response('x'.repeat(70 * 1024), { status: 201 });
+        }
+        if (mode === 'duplicate') {
+          return new Response('already exists', { status: 409 });
+        }
+        if (mode === 'rate') {
+          return new Response('slow down', {
+            status: 429,
+            headers: { 'Retry-After': '5' },
+          });
+        }
+        if (mode === 'unavail') {
+          return new Response('bad gateway', { status: 503 });
+        }
+        if (mode === 'unauth') {
+          return new Response('bad token', { status: 401 });
+        }
+        if (mode === 'missing') {
+          return new Response('not found', { status: 404 });
+        }
+        if (mode === 'large') {
+          return new Response('too big', { status: 413 });
+        }
+        if (mode === 'invalid') {
+          return new Response('bad payload', { status: 422 });
+        }
+        if (mode === 'slow') {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const e = new Error('Timed out');
+              e.name = 'TimeoutError';
+              reject(e);
+            });
+          });
+        }
+        if (mode === 'concurrent') {
+          currentInFlight += 1;
+          maxObservedInFlight = Math.max(maxObservedInFlight, currentInFlight);
+          await new Promise((r) => setTimeout(r, 30));
+          currentInFlight -= 1;
+          return new Response(JSON.stringify({ id: 'rcpt-c', hash: 'h-c' }), { status: 201 });
+        }
+      }
+      throw new Error('unexpected url');
+    };
+
+    const pub = createRetracedPublisher({
+      baseUrl: 'http://127.0.0.1:9999',
+      projectId: 'proj-files',
+      token: tokenSecret,
+      fetch: mockFetch,
+      timeoutMs: 120,
+      maxConcurrent: 2,
+    });
+
+    const rowWithStatus = (status: string) =>
+      makeOutboxRow({
+        payload_json: { folderId: 'fld-1', actorId: 'u-admin', status },
+      });
+
+    expect(await pub.publishEvent(rowWithStatus('created'))).toEqual({
+      status: 'delivered',
+      receiptId: 'rcpt-123',
+      receiptHash: 'sha-abc',
+    });
+    expect(await pub.publishEvent(rowWithStatus('huge'))).toEqual({
+      status: 'delivered',
+    });
+    expect(await pub.publishEvent(rowWithStatus('duplicate'))).toEqual({
+      status: 'delivered',
+      duplicate: true,
+    });
+    expect(await pub.publishEvent(rowWithStatus('rate'))).toEqual({
+      status: 'retry',
+      reason: 'rate_limited',
+      retryAfterMs: 5000,
+    });
+    expect(await pub.publishEvent(rowWithStatus('unavail'))).toEqual({
+      status: 'retry',
+      reason: 'unavailable',
+    });
+    expect(await pub.publishEvent(rowWithStatus('unauth'))).toEqual({
+      status: 'retry',
+      reason: 'unauthorized',
+    });
+    expect(await pub.publishEvent(rowWithStatus('missing'))).toEqual({
+      status: 'retry',
+      reason: 'not_found',
+    });
+    expect(await pub.publishEvent(rowWithStatus('large'))).toEqual({
+      status: 'rejected',
+      reason: 'too_large',
+    });
+    expect(await pub.publishEvent(rowWithStatus('invalid'))).toEqual({
+      status: 'rejected',
+      reason: 'invalid_event',
+    });
+
+    const timeoutRes = await pub.publishEvent(rowWithStatus('slow'));
+    expect(timeoutRes).toEqual({ status: 'retry', reason: 'timeout' });
+    expect(JSON.stringify(timeoutRes)).not.toContain(tokenSecret);
+
+    // Concurrency limiter bounds in-flight calls to maxConcurrent=2.
+    await Promise.all([
+      pub.publishEvent(rowWithStatus('concurrent')),
+      pub.publishEvent(rowWithStatus('concurrent')),
+      pub.publishEvent(rowWithStatus('concurrent')),
+      pub.publishEvent(rowWithStatus('concurrent')),
+    ]);
+    expect(maxObservedInFlight).toBeLessThanOrEqual(2);
+  });
+});
+
+describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-29)', () => {
+  it('exports sanitized spans & low-cardinality metrics in-memory and drops spans when sampleRatio=0', async () => {
+    const spanExporter = new InMemorySpanExporter();
+    const metricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+    const metricReader = new PeriodicExportingMetricReader({
+      exporter: metricExporter,
+      exportIntervalMillis: 60_000,
+    });
+    const logs: string[] = [];
+
+    const telemetry = createOltpTelemetry({
+      spanProcessors: [new SimpleSpanProcessor({ exporter: spanExporter })],
+      metricReaders: [metricReader],
+      traceSampleRatio: 1,
+      logSink: (line) => logs.push(line),
+    });
+
+    const { span } = telemetry.startSpan('test.op', {
+      'http.route': '/v1/oltp/folders',
+      authorization: 'Bearer secret-token',
+      rawEmail: 'user@example.com',
+      contactDetail: 'user@example.com',
+      'correlation.id': 'corr-1',
+    });
+    span.end();
+
+    telemetry.recordHttpRequest({
+      method: 'POST',
+      routeTemplate: '/v1/oltp/folders',
+      statusCode: 201,
+      durationMs: 12,
+    });
+    telemetry.recordOutboxDelivery({
+      sink: 'retraced',
+      outcome: 'delivered',
+      durationMs: 4,
+    });
+    telemetry.recordOutboxBacklog({
+      sink: 'retraced',
+      pending: 2,
+      processing: 0,
+      deadLetter: 0,
+      oldestPendingAgeMs: 150,
+    });
+
+    await telemetry.forceFlush();
+
+    const spans = spanExporter.getFinishedSpans();
+    expect(spans).toHaveLength(1);
+    expect(spans[0]!.attributes['http.route']).toBe('/v1/oltp/folders');
+    expect(spans[0]!.attributes['correlation.id']).toBe('corr-1');
+    expect(spans[0]!.attributes).not.toHaveProperty('authorization');
+    expect(spans[0]!.attributes).not.toHaveProperty('rawEmail');
+    expect(spans[0]!.attributes.contactDetail).toBe('[REDACTED]');
+
+    const collected = metricExporter.getMetrics();
+    const metricJson = JSON.stringify(collected);
+    expect(metricJson).toContain('oltp.http.requests');
+    expect(metricJson).toContain('oltp.outbox.deliveries');
+    expect(metricJson).toContain('oltp.outbox.pending');
+    expect(metricJson).not.toContain('tenant_id');
+    expect(metricJson).not.toContain('correlation.id');
+
+    await telemetry.shutdown();
+
+    // Sampling=0 drops trace spans cleanly without throwing.
+    const unsampledExporter = new InMemorySpanExporter();
+    const unsampled = createOltpTelemetry({
+      spanProcessors: [new SimpleSpanProcessor({ exporter: unsampledExporter })],
+      traceSampleRatio: 0,
+    });
+    const handle = unsampled.startSpan('unsampled.op', { 'http.route': '/health' });
+    handle.span.end();
+    await unsampled.forceFlush();
+    expect(unsampledExporter.getFinishedSpans()).toHaveLength(0);
+    await unsampled.shutdown();
+  });
+
+  it('isolates throwing or hanging telemetry exporters without blocking shutdown', async () => {
+    const brokenExporter: SpanExporter = {
+      export() {
+        throw new Error('collector crashed');
+      },
+      shutdown() {
+        return new Promise<void>(() => {
+          // Intentionally never resolves to prove shutdown timeout isolation.
+        });
+      },
+      forceFlush() {
+        return Promise.reject(new Error('flush failed'));
+      },
+    };
+
+    const telemetry = createOltpTelemetry({
+      spanProcessors: [new SimpleSpanProcessor({ exporter: brokenExporter })],
+      exportTimeoutMs: 120,
+    });
+
+    const { span } = telemetry.startSpan('op.under.broken.exporter');
+    expect(() => span.end()).not.toThrow();
+
+    const start = Date.now();
+    await expect(telemetry.forceFlush(120)).resolves.toBeUndefined();
+    await expect(telemetry.shutdown(120)).resolves.toBeUndefined();
+    expect(Date.now() - start).toBeLessThan(1500);
+  });
+});

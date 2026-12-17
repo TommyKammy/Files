@@ -1,0 +1,269 @@
+const MAX_ATTR_STRING_LENGTH = 128;
+
+const SENSITIVE_KEY_PATTERN =
+  /(?:authorization|cookie|token|secret|password|passwd|apikey|api_key|hmac|credential|email|sql|query_text|db\.statement|body|content|payload|pattern|dlp|ssn|credit_card|my_number|phone|address|actor_email|actor_ip|webhook_secret)/i;
+
+const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
+  /(?:^|\s)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/i,
+  /(?:^|[\s;,&])token\s*=\s*[^\s;,&]{4,}/i,
+  /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
+  /\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM)\b/i,
+  /(?<!\d)(?:\d[ -]?){12,}(?!\d)/,
+];
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const SAFE_SHORT_CODE_RE = /^[A-Za-z0-9_./:-]{1,64}$/;
+
+const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD', 'OPTIONS']);
+const ALLOWED_STATUS_CLASSES = new Set(['1xx', '2xx', '3xx', '4xx', '5xx', 'other']);
+const ALLOWED_OUTBOX_SINKS = new Set(['retraced', 'timeline', 'webhook', 'other']);
+const ALLOWED_OUTBOX_OUTCOMES = new Set([
+  'delivered',
+  'duplicate',
+  'retry',
+  'dead_letter',
+  'released',
+  'rejected',
+  'claim_lost',
+  'error',
+  'other',
+]);
+const ALLOWED_AUTHZ_OUTCOMES = new Set(['allow', 'deny', 'stale', 'error', 'other']);
+
+const KNOWN_ROUTE_TEMPLATES = new Set([
+  '/health',
+  '/v1/oltp/authz/check',
+  '/v1/oltp/folders',
+  '/v1/oltp/folders/:folderId/move',
+  '/v1/oltp/files',
+  '/v1/oltp/files/search',
+  '/v1/oltp/files/:fileId/governance',
+  '/v1/oltp/timeline',
+  '/v1/oltp/timeline/items/:itemType/:itemId',
+  '/v1/oltp/timeline/comments',
+  '/v1/oltp/timeline/comments/:entryId',
+  '/v1/oltp/timeline/submissions/:submissionId',
+  '/v1/oltp/governance/tenant-policy',
+  '/v1/oltp/governance/dlp-rules/:ruleId',
+  '/v1/oltp/audit/events',
+  '/v1/oltp/audit/viewer-token',
+  '/v1/oltp/audit/backlog',
+]);
+
+export type SanitizedTelemetryValue = string | number | boolean;
+export type SanitizedTelemetryAttributes = Record<string, SanitizedTelemetryValue>;
+
+export function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(key);
+}
+
+export function containsSensitiveValue(value: string): boolean {
+  for (const pattern of SENSITIVE_VALUE_PATTERNS) {
+    if (pattern.test(value)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function sanitizeTelemetryString(value: string, maxLen = MAX_ATTR_STRING_LENGTH): string {
+  const cleaned = value.replace(CONTROL_CHARS_RE, ' ').trim();
+  if (containsSensitiveValue(cleaned)) {
+    return '[REDACTED]';
+  }
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+/**
+ * Scrubs arbitrary span/log attribute bags: drops sensitive keys, redacts
+ * credential/email/SQL/card-like string values, strips control characters,
+ * flattens only bounded scalar values, and prevents object/secret leakage.
+ */
+export function sanitizeTelemetryAttributes(
+  attrs: Record<string, unknown> | undefined | null
+): SanitizedTelemetryAttributes {
+  const out: SanitizedTelemetryAttributes = {};
+  if (!attrs || typeof attrs !== 'object') {
+    return out;
+  }
+
+  for (const [key, rawValue] of Object.entries(attrs)) {
+    if (!key || isSensitiveKey(key) || rawValue === undefined || rawValue === null) {
+      continue;
+    }
+    if (typeof rawValue === 'string') {
+      out[key] = sanitizeTelemetryString(rawValue);
+    } else if (typeof rawValue === 'number') {
+      if (Number.isFinite(rawValue)) {
+        out[key] = rawValue;
+      }
+    } else if (typeof rawValue === 'boolean') {
+      out[key] = rawValue;
+    } else if (Array.isArray(rawValue)) {
+      const scalars = rawValue
+        .filter((item): item is string | number | boolean =>
+          typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean'
+        )
+        .slice(0, 10)
+        .map((item) =>
+          typeof item === 'string' ? sanitizeTelemetryString(item, 48) : String(item)
+        );
+      out[key] = sanitizeTelemetryString(scalars.join(','));
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Normalizes raw HTTP paths to bounded route templates so dynamic IDs and
+ * query parameters never leak into metrics or spans.
+ */
+export function normalizeHttpRoute(_method: string, rawPath: string): string {
+  const pathOnly = (rawPath.split('?')[0] ?? '/').replace(/\/+$/, '') || '/';
+
+  if (pathOnly === '/health') return '/health';
+  if (pathOnly === '/v1/oltp/authz/check') return '/v1/oltp/authz/check';
+  if (pathOnly === '/v1/oltp/folders') return '/v1/oltp/folders';
+  if (/^\/v1\/oltp\/folders\/[^/]+\/move$/.test(pathOnly)) {
+    return '/v1/oltp/folders/:folderId/move';
+  }
+  if (pathOnly === '/v1/oltp/files') return '/v1/oltp/files';
+  if (pathOnly === '/v1/oltp/files/search') return '/v1/oltp/files/search';
+  if (/^\/v1\/oltp\/files\/[^/]+\/governance$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/governance';
+  }
+  if (pathOnly === '/v1/oltp/timeline') return '/v1/oltp/timeline';
+  if (/^\/v1\/oltp\/timeline\/items\/(?:file|folder)\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/timeline/items/:itemType/:itemId';
+  }
+  if (pathOnly === '/v1/oltp/timeline/comments') return '/v1/oltp/timeline/comments';
+  if (/^\/v1\/oltp\/timeline\/comments\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/timeline/comments/:entryId';
+  }
+  if (/^\/v1\/oltp\/timeline\/submissions\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/timeline/submissions/:submissionId';
+  }
+  if (pathOnly === '/v1/oltp/governance/tenant-policy') {
+    return '/v1/oltp/governance/tenant-policy';
+  }
+  if (/^\/v1\/oltp\/governance\/dlp-rules\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/governance/dlp-rules/:ruleId';
+  }
+  if (pathOnly === '/v1/oltp/audit/events') return '/v1/oltp/audit/events';
+  if (pathOnly === '/v1/oltp/audit/viewer-token') return '/v1/oltp/audit/viewer-token';
+  if (pathOnly === '/v1/oltp/audit/backlog') return '/v1/oltp/audit/backlog';
+
+  return 'other';
+}
+
+export function httpStatusClass(statusCode: number): string {
+  if (!Number.isFinite(statusCode) || statusCode < 100 || statusCode >= 600) {
+    return 'other';
+  }
+  return `${Math.floor(statusCode / 100)}xx`;
+}
+
+/**
+ * Enforces strict low-cardinality metric labels (`OBS-03` / `AC-28`).
+ * High-cardinality identifiers (`tenant_id`, `user_id`, `file_id`,
+ * `operation_id`, `request_id`, `correlation_id`, `event_id`, etc.) are
+ * always dropped.
+ */
+export function sanitizeMetricLabels(
+  labels: Record<string, unknown> | undefined | null
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!labels || typeof labels !== 'object') {
+    return out;
+  }
+
+  for (const [key, raw] of Object.entries(labels)) {
+    if (typeof raw !== 'string') continue;
+    const val = raw.trim();
+
+    switch (key) {
+      case 'http.route':
+        out[key] = KNOWN_ROUTE_TEMPLATES.has(val) ? val : 'other';
+        break;
+      case 'http.method': {
+        const upper = val.toUpperCase();
+        out[key] = ALLOWED_HTTP_METHODS.has(upper) ? upper : 'other';
+        break;
+      }
+      case 'http.status_class':
+        out[key] = ALLOWED_STATUS_CLASSES.has(val) ? val : 'other';
+        break;
+      case 'outbox.sink':
+        out[key] = ALLOWED_OUTBOX_SINKS.has(val) ? val : 'other';
+        break;
+      case 'outbox.outcome':
+        out[key] = ALLOWED_OUTBOX_OUTCOMES.has(val) ? val : 'other';
+        break;
+      case 'outbox.reason':
+        out[key] =
+          SAFE_SHORT_CODE_RE.test(val) && !containsSensitiveValue(val) ? val : 'other';
+        break;
+      case 'authz.outcome':
+        out[key] = ALLOWED_AUTHZ_OUTCOMES.has(val) ? val : 'other';
+        break;
+      default:
+        // Reject all unknown or high-cardinality keys.
+        break;
+    }
+  }
+
+  return out;
+}
+
+export interface StructuredLogInput {
+  level: 'info' | 'warn' | 'error';
+  event: string;
+  correlationId?: string;
+  traceId?: string;
+  spanId?: string;
+  operationId?: string;
+  fields?: Record<string, unknown>;
+}
+
+const SAFE_CORRELATION_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function resolveSafeCorrelationId(rawHeader: string | undefined | null): string | undefined {
+  if (!rawHeader) return undefined;
+  const trimmed = rawHeader.trim();
+  if (!SAFE_CORRELATION_RE.test(trimmed) || containsSensitiveValue(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
+export function sanitizeStructuredLogEntry(input: StructuredLogInput): Record<string, unknown> {
+  const safeFields = sanitizeTelemetryAttributes(input.fields);
+  const entry: Record<string, unknown> = {
+    timestamp: new Date().toISOString(),
+    level: input.level,
+    event: sanitizeTelemetryString(input.event, 64),
+  };
+
+  if (input.correlationId && SAFE_CORRELATION_RE.test(input.correlationId)) {
+    entry.correlationId = input.correlationId;
+  }
+  if (input.traceId && /^[0-9a-f]{32}$/i.test(input.traceId)) {
+    entry.traceId = input.traceId;
+  }
+  if (input.spanId && /^[0-9a-f]{16}$/i.test(input.spanId)) {
+    entry.spanId = input.spanId;
+  }
+  if (input.operationId && SAFE_CORRELATION_RE.test(input.operationId)) {
+    entry.operationId = input.operationId;
+  }
+
+  for (const [k, v] of Object.entries(safeFields)) {
+    if (!(k in entry)) {
+      entry[k] = v;
+    }
+  }
+
+  return entry;
+}
