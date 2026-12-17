@@ -2,6 +2,11 @@ import { Hono } from 'hono';
 import type { Kysely } from 'kysely';
 import { sql } from 'kysely';
 import type { PgBoss } from 'pg-boss';
+import type {
+  ReadEnforcement,
+  WriteEnforcement,
+} from '@accesskit/enforcement';
+import type { ProtectedResponse } from '@accesskit/protector-json';
 import { withTenantTransaction } from './db/connection.js';
 import type { OltpDatabase } from './db/types.js';
 import {
@@ -28,6 +33,13 @@ import {
   type CreateFolderResult,
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
+import {
+  enforceDlpRuleRead,
+  enforceDlpRuleUpdate,
+  enforceFileGovernanceRead,
+  enforceTenantPolicyRead,
+  enforceTenantPolicyUpdate,
+} from './repositories/governance-repository.js';
 import {
   deleteTimelineComment,
   editTimelineComment,
@@ -66,6 +78,134 @@ const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
   'internal',
   'public',
 ]);
+
+function sendSealedProtectedResponse(
+  response: ProtectedResponse,
+  status = 200
+): Response {
+  const bytes = response.copyBytes();
+  return new Response(Buffer.from(bytes), {
+    status,
+    headers: {
+      'Content-Type': `${response.contentType}; charset=utf-8`,
+      'Cache-Control': 'private, no-store',
+      'X-AccessKit-Protection-Outcome': response.evidence.outcome,
+    },
+  });
+}
+
+function enforcementReasonToHttpStatus(
+  reasonCode: string | undefined
+): 400 | 403 | 404 | 409 | 422 | 500 {
+  switch (reasonCode) {
+    case 'NOT_FOUND':
+      return 404;
+    case 'STALE_CONTEXT':
+    case 'FINAL_CHECK_FAILED':
+    case 'RESOURCE_MISMATCH':
+    case 'RESOURCE_VERSION_MISMATCH':
+    case 'ACCESS_EPOCH_MISMATCH':
+      return 409;
+    case 'UNKNOWN_FIELD':
+    case 'FIELD_NOT_ALLOWED':
+    case 'FIELD_NOT_WRITABLE':
+    case 'PROHIBITED_FIELD':
+    case 'TYPE_MISMATCH':
+    case 'INVALID_VALUE':
+    case 'TOO_MANY_FIELDS':
+    case 'INVALID_INPUT':
+    case 'LIMIT_EXCEEDED':
+    case 'OUTPUT_INVALID':
+    case 'INVALID_SOURCE':
+      return 422;
+    case 'INVALID_ACTION':
+    case 'UNKNOWN_ACTION':
+      return 400;
+    case 'HOST_ERROR':
+    case 'ABORTED':
+    case 'DEADLINE_EXCEEDED':
+      return 500;
+    default:
+      return 403;
+  }
+}
+
+function sendReadEnforcementResult(result: ReadEnforcement): Response {
+  if (result.status === 'deliver') {
+    return sendSealedProtectedResponse(result.response, 200);
+  }
+  return new Response(
+    JSON.stringify({
+      error: 'Governance read refused',
+      code: result.reasonCode,
+      stage: result.stage,
+    }),
+    {
+      status: enforcementReasonToHttpStatus(result.reasonCode),
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      },
+    }
+  );
+}
+
+function sendWriteEnforcementResult(result: WriteEnforcement): Response {
+  if (result.status === 'committed') {
+    if (result.response) {
+      return sendSealedProtectedResponse(result.response, 200);
+    }
+    return new Response(
+      JSON.stringify({
+        error: 'Governance write committed but response withheld',
+        code: result.responseRefused?.reasonCode ?? 'FINAL_CHECK_FAILED',
+        stage: result.responseRefused?.stage ?? 'final_check',
+      }),
+      {
+        status: enforcementReasonToHttpStatus(
+          result.responseRefused?.reasonCode ?? 'FINAL_CHECK_FAILED'
+        ),
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'private, no-store',
+        },
+      }
+    );
+  }
+  if (result.status === 'rejected') {
+    return new Response(
+      JSON.stringify({
+        error: 'Governance write rejected due to concurrent state or epoch change',
+        code: 'STALE_CONTEXT',
+        stage: 'commit',
+      }),
+      {
+        status: 409,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'private, no-store',
+        },
+      }
+    );
+  }
+  const reasonCode =
+    result.status === 'refused' ? result.reasonCode : result.reasonCode;
+  const stage = result.status === 'refused' ? result.stage : 'commit';
+  return new Response(
+    JSON.stringify({
+      error: 'Governance write refused',
+      code: reasonCode,
+      stage,
+    }),
+    {
+      status: enforcementReasonToHttpStatus(reasonCode),
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+      },
+    }
+  );
+}
 
 export function createOltpApp(options: OltpAppOptions): Hono<{
   Variables: { authUser: OltpAuthUser };
@@ -752,6 +892,101 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       throw err;
     }
+  });
+
+  app.get('/v1/oltp/governance/tenant-policy', async (c) => {
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const result = await enforceTenantPolicyRead(db, {
+      user,
+      callerExpectedEpoch,
+      signal: c.req.raw.signal,
+    });
+    return sendReadEnforcementResult(result);
+  });
+
+  app.patch('/v1/oltp/governance/tenant-policy', async (c) => {
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json(
+        { error: 'JSON object payload required', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const result = await enforceTenantPolicyUpdate(db, {
+      user,
+      input: rawBody,
+      callerExpectedEpoch,
+      boss,
+      signal: c.req.raw.signal,
+    });
+    return sendWriteEnforcementResult(result);
+  });
+
+  app.get('/v1/oltp/governance/dlp-rules/:ruleId', async (c) => {
+    const user = c.get('authUser');
+    const ruleId = c.req.param('ruleId');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const result = await enforceDlpRuleRead(db, {
+      user,
+      ruleId,
+      callerExpectedEpoch,
+      signal: c.req.raw.signal,
+    });
+    return sendReadEnforcementResult(result);
+  });
+
+  app.patch('/v1/oltp/governance/dlp-rules/:ruleId', async (c) => {
+    const user = c.get('authUser');
+    const ruleId = c.req.param('ruleId');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json(
+        { error: 'JSON object payload required', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const result = await enforceDlpRuleUpdate(db, {
+      user,
+      ruleId,
+      input: rawBody,
+      callerExpectedEpoch,
+      boss,
+      signal: c.req.raw.signal,
+    });
+    return sendWriteEnforcementResult(result);
+  });
+
+  app.get('/v1/oltp/files/:fileId/governance', async (c) => {
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const result = await enforceFileGovernanceRead(db, {
+      user,
+      fileId,
+      callerExpectedEpoch,
+      signal: c.req.raw.signal,
+    });
+    if (result.status === 'not_found') {
+      c.header('Cache-Control', 'private, no-store');
+      return c.json({ error: 'File not found', code: 'NOT_FOUND' }, 404);
+    }
+    if (result.status === 'acl_denied') {
+      c.header('Cache-Control', 'private, no-store');
+      return c.json(
+        { error: result.reason, code: 'FILES_ACL_DENIED' },
+        403
+      );
+    }
+    return sendReadEnforcementResult(result.enforcement);
   });
 
   return app;

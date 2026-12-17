@@ -15,6 +15,11 @@
     "test:pg:docker": "node scripts/run-pg-tests-docker.mjs"
   },
   "dependencies": {
+    "@accesskit/core": "file:../../vendor/accesskit/accesskit-core-0.0.0.tgz",
+    "@accesskit/dlp": "file:../../vendor/accesskit/accesskit-dlp-0.0.0.tgz",
+    "@accesskit/enforcement": "file:../../vendor/accesskit/accesskit-enforcement-0.0.0.tgz",
+    "@accesskit/protector-json": "file:../../vendor/accesskit/accesskit-protector-json-0.0.0.tgz",
+    "@accesskit/provider-casl": "file:../../vendor/accesskit/accesskit-provider-casl-0.0.0.tgz",
     "@hono/node-server": "2.1.13",
     "@timelinekit/core": "file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz",
     "hono": "^4.13.18",

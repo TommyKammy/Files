@@ -27,6 +27,8 @@ export interface TenantPoliciesTable {
   require_watermark_confidential: Generated<boolean>;
   max_link_expiration_days: Generated<number>;
   trash_retention_days: Generated<number>;
+  version: Generated<string>;
+  siem_hmac_key_encrypted: string | null;
   updated_by: string | null;
   updated_at: Generated<Date>;
 }
@@ -231,6 +233,24 @@ export interface TimelineCursorsTable {
   created_at: Generated<Date>;
 }
 
+export interface DlpRulesTable {
+  id: string;
+  tenant_id: string;
+  name: string;
+  pattern: string;
+  action: 'alert' | 'quarantine' | 'block';
+  severity: 'low' | 'medium' | 'high';
+  enabled: Generated<boolean>;
+  system_managed: Generated<boolean>;
+  owner_id: string;
+  diagnostic_hint: Generated<string>;
+  webhook_secret_hash: Generated<string>;
+  version: Generated<string>;
+  deleted_at: Date | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -249,6 +269,7 @@ export interface OltpDatabase {
   timeline_source_dedup: TimelineSourceDedupTable;
   timeline_submissions: TimelineSubmissionsTable;
   timeline_cursors: TimelineCursorsTable;
+  dlp_rules: DlpRulesTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;
