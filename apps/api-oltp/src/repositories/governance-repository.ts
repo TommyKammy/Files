@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
-import type { ResourceSnapshot } from '@accesskit/core';
+import {
+  authorize,
+  type AuthorizationDecision,
+  type ResourceSnapshot,
+  type Scalar,
+} from '@accesskit/core';
 import {
   enforceRead,
   enforceWrite,
@@ -123,7 +128,6 @@ function toLoadedTenantPolicy(row: {
   trash_retention_days: number;
   version: string;
   updated_by: string | null;
-  siem_hmac_key_encrypted: string | null;
 }): LoadedResource {
   const versionNum = Number.parseInt(row.version, 10);
   const resource: ResourceSnapshot = {
@@ -146,8 +150,6 @@ function toLoadedTenantPolicy(row: {
       trashRetentionDays: row.trash_retention_days,
       updatedBy: row.updated_by ?? '',
       version: Number.isSafeInteger(versionNum) ? versionNum : 1,
-      // Intentionally present in raw row values to verify hardProhibitedFields filtering.
-      siemHmacKeyEncrypted: row.siem_hmac_key_encrypted ?? '',
     },
   };
 }
@@ -186,7 +188,6 @@ function toLoadedDlpRule(row: {
   system_managed: boolean;
   owner_id: string;
   diagnostic_hint: string;
-  webhook_secret_hash: string;
   version: string;
 }): LoadedResource {
   const versionNum = Number.parseInt(row.version, 10);
@@ -203,8 +204,122 @@ function toLoadedDlpRule(row: {
       ownerId: row.owner_id,
       diagnosticHint: row.diagnostic_hint,
       version: Number.isSafeInteger(versionNum) ? versionNum : 1,
-      // Intentionally present to assert hardProhibitedFields withholding.
-      webhookSecretHash: row.webhook_secret_hash,
+    },
+  };
+}
+
+type RefusalReasonCode = Extract<
+  AuthorizationDecision,
+  { outcome: 'deny' | 'error' }
+>['reasonCode'];
+
+async function authorizeGovernancePreFlight(
+  db: Kysely<OltpDatabase>,
+  bundle: ReturnType<typeof compileTenantAccessKitBundle>,
+  params: {
+    user: OltpAuthUser;
+    resourceType: string;
+    resourceId: string;
+    action: string;
+    minimalAttributes: Readonly<Record<string, Scalar>>;
+    callerExpectedEpoch?: string;
+  }
+): Promise<
+  | { allowed: true; subject: Subject }
+  | { allowed: false; reasonCode: RefusalReasonCode; staleRetry: boolean }
+> {
+  const initialSubject = await loadPrincipalSubject(
+    db,
+    params.user.tenantId,
+    params.user.id
+  );
+  const currentEpoch = initialSubject?.expectedAccessEpoch ?? '0:0';
+  let activeSubject: Subject = initialSubject ?? {
+    principal: toPrincipalSnapshot(params.user, currentEpoch),
+    expectedAccessEpoch: currentEpoch,
+  };
+
+  const evaluate = (subject: Subject, expectedAccessEpoch: string) =>
+    authorize(bundle.compiled, {
+      principal: subject.principal,
+      resource: {
+        type: params.resourceType,
+        id: params.resourceId,
+        tenantId: params.user.tenantId,
+        version: '0',
+        attributes: params.minimalAttributes,
+      },
+      action: params.action,
+      expectedAccessEpoch,
+    });
+
+  let staleRetry = false;
+  let decision = evaluate(
+    activeSubject,
+    params.callerExpectedEpoch ?? activeSubject.expectedAccessEpoch
+  );
+
+  if (decision.outcome === 'deny' && decision.reasonCode === 'STALE_CONTEXT') {
+    staleRetry = true;
+    const refreshed = await loadPrincipalSubject(
+      db,
+      params.user.tenantId,
+      params.user.id
+    );
+    if (!refreshed) {
+      return { allowed: false, reasonCode: 'STALE_CONTEXT', staleRetry: true };
+    }
+    activeSubject = refreshed;
+    decision = evaluate(activeSubject, activeSubject.expectedAccessEpoch);
+  }
+
+  if (decision.outcome !== 'allow') {
+    return {
+      allowed: false,
+      reasonCode: decision.reasonCode,
+      staleRetry,
+    };
+  }
+
+  return { allowed: true, subject: activeSubject };
+}
+
+function makePreFlightReadRefusal(
+  reasonCode: RefusalReasonCode,
+  staleRetry: boolean
+): ReadEnforcement {
+  return {
+    status: 'refused',
+    stage: 'authorize',
+    reasonCode,
+    staleRetry,
+    evidence: {
+      operation: 'read',
+      outcome: 'refused',
+      stage: 'authorize',
+      reasonCode,
+      ...(staleRetry ? { retry: 'authorize' } : {}),
+      metricsFailures: 0,
+    },
+  };
+}
+
+function makePreFlightWriteRefusal(
+  reasonCode: RefusalReasonCode,
+  staleRetry: boolean
+): WriteEnforcement {
+  return {
+    status: 'refused',
+    stage: 'authorize',
+    reasonCode,
+    staleRetry,
+    evidence: {
+      operation: 'write',
+      outcome: 'refused',
+      stage: 'authorize',
+      reasonCode,
+      ...(staleRetry ? { retry: 'authorize' } : {}),
+      metricsFailures: 0,
     },
   };
 }
@@ -219,18 +334,24 @@ export async function enforceTenantPolicyRead(
   }
 ): Promise<ReadEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
-  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
-  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
-  const principal =
-    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
-  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+  const preFlight = await authorizeGovernancePreFlight(db, bundle, {
+    user: params.user,
+    resourceType: 'tenant_policy',
+    resourceId: params.user.tenantId,
+    action: 'tenant_policy_read',
+    minimalAttributes: { locked: false },
+    callerExpectedEpoch: params.callerExpectedEpoch,
+  });
+  if (!preFlight.allowed) {
+    return makePreFlightReadRefusal(preFlight.reasonCode, preFlight.staleRetry);
+  }
 
   return enforceRead({
     compiled: bundle.compiled,
     protection: bundle.tenantPolicyReadProtection,
     resourceId: params.user.tenantId,
-    principal,
-    expectedAccessEpoch: expectedEpoch,
+    principal: preFlight.subject.principal,
+    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
     signal: params.signal,
     load: async () => {
       return withTenantTransaction(db, params.user.tenantId, async (tx) => {
@@ -245,7 +366,6 @@ export async function enforceTenantPolicyRead(
             'trash_retention_days',
             'version',
             'updated_by',
-            'siem_hmac_key_encrypted',
           ])
           .where('tenant_id', '=', params.user.tenantId)
           .executeTakeFirst();
@@ -293,19 +413,25 @@ export async function enforceTenantPolicyUpdate(
   }
 ): Promise<WriteEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
-  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
-  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
-  const principal =
-    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
-  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+  const preFlight = await authorizeGovernancePreFlight(db, bundle, {
+    user: params.user,
+    resourceType: 'tenant_policy',
+    resourceId: params.user.tenantId,
+    action: 'tenant_policy_update',
+    minimalAttributes: { locked: false },
+    callerExpectedEpoch: params.callerExpectedEpoch,
+  });
+  if (!preFlight.allowed) {
+    return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
+  }
 
   return enforceWrite({
     compiled: bundle.compiled,
     resourceType: 'tenant_policy',
     action: 'tenant_policy_update',
     resourceId: params.user.tenantId,
-    principal,
-    expectedAccessEpoch: expectedEpoch,
+    principal: preFlight.subject.principal,
+    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
     input: params.input,
     signal: params.signal,
     load: async () => {
@@ -501,24 +627,47 @@ export async function enforceDlpRuleRead(
   }
 ): Promise<ReadEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
-  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
-  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
-  const principal =
-    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
-  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+  const preFlight = await authorizeGovernancePreFlight(db, bundle, {
+    user: params.user,
+    resourceType: 'dlp_rule',
+    resourceId: params.ruleId,
+    action: 'dlp_rule_read',
+    minimalAttributes: {
+      enabled: true,
+      severity: 'low',
+      systemManaged: false,
+      ownerId: '',
+    },
+    callerExpectedEpoch: params.callerExpectedEpoch,
+  });
+  if (!preFlight.allowed) {
+    return makePreFlightReadRefusal(preFlight.reasonCode, preFlight.staleRetry);
+  }
 
   return enforceRead({
     compiled: bundle.compiled,
     protection: bundle.dlpRuleReadProtection,
     resourceId: params.ruleId,
-    principal,
-    expectedAccessEpoch: expectedEpoch,
+    principal: preFlight.subject.principal,
+    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
     signal: params.signal,
     load: async () => {
       return withTenantTransaction(db, params.user.tenantId, async (tx) => {
         const row = await tx
           .selectFrom('dlp_rules')
-          .selectAll()
+          .select([
+            'id',
+            'tenant_id',
+            'name',
+            'pattern',
+            'action',
+            'severity',
+            'enabled',
+            'system_managed',
+            'owner_id',
+            'diagnostic_hint',
+            'version',
+          ])
           .where('tenant_id', '=', params.user.tenantId)
           .where('id', '=', params.ruleId)
           .where('deleted_at', 'is', null)
@@ -570,19 +719,30 @@ export async function enforceDlpRuleUpdate(
   }
 ): Promise<WriteEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
-  const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
-  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
-  const principal =
-    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
-  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+  const preFlight = await authorizeGovernancePreFlight(db, bundle, {
+    user: params.user,
+    resourceType: 'dlp_rule',
+    resourceId: params.ruleId,
+    action: 'dlp_rule_update',
+    minimalAttributes: {
+      enabled: true,
+      severity: 'low',
+      systemManaged: false,
+      ownerId: '',
+    },
+    callerExpectedEpoch: params.callerExpectedEpoch,
+  });
+  if (!preFlight.allowed) {
+    return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
+  }
 
   return enforceWrite({
     compiled: bundle.compiled,
     resourceType: 'dlp_rule',
     action: 'dlp_rule_update',
     resourceId: params.ruleId,
-    principal,
-    expectedAccessEpoch: expectedEpoch,
+    principal: preFlight.subject.principal,
+    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
     input: params.input,
     signal: params.signal,
     load: async () => {
@@ -820,7 +980,7 @@ export async function enforceFileGovernanceRead(
       'file',
       params.fileId
     );
-    if (!access || access.deletedAt !== null) {
+    if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
       return { kind: 'not_found' as const };
     }
     if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
@@ -873,7 +1033,9 @@ export async function enforceFileGovernanceRead(
         );
         if (
           !access ||
+          !access.exists ||
           access.deletedAt !== null ||
+          access.uploadState !== 'active' ||
           access.accessMode !== 'full' ||
           !can(access.capabilities, 'item.preview') ||
           !access.effectiveRole
@@ -890,12 +1052,12 @@ export async function enforceFileGovernanceRead(
             'classification',
             'size_bytes',
             'upload_state',
-            'current_version_id',
             'version',
             'deleted_at',
           ])
           .where('tenant_id', '=', params.user.tenantId)
           .where('id', '=', params.fileId)
+          .where('upload_state', '=', 'active')
           .where('deleted_at', 'is', null)
           .executeTakeFirst();
         if (!fileRow) return undefined;
@@ -922,9 +1084,6 @@ export async function enforceFileGovernanceRead(
             uploadState: fileRow.upload_state,
             effectiveRole: access.effectiveRole,
             version: Number.isSafeInteger(verNum) ? verNum : 1,
-            // Intentionally present to prove hardProhibitedFields filtering.
-            r2ObjectKey: `tenants/${fileRow.tenant_id}/objects/${fileRow.id}`,
-            internalSha256: fileRow.current_version_id ?? 'none',
           },
         } satisfies LoadedResource;
       });
@@ -951,7 +1110,9 @@ export async function enforceFileGovernanceRead(
         );
         if (
           !access ||
+          !access.exists ||
           access.deletedAt !== null ||
+          access.uploadState !== 'active' ||
           access.accessMode !== 'full' ||
           !can(access.capabilities, 'item.preview')
         ) {
@@ -960,11 +1121,13 @@ export async function enforceFileGovernanceRead(
 
         const fileRow = await tx
           .selectFrom('files')
-          .select(['version', 'deleted_at'])
+          .select(['version', 'deleted_at', 'upload_state'])
           .where('tenant_id', '=', params.user.tenantId)
           .where('id', '=', params.fileId)
           .executeTakeFirst();
-        if (!fileRow || fileRow.deleted_at !== null) return false;
+        if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+          return false;
+        }
 
         const latestEpoch = formatAccessEpoch(
           state.authz_epoch,

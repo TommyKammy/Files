@@ -349,6 +349,44 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(crossTenantRule.status).toBe(404);
+
+      // Finding 4956764281: Authorization runs BEFORE DB retrieval, so unauthorized roles
+      // receive 403 (not 404 existence oracle) even for nonexistent rule IDs.
+      const nonexistentRuleId = crypto.randomUUID();
+      for (const uid of [memberId, guestId]) {
+        const unauthGet = await app.fetch(
+          new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${nonexistentRuleId}`, {
+            headers: headersFor(tenantA, uid),
+          })
+        );
+        expect(unauthGet.status).toBe(403);
+
+        const unauthPatch = await app.fetch(
+          new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${nonexistentRuleId}`, {
+            method: 'PATCH',
+            headers: headersFor(tenantA, uid),
+            body: JSON.stringify({ enabled: false }),
+          })
+        );
+        expect(unauthPatch.status).toBe(403);
+      }
+
+      const sysAdminPatchDlp = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${nonexistentRuleId}`, {
+          method: 'PATCH',
+          headers: headersFor(tenantA, sysAdminId),
+          body: JSON.stringify({ enabled: false }),
+        })
+      );
+      expect(sysAdminPatchDlp.status).toBe(403);
+
+      // Authorized sec_admin still gets normal 404 for nonexistent rule ID.
+      const secAdminNotFound = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${nonexistentRuleId}`, {
+          headers: headersFor(tenantA, secAdminId),
+        })
+      );
+      expect(secAdminNotFound.status).toBe(404);
     });
 
     it('AND composition + AC-12 / AC-13: enforces Files Closure ACL AND AccessKit, epoch retry/revocation, finalCheck race, and transactional write CAS', async () => {
@@ -360,6 +398,8 @@ describe.skipIf(!ADMIN_URL)(
 
       const publicFileId = crypto.randomUUID();
       const confidentialFileId = crypto.randomUUID();
+      const pendingFileId = crypto.randomUUID();
+      const failedFileId = crypto.randomUUID();
 
       await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
         await tx.insertInto('tenants').values({ id: tenantId, name: 'AND Org', slug: tenantId }).execute();
@@ -466,6 +506,30 @@ describe.skipIf(!ADMIN_URL)(
               created_by: ownerId,
               updated_by: ownerId,
             },
+            {
+              id: pendingFileId,
+              tenant_id: tenantId,
+              folder_id: folder.folderId,
+              name: 'Uploading.pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '0',
+              upload_state: 'pending',
+              classification: 'internal',
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
+            {
+              id: failedFileId,
+              tenant_id: tenantId,
+              folder_id: folder.folderId,
+              name: 'BrokenUpload.pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '0',
+              upload_state: 'failed',
+              classification: 'internal',
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
           ])
           .execute();
       });
@@ -511,6 +575,16 @@ describe.skipIf(!ADMIN_URL)(
       expect(((await guestConfidentialDenied.json()) as { code?: string }).code).toBe(
         'MANDATORY_DENY'
       );
+
+      // Finding 4956764285: Inactive uploads (`pending` / `failed`) are withheld with 404 even for valid viewers.
+      for (const inactiveId of [pendingFileId, failedFileId]) {
+        const inactiveRes = await app.fetch(
+          new Request(`http://127.0.0.1/v1/oltp/files/${inactiveId}/governance`, {
+            headers: headersFor(tenantId, memberId),
+          })
+        );
+        expect(inactiveRes.status).toBe(404);
+      }
 
       // 4. Stale expectedAccessEpoch retries once and recovers when sys_admin still authorized, then denies after downgrade!
       const staleOkRetry = await app.fetch(
