@@ -680,5 +680,62 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
       activities: Array<{ action: string; actionLabel: string }>;
     };
     expect(actJson.activities.some((a) => a.action === 'file.rename')).toBe(true);
+
+    // 5. Finding 4955782114: Two distinct actors reusing the same 256-char submissionId
+    // on the same item both succeed without colliding on idx_item_timeline_entries_source_dedup.
+    const sharedSubmissionId = 's'.repeat(256);
+    const actor1Res = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({
+          submissionId: sharedSubmissionId,
+          audience: 'participants',
+          body: { format: 'plain', text: 'Shared submissionId from ca-owner' },
+        }),
+      }),
+      testEnv
+    );
+    expect(actor1Res.status).toBe(200);
+    const actor1Json = (await actor1Res.json()) as { receipt: { entryId: string } };
+
+    // Grant ca-admin explicit file editor access (Files enforces ACL without implicit admin bypass).
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+       VALUES ('perm-ca-admin-file2', 'tenant-ca', 'file', 'ca-file-2', 'user', 'ca-admin', 'editor', 'ca-owner')`
+    ).run();
+
+    const actor2Res = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-admin', 'sys_admin'),
+        body: JSON.stringify({
+          submissionId: sharedSubmissionId,
+          audience: 'participants',
+          body: { format: 'plain', text: 'Shared submissionId from ca-admin' },
+        }),
+      }),
+      testEnv
+    );
+    expect(actor2Res.status).toBe(200);
+    const actor2Json = (await actor2Res.json()) as { receipt: { entryId: string } };
+    expect(actor2Json.receipt.entryId).not.toBe(actor1Json.receipt.entryId);
+
+    const tlAfterSharedSub = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline', {
+        headers: authHeaders('ca-owner'),
+      }),
+      testEnv
+    );
+    expect(tlAfterSharedSub.status).toBe(200);
+    const validatedSharedPage = validateTimelinePage(await tlAfterSharedSub.json());
+    expect(validatedSharedPage.ok).toBe(true);
+    if (validatedSharedPage.ok) {
+      expect(
+        validatedSharedPage.value.entries.filter(
+          (e) => e.id === actor1Json.receipt.entryId || e.id === actor2Json.receipt.entryId
+        )
+      ).toHaveLength(2);
+    }
   });
 });

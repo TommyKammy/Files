@@ -46,7 +46,15 @@ export function TimelineKitPanel({
   } | null>(null);
   const editingEntryIdRef = useRef<string | null>(null);
   editingEntryIdRef.current = editingEntry?.id ?? null;
+  const generationRef = useRef(0);
   const [savingEdit, setSavingEdit] = useState(false);
+
+  const invalidateHostMutations = useCallback(() => {
+    generationRef.current += 1;
+    setEditingEntry(null);
+    setActionError(null);
+    setSavingEdit(false);
+  }, []);
 
   const viewerKey = `${currentUserId ?? 'anonymous'}:${effectiveRole ?? 'none'}:${isPrivilegedAdmin ? 'admin' : 'member'}`;
   const contextValue = useMemo(
@@ -93,14 +101,17 @@ export function TimelineKitPanel({
           id: 'delete',
           label: '削除',
           onSelect: async ({ entryId }: { entryId: string }) => {
+            const mutationGen = generationRef.current;
             setActionError(null);
             try {
               await deleteComment(entryId);
-              if (editingEntry?.id === entryId) {
+              if (mutationGen !== generationRef.current) return;
+              if (editingEntryIdRef.current === entryId) {
                 setEditingEntry(null);
               }
               elementRef.current?.refresh();
             } catch (err) {
+              if (mutationGen !== generationRef.current) return;
               setActionError(
                 err instanceof Error ? err.message : 'コメントの削除に失敗しました。'
               );
@@ -109,14 +120,14 @@ export function TimelineKitPanel({
         },
       ];
     },
-    [mode, isPrivilegedAdmin, currentUserId, editingEntry?.id]
+    [mode, isPrivilegedAdmin, currentUserId]
   );
 
-  // Immediately clear host edit drafts and transient errors on scope/viewer change (`AC-34`).
+  // Immediately clear host edit drafts, transient errors, and fence in-flight edit/delete
+  // mutations on scope/viewer/mode change (`AC-34`).
   useEffect(() => {
-    setEditingEntry(null);
-    setActionError(null);
-  }, [tenantId, itemType, itemId, viewerKey, mode]);
+    invalidateHostMutations();
+  }, [tenantId, itemType, itemId, viewerKey, mode, invalidateHostMutations]);
 
   useEffect(() => {
     if (!contextValue || !hostRef.current) return;
@@ -135,8 +146,7 @@ export function TimelineKitPanel({
         (lastAccessGen !== null && state.generations.access !== lastAccessGen) ||
         (lastSessionGen !== null && state.generations.session !== lastSessionGen)
       ) {
-        setEditingEntry(null);
-        setActionError(null);
+        invalidateHostMutations();
       }
       lastAccessGen = state.generations.access;
       lastSessionGen = state.generations.session;
@@ -148,7 +158,7 @@ export function TimelineKitPanel({
             state.error?.code === 'SESSION_EXPIRED' ||
             state.error?.code === 'VIEW_CHANGED'))
       ) {
-        setEditingEntry(null);
+        invalidateHostMutations();
       } else if (state.phase === 'ready' && editingEntryIdRef.current) {
         const stillVisible = state.entries.some(
           (entry) =>
@@ -156,7 +166,7 @@ export function TimelineKitPanel({
             entry.contentState === 'visible'
         );
         if (!stillVisible) {
-          setEditingEntry(null);
+          invalidateHostMutations();
         }
       }
     };
@@ -180,7 +190,7 @@ export function TimelineKitPanel({
         code === 'SESSION_EXPIRED' ||
         code === 'VIEW_CHANGED'
       ) {
-        setEditingEntry(null);
+        invalidateHostMutations();
       }
     };
 
@@ -208,7 +218,7 @@ export function TimelineKitPanel({
             ? { filter: false, refresh: true, details: false }
             : { filter: true, refresh: true, details: true },
         onSubmissionDetached: () => {
-          setEditingEntry(null);
+          invalidateHostMutations();
         },
         onComposerMount:
           mode === 'comments'
@@ -247,6 +257,7 @@ export function TimelineKitPanel({
 
     return () => {
       cancelled = true;
+      generationRef.current += 1;
       setReady(false);
       unsubscribeController?.();
       unsubscribeController = null;
@@ -286,18 +297,23 @@ export function TimelineKitPanel({
       setActionError(check.error);
       return;
     }
+    const mutationGen = generationRef.current;
     setSavingEdit(true);
     setActionError(null);
     try {
       await updateComment(editingEntry.id, check.body);
+      if (mutationGen !== generationRef.current) return;
       setEditingEntry(null);
       elementRef.current?.refresh();
     } catch (err) {
+      if (mutationGen !== generationRef.current) return;
       setActionError(
         err instanceof Error ? err.message : 'コメントの更新に失敗しました。'
       );
     } finally {
-      setSavingEdit(false);
+      if (mutationGen === generationRef.current) {
+        setSavingEdit(false);
+      }
     }
   };
 
@@ -344,7 +360,11 @@ export function TimelineKitPanel({
           <div className="flex items-center justify-end gap-1.5">
             <button
               type="button"
-              onClick={() => setEditingEntry(null)}
+              onClick={() => {
+                generationRef.current += 1;
+                setEditingEntry(null);
+                setSavingEdit(false);
+              }}
               className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[0.6875rem] text-slate-600 hover:bg-slate-50"
             >
               <X className="h-3 w-3" />

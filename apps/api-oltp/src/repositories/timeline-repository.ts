@@ -732,6 +732,11 @@ export async function submitTimelineComment(
   const summary =
     input.audience === 'internal' ? '内部メモを投稿しました' : 'コメントを投稿しました';
 
+  const commentSourceEventId = `sub:${crypto
+    .createHash('sha256')
+    .update(`${user.id}:${input.submissionId}`)
+    .digest('hex')}`;
+
   await tx
     .insertInto('timeline_entries')
     .values({
@@ -752,7 +757,7 @@ export async function submitTimelineComment(
       body_text: normalizedBody,
       changes_json: null,
       source_name: 'files-oltp',
-      source_event_id: input.submissionId,
+      source_event_id: commentSourceEventId,
       recorded_at: committedAt,
     })
     .execute();

@@ -144,6 +144,63 @@ test.describe('Phase 2 Issue 2.2: TimelineKit integration & OBS-01 separation', 
     await expect(tlHost).not.toContainText(editedText);
     await expect(tlHost).not.toContainText(draftMarker);
 
+    // Finding 4955782119: An in-flight edit PATCH from File A must not clobber File B's edit draft.
+    const fileBComment = `FileBコメント-${shortToken()}`;
+    await member.page.getByTestId('comment-composer-input').fill(fileBComment);
+    await member.page.getByTestId('comment-submit-button').click();
+    await expect(tlHost).toContainText(fileBComment);
+
+    await main.getByRole('button', { name: fileAName, exact: true }).click();
+    await member.page.getByTestId('inspector-tab-comments').click();
+    await expect(tlHost).toContainText(editedText);
+    await tlHost.getByRole('button', { name: /編集/ }).first().click();
+
+    let markPatchIntercepted!: () => void;
+    const patchIntercepted = new Promise<void>((resolve) => {
+      markPatchIntercepted = resolve;
+    });
+    let releaseStalePatch!: () => void;
+    const stalePatchReleased = new Promise<void>((resolve) => {
+      releaseStalePatch = resolve;
+    });
+
+    await member.page.route('**/api/comments/*', async (route) => {
+      if (route.request().method() === 'PATCH') {
+        markPatchIntercepted();
+        await stalePatchReleased;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ comment: { id: 'stale-id', body: editedText } }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const stalePatchResponsePromise = member.page.waitForResponse(
+      (res) => res.url().includes('/api/comments/') && res.request().method() === 'PATCH'
+    );
+    await member.page.getByTestId('timeline-comment-edit-input').fill(`${editedText}-inflight`);
+    await member.page.getByTestId('timeline-comment-edit-save').click();
+    await patchIntercepted;
+
+    // Switch to File B while File A's PATCH is still pending, open File B's edit box, and type a draft.
+    await main.getByRole('button', { name: fileBName, exact: true }).click();
+    await member.page.getByTestId('inspector-tab-comments').click();
+    await expect(tlHost).toContainText(fileBComment);
+    await tlHost.getByRole('button', { name: /編集/ }).first().click();
+    const fileBDraft = `FileB保護ドラフト-${shortToken()}`;
+    await member.page.getByTestId('timeline-comment-edit-input').fill(fileBDraft);
+
+    // Let File A's stale PATCH resolve; File B's edit box and draft must stay intact.
+    releaseStalePatch();
+    await stalePatchResponsePromise;
+    await member.page.unroute('**/api/comments/*');
+    await expect(member.page.getByTestId('timeline-comment-edit-box')).toBeVisible();
+    await expect(member.page.getByTestId('timeline-comment-edit-input')).toHaveValue(fileBDraft);
+    await member.page.getByTestId('timeline-comment-edit-box').getByRole('button', { name: 'キャンセル' }).click();
+
     // AC-34: With an active draft in-place on File B, revoking member access causes live sync / refresh to discard composer & entries
     const liveDraft = `失権時破棄ドラフト-${shortToken()}`;
     await member.page.getByTestId('comment-composer-input').fill(liveDraft);

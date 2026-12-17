@@ -617,6 +617,8 @@ itemCommentsRoutes.post('/:itemType/:itemId/timeline/comments', async (c) => {
     nowIso
   );
 
+  const commentSourceEventId = `sub:${await sha256Hex(`${user.id}:${submissionId}`)}`;
+
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
       `INSERT INTO item_timeline_entries (
@@ -636,7 +638,7 @@ itemCommentsRoutes.post('/:itemType/:itemId/timeline/comments', async (c) => {
       actorLabel,
       audience === 'internal' ? '内部メモを投稿しました' : 'コメントを投稿しました',
       normalizedBody,
-      submissionId,
+      commentSourceEventId,
       nowIso,
       nowIso
     ),
