@@ -11,6 +11,8 @@ import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate
 import { createFolder } from '../../src/repositories/folder-repository.js';
 import {
   bumpUserPermissionEpoch,
+  enforceDlpRuleRead,
+  enforceFileGovernanceRead,
   enforceTenantPolicyRead,
   enforceTenantPolicyUpdate,
 } from '../../src/repositories/governance-repository.js';
@@ -586,15 +588,26 @@ describe.skipIf(!ADMIN_URL)(
         expect(inactiveRes.status).toBe(404);
       }
 
-      // 4. Stale expectedAccessEpoch retries once and recovers when sys_admin still authorized, then denies after downgrade!
-      const staleOkRetry = await app.fetch(
+      // 4. Stale expectedAccessEpoch ('0:0' vs current '1:1') fails closed with 409 STALE_CONTEXT (no silent bypass);
+      // matching epoch ('1:1') succeeds.
+      const staleEpochRejected = await app.fetch(
         new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
           headers: headersFor(tenantId, sysAdminNoGrantId, {
             'X-AccessKit-Expected-Epoch': '0:0',
           }),
         })
       );
-      expect(staleOkRetry.status).toBe(200);
+      expect(staleEpochRejected.status).toBe(409);
+      expect(((await staleEpochRejected.json()) as { code?: string }).code).toBe('STALE_CONTEXT');
+
+      const matchingEpochOk = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantId, sysAdminNoGrantId, {
+            'X-AccessKit-Expected-Epoch': '1:1',
+          }),
+        })
+      );
+      expect(matchingEpochOk.status).toBe(200);
 
       // Race test: demote sys_adminNoGrantId -> member and bump permission_epoch between load and finalCheck
       const staleSysAdminSnapshot: OltpAuthUser = {
@@ -677,6 +690,186 @@ describe.skipIf(!ADMIN_URL)(
       expect(((await afterRejectedRead.json()) as { maxLinkExpirationDays: number }).maxLinkExpirationDays).toBe(
         30
       );
+    });
+
+    it('H-1 regression: stale X-AccessKit-Expected-Epoch returns 409 STALE_CONTEXT and deleted principals fail closed pre-retrieval', async () => {
+      const tenantId = `tenant-h1-${crypto.randomUUID().slice(0, 8)}`;
+      const secAdminId = 'u-h1-sec';
+      const sysAdminId = 'u-h1-sys';
+      const dlpRuleId = crypto.randomUUID();
+      const fileId = crypto.randomUUID();
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantId, name: 'H1 Org', slug: tenantId })
+          .execute();
+        await tx.insertInto('tenant_policies').values({ tenant_id: tenantId }).execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: secAdminId,
+              tenant_id: tenantId,
+              email: 'sec@h1.test',
+              display_name: 'Sec Admin',
+              role: 'sec_admin',
+              user_type: 'member',
+            },
+            {
+              id: sysAdminId,
+              tenant_id: tenantId,
+              email: 'sys@h1.test',
+              display_name: 'Sys Admin',
+              role: 'sys_admin',
+              user_type: 'member',
+            },
+          ])
+          .execute();
+
+        const folder = await createFolder(tx, {
+          tenantId,
+          actorId: secAdminId,
+          actorEmail: 'sec@h1.test',
+          parentId: null,
+          name: 'H1Folder',
+        });
+
+        await tx
+          .insertInto('dlp_rules')
+          .values({
+            id: dlpRuleId,
+            tenant_id: tenantId,
+            name: 'Custom Rule',
+            pattern: 'secret-[0-9]{4}',
+            action: 'block',
+            severity: 'high',
+            enabled: true,
+            system_managed: false,
+            owner_id: secAdminId,
+            diagnostic_hint: 'mask-hint',
+          })
+          .execute();
+
+        await tx
+          .insertInto('files')
+          .values({
+            id: fileId,
+            tenant_id: tenantId,
+            folder_id: folder.folderId,
+            name: 'EpochTest.pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '1024',
+            upload_state: 'active',
+            classification: 'internal',
+            created_by: secAdminId,
+            updated_by: secAdminId,
+          })
+          .execute();
+
+        // Bump permission epoch after initial creation so '0:0' is genuinely stale ('0:1' current).
+        await bumpUserPermissionEpoch(tx, tenantId, secAdminId);
+        await bumpUserPermissionEpoch(tx, tenantId, sysAdminId);
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+
+      const staleTenantRead = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantId, sysAdminId, {
+            'X-AccessKit-Expected-Epoch': '0:0',
+          }),
+        })
+      );
+      expect(staleTenantRead.status).toBe(409);
+      expect(((await staleTenantRead.json()) as { code?: string }).code).toBe('STALE_CONTEXT');
+
+      const staleTenantWrite = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          method: 'PATCH',
+          headers: headersFor(tenantId, sysAdminId, {
+            'X-AccessKit-Expected-Epoch': '0:0',
+          }),
+          body: JSON.stringify({ maxLinkExpirationDays: 12 }),
+        })
+      );
+      expect(staleTenantWrite.status).toBe(409);
+      expect(((await staleTenantWrite.json()) as { code?: string }).code).toBe('STALE_CONTEXT');
+
+      const staleDlpRead = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${dlpRuleId}`, {
+          headers: headersFor(tenantId, secAdminId, {
+            'X-AccessKit-Expected-Epoch': '0:0',
+          }),
+        })
+      );
+      expect(staleDlpRead.status).toBe(409);
+      expect(((await staleDlpRead.json()) as { code?: string }).code).toBe('STALE_CONTEXT');
+
+      const staleFileGov = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/files/${fileId}/governance`, {
+          headers: headersFor(tenantId, secAdminId, {
+            'X-AccessKit-Expected-Epoch': '0:0',
+          }),
+        })
+      );
+      expect(staleFileGov.status).toBe(409);
+      expect(((await staleFileGov.json()) as { code?: string }).code).toBe('STALE_CONTEXT');
+
+      // Previously valid initial epoch ('1:1') is now stale after permission_epoch bump ('1:2').
+      const previousEpochRejected = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantId, sysAdminId, {
+            'X-AccessKit-Expected-Epoch': '1:1',
+          }),
+        })
+      );
+      expect(previousEpochRejected.status).toBe(409);
+      expect(((await previousEpochRejected.json()) as { code?: string }).code).toBe(
+        'STALE_CONTEXT'
+      );
+
+      // Matching bumped epoch ('1:2') succeeds.
+      const freshRead = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
+          headers: headersFor(tenantId, sysAdminId, {
+            'X-AccessKit-Expected-Epoch': '1:2',
+          }),
+        })
+      );
+      expect(freshRead.status).toBe(200);
+
+      // Deleted / non-existent principal snapshot MUST fail closed before DB retrieval.
+      const deletedPrincipal: OltpAuthUser = {
+        id: 'u-deleted-not-in-db',
+        tenantId,
+        email: 'deleted@h1.test',
+        role: 'sec_admin',
+        userType: 'member',
+        status: 'active',
+      };
+      const deletedPolicyRefusal = await enforceTenantPolicyRead(appDbHandle.db, {
+        user: deletedPrincipal,
+      });
+      expect(deletedPolicyRefusal.status).toBe('refused');
+      if (deletedPolicyRefusal.status === 'refused') {
+        expect(deletedPolicyRefusal.reasonCode).toBe('INACTIVE');
+      }
+
+      const deletedDlpRefusal = await enforceDlpRuleRead(appDbHandle.db, {
+        user: deletedPrincipal,
+        ruleId: dlpRuleId,
+      });
+      expect(deletedDlpRefusal.status).toBe('refused');
+      if (deletedDlpRefusal.status === 'refused') {
+        expect(deletedDlpRefusal.reasonCode).toBe('INACTIVE');
+      }
+
+      const deletedFileGov = await enforceFileGovernanceRead(appDbHandle.db, {
+        user: deletedPrincipal,
+        fileId,
+      });
+      expect(deletedFileGov.status).toBe('acl_denied');
     });
   }
 );

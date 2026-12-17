@@ -1,7 +1,10 @@
 import { serve } from '@hono/node-server';
+import { pathToFileURL } from 'node:url';
+import { sql, type Kysely } from 'kysely';
 import { PgBoss } from 'pg-boss';
 import { createOltpApp } from './app.js';
 import { createOltpDb } from './db/connection.js';
+import type { OltpDatabase } from './db/types.js';
 import {
   DEFAULT_OUTBOX_CAPACITY_POLICY,
   type OutboxCapacityPolicy,
@@ -81,7 +84,45 @@ function parseBindAddr(): { hostname: string; port: number } {
   return { hostname, port };
 }
 
-async function main(): Promise<void> {
+/**
+ * Fails closed at startup if the PostgreSQL runtime role holds SUPERUSER or
+ * BYPASSRLS privileges that would silently circumvent `FORCE ROW LEVEL SECURITY`
+ * (`DAT-02` / `AC-21`). Set `allowPrivileged: true` only for explicit local overrides.
+ */
+export async function assertNonPrivilegedDbRole(
+  db: Kysely<OltpDatabase>,
+  options?: { allowPrivileged?: boolean }
+): Promise<{ runtimeRole: string; isSuperuser: boolean; bypassRls: boolean }> {
+  const roleRes = await sql<{
+    current_user: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+  }>`
+    SELECT current_user::text AS current_user,
+           r.rolsuper,
+           r.rolbypassrls
+      FROM pg_roles r
+     WHERE r.rolname = current_user
+  `.execute(db);
+
+  const row = roleRes.rows[0];
+  if (!row) {
+    throw new Error('Failed to verify current PostgreSQL role in pg_roles');
+  }
+  const runtimeRole = row.current_user;
+  const isSuperuser = Boolean(row.rolsuper);
+  const bypassRls = Boolean(row.rolbypassrls);
+
+  if ((isSuperuser || bypassRls) && !options?.allowPrivileged) {
+    throw new Error(
+      `Refusing startup with privileged PostgreSQL role "${runtimeRole}" (rolsuper=${isSuperuser}, rolbypassrls=${bypassRls}); use a non-superuser role without BYPASSRLS or set OLTP_ALLOW_PRIVILEGED_DB_ROLE=true`
+    );
+  }
+
+  return { runtimeRole, isSuperuser, bypassRls };
+}
+
+export async function startServer(): Promise<void> {
   const databaseUrl = process.env.OLTP_DATABASE_URL?.trim();
   if (!databaseUrl) {
     throw new Error('OLTP_DATABASE_URL is required');
@@ -99,6 +140,16 @@ async function main(): Promise<void> {
     traceSampleRatio: Number.isFinite(traceSampleRatio) ? traceSampleRatio : 1,
     exportTimeoutMs: parsePositiveIntEnv('OTEL_EXPORTER_OTLP_TIMEOUT_MS', 2_000),
   });
+
+  try {
+    await assertNonPrivilegedDbRole(dbHandle.db, {
+      allowPrivileged: process.env.OLTP_ALLOW_PRIVILEGED_DB_ROLE === 'true',
+    });
+  } catch (err) {
+    await telemetry.shutdown(3_000).catch(() => undefined);
+    await dbHandle.close().catch(() => undefined);
+    throw err;
+  }
 
   const retracedPublisher = createRetracedPublisherFromEnv();
   const auditCapacityPolicy = parseCapacityPolicyFromEnv();
@@ -192,7 +243,10 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown('SIGINT'));
 }
 
-void main().catch((err) => {
-  console.error('[api-oltp] fatal startup error:', err);
-  process.exit(1);
-});
+const entryHref = process.argv[1] ? pathToFileURL(process.argv[1]).href : '';
+if (import.meta.url === entryHref) {
+  void startServer().catch((err) => {
+    console.error('[api-oltp] fatal startup error:', err);
+    process.exit(1);
+  });
+}

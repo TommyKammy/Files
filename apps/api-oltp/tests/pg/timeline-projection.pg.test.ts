@@ -573,5 +573,170 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(deletedItemTimeline.status).toBe(404);
     });
+
+    it('H-2 regression: isolates guest accounts even when users.role is set to sec_admin', async () => {
+      const tenantId = `tenant-tl-guest-${crypto.randomUUID().slice(0, 8)}`;
+      const ownerId = 'u-tl-g-owner';
+      const guestSecAdminId = 'u-tl-g-sec';
+      const fileId = crypto.randomUUID();
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantId, name: 'TL Guest Org', slug: tenantId })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: ownerId,
+              tenant_id: tenantId,
+              email: 'owner@tlg.test',
+              display_name: 'Owner',
+              role: 'member',
+              user_type: 'member',
+            },
+            {
+              id: guestSecAdminId,
+              tenant_id: tenantId,
+              email: 'guestsec@tlg.test',
+              display_name: 'Guest SecAdmin',
+              role: 'sec_admin',
+              user_type: 'guest',
+            },
+          ])
+          .execute();
+
+        const folder = await createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@tlg.test',
+          parentId: null,
+          name: 'GuestTLRoot',
+        });
+
+        await tx
+          .insertInto('files')
+          .values({
+            id: fileId,
+            tenant_id: tenantId,
+            folder_id: folder.folderId,
+            name: 'SharedNoteTarget.pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '128',
+            upload_state: 'active',
+            classification: 'internal',
+            created_by: ownerId,
+            updated_by: ownerId,
+          })
+          .execute();
+
+        // Grant guest sec_admin folder co_owner access to verify guest isolation still blocks internal notes & moderation.
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: folder.folderId,
+            grantee_type: 'user',
+            grantee_id: guestSecAdminId,
+            role: 'co_owner',
+            granted_by: ownerId,
+          })
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+      const ownerHeaders = {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': ownerId,
+      };
+      const guestHeaders = {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': guestSecAdminId,
+      };
+
+      const ownerPublic = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/timeline/comments', {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            itemType: 'file',
+            itemId: fileId,
+            submissionId: crypto.randomUUID(),
+            audience: 'participants',
+            body: { format: 'plain', text: 'Visible to participants' },
+          }),
+        })
+      );
+      expect(ownerPublic.status).toBe(200);
+      const publicReceipt = (await ownerPublic.json()) as { receipt: { entryId: string } };
+
+      const ownerInternal = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/timeline/comments', {
+          method: 'POST',
+          headers: ownerHeaders,
+          body: JSON.stringify({
+            itemType: 'file',
+            itemId: fileId,
+            submissionId: crypto.randomUUID(),
+            audience: 'internal',
+            body: { format: 'plain', text: 'Secret internal staff note' },
+          }),
+        })
+      );
+      expect(ownerInternal.status).toBe(200);
+
+      // Guest with sec_admin role must NOT see internal notes or advertise 'internal' comment audience.
+      const guestPageRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/timeline?itemType=file&itemId=${fileId}`, {
+          headers: guestHeaders,
+        })
+      );
+      expect(guestPageRes.status).toBe(200);
+      const guestPage = (await guestPageRes.json()) as {
+        capabilities: { commentAudiences: string[] };
+        entries: Array<{ audience: string }>;
+      };
+      expect(guestPage.capabilities.commentAudiences).toEqual(['participants']);
+      expect(guestPage.entries).toHaveLength(1);
+      expect(guestPage.entries[0]?.audience).toBe('participants');
+
+      // Guest with sec_admin role cannot post internal note or edit/delete owner's comment.
+      const guestInternalPost = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/timeline/comments', {
+          method: 'POST',
+          headers: guestHeaders,
+          body: JSON.stringify({
+            itemType: 'file',
+            itemId: fileId,
+            submissionId: crypto.randomUUID(),
+            audience: 'internal',
+            body: { format: 'plain', text: 'Should be blocked' },
+          }),
+        })
+      );
+      expect(guestInternalPost.status).toBe(403);
+
+      const guestEditOther = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/timeline/comments/${publicReceipt.receipt.entryId}`, {
+          method: 'PATCH',
+          headers: guestHeaders,
+          body: JSON.stringify({ body: 'Tampered' }),
+        })
+      );
+      expect(guestEditOther.status).toBe(403);
+
+      const guestDeleteOther = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/timeline/comments/${publicReceipt.receipt.entryId}`, {
+          method: 'DELETE',
+          headers: guestHeaders,
+        })
+      );
+      expect(guestDeleteOther.status).toBe(403);
+    });
   }
 );

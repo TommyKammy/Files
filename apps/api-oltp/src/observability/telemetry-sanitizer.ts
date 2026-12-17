@@ -50,6 +50,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/audit/events',
   '/v1/oltp/audit/viewer-token',
   '/v1/oltp/audit/backlog',
+  '/v1/oltp/ops/health',
 ]);
 
 export type SanitizedTelemetryValue = string | number | boolean;
@@ -158,6 +159,7 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (pathOnly === '/v1/oltp/audit/events') return '/v1/oltp/audit/events';
   if (pathOnly === '/v1/oltp/audit/viewer-token') return '/v1/oltp/audit/viewer-token';
   if (pathOnly === '/v1/oltp/audit/backlog') return '/v1/oltp/audit/backlog';
+  if (pathOnly === '/v1/oltp/ops/health') return '/v1/oltp/ops/health';
 
   return 'other';
 }

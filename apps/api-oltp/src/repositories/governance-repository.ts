@@ -236,11 +236,11 @@ async function authorizeGovernancePreFlight(
     params.user.tenantId,
     params.user.id
   );
-  const currentEpoch = initialSubject?.expectedAccessEpoch ?? '0:0';
-  let activeSubject: Subject = initialSubject ?? {
-    principal: toPrincipalSnapshot(params.user, currentEpoch),
-    expectedAccessEpoch: currentEpoch,
-  };
+  if (!initialSubject) {
+    return { allowed: false, reasonCode: 'INACTIVE', staleRetry: false };
+  }
+
+  let activeSubject: Subject = initialSubject;
 
   const evaluate = (subject: Subject, expectedAccessEpoch: string) =>
     authorize(bundle.compiled, {
@@ -270,10 +270,13 @@ async function authorizeGovernancePreFlight(
       params.user.id
     );
     if (!refreshed) {
-      return { allowed: false, reasonCode: 'STALE_CONTEXT', staleRetry: true };
+      return { allowed: false, reasonCode: 'INACTIVE', staleRetry: false };
     }
     activeSubject = refreshed;
-    decision = evaluate(activeSubject, activeSubject.expectedAccessEpoch);
+    decision = evaluate(
+      activeSubject,
+      params.callerExpectedEpoch ?? activeSubject.expectedAccessEpoch
+    );
   }
 
   if (decision.outcome !== 'allow') {
@@ -354,7 +357,7 @@ export async function enforceTenantPolicyRead(
     protection: bundle.tenantPolicyReadProtection,
     resourceId: params.user.tenantId,
     principal: preFlight.subject.principal,
-    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
+    expectedAccessEpoch: params.callerExpectedEpoch ?? preFlight.subject.expectedAccessEpoch,
     signal: params.signal,
     load: async () => {
       return withTenantTransaction(db, params.user.tenantId, async (tx) => {
@@ -437,7 +440,7 @@ export async function enforceTenantPolicyUpdate(
     action: 'tenant_policy_update',
     resourceId: params.user.tenantId,
     principal: preFlight.subject.principal,
-    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
+    expectedAccessEpoch: params.callerExpectedEpoch ?? preFlight.subject.expectedAccessEpoch,
     input: params.input,
     signal: params.signal,
     load: async () => {
@@ -677,7 +680,7 @@ export async function enforceDlpRuleRead(
     protection: bundle.dlpRuleReadProtection,
     resourceId: params.ruleId,
     principal: preFlight.subject.principal,
-    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
+    expectedAccessEpoch: params.callerExpectedEpoch ?? preFlight.subject.expectedAccessEpoch,
     signal: params.signal,
     load: async () => {
       return withTenantTransaction(db, params.user.tenantId, async (tx) => {
@@ -773,7 +776,7 @@ export async function enforceDlpRuleUpdate(
     action: 'dlp_rule_update',
     resourceId: params.ruleId,
     principal: preFlight.subject.principal,
-    expectedAccessEpoch: preFlight.subject.expectedAccessEpoch,
+    expectedAccessEpoch: params.callerExpectedEpoch ?? preFlight.subject.expectedAccessEpoch,
     input: params.input,
     signal: params.signal,
     load: async () => {
@@ -1064,10 +1067,23 @@ export async function enforceFileGovernanceRead(
 
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
   const subject = await loadPrincipalSubject(db, params.user.tenantId, params.user.id);
-  const currentEpoch = subject?.expectedAccessEpoch ?? '0:0';
-  const principal =
-    subject?.principal ?? toPrincipalSnapshot(params.user, currentEpoch);
-  const expectedEpoch = params.callerExpectedEpoch ?? currentEpoch;
+  if (!subject) {
+    return {
+      status: 'accesskit',
+      enforcement: makePreFlightReadRefusal('INACTIVE', false),
+    };
+  }
+  if (
+    params.callerExpectedEpoch !== undefined &&
+    params.callerExpectedEpoch !== subject.expectedAccessEpoch
+  ) {
+    return {
+      status: 'accesskit',
+      enforcement: makePreFlightReadRefusal('STALE_CONTEXT', true),
+    };
+  }
+  const principal = subject.principal;
+  const expectedEpoch = params.callerExpectedEpoch ?? subject.expectedAccessEpoch;
 
   const enforcement = await enforceRead({
     compiled: bundle.compiled,

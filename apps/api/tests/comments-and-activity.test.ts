@@ -11,11 +11,13 @@ const TENANT_ID = 'tenant-ca';
 function authHeaders(
   userId: string,
   role: 'sys_admin' | 'sec_admin' | 'member' = 'member',
-  tenantId = TENANT_ID
+  tenantId = TENANT_ID,
+  userType: 'member' | 'guest' = 'member'
 ): Record<string, string> {
   return {
     'X-Dev-User-Id': userId,
     'X-Dev-User-Role': role,
+    'X-Dev-User-Type': userType,
     'X-Dev-Tenant-Id': tenantId,
     'X-Dev-User-Email': `${userId}@ca.example.com`,
     'Content-Type': 'application/json',
@@ -783,5 +785,54 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
         "UPDATE permissions SET role = 'owner' WHERE id = 'perm-ca-owner-root'"
       ).run();
     }
+
+    // H-2 Edge regression: guest user even with role=sec_admin must not read internal notes or moderate other comments.
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ('ca-guest-sec', 'tenant-ca', 'guest-sec@ca.example.com', 'Guest SecAdmin', 'sec_admin', 'guest', 'active')`
+    ).run();
+    await env.DB.prepare(
+      `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+       VALUES ('perm-ca-guest-sub', 'tenant-ca', 'folder', 'ca-fld-sub', 'user', 'ca-guest-sec', 'co_owner', 'ca-owner')`
+    ).run();
+
+    const guestHeaders = authHeaders('ca-guest-sec', 'sec_admin', TENANT_ID, 'guest');
+    const guestTimelineRes = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline', {
+        headers: guestHeaders,
+      }),
+      testEnv
+    );
+    expect(guestTimelineRes.status).toBe(200);
+    const guestTimelineJson = (await guestTimelineRes.json()) as {
+      capabilities: { commentAudiences: string[] };
+      entries: Array<{ audience: string; id: string }>;
+    };
+    expect(guestTimelineJson.capabilities.commentAudiences).toEqual(['participants']);
+    expect(guestTimelineJson.entries.every((e) => e.audience !== 'internal')).toBe(true);
+
+    const participantCommentId = guestTimelineJson.entries.find(
+      (e) => e.id === actor1Json.receipt.entryId
+    )?.id;
+    expect(participantCommentId).toBe(actor1Json.receipt.entryId);
+
+    const guestPatchOther = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${actor1Json.receipt.entryId}`, {
+        method: 'PATCH',
+        headers: guestHeaders,
+        body: JSON.stringify({ body: 'Guest overwrite attempt' }),
+      }),
+      testEnv
+    );
+    expect(guestPatchOther.status).toBe(403);
+
+    const guestDeleteOther = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${actor1Json.receipt.entryId}`, {
+        method: 'DELETE',
+        headers: guestHeaders,
+      }),
+      testEnv
+    );
+    expect(guestDeleteOther.status).toBe(403);
   });
 });

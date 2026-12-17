@@ -13,6 +13,7 @@ import { withTenantTransaction } from './db/connection.js';
 import type { OltpDatabase } from './db/types.js';
 import {
   can,
+  isTenantAdmin,
   type ClassificationLabel,
 } from './domain/capabilities.js';
 import {
@@ -27,6 +28,7 @@ import {
 } from './observability/telemetry-sanitizer.js';
 import { recordAuditLog } from './outbox/outbox-service.js';
 import {
+  authorizeAuditViewer,
   decodeAuditCursor,
   getAuthorizedAuditBacklog,
   issueAuthorizedRetracedViewerToken,
@@ -322,25 +324,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.get('/health', async (c) => {
     try {
-      const roleRes = await sql<{
-        current_user: string;
-        rolsuper: boolean;
-        rolbypassrls: boolean;
-      }>`
-        SELECT current_user::text AS current_user,
-               r.rolsuper,
-               r.rolbypassrls
-          FROM pg_roles r
-         WHERE r.rolname = current_user
-      `.execute(db);
-
-      const row = roleRes.rows[0];
+      await sql`SELECT 1`.execute(db);
       return c.json({
         status: 'ok',
         profile: 'enterprise_oltp',
-        runtimeRole: row?.current_user ?? 'unknown',
-        isSuperuser: Boolean(row?.rolsuper),
-        bypassRls: Boolean(row?.rolbypassrls),
       });
     } catch {
       return c.json({ status: 'unhealthy', code: 'DB_UNAVAILABLE' }, 503);
@@ -545,8 +532,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               },
             } as const;
           }
-        } else if (user.role === 'member') {
-          // Root folder creation is permitted only for admins.
+        } else if (!isTenantAdmin(user)) {
+          // Root folder creation is permitted only for active non-guest admins.
           return {
             denied: {
               action: 'folder.create_root.denied',
@@ -702,7 +689,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             .executeTakeFirst();
 
           if (srcRow && srcRow.parent_id !== null) {
-            if (user.role === 'member') {
+            if (!isTenantAdmin(user)) {
               return {
                 denied: {
                   action: 'folder.move_root.denied',
@@ -1221,6 +1208,47 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/ops/health', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+
+    try {
+      const diagnostics = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await authorizeAuditViewer(tx, user, callerExpectedEpoch);
+        const roleRes = await sql<{
+          current_user: string;
+          rolsuper: boolean;
+          rolbypassrls: boolean;
+        }>`
+          SELECT current_user::text AS current_user,
+                 r.rolsuper,
+                 r.rolbypassrls
+            FROM pg_roles r
+           WHERE r.rolname = current_user
+        `.execute(tx);
+        const row = roleRes.rows[0];
+        return {
+          status: 'ok' as const,
+          profile: 'enterprise_oltp' as const,
+          runtimeRole: row?.current_user ?? 'unknown',
+          isSuperuser: Boolean(row?.rolsuper),
+          bypassRls: Boolean(row?.rolbypassrls),
+        };
+      });
+      return c.json(diagnostics);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
         );
       }
       throw err;
