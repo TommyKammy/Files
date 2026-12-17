@@ -1,0 +1,52 @@
+name: Enterprise OLTP CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  oltp-pg-foundation:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: files_migrator
+          POSTGRES_PASSWORD: ci_migrator_password
+          POSTGRES_DB: files_oltp_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U files_migrator -d files_oltp_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck & build @files/api-oltp
+        run: |
+          pnpm --filter @files/api-oltp typecheck
+          pnpm --filter @files/api-oltp build
+
+      - name: Run @files/api-oltp unit tests
+        run: pnpm --filter @files/api-oltp test
+
+      - name: Run @files/api-oltp real PostgreSQL integration & RLS tests
+        env:
+          OLTP_PG_ADMIN_URL: postgres://files_migrator:ci_migrator_password@127.0.0.1:5432/files_oltp_ci
+        run: pnpm --filter @files/api-oltp test:pg

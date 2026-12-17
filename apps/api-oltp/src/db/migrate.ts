@@ -1,0 +1,196 @@
+import { Kysely, PostgresDialect, type PostgresPool } from 'kysely';
+import {
+  Migrator,
+  type Migration,
+  type MigrationProvider,
+} from 'kysely/migration';
+import { Pool, type PoolClient } from 'pg';
+import { getConstructionPlans, PgBoss } from 'pg-boss';
+import { OLTP_OUTBOX_QUEUE } from '../outbox/outbox-service.js';
+import * as migration0001 from './migrations/0001_oltp_core_and_rls.js';
+
+const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
+
+class StaticMigrationProvider implements MigrationProvider {
+  async getMigrations(): Promise<Record<string, Migration>> {
+    return {
+      '0001_oltp_core_and_rls': migration0001,
+    };
+  }
+}
+
+function quoteIdent(ident: string): string {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(ident)) {
+    throw new Error(`Invalid SQL identifier: ${ident}`);
+  }
+  return `"${ident}"`;
+}
+
+function quoteLiteral(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+/**
+ * Run application Kysely migrations and install the `pg-boss` schema under the
+ * migrator/admin role, serialized by a PostgreSQL advisory lock.
+ */
+export async function runOltpMigrations(
+  adminPool: Pool,
+  options?: { installPgBoss?: boolean; pgBossSchema?: string }
+): Promise<{ appliedMigrations: string[] }> {
+  const client = await adminPool.connect();
+  try {
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_ADVISORY_LOCK_KEY]);
+
+    // Serialize all migration and pg-boss queries over the single reserved client
+    // so callers passing a bounded `max: 1` pool never deadlock waiting on a 2nd slot.
+    let queryTail: Promise<unknown> = Promise.resolve();
+    const runOnReservedClient = <R extends Record<string, unknown> = Record<string, unknown>>(
+      text: string,
+      values?: ReadonlyArray<unknown>
+    ) => {
+      const exec = queryTail.then(() =>
+        values ? client.query<R>(text, [...values]) : client.query<R>(text)
+      );
+      queryTail = exec.catch(() => {});
+      return exec;
+    };
+
+    const singleClientPool: PostgresPool = {
+      options: {},
+      async connect() {
+        return {
+          query: ((sqlText: string, params?: ReadonlyArray<unknown>) =>
+            runOnReservedClient(sqlText, params)) as unknown as PoolClient['query'],
+          release: () => {},
+        };
+      },
+      async end() {},
+    };
+
+    const adminDb = new Kysely<unknown>({
+      dialect: new PostgresDialect({ pool: singleClientPool }),
+    });
+
+    const migrator = new Migrator({
+      db: adminDb,
+      provider: new StaticMigrationProvider(),
+    });
+
+    const { error, results } = await migrator.migrateToLatest();
+    if (error) {
+      throw error;
+    }
+
+    if (options?.installPgBoss !== false) {
+      const schema = options?.pgBossSchema ?? 'pgboss';
+      const existsRes = await runOnReservedClient<{ reg: string | null }>(
+        'SELECT to_regclass($1)::text AS reg',
+        [`${schema}.job`]
+      );
+      if (!existsRes.rows[0]?.reg) {
+        const ddl = getConstructionPlans(schema);
+        await runOnReservedClient(ddl);
+      }
+
+      // Ensure the outbox dispatch queue exists before runtime roles start.
+      const bossAdmin = new PgBoss({
+        db: {
+          async executeSql(text, values) {
+            const res = await runOnReservedClient(text, values);
+            if (Array.isArray(res)) {
+              return { rows: res.flatMap((r) => r.rows ?? []) };
+            }
+            return { rows: res.rows ?? [] };
+          },
+        },
+        schema,
+        migrate: true,
+        createSchema: false,
+        supervise: false,
+      });
+      const bossErrors: Error[] = [];
+      bossAdmin.on('error', (err) => {
+        bossErrors.push(err);
+      });
+      await bossAdmin.start();
+      try {
+        await bossAdmin.createQueue(OLTP_OUTBOX_QUEUE, {
+          retryLimit: 3,
+          retryDelay: 1,
+          expireInSeconds: 60,
+        });
+      } finally {
+        await bossAdmin.stop({ graceful: true, timeout: 5_000 });
+      }
+      if (bossErrors.length > 0) {
+        throw bossErrors[0];
+      }
+    }
+
+    return {
+      appliedMigrations: (results ?? [])
+        .filter((r) => r.status === 'Success')
+        .map((r) => r.migrationName),
+    };
+  } finally {
+    await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {});
+    client.release();
+  }
+}
+
+/**
+ * Create or update a least-privilege non-superuser, NOBYPASSRLS runtime role
+ * separated from the schema owner/migrator role (`DAT-02` / `AC-21`).
+ */
+export async function provisionAppRuntimeRole(
+  adminPool: Pool,
+  input: {
+    roleName: string;
+    password: string;
+    pgBossSchema?: string;
+  }
+): Promise<void> {
+  const roleIdent = quoteIdent(input.roleName);
+  const pgBossSchema = quoteIdent(input.pgBossSchema ?? 'pgboss');
+  const pwdLiteral = quoteLiteral(input.password);
+
+  await adminPool.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = ${quoteLiteral(input.roleName)}) THEN
+        EXECUTE 'CREATE ROLE ' || ${quoteLiteral(roleIdent)} || ' LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD ' || ${quoteLiteral(pwdLiteral)};
+      ELSE
+        EXECUTE 'ALTER ROLE ' || ${quoteLiteral(roleIdent)} || ' WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION PASSWORD ' || ${quoteLiteral(pwdLiteral)};
+      END IF;
+    END
+    $$;
+  `);
+
+  await adminPool.query(`REVOKE ALL ON SCHEMA public FROM ${roleIdent}`);
+  await adminPool.query(`GRANT USAGE ON SCHEMA public TO ${roleIdent}`);
+  await adminPool.query(
+    `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${roleIdent}`
+  );
+  // Keep migration history owned and readable only by migrator.
+  await adminPool.query(
+    `REVOKE ALL ON TABLE public.kysely_migration, public.kysely_migration_lock FROM ${roleIdent}`
+  );
+
+  const schemaExists = await adminPool.query<{ exists: boolean }>(
+    'SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1) AS exists',
+    [input.pgBossSchema ?? 'pgboss']
+  );
+  if (schemaExists.rows[0]?.exists) {
+    await adminPool.query(`GRANT USAGE ON SCHEMA ${pgBossSchema} TO ${roleIdent}`);
+    await adminPool.query(
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${pgBossSchema} TO ${roleIdent}`
+    );
+    await adminPool.query(
+      `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${pgBossSchema} TO ${roleIdent}`
+    );
+    await adminPool.query(
+      `GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA ${pgBossSchema} TO ${roleIdent}`
+    );
+  }
+}
