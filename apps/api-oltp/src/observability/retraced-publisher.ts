@@ -81,6 +81,52 @@ export function retracedTargetIdOf(scope: {
   return `${part(scope.tenantId)}/${part(scope.targetType)}/${part(scope.targetId)}`;
 }
 
+export interface RetracedStoredEventLike {
+  readonly id?: string;
+  readonly external_id?: string | null;
+  readonly created?: string | null;
+  readonly received?: string | null;
+  readonly fields?: Readonly<Record<string, unknown>> | null;
+}
+
+/**
+ * Deterministic reader-side deduplication for Retraced events.
+ * Stock Retraced (`createEvent`) generates a fresh event ID on retries rather
+ * than enforcing uniqueness on `external_id`, so Retraced consumers deduplicate
+ * logically identical retries by `fields.eventId` / `external_id` (keeping the
+ * earliest recorded occurrence).
+ */
+export function deduplicateRetracedEvents<T extends RetracedStoredEventLike>(
+  events: readonly T[]
+): T[] {
+  const ordered = [...events].sort((a, b) => {
+    const aTime = String(a.received ?? a.created ?? '');
+    const bTime = String(b.received ?? b.created ?? '');
+    if (aTime !== bTime) return aTime.localeCompare(bTime);
+    return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+  });
+
+  const seen = new Set<string>();
+  const deduped: T[] = [];
+  for (const ev of ordered) {
+    const fieldEventId =
+      ev.fields && typeof ev.fields === 'object' && typeof ev.fields.eventId === 'string'
+        ? ev.fields.eventId
+        : undefined;
+    const key = fieldEventId ?? ev.external_id ?? ev.id;
+    if (!key) {
+      deduped.push(ev);
+      continue;
+    }
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    deduped.push(ev);
+  }
+  return deduped;
+}
+
 /**
  * Fail-closed CRUD classification from host audit/outbox event type.
  */
@@ -408,6 +454,9 @@ export function createRetracedPublisher(
         headers: {
           Authorization: `token=${token}`,
           'Content-Type': 'application/json',
+          // Enforce sink-level idempotency when fronted by a proxy supporting Idempotency-Key;
+          // stock Retraced v1 falls back to reader-side dedup via `fields.eventId` / `external_id`.
+          'Idempotency-Key': event.id,
         },
         body: JSON.stringify(built.payload),
         redirect: 'error',

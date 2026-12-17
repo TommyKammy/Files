@@ -94,7 +94,7 @@ async function main() {
 
     console.log(`[test:pg:docker] PostgreSQL ready at 127.0.0.1:${port} (${containerName})`);
 
-    const testRes = run('pnpm', ['exec', 'vitest', 'run', 'tests/pg'], {
+    const testRes = run('pnpm', ['exec', 'vitest', 'run', '--no-file-parallelism', 'tests/pg'], {
       stdio: 'inherit',
       env: {
         ...process.env,

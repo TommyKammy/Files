@@ -14,6 +14,7 @@ import { createOltpTelemetry } from '../../src/observability/otel.js';
 import {
   buildRetracedEventPayload,
   createRetracedPublisher,
+  deduplicateRetracedEvents,
   resolveRetracedCrud,
   retracedTargetIdOf,
 } from '../../src/observability/retraced-publisher.js';
@@ -244,6 +245,9 @@ describe('Retraced event builder & publisher HTTP contract (OBS-02 / AC-27 / AC-
       expect(init?.redirect).toBe('error');
       const headers = init?.headers as Record<string, string>;
       expect(headers.Authorization).toBe(`token=${tokenSecret}`);
+      if (String(url).includes('/event')) {
+        expect(headers['Idempotency-Key']).toBe('evt-1');
+      }
 
       const urlStr = String(url);
       if (urlStr.includes('/event')) {
@@ -365,6 +369,29 @@ describe('Retraced event builder & publisher HTTP contract (OBS-02 / AC-27 / AC-
       pub.publishEvent(rowWithStatus('concurrent')),
     ]);
     expect(maxObservedInFlight).toBeLessThanOrEqual(2);
+
+    // Reader-side deterministic deduplication for append-only Retraced retries.
+    const deduped = deduplicateRetracedEvents([
+      {
+        id: 'retraced-b',
+        external_id: 'evt-dup',
+        received: '2026-12-17T00:00:02.000Z',
+        fields: { eventId: 'evt-dup' },
+      },
+      {
+        id: 'retraced-a',
+        external_id: 'evt-dup',
+        received: '2026-12-17T00:00:01.000Z',
+        fields: { eventId: 'evt-dup' },
+      },
+      {
+        id: 'retraced-c',
+        external_id: 'evt-other',
+        received: '2026-12-17T00:00:03.000Z',
+        fields: { eventId: 'evt-other' },
+      },
+    ]);
+    expect(deduped.map((e) => e.id)).toEqual(['retraced-a', 'retraced-c']);
   });
 });
 

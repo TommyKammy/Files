@@ -11,7 +11,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run tests/unit",
-    "test:pg": "vitest run tests/pg",
+    "test:pg": "vitest run --no-file-parallelism tests/pg",
     "test:pg:docker": "node scripts/run-pg-tests-docker.mjs"
   },
   "dependencies": {

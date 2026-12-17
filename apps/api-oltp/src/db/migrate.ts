@@ -182,10 +182,23 @@ export async function provisionAppRuntimeRole(
   await adminPool.query(
     `REVOKE ALL ON TABLE public.kysely_migration, public.kysely_migration_lock FROM ${roleIdent}`
   );
+  // Provision a minimal NOLOGIN BYPASSRLS owner exclusively for the aggregate-only
+  // `get_outbox_sink_backlog_summary()` function so cross-tenant sink gauges still work
+  // under `FORCE ROW LEVEL SECURITY` even if table migrations ran under a non-BYPASSRLS role.
+  const backlogOwnerIdent = quoteIdent('files_outbox_backlog_owner');
   await adminPool.query(`
     DO $$
     BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'files_outbox_backlog_owner') THEN
+        EXECUTE 'CREATE ROLE ${backlogOwnerIdent.replace(/'/g, "''")} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS NOREPLICATION';
+      ELSE
+        EXECUTE 'ALTER ROLE ${backlogOwnerIdent.replace(/'/g, "''")} WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS NOREPLICATION';
+      END IF;
+      IF to_regclass('public.outbox_events') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.outbox_events TO ${backlogOwnerIdent.replace(/'/g, "''")}';
+      END IF;
       IF to_regprocedure('public.get_outbox_sink_backlog_summary()') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.get_outbox_sink_backlog_summary() OWNER TO ${backlogOwnerIdent.replace(/'/g, "''")}';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.get_outbox_sink_backlog_summary() TO ' || ${quoteLiteral(roleIdent)};
       END IF;
     END

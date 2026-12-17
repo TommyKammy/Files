@@ -20,6 +20,7 @@ import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate
 import { createOltpTelemetry } from '../../src/observability/otel.js';
 import {
   createRetracedPublisher,
+  deduplicateRetracedEvents,
   retracedTargetIdOf,
 } from '../../src/observability/retraced-publisher.js';
 import {
@@ -61,10 +62,12 @@ async function readReqBody(req: http.IncomingMessage): Promise<string> {
 }
 
 interface RetracedStubState {
-  mode: 'ok' | 'down_503' | 'hang';
+  mode: 'ok' | 'down_503' | 'hang' | 'rate_limit_300';
+  dedupMode: 'idempotency_key' | 'append_only';
   enforceViewerTtl: boolean;
   expectedToken: string;
   receivedRawRequests: number;
+  storedEvents: Array<Record<string, unknown>>;
   storedByExternalId: Map<string, Record<string, unknown>>;
   viewerTokenRequests: Array<{ query: string; auth: string | undefined }>;
   server: http.Server;
@@ -73,7 +76,9 @@ interface RetracedStubState {
 }
 
 async function startRetracedStub(expectedToken: string): Promise<RetracedStubState> {
+  const storedEvents: Array<Record<string, unknown>> = [];
   const storedByExternalId = new Map<string, Record<string, unknown>>();
+  const storedByIdemKey = new Map<string, Record<string, unknown>>();
   const viewerTokenRequests: Array<{ query: string; auth: string | undefined }> = [];
 
   const server = http.createServer(async (req, res) => {
@@ -82,6 +87,14 @@ async function startRetracedStub(expectedToken: string): Promise<RetracedStubSta
     if (stub.mode === 'down_503') {
       res.writeHead(503, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'retraced maintenance' }));
+      return;
+    }
+    if (stub.mode === 'rate_limit_300') {
+      res.writeHead(429, {
+        'Content-Type': 'application/json',
+        'Retry-After': '300',
+      });
+      res.end(JSON.stringify({ error: 'rate limited' }));
       return;
     }
     if (stub.mode === 'hang') {
@@ -100,20 +113,29 @@ async function startRetracedStub(expectedToken: string): Promise<RetracedStubSta
       const bodyText = await readReqBody(req);
       const parsed = JSON.parse(bodyText) as Record<string, unknown>;
       const externalId = String(parsed.external_id ?? '');
+      const idemKeyHeader = req.headers['idempotency-key'];
+      const idemKey = typeof idemKeyHeader === 'string' ? idemKeyHeader : '';
 
-      if (storedByExternalId.has(externalId)) {
+      if (stub.dedupMode === 'idempotency_key' && idemKey && storedByIdemKey.has(idemKey)) {
         res.writeHead(409, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'duplicate external_id', external_id: externalId }));
+        res.end(JSON.stringify({ error: 'duplicate idempotency-key', idempotencyKey: idemKey }));
         return;
       }
 
-      const receiptId = crypto.createHash('md5').update(externalId).digest('hex');
+      const receiptId = crypto.randomBytes(16).toString('hex');
       const receiptHash = crypto.createHash('sha256').update(bodyText).digest('hex');
-      storedByExternalId.set(externalId, {
+      const record = {
         ...parsed,
+        id: receiptId,
+        received: new Date().toISOString(),
         receiptId,
         receiptHash,
-      });
+      };
+      storedEvents.push(record);
+      storedByExternalId.set(externalId, record);
+      if (idemKey) {
+        storedByIdemKey.set(idemKey, record);
+      }
 
       res.writeHead(201, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ id: receiptId, hash: receiptHash }));
@@ -150,9 +172,11 @@ async function startRetracedStub(expectedToken: string): Promise<RetracedStubSta
   const addr = server.address() as AddressInfo;
   const stub: RetracedStubState = {
     mode: 'ok',
+    dedupMode: 'idempotency_key',
     enforceViewerTtl: true,
     expectedToken,
     receivedRawRequests: 0,
+    storedEvents,
     storedByExternalId,
     viewerTokenRequests,
     server,
@@ -375,7 +399,9 @@ describe.skipIf(!ADMIN_URL)(
           });
         });
 
-        // 3) Simulate duplicate resend (force status back to pending -> redeliver -> 409 deduplicated).
+        // 3) Simulate duplicate resend under BOTH:
+        //    (a) Idempotency-Key proxy (returns 409)
+        //    (b) Append-only stock Retraced v1 (returns 201 with second raw record; reader deduplicates on fields.eventId)
         await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
           await tx
             .updateTable('outbox_events')
@@ -390,7 +416,62 @@ describe.skipIf(!ADMIN_URL)(
         });
         expect(dupOutcome).toBe('delivered');
         expect(stub.receivedRawRequests).toBe(2);
-        expect(stub.storedByExternalId.size).toBe(1);
+        expect(stub.storedEvents).toHaveLength(1);
+
+        stub.dedupMode = 'append_only';
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          await tx
+            .updateTable('outbox_events')
+            .set({ status: 'pending', lease_token: null, lease_expires_at: null })
+            .where('tenant_id', '=', tenantId)
+            .where('id', '=', created.outboxEventId)
+            .execute();
+        });
+        const appendDupOutcome = await worker.processSingleDispatch({
+          tenantId,
+          outboxEventId: created.outboxEventId,
+        });
+        expect(appendDupOutcome).toBe('delivered');
+        expect(stub.storedEvents).toHaveLength(2);
+        expect(deduplicateRetracedEvents(stub.storedEvents as never[])).toHaveLength(1);
+        stub.dedupMode = 'idempotency_key';
+
+        // 3b) Retry-After (300s) is respected as lower bound even when maxRetryBackoffMs is lower (5s).
+        stub.mode = 'rate_limit_300';
+        const res429 = await app.request('/v1/oltp/folders', {
+          method: 'POST',
+          headers: headersFor(tenantId, adminId),
+          body: JSON.stringify({ parentId: null, name: 'Retry After Folder' }),
+        });
+        expect(res429.status).toBe(201);
+        const created429 = (await res429.json()) as { outboxEventId: string };
+        const rateWorker = new OutboxWorker({
+          db: appDbHandle.db,
+          boss,
+          retryBackoffMs: 100,
+          maxRetryBackoffMs: 5_000,
+          sinks: { retraced: publisher.asOutboxSink() },
+        });
+        const rateOutcome = await rateWorker.processSingleDispatch({
+          tenantId,
+          outboxEventId: created429.outboxEventId,
+        });
+        expect(rateOutcome).toBe('retried');
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const delayCheck = await sql<{ wait_seconds: string }>`
+            SELECT EXTRACT(EPOCH FROM (available_at - now()))::text AS wait_seconds
+              FROM outbox_events
+             WHERE tenant_id = ${tenantId} AND id = ${created429.outboxEventId}
+          `.execute(tx);
+          expect(Number(delayCheck.rows[0]?.wait_seconds ?? 0)).toBeGreaterThan(280);
+          await tx
+            .updateTable('outbox_events')
+            .set({ status: 'delivered', delivered_at: new Date() })
+            .where('tenant_id', '=', tenantId)
+            .where('id', '=', created429.outboxEventId)
+            .execute();
+        });
+        stub.mode = 'ok';
 
         // Verify redrive helper resets dead-letter cleanly if ever dead-lettered.
         const redrove = await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
@@ -443,8 +524,9 @@ describe.skipIf(!ADMIN_URL)(
           sinks: { retraced: publisher.asOutboxSink() },
         });
         await releaseWorker.start();
-        // Wait briefly for releaseWorker to pick up hangCreated, then trigger stop().
-        for (let i = 0; i < 30; i += 1) {
+        // Wait for releaseWorker to pick up hangCreated into processing, then trigger stop().
+        let pickedUp = false;
+        for (let i = 0; i < 60; i += 1) {
           const processing = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
             tx
               .selectFrom('outbox_events')
@@ -453,9 +535,13 @@ describe.skipIf(!ADMIN_URL)(
               .where('id', '=', hangCreated.outboxEventId)
               .executeTakeFirst()
           );
-          if (processing?.status === 'processing') break;
+          if (processing?.status === 'processing') {
+            pickedUp = true;
+            break;
+          }
           await sleep(50);
         }
+        expect(pickedUp).toBe(true);
         await releaseWorker.stop();
 
         await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
@@ -1028,6 +1114,27 @@ describe.skipIf(!ADMIN_URL)(
             .flatMap((sm) => sm.metrics);
           const dlqMetric = metrics.find((m) => m.descriptor.name === 'oltp.outbox.dead_letter');
           expect(Number(dlqMetric?.dataPoints[0]?.value ?? 0)).toBeGreaterThanOrEqual(1);
+
+          // Verify summary function owner is a non-login BYPASSRLS owner isolated from runtime superuser.
+          const ownerInfo = await adminPool.query<{
+            rolname: string;
+            rolsuper: boolean;
+            rolcanlogin: boolean;
+            rolbypassrls: boolean;
+          }>(`
+            SELECT r.rolname, r.rolsuper, r.rolcanlogin, r.rolbypassrls
+              FROM pg_proc p
+              JOIN pg_namespace n ON n.oid = p.pronamespace
+              JOIN pg_roles r ON r.oid = p.proowner
+             WHERE n.nspname = 'public'
+               AND p.proname = 'get_outbox_sink_backlog_summary'
+          `);
+          expect(ownerInfo.rows[0]).toEqual({
+            rolname: 'files_outbox_backlog_owner',
+            rolsuper: false,
+            rolcanlogin: false,
+            rolbypassrls: true,
+          });
         } finally {
           await dlqWorker.stop();
           await dlqBoss.stop({ graceful: false });

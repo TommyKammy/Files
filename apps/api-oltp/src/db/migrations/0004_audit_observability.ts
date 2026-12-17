@@ -65,6 +65,16 @@ export async function up(db: Kysely<unknown>): Promise<void> {
   `.execute(db);
 
   await sql`REVOKE ALL ON FUNCTION public.get_outbox_sink_backlog_summary() FROM PUBLIC`.execute(db);
+  await sql`
+    DO $$
+    BEGIN
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'files_outbox_backlog_owner') THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.outbox_events TO files_outbox_backlog_owner';
+        EXECUTE 'ALTER FUNCTION public.get_outbox_sink_backlog_summary() OWNER TO files_outbox_backlog_owner';
+      END IF;
+    END
+    $$;
+  `.execute(db);
 }
 
 export async function down(db: Kysely<unknown>): Promise<void> {

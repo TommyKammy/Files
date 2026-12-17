@@ -146,15 +146,16 @@ export class OutboxWorker {
   }
 
   private computeRetryDelayMs(attempts: number, retryAfterMs?: number): number {
-    if (this.retryBackoffMs === 0 && !retryAfterMs) {
-      return 0;
+    const serverDelayMs = Math.max(0, Math.min(retryAfterMs ?? 0, 86_400_000));
+    if (this.retryBackoffMs === 0) {
+      return serverDelayMs;
     }
     const exp = Math.min(
       this.maxRetryBackoffMs,
       Math.max(1, this.retryBackoffMs) * 2 ** Math.min(Math.max(0, attempts - 1), 16)
     );
     const jittered = Math.floor(exp / 2 + this.random() * (exp / 2));
-    return Math.max(jittered, Math.min(retryAfterMs ?? 0, this.maxRetryBackoffMs));
+    return Math.max(jittered, serverDelayMs);
   }
 
   private async scheduleRetryDispatchInTx(
