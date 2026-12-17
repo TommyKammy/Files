@@ -392,6 +392,29 @@ describe('Retraced event builder & publisher HTTP contract (OBS-02 / AC-27 / AC-
       },
     ]);
     expect(deduped.map((e) => e.id)).toEqual(['retraced-a', 'retraced-c']);
+
+    // Valid UUIDs whose final 12 characters are all numeric must NOT collapse to '[REDACTED]'.
+    const uuidNum1 = '00000000-0000-4000-8000-123456789012';
+    const uuidNum2 = '00000000-0000-4000-8000-987654321098';
+    const p1 = buildRetracedEventPayload(makeOutboxRow({ id: uuidNum1, operation_id: uuidNum1 }));
+    const p2 = buildRetracedEventPayload(makeOutboxRow({ id: uuidNum2, operation_id: uuidNum2 }));
+    expect(p1.ok && p2.ok).toBe(true);
+    if (p1.ok && p2.ok) {
+      expect(p1.payload.fields.eventId).toBe(uuidNum1);
+      expect(p2.payload.fields.eventId).toBe(uuidNum2);
+      const dedupedNumericUuids = deduplicateRetracedEvents([
+        { id: 'r1', external_id: p1.payload.external_id, fields: p1.payload.fields },
+        { id: 'r2', external_id: p2.payload.external_id, fields: p2.payload.fields },
+      ]);
+      expect(dedupedNumericUuids.map((e) => e.id)).toEqual(['r1', 'r2']);
+    }
+
+    // Even if a legacy event has fields.eventId === '[REDACTED]', external_id still keeps events distinct.
+    const legacyRedacted = deduplicateRetracedEvents([
+      { id: 'r-old-1', external_id: uuidNum1, fields: { eventId: '[REDACTED]' } },
+      { id: 'r-old-2', external_id: uuidNum2, fields: { eventId: '[REDACTED]' } },
+    ]);
+    expect(legacyRedacted.map((e) => e.id)).toEqual(['r-old-1', 'r-old-2']);
   });
 });
 

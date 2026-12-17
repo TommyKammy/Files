@@ -64,6 +64,9 @@ export class OutboxWorker {
   private readonly random: () => number;
   private workerId: string | null = null;
   private backlogRefreshTimer: NodeJS.Timeout | null = null;
+  private pendingBacklogRefreshTimer: NodeJS.Timeout | null = null;
+  private refreshInFlight: Promise<void> | null = null;
+  private lastBacklogRefreshAt = 0;
   private stopController: AbortController = new AbortController();
 
   constructor(options: OutboxWorkerOptions) {
@@ -86,33 +89,69 @@ export class OutboxWorker {
   }
 
   async refreshBacklogGauges(): Promise<void> {
-    if (!this.telemetry) return;
-    try {
-      const rows = await getSinkOutboxBacklogSummary(this.db);
-      const bySink = new Map(rows.map((r) => [r.sink, r]));
-      const allSinks = new Set<string>([...Object.keys(this.sinks), ...bySink.keys()]);
-      for (const sink of allSinks) {
-        const row = bySink.get(sink);
-        this.telemetry.setOutboxSinkBacklogSnapshot(sink, {
-          pending: row?.pendingCount ?? 0,
-          processing: row?.processingCount ?? 0,
-          deadLetter: row?.deadLetterCount ?? 0,
-          oldestPendingAgeMs: row?.oldestPendingAgeMs ?? 0,
-        });
-      }
-    } catch {
-      // Best-effort gauge refresh; never fail worker lifecycle.
+    if (!this.telemetry?.enabled) return;
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
     }
+
+    const run = (async () => {
+      try {
+        const rows = await getSinkOutboxBacklogSummary(this.db);
+        const bySink = new Map(rows.map((r) => [r.sink, r]));
+        const allSinks = new Set<string>([...Object.keys(this.sinks), ...bySink.keys()]);
+        for (const sink of allSinks) {
+          const row = bySink.get(sink);
+          this.telemetry?.setOutboxSinkBacklogSnapshot(sink, {
+            pending: row?.pendingCount ?? 0,
+            processing: row?.processingCount ?? 0,
+            deadLetter: row?.deadLetterCount ?? 0,
+            oldestPendingAgeMs: row?.oldestPendingAgeMs ?? 0,
+          });
+        }
+      } catch {
+        // Best-effort gauge refresh; never fail worker lifecycle.
+      } finally {
+        this.lastBacklogRefreshAt = Date.now();
+        this.refreshInFlight = null;
+      }
+    })();
+
+    this.refreshInFlight = run;
+    return run;
+  }
+
+  private scheduleBacklogRefresh(): void {
+    if (!this.telemetry?.enabled || this.stopController.signal.aborted) {
+      return;
+    }
+    const elapsed = Date.now() - this.lastBacklogRefreshAt;
+    if (elapsed >= this.backlogRefreshIntervalMs) {
+      void this.refreshBacklogGauges();
+      return;
+    }
+    if (this.pendingBacklogRefreshTimer) {
+      return;
+    }
+    const delayMs = Math.max(10, this.backlogRefreshIntervalMs - elapsed);
+    this.pendingBacklogRefreshTimer = setTimeout(() => {
+      this.pendingBacklogRefreshTimer = null;
+      if (!this.stopController.signal.aborted) {
+        void this.refreshBacklogGauges();
+      }
+    }, delayMs);
+    this.pendingBacklogRefreshTimer.unref?.();
   }
 
   async start(): Promise<string> {
     this.stopController = new AbortController();
-    await this.refreshBacklogGauges();
-    if (this.telemetry && !this.backlogRefreshTimer) {
-      this.backlogRefreshTimer = setInterval(() => {
-        void this.refreshBacklogGauges();
-      }, this.backlogRefreshIntervalMs);
-      this.backlogRefreshTimer.unref?.();
+    if (this.telemetry?.enabled) {
+      await this.refreshBacklogGauges();
+      if (!this.backlogRefreshTimer) {
+        this.backlogRefreshTimer = setInterval(() => {
+          void this.refreshBacklogGauges();
+        }, this.backlogRefreshIntervalMs);
+        this.backlogRefreshTimer.unref?.();
+      }
     }
     this.workerId = await this.boss.work<OutboxDispatchPayload>(
       OLTP_OUTBOX_QUEUE,
@@ -138,6 +177,10 @@ export class OutboxWorker {
     if (this.backlogRefreshTimer) {
       clearInterval(this.backlogRefreshTimer);
       this.backlogRefreshTimer = null;
+    }
+    if (this.pendingBacklogRefreshTimer) {
+      clearTimeout(this.pendingBacklogRefreshTimer);
+      this.pendingBacklogRefreshTimer = null;
     }
     if (this.workerId) {
       await this.boss.offWork(OLTP_OUTBOX_QUEUE, { id: this.workerId, wait: true });
@@ -299,7 +342,7 @@ export class OutboxWorker {
           },
         }
       );
-      await this.refreshBacklogGauges();
+      this.scheduleBacklogRefresh();
       spanHandle?.span.end();
     };
 

@@ -106,14 +106,15 @@ export function deduplicateRetracedEvents<T extends RetracedStoredEventLike>(
     return String(a.id ?? '').localeCompare(String(b.id ?? ''));
   });
 
+  const validDedupId = (v: unknown): string | undefined =>
+    typeof v === 'string' && v.length > 0 && v !== '[REDACTED]' ? v : undefined;
+
   const seen = new Set<string>();
   const deduped: T[] = [];
   for (const ev of ordered) {
     const fieldEventId =
-      ev.fields && typeof ev.fields === 'object' && typeof ev.fields.eventId === 'string'
-        ? ev.fields.eventId
-        : undefined;
-    const key = fieldEventId ?? ev.external_id ?? ev.id;
+      ev.fields && typeof ev.fields === 'object' ? validDedupId(ev.fields.eventId) : undefined;
+    const key = validDedupId(ev.external_id) ?? fieldEventId ?? validDedupId(ev.id);
     if (!key) {
       deduped.push(ev);
       continue;
@@ -280,6 +281,9 @@ export function buildRetracedEventPayload(
   for (const [k, v] of Object.entries(scrubbed)) {
     fields[k] = String(v);
   }
+  // Preserve host-generated event/operation IDs verbatim without numeric redaction.
+  fields.eventId = event.id;
+  fields.operationId = event.operation_id;
 
   const createdIso =
     event.created_at instanceof Date

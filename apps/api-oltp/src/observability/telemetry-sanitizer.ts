@@ -14,6 +14,7 @@ const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
 const SAFE_SHORT_CODE_RE = /^[A-Za-z0-9_./:-]{1,64}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const ALLOWED_HTTP_METHODS = new Set(['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'HEAD', 'OPTIONS']);
 const ALLOWED_STATUS_CLASSES = new Set(['1xx', '2xx', '3xx', '4xx', '5xx', 'other']);
@@ -59,6 +60,9 @@ export function isSensitiveKey(key: string): boolean {
 }
 
 export function containsSensitiveValue(value: string): boolean {
+  if (UUID_RE.test(value.trim())) {
+    return false;
+  }
   for (const pattern of SENSITIVE_VALUE_PATTERNS) {
     if (pattern.test(value)) {
       return true;
