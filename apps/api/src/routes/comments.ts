@@ -855,7 +855,9 @@ commentRoutes.patch('/:commentId', async (c) => {
     return c.json({ error: 'Forbidden' }, 403);
   }
 
-  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
+  const isAdmin =
+    user.userType !== 'guest' &&
+    (user.role === 'sys_admin' || user.role === 'sec_admin');
   if (authorId !== user.id && !isAdmin) {
     return c.json({ error: 'Forbidden' }, 403);
   }
@@ -1005,7 +1007,9 @@ commentRoutes.delete('/:commentId', async (c) => {
     return c.json({ error: 'Forbidden' }, 403);
   }
 
-  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
+  const isAdmin =
+    user.userType !== 'guest' &&
+    (user.role === 'sys_admin' || user.role === 'sec_admin');
   if (authorId !== user.id && !isAdmin) {
     return c.json({ error: 'Forbidden' }, 403);
   }

@@ -13,7 +13,13 @@ import {
 import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import type { OltpDatabase } from '../db/types.js';
-import { can, type ClassificationLabel, type ResourceRole } from '../domain/capabilities.js';
+import {
+  can,
+  isTenantAdmin,
+  type ClassificationLabel,
+  type ResourceRole,
+  type UserType,
+} from '../domain/capabilities.js';
 import {
   type AuditScopeSnapshot,
   enqueueOutboxEvent,
@@ -196,12 +202,14 @@ async function readScopeRevision(
 }
 
 export function canUserViewInternalNotes(
-  user: Pick<OltpAuthUser, 'role'>,
+  user: Pick<OltpAuthUser, 'role' | 'status'> & { userType?: UserType },
   effectiveRole: ResourceRole | null
 ): boolean {
+  if (user.status !== 'active' || user.userType === 'guest') {
+    return false;
+  }
   return (
-    user.role === 'sys_admin' ||
-    user.role === 'sec_admin' ||
+    isTenantAdmin(user) ||
     effectiveRole === 'owner' ||
     effectiveRole === 'co_owner'
   );
@@ -209,7 +217,7 @@ export function canUserViewInternalNotes(
 
 export async function verifyActiveTimelineReadAccess(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'> & { userType?: UserType },
   itemType: TimelineItemType,
   itemId: string
 ): Promise<ActiveTimelineAccess> {
@@ -465,7 +473,7 @@ function rowToTimelineEntry(
 
 export async function listTimelinePage(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'> & { userType?: UserType },
   params: {
     itemType: TimelineItemType;
     itemId: string;
@@ -644,7 +652,7 @@ export async function listTimelinePage(
 
 export async function submitTimelineComment(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'> & { userType?: UserType },
   input: {
     itemType: TimelineItemType;
     itemId: string;
@@ -893,7 +901,7 @@ export async function submitTimelineComment(
 
 export async function getTimelineSubmissionStatus(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'> & { userType?: UserType },
   params: {
     itemType: TimelineItemType;
     itemId: string;
@@ -947,7 +955,7 @@ export async function getTimelineSubmissionStatus(
 
 export async function editTimelineComment(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'> & { userType?: UserType },
   input: {
     entryId: string;
     bodyText: unknown;
@@ -982,7 +990,7 @@ export async function editTimelineComment(
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden');
   }
 
-  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
+  const isAdmin = isTenantAdmin(user);
   if (existing.actor_id !== user.id && !isAdmin) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: cannot edit another user comment');
   }
@@ -1070,7 +1078,7 @@ export async function editTimelineComment(
 
 export async function deleteTimelineComment(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'> & { userType?: UserType },
   input: {
     entryId: string;
     actorIp?: string;
@@ -1104,7 +1112,7 @@ export async function deleteTimelineComment(
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden');
   }
 
-  const isAdmin = user.role === 'sys_admin' || user.role === 'sec_admin';
+  const isAdmin = isTenantAdmin(user);
   if (existing.actor_id !== user.id && !isAdmin) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: cannot delete another user comment');
   }

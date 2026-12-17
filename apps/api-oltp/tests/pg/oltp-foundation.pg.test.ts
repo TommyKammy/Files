@@ -2034,5 +2034,277 @@ describe.skipIf(!ADMIN_URL)(
       expect(deletedFolderRestore.allowed).toBe(true);
       expect(deletedFolderRestore.deleted).toBe(true);
     });
+
+    it('H-2 / H-3 / M-1 hardening: blocks guest sec_admin root mutations, revokes soft-deleted ancestor ACL/traversal, and secures /health + /v1/oltp/ops/health', async () => {
+      const tenantId = `tenant-hardening-${crypto.randomUUID().slice(0, 8)}`;
+      const ownerId = 'u-h-owner';
+      const guestSecAdminId = 'u-h-guest-sec';
+      const sysAdminId = 'u-h-sys';
+      const memberId = 'u-h-member';
+
+      let parentFolderId = '';
+      let childFolderId = '';
+      let deepFileId = '';
+      let ownedSubFolderId = '';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantId, name: 'Hardening Org', slug: tenantId })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: ownerId,
+              tenant_id: tenantId,
+              email: 'owner@h.test',
+              display_name: 'Owner',
+              role: 'member',
+              user_type: 'member',
+            },
+            {
+              id: guestSecAdminId,
+              tenant_id: tenantId,
+              email: 'guestsec@h.test',
+              display_name: 'Guest SecAdmin',
+              role: 'sec_admin',
+              user_type: 'guest',
+            },
+            {
+              id: sysAdminId,
+              tenant_id: tenantId,
+              email: 'sys@h.test',
+              display_name: 'SysAdmin',
+              role: 'sys_admin',
+              user_type: 'member',
+            },
+            {
+              id: memberId,
+              tenant_id: tenantId,
+              email: 'member@h.test',
+              display_name: 'Member',
+              role: 'member',
+              user_type: 'member',
+            },
+          ])
+          .execute();
+
+        const parent = await createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@h.test',
+          parentId: null,
+          name: 'ParentA',
+        });
+        parentFolderId = parent.folderId;
+
+        const child = await createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@h.test',
+          parentId: parentFolderId,
+          name: 'ChildB',
+        });
+        childFolderId = child.folderId;
+
+        deepFileId = crypto.randomUUID();
+        await tx
+          .insertInto('files')
+          .values({
+            id: deepFileId,
+            tenant_id: tenantId,
+            folder_id: childFolderId,
+            name: 'InheritedDeep.pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '512',
+            upload_state: 'active',
+            classification: 'internal',
+            created_by: ownerId,
+            updated_by: ownerId,
+          })
+          .execute();
+
+        // Separate folder owned by guestSecAdmin to test H-2 root-promotion denial.
+        const ownedSub = await createFolder(tx, {
+          tenantId,
+          actorId: guestSecAdminId,
+          actorEmail: 'guestsec@h.test',
+          parentId: childFolderId,
+          name: 'GuestOwnedSub',
+        });
+        ownedSubFolderId = ownedSub.folderId;
+
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: parentFolderId,
+            grantee_type: 'user',
+            grantee_id: memberId,
+            role: 'viewer',
+            granted_by: ownerId,
+          })
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+      const headers = (userId: string) => ({
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': userId,
+      });
+
+      // M-1: Unauthenticated /health must not disclose DB role or privilege flags.
+      const healthRes = await app.fetch(new Request('http://127.0.0.1/health'));
+      expect(healthRes.status).toBe(200);
+      const healthJson = (await healthRes.json()) as Record<string, unknown>;
+      expect(healthJson).toEqual({ status: 'ok', profile: 'enterprise_oltp' });
+      expect(healthJson).not.toHaveProperty('runtimeRole');
+      expect(healthJson).not.toHaveProperty('isSuperuser');
+      expect(healthJson).not.toHaveProperty('bypassRls');
+
+      // M-1: Authenticated /v1/oltp/ops/health allows active non-guest admin and denies member & guest sec_admin.
+      const unauthOpsRes = await app.fetch(new Request('http://127.0.0.1/v1/oltp/ops/health'));
+      expect(unauthOpsRes.status).toBe(401);
+
+      const sysOpsRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/ops/health', { headers: headers(sysAdminId) })
+      );
+      expect(sysOpsRes.status).toBe(200);
+      expect(sysOpsRes.headers.get('cache-control')).toBe('private, no-store');
+      expect((await sysOpsRes.json()) as Record<string, unknown>).toMatchObject({
+        status: 'ok',
+        profile: 'enterprise_oltp',
+        runtimeRole: APP_ROLE,
+        isSuperuser: false,
+        bypassRls: false,
+      });
+
+      for (const deniedUser of [memberId, guestSecAdminId]) {
+        const deniedOpsRes = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/ops/health', { headers: headers(deniedUser) })
+        );
+        expect(deniedOpsRes.status).toBe(403);
+      }
+
+      // H-2: Guest with sec_admin role cannot create a root folder or promote a subfolder to root.
+      const guestCreateRoot = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', {
+          method: 'POST',
+          headers: headers(guestSecAdminId),
+          body: JSON.stringify({ parentId: null, name: 'IllegalGuestRoot' }),
+        })
+      );
+      expect(guestCreateRoot.status).toBe(403);
+
+      const guestPromoteRoot = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${ownedSubFolderId}/move`, {
+          method: 'POST',
+          headers: headers(guestSecAdminId),
+          body: JSON.stringify({ newParentId: null }),
+        })
+      );
+      expect(guestPromoteRoot.status).toBe(403);
+
+      // H-3: Before soft-deleting ParentA, member sees ChildB and InheritedDeep.pdf.
+      const beforeFolderList = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/folders', { headers: headers(memberId) })
+      );
+      expect(((await beforeFolderList.json()) as { totalCount: number }).totalCount).toBe(3);
+
+      const beforeFileList = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/files/search', { headers: headers(memberId) })
+      );
+      expect(beforeFileList.status).toBe(200);
+      expect(((await beforeFileList.json()) as { totalCount: number }).totalCount).toBe(1);
+
+      // Soft-delete ParentA -> ChildB (non-null deleted_at=null itself!), GuestOwnedSub, and InheritedDeep.pdf
+      // MUST immediately lose inherited access, path traversal, list visibility, and COUNT(*).
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .updateTable('folders')
+          .set({ deleted_at: new Date() })
+          .where('tenant_id', '=', tenantId)
+          .where('id', '=', parentFolderId)
+          .execute();
+      });
+
+      const checkChildRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/authz/check', {
+          method: 'POST',
+          headers: headers(memberId),
+          body: JSON.stringify({
+            targetType: 'folder',
+            targetId: childFolderId,
+            capability: 'folder.list',
+          }),
+        })
+      );
+      const checkChild = (await checkChildRes.json()) as {
+        allowed: boolean;
+        accessMode: string | null;
+        deleted: boolean;
+      };
+      expect(checkChild).toMatchObject({ allowed: false, accessMode: null, deleted: true });
+
+      const checkFileRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/authz/check', {
+          method: 'POST',
+          headers: headers(memberId),
+          body: JSON.stringify({
+            targetType: 'file',
+            targetId: deepFileId,
+            capability: 'item.preview',
+          }),
+        })
+      );
+      const checkFile = (await checkFileRes.json()) as {
+        allowed: boolean;
+        accessMode: string | null;
+        deleted: boolean;
+      };
+      expect(checkFile).toMatchObject({ allowed: false, accessMode: null, deleted: true });
+
+      // Even for owner with direct child/ancestor permissions, ChildB/File are excluded from active lists (`AC-09`).
+      for (const viewerId of [memberId, ownerId]) {
+        const afterFoldersRes = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/folders', { headers: headers(viewerId) })
+        );
+        const afterFolders = (await afterFoldersRes.json()) as {
+          items: unknown[];
+          totalCount: number;
+        };
+        expect(afterFolders.totalCount).toBe(0);
+        expect(afterFolders.items).toHaveLength(0);
+
+        const afterFilesRes = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/files/search', { headers: headers(viewerId) })
+        );
+        expect(afterFilesRes.status).toBe(200);
+        const afterFiles = (await afterFilesRes.json()) as {
+          items: unknown[];
+          totalCount: number;
+        };
+        expect(afterFiles.totalCount).toBe(0);
+        expect(afterFiles.items).toHaveLength(0);
+      }
+
+      // Direct soft-deleted ParentA remains restorable via `trash.restore` by owner.
+      const parentRestoreRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/authz/check', {
+          method: 'POST',
+          headers: headers(ownerId),
+          body: JSON.stringify({
+            targetType: 'folder',
+            targetId: parentFolderId,
+            capability: 'trash.restore',
+          }),
+        })
+      );
+      expect(await parentRestoreRes.json()).toMatchObject({ allowed: true, deleted: true });
+    });
   }
 );

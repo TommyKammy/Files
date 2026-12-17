@@ -25,6 +25,22 @@ export function pickStricterClassification(
 export type UserRole = 'sys_admin' | 'sec_admin' | 'member';
 export type UserType = 'member' | 'guest';
 
+/**
+ * Tenant admin roles (`sys_admin` / `sec_admin`) only apply to active
+ * non-guest principals; `guest` accounts are isolated from admin surfaces.
+ */
+export function isTenantAdmin(user: {
+  role: UserRole;
+  userType?: UserType;
+  status?: 'active' | 'suspended';
+}): boolean {
+  return (
+    (user.status === undefined || user.status === 'active') &&
+    user.userType !== 'guest' &&
+    (user.role === 'sys_admin' || user.role === 'sec_admin')
+  );
+}
+
 export type ResourceRole =
   | 'owner'
   | 'co_owner'

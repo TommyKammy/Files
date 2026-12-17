@@ -9,7 +9,7 @@ import {
   type TimelineFilter,
   type TimelinePage,
 } from '@timelinekit/core';
-import type { AuthUser, ResourceRole } from '../types/api';
+import type { AuthUser, ResourceRole, UserType } from '../types/api';
 import type { TargetMetadata } from './authorization';
 import type { ItemTargetType } from './item-target-access';
 
@@ -127,9 +127,12 @@ function randomTokenBase64Url(bytes = 32): string {
 }
 
 export function canUserViewInternalTimeline(
-  user: Pick<AuthUser, 'role'>,
+  user: Pick<AuthUser, 'role'> & { userType?: UserType },
   effectiveRole: ResourceRole | null
 ): boolean {
+  if (user.userType === 'guest') {
+    return false;
+  }
   return (
     user.role === 'sys_admin' ||
     user.role === 'sec_admin' ||

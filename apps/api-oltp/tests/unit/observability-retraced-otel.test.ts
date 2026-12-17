@@ -1,3 +1,4 @@
+import type { Kysely } from 'kysely';
 import { describe, expect, it } from 'vitest';
 import {
   AggregationTemporality,
@@ -9,7 +10,8 @@ import {
   SimpleSpanProcessor,
   type SpanExporter,
 } from '@opentelemetry/sdk-trace';
-import type { OutboxEventRow } from '../../src/db/types.js';
+import type { OltpDatabase, OutboxEventRow } from '../../src/db/types.js';
+import { assertNonPrivilegedDbRole } from '../../src/server.js';
 import { createOltpTelemetry } from '../../src/observability/otel.js';
 import {
   buildRetracedEventPayload,
@@ -543,5 +545,41 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
     await expect(telemetry.forceFlush(120)).resolves.toBeUndefined();
     await expect(telemetry.shutdown(120)).resolves.toBeUndefined();
     expect(Date.now() - start).toBeLessThan(1500);
+  });
+
+  it('normalizes /v1/oltp/ops/health and enforces fail-closed DB role privilege check', async () => {
+    expect(normalizeHttpRoute('GET', '/v1/oltp/ops/health')).toBe('/v1/oltp/ops/health');
+
+    const mockDb = (row: { current_user: string; rolsuper: boolean; rolbypassrls: boolean }) =>
+      ({
+        getExecutor: () => ({
+          transformQuery: <T>(node: T) => node,
+          compileQuery: () => ({ sql: '', parameters: [] }),
+          executeQuery: async () => ({ rows: [row] }),
+          withConnectionProvider: () => ({}),
+        }),
+      }) as unknown as Kysely<OltpDatabase>;
+
+    await expect(
+      assertNonPrivilegedDbRole(
+        mockDb({ current_user: 'postgres', rolsuper: true, rolbypassrls: true })
+      )
+    ).rejects.toThrow(/Refusing startup with privileged PostgreSQL role/);
+
+    await expect(
+      assertNonPrivilegedDbRole(
+        mockDb({ current_user: 'bypass_user', rolsuper: false, rolbypassrls: true })
+      )
+    ).rejects.toThrow(/Refusing startup with privileged PostgreSQL role/);
+
+    await expect(
+      assertNonPrivilegedDbRole(
+        mockDb({ current_user: 'files_app_oltp', rolsuper: false, rolbypassrls: false })
+      )
+    ).resolves.toEqual({
+      runtimeRole: 'files_app_oltp',
+      isSuperuser: false,
+      bypassRls: false,
+    });
   });
 });

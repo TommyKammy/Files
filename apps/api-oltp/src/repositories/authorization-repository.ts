@@ -164,6 +164,27 @@ function granteeMatchSql(alias: string, tenantCol: string, userId: string) {
   )`;
 }
 
+function folderHasNoDeletedAncestorSql(
+  folderIdExpr: string,
+  tenantIdExpr: string,
+  strictOnly: boolean
+) {
+  const folderId = sql.raw(folderIdExpr);
+  const tenantId = sql.raw(tenantIdExpr);
+  const depthClause = strictOnly ? sql`AND fc_del.depth > 0` : sql``;
+  return sql<boolean>`NOT EXISTS (
+    SELECT 1
+      FROM folder_closures fc_del
+      JOIN folders anc_del
+        ON anc_del.tenant_id = fc_del.tenant_id
+       AND anc_del.id = fc_del.ancestor_id
+     WHERE fc_del.tenant_id = ${tenantId}
+       AND fc_del.descendant_id = ${folderId}
+       ${depthClause}
+       AND anc_del.deleted_at IS NOT NULL
+  )`;
+}
+
 function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
   const f = sql.raw(folderAlias);
   return sql<boolean>`(
@@ -177,6 +198,7 @@ function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
        WHERE fc.tenant_id = ${f}.tenant_id
          AND fc.ancestor_id = ${f}.id
          AND fc.depth > 0
+         AND ${folderHasNoDeletedAncestorSql('d.id', 'fc.tenant_id', true)}
          AND EXISTS (
            SELECT 1
              FROM permissions p
@@ -199,6 +221,7 @@ function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
          AND fl.deleted_at IS NULL
          AND fl.upload_state = 'active'
          AND fl.folder_id IS NOT NULL
+         AND ${folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false)}
          AND (
            fl.folder_id = ${f}.id
            OR EXISTS (
@@ -217,28 +240,35 @@ function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
 function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
   const fl = sql.raw(fileAlias);
   return sql<boolean>`(
-    EXISTS (
-      SELECT 1
-        FROM permissions p
-       WHERE p.tenant_id = ${fl}.tenant_id
-         AND p.target_type = 'file'
-         AND p.target_id = ${fl}.id
-         AND p.role IN (${DIRECT_FILE_PREVIEW_ROLES_SQL})
-         AND ${granteeMatchSql('p', `${fileAlias}.tenant_id`, userId)}
-    )
-    OR (
-      ${fl}.folder_id IS NOT NULL
-      AND EXISTS (
+    (${fl}.folder_id IS NULL OR ${folderHasNoDeletedAncestorSql(`${fileAlias}.folder_id`, `${fileAlias}.tenant_id`, false)})
+    AND (
+      EXISTS (
         SELECT 1
-          FROM folder_closures fc
-          JOIN permissions p
-            ON p.tenant_id = fc.tenant_id
-           AND p.target_type = 'folder'
-           AND p.target_id = fc.ancestor_id
-         WHERE fc.tenant_id = ${fl}.tenant_id
-           AND fc.descendant_id = ${fl}.folder_id
-           AND p.role IN (${FOLDER_PREVIEW_ROLES_SQL})
-           AND ${granteeMatchSql('p', 'fc.tenant_id', userId)}
+          FROM permissions p
+         WHERE p.tenant_id = ${fl}.tenant_id
+           AND p.target_type = 'file'
+           AND p.target_id = ${fl}.id
+           AND p.role IN (${DIRECT_FILE_PREVIEW_ROLES_SQL})
+           AND ${granteeMatchSql('p', `${fileAlias}.tenant_id`, userId)}
+      )
+      OR (
+        ${fl}.folder_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+            FROM folder_closures fc
+            JOIN folders anc
+              ON anc.tenant_id = fc.tenant_id
+             AND anc.id = fc.ancestor_id
+             AND anc.deleted_at IS NULL
+            JOIN permissions p
+              ON p.tenant_id = fc.tenant_id
+             AND p.target_type = 'folder'
+             AND p.target_id = fc.ancestor_id
+           WHERE fc.tenant_id = ${fl}.tenant_id
+             AND fc.descendant_id = ${fl}.folder_id
+             AND p.role IN (${FOLDER_PREVIEW_ROLES_SQL})
+             AND ${granteeMatchSql('p', 'fc.tenant_id', userId)}
+        )
       )
     )
   )`;
@@ -263,15 +293,30 @@ export async function resolveTargetAccess(
       id: string;
       classification: ClassificationLabel;
       deleted_at: Date | null;
+      ancestor_deleted_at: Date | null;
       roles: string[] | string | null;
       path_reachable: boolean;
     }>`
       SELECT f.id,
              f.classification,
              f.deleted_at,
+             (
+               SELECT MIN(anc_del.deleted_at)
+                 FROM folder_closures fc_del
+                 JOIN folders anc_del
+                   ON anc_del.tenant_id = fc_del.tenant_id
+                  AND anc_del.id = fc_del.ancestor_id
+                WHERE fc_del.tenant_id = f.tenant_id
+                  AND fc_del.descendant_id = f.id
+                  AND fc_del.depth > 0
+                  AND anc_del.deleted_at IS NOT NULL
+             ) AS ancestor_deleted_at,
              COALESCE((
                SELECT array_agg(DISTINCT p.role)
                  FROM folder_closures fc
+                 JOIN folders anc
+                   ON anc.tenant_id = fc.tenant_id
+                  AND anc.id = fc.ancestor_id
                  JOIN permissions p
                    ON p.tenant_id = fc.tenant_id
                   AND p.target_type = 'folder'
@@ -279,9 +324,17 @@ export async function resolveTargetAccess(
                 WHERE fc.tenant_id = f.tenant_id
                   AND fc.descendant_id = f.id
                   AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
+                  AND (
+                    fc.depth = 0
+                    OR (
+                      anc.deleted_at IS NULL
+                      AND ${folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true)}
+                    )
+                  )
              ), ARRAY[]::text[]) AS roles,
              (
                f.deleted_at IS NULL
+               AND ${folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true)}
                AND ${folderHasReachableDescendantSql('f', user.id)}
              ) AS path_reachable
         FROM folders f
@@ -292,6 +345,7 @@ export async function resolveTargetAccess(
     const row = res.rows[0];
     if (!row) return null;
 
+    const effectiveDeletedAt = row.deleted_at ?? row.ancestor_deleted_at;
     const grantedRoles = parsePgRoleArray(row.roles);
     if (grantedRoles.length > 0) {
       const access = synthesizeEffectiveAccess(grantedRoles);
@@ -301,7 +355,7 @@ export async function resolveTargetAccess(
         targetId: row.id,
         folderId: row.id,
         classification: row.classification,
-        deletedAt: row.deleted_at,
+        deletedAt: effectiveDeletedAt,
         accessMode: 'full',
         effectiveRole: access.effectiveRole,
         capabilities: access.capabilities,
@@ -309,14 +363,14 @@ export async function resolveTargetAccess(
       };
     }
 
-    const pathReachable = Boolean(row.path_reachable) && row.deleted_at === null;
+    const pathReachable = Boolean(row.path_reachable) && effectiveDeletedAt === null;
     return {
       exists: true,
       targetType: 'folder',
       targetId: row.id,
       folderId: row.id,
       classification: row.classification,
-      deletedAt: row.deleted_at,
+      deletedAt: effectiveDeletedAt,
       accessMode: pathReachable ? 'path' : null,
       effectiveRole: null,
       capabilities: pathReachable ? ['folder.traverse'] : [],
@@ -329,6 +383,7 @@ export async function resolveTargetAccess(
     folder_id: string | null;
     classification: ClassificationLabel;
     deleted_at: Date | null;
+    ancestor_deleted_at: Date | null;
     upload_state: 'pending' | 'active' | 'failed';
     direct_roles: string[] | string | null;
     inherited_roles: string[] | string | null;
@@ -337,6 +392,19 @@ export async function resolveTargetAccess(
            fl.folder_id,
            fl.classification,
            fl.deleted_at,
+           CASE
+             WHEN fl.folder_id IS NULL THEN NULL
+             ELSE (
+               SELECT MIN(anc_del.deleted_at)
+                 FROM folder_closures fc_del
+                 JOIN folders anc_del
+                   ON anc_del.tenant_id = fc_del.tenant_id
+                  AND anc_del.id = fc_del.ancestor_id
+                WHERE fc_del.tenant_id = fl.tenant_id
+                  AND fc_del.descendant_id = fl.folder_id
+                  AND anc_del.deleted_at IS NOT NULL
+             )
+           END AS ancestor_deleted_at,
            fl.upload_state,
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
@@ -349,6 +417,10 @@ export async function resolveTargetAccess(
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
                FROM folder_closures fc
+               JOIN folders anc
+                 ON anc.tenant_id = fc.tenant_id
+                AND anc.id = fc.ancestor_id
+                AND anc.deleted_at IS NULL
                JOIN permissions p
                  ON p.tenant_id = fc.tenant_id
                 AND p.target_type = 'folder'
@@ -356,6 +428,7 @@ export async function resolveTargetAccess(
               WHERE fl.folder_id IS NOT NULL
                 AND fc.tenant_id = fl.tenant_id
                 AND fc.descendant_id = fl.folder_id
+                AND ${folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false)}
                 AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS inherited_roles
       FROM files fl
@@ -377,7 +450,7 @@ export async function resolveTargetAccess(
     targetId: row.id,
     folderId: row.folder_id,
     classification: row.classification,
-    deletedAt: row.deleted_at,
+    deletedAt: row.deleted_at ?? row.ancestor_deleted_at,
     uploadState: row.upload_state,
     accessMode: access.effectiveRole ? 'full' : null,
     effectiveRole: access.effectiveRole,
@@ -421,6 +494,10 @@ export async function listAuthorizedFolders(
     EXISTS (
       SELECT 1
         FROM folder_closures fc
+        JOIN folders anc
+          ON anc.tenant_id = fc.tenant_id
+         AND anc.id = fc.ancestor_id
+         AND anc.deleted_at IS NULL
         JOIN permissions p
           ON p.tenant_id = fc.tenant_id
          AND p.target_type = 'folder'
@@ -432,11 +509,14 @@ export async function listAuthorizedFolders(
     OR ${folderHasReachableDescendantSql('f', user.id)}
   )`;
 
+  const noDeletedAncestor = folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true);
+
   const countRes = await sql<{ cnt: string }>`
     SELECT COUNT(*)::text AS cnt
       FROM folders f
      WHERE f.tenant_id = ${user.tenantId}
        AND f.deleted_at IS NULL
+       AND ${noDeletedAncestor}
        AND ${parentFilter}
        AND ${visibilityPredicate}
   `.execute(tx);
@@ -468,6 +548,10 @@ export async function listAuthorizedFolders(
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
                FROM folder_closures fc
+               JOIN folders anc
+                 ON anc.tenant_id = fc.tenant_id
+                AND anc.id = fc.ancestor_id
+                AND anc.deleted_at IS NULL
                JOIN permissions p
                  ON p.tenant_id = fc.tenant_id
                 AND p.target_type = 'folder'
@@ -479,6 +563,7 @@ export async function listAuthorizedFolders(
       FROM folders f
      WHERE f.tenant_id = ${user.tenantId}
        AND f.deleted_at IS NULL
+       AND ${noDeletedAncestor}
        AND ${parentFilter}
        AND ${visibilityPredicate}
        ${cursorSql}
@@ -631,6 +716,10 @@ export async function listAndSearchAuthorizedFiles(
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
                FROM folder_closures fc
+               JOIN folders anc
+                 ON anc.tenant_id = fc.tenant_id
+                AND anc.id = fc.ancestor_id
+                AND anc.deleted_at IS NULL
                JOIN permissions p
                  ON p.tenant_id = fc.tenant_id
                 AND p.target_type = 'folder'
@@ -638,6 +727,7 @@ export async function listAndSearchAuthorizedFiles(
               WHERE fl.folder_id IS NOT NULL
                 AND fc.tenant_id = fl.tenant_id
                 AND fc.descendant_id = fl.folder_id
+                AND ${folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false)}
                 AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS inherited_roles
       FROM files fl
@@ -709,6 +799,10 @@ export async function countEffectiveOwners(
          AND p.target_id IN (
            SELECT fc.ancestor_id
              FROM folder_closures fc
+             JOIN folders anc
+               ON anc.tenant_id = fc.tenant_id
+              AND anc.id = fc.ancestor_id
+              AND anc.deleted_at IS NULL
             WHERE fc.tenant_id = ${tenantId}
               AND fc.descendant_id = ${targetId}
          )
@@ -729,6 +823,10 @@ export async function countEffectiveOwners(
            AND p.target_id IN (
              SELECT fc.ancestor_id
                FROM folder_closures fc
+               JOIN folders anc
+                 ON anc.tenant_id = fc.tenant_id
+                AND anc.id = fc.ancestor_id
+                AND anc.deleted_at IS NULL
               WHERE fc.tenant_id = ${tenantId}
                 AND fc.descendant_id = ${folderIdForFile}
            )
