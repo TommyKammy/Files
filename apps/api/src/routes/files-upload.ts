@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { sessionAuthMiddleware } from '../middleware/session-auth';
 import { buildAuditLogStmt } from '../services/audit';
+import { recordItemTimelineActivity } from '../services/timeline-projection';
 import { buildRootFolderDeltaByFolderStmts } from '../services/root-folder-stats';
 import { assertFileNotLocked, FileLockedError } from '../services/file-lock';
 import {
@@ -184,6 +185,18 @@ filesUploadRoutes.post('/upload-complete', async (c) => {
       tenantId: user.tenantId,
       eventKind: 'file.upload_complete',
       scopeFolderIds: [result.file.folder_id],
+    });
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: result.file.id,
+      eventType: 'file.upload_complete',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `「${result.file.name}」をアップロードしました`,
+      metadata: { fileName: result.file.name },
+      sourceEventId: `upload:${result.file.id}:${body.versionId}`,
     });
     await recordGuestAccess(
       c.env.DB,
@@ -469,6 +482,19 @@ filesUploadRoutes.post('/create-office', async (c) => {
       eventKind: 'file.create_office',
       scopeFolderIds: [folderId],
     });
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      eventType: 'file.create_office',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `Office 文書「${name}」を作成しました`,
+      metadata: { fileName: name },
+      sourceEventId: `file.create_office:${fileId}`,
+      nowIso,
+    });
     await recordGuestAccess(c.env.DB, user, 'create_office', 'file', fileId);
 
     const file = await c.env.DB.prepare(
@@ -662,6 +688,18 @@ filesUploadRoutes.delete('/:id', async (c) => {
     seq: extractLastSyncSeq(batchResults),
     eventKind: 'file.soft_delete',
     scopeFolderIds: [currentFile.folder_id],
+  });
+  await recordItemTimelineActivity(c.env.DB, {
+    tenantId: user.tenantId,
+    itemType: 'file',
+    itemId: fileId,
+    eventType: 'file.delete',
+    actorKind: 'user',
+    actorId: user.id,
+    actorLabel: user.displayName ?? user.email,
+    summary: `「${currentFile.name}」をゴミ箱へ移動しました`,
+    sourceEventId: `file.delete:${fileId}:${currentFile.meta_version + 1}`,
+    nowIso,
   });
 
   return c.json({ ok: true, deletedAt: nowIso });

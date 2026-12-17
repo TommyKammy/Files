@@ -8,6 +8,7 @@ import { buildClassificationChangeStatements, resolveFolderClassificationFloor }
 import { type FileRow } from '../../services/file-upload-common';
 import { parseExpectedVersionInput } from '../../services/sync-changes';
 import { emitTenantSyncSignal, extractLastSyncSeq } from '../../services/sync-notifier';
+import { recordItemTimelineActivity } from '../../services/timeline-projection';
 import type { ClassificationLabel } from '../../types/api';
 import type { OidcHonoEnv } from '../../types/oidc';
 import { isClassificationStricter } from '../../utils/classification';
@@ -123,6 +124,19 @@ export function registerFileClassificationRoute(routes: Hono<OidcHonoEnv>) {
           ? 'ai.classification_approved'
           : 'file.classification_updated',
       scopeFolderIds: [file.folder_id],
+    });
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: file.id,
+      eventType: 'file.classification_update',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `機密区分を「${targetLabel}」に更新しました`,
+      metadata: { fromClassification: file.classification, toClassification: targetLabel },
+      sourceEventId: `file.classification:${file.id}:${file.meta_version + 1}:${nowIso}`,
+      nowIso,
     });
 
     const updated = await c.env.DB.prepare('SELECT * FROM files WHERE tenant_id = ? AND id = ?')

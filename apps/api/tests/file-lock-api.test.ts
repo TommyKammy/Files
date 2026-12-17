@@ -1,4 +1,5 @@
 import { applyD1Migrations } from 'cloudflare:test';
+import { validateTimelinePage } from '@timelinekit/core';
 import { env } from 'cloudflare:workers';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../src/index';
@@ -360,6 +361,15 @@ describe('Files Drive lock REST API and WOPI/Drive mutual exclusion', () => {
     expect(body.webEditUrl).toContain(FILE_B);
     expect(body.wopiSessionPath).toContain(FILE_B);
 
+    // Finding 4955698462: A 409 lock conflict must NEVER project a successful file.lock event.
+    const conflictActivities = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM item_timeline_entries
+        WHERE tenant_id = ? AND item_type = 'file' AND item_id = ? AND event_type = 'file.lock'`
+    )
+      .bind(TENANT_ID, FILE_B)
+      .first<{ cnt: number }>();
+    expect(Number(conflictActivities?.cnt ?? 0)).toBe(0);
+
     await app.fetch(
       new Request(
         `http://127.0.0.1:8787/wopi/files/${FILE_B}?access_token=${encodeURIComponent(token)}`,
@@ -494,5 +504,56 @@ describe('Files Drive lock REST API and WOPI/Drive mutual exclusion', () => {
     );
     expect(adminUnlock.status).toBe(200);
     expect(((await adminUnlock.json()) as { released: boolean }).released).toBe(true);
+  });
+
+  it('Finding 4956056570: hashes long client lockId tokens so lock/unlock timeline projections stay <= 256 chars and pass validation', async () => {
+    const testEnv = buildTestEnv();
+    const longLockId = `long-lock-token-${'x'.repeat(304)}`;
+    expect(longLockId.length).toBe(320);
+
+    const lockedRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/files/${FILE_B}/lock`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ lockId: longLockId }),
+      }),
+      testEnv
+    );
+    expect(lockedRes.status).toBe(201);
+
+    const unlockRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/files/${FILE_B}/lock`, {
+        method: 'DELETE',
+        headers: authHeaders(),
+        body: JSON.stringify({ lockId: longLockId }),
+      }),
+      testEnv
+    );
+    expect(unlockRes.status).toBe(200);
+    expect(((await unlockRes.json()) as { released: boolean }).released).toBe(true);
+
+    const timelineRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/items/file/${FILE_B}/timeline`, {
+        headers: authHeaders(),
+      }),
+      testEnv
+    );
+    expect(timelineRes.status).toBe(200);
+    const rawPage = await timelineRes.json();
+    const serialized = JSON.stringify(rawPage);
+    expect(serialized).not.toContain(longLockId);
+
+    const validated = validateTimelinePage(rawPage);
+    expect(validated.ok).toBe(true);
+    if (validated.ok) {
+      const lockEntry = validated.value.entries.find((e) => e.eventType === 'file.lock');
+      const unlockEntry = validated.value.entries.find((e) => e.eventType === 'file.unlock');
+      expect(lockEntry).toBeDefined();
+      expect(unlockEntry).toBeDefined();
+      expect(lockEntry?.source.eventId?.startsWith('lock:')).toBe(true);
+      expect(unlockEntry?.source.eventId?.startsWith('unlock:')).toBe(true);
+      expect((lockEntry?.source.eventId ?? '').length).toBeLessThanOrEqual(256);
+      expect((unlockEntry?.source.eventId ?? '').length).toBeLessThanOrEqual(256);
+    }
   });
 });

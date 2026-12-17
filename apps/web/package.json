@@ -11,6 +11,8 @@
     "deploy:staging": "opennextjs-cloudflare build && opennextjs-cloudflare deploy --env staging"
   },
   "dependencies": {
+    "@timelinekit/core": "file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz",
+    "@timelinekit/element": "file:../../vendor/timelinekit/timelinekit-element-0.4.0.tgz",
     "lucide-react": "^0.460.0",
     "next": "16.4.6",
     "pdfjs-dist": "^4.8.0",

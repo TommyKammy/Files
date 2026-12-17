@@ -14,6 +14,7 @@ import {
 } from '../../services/file-upload-common';
 import { buildSyncChangeStmt, parseExpectedVersionInput } from '../../services/sync-changes';
 import { emitTenantSyncSignal, extractLastSyncSeq } from '../../services/sync-notifier';
+import { recordItemTimelineActivity } from '../../services/timeline-projection';
 import {
   canCreateAtRoot,
   getFolderStructureMode,
@@ -271,6 +272,21 @@ export function registerFileUpdateRoute(routes: Hono<OidcHonoEnv>) {
       seq: extractLastSyncSeq(batchResults),
       eventKind: isMoving ? 'file.moved_out' : 'file.update',
       scopeFolderIds: isMoving ? [file.folder_id, targetFolderId] : [targetFolderId],
+    });
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: file.id,
+      eventType: isMoving ? 'file.move' : 'file.rename',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: isMoving
+        ? `「${nextName}」を移動しました`
+        : `ファイル名を「${nextName}」に変更しました`,
+      metadata: { fromName: file.name, toName: nextName },
+      sourceEventId: `file.update:${file.id}:${nextMetaVersion}`,
+      nowIso,
     });
 
     const updated = await c.env.DB.prepare('SELECT * FROM files WHERE tenant_id = ? AND id = ?')

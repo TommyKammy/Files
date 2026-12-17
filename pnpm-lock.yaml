@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@timelinekit/core': file:./vendor/timelinekit/timelinekit-core-0.4.0.tgz
+
 importers:
 
   .:
@@ -23,6 +26,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@timelinekit/core':
+        specifier: file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz
+        version: file:vendor/timelinekit/timelinekit-core-0.4.0.tgz
       aws4fetch:
         specifier: ^1.0.20
         version: 1.0.20
@@ -51,6 +57,9 @@ importers:
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@4.13.18)
+      '@timelinekit/core':
+        specifier: file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz
+        version: file:vendor/timelinekit/timelinekit-core-0.4.0.tgz
       hono:
         specifier: ^4.13.18
         version: 4.13.18
@@ -79,6 +88,12 @@ importers:
 
   apps/web:
     dependencies:
+      '@timelinekit/core':
+        specifier: file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz
+        version: file:vendor/timelinekit/timelinekit-core-0.4.0.tgz
+      '@timelinekit/element':
+        specifier: file:../../vendor/timelinekit/timelinekit-element-0.4.0.tgz
+        version: file:vendor/timelinekit/timelinekit-element-0.4.0.tgz
       lucide-react:
         specifier: ^0.460.0
         version: 0.460.0(react@19.3.1)
@@ -1358,6 +1373,16 @@ packages:
 
   '@tailwindcss/postcss@4.3.5':
     resolution: {integrity: sha512-FAV37Tlx9wBiT/hkfgVD0Q6CWsP2oUX3lf28nrfjW8+ksILjnpuFulUqWDfNR4/ZiEHHDRBX8DUTzD1Rys687A==}
+
+  '@timelinekit/core@file:vendor/timelinekit/timelinekit-core-0.4.0.tgz':
+    resolution: {integrity: sha512-7P9fFKmEbTISPq2uLmu2wi89alSJ6/K7z95W73WHA3U1kddjMAWleghFzvWMEJgBtv5AMBYBk8mz7t9r4hlARQ==, tarball: file:vendor/timelinekit/timelinekit-core-0.4.0.tgz}
+    version: 0.4.0
+    engines: {node: '>=22.0.0'}
+
+  '@timelinekit/element@file:vendor/timelinekit/timelinekit-element-0.4.0.tgz':
+    resolution: {integrity: sha512-RgoyY0ATKXHHiK6WSa5a3+SATm2gju7cL9TMX19e2nK6410ejzgXjRQ8QM+wjz5ZaNQg9a0uh+o9NpxozkLtGA==, tarball: file:vendor/timelinekit/timelinekit-element-0.4.0.tgz}
+    version: 0.4.0
+    engines: {node: '>=22.0.0'}
 
   '@tsconfig/node18@18.2.8':
     resolution: {integrity: sha512-bxn9vGVfFpyb0cv2JMvTdcfC16kiJy+4p88Ffi9vb4FAmNvhMiMW4BjMlVGEUvrtgDe9DcxPDAoOAcFJBW96IA==}
@@ -4000,6 +4025,12 @@ snapshots:
       '@tailwindcss/oxide': 4.3.5
       postcss: 8.5.33
       tailwindcss: 4.3.5
+
+  '@timelinekit/core@file:vendor/timelinekit/timelinekit-core-0.4.0.tgz': {}
+
+  '@timelinekit/element@file:vendor/timelinekit/timelinekit-element-0.4.0.tgz':
+    dependencies:
+      '@timelinekit/core': file:vendor/timelinekit/timelinekit-core-0.4.0.tgz
 
   '@tsconfig/node18@18.2.8': {}
 

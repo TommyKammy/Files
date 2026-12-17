@@ -24,6 +24,7 @@ export function WorkspaceInspectorOverlay({
   capabilities,
   lock,
   currentUserId,
+  tenantId = null,
   isPrivilegedAdmin = false,
   initialTab,
   syncStore,
@@ -45,6 +46,7 @@ export function WorkspaceInspectorOverlay({
   capabilities?: Capability[];
   lock?: FileLockInfo | null;
   currentUserId?: string | null;
+  tenantId?: string | null;
   isPrivilegedAdmin?: boolean;
   initialTab?: InspectorTab;
   syncStore: WorkspaceSyncStore;
@@ -92,6 +94,7 @@ export function WorkspaceInspectorOverlay({
       canInvitePerms={canAccess(access, 'permission.invite')}
       canVersionHistory={canAccess(access, 'item.preview')}
       currentUserId={currentUserId}
+      tenantId={tenantId}
       isPrivilegedAdmin={isPrivilegedAdmin}
       initialTab={initialTab}
       lock={lock}

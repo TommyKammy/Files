@@ -6,10 +6,13 @@ import {
   listItemActivity,
   listItemComments,
   MAX_COMMENT_LENGTH,
+  MAX_TIMELINE_COMMENT_BYTES,
   parseMentionSegments,
   updateComment,
   validateCommentBody,
+  validateTimelineCommentBody,
 } from '@/lib/files-api/comments-activity';
+import { mapTimelineHttpFailureToProviderError } from '@/lib/files-api/timeline-provider-errors';
 
 test('parseMentionSegments splits @mentions safely without HTML injection', () => {
   assert.deepEqual(parseMentionSegments(''), []);
@@ -46,6 +49,28 @@ test('validateCommentBody trims and enforces 1..2000 character bounds', () => {
 
   const ok = validateCommentBody('  こんにちは @alice  ');
   assert.deepEqual(ok, { valid: true, body: 'こんにちは @alice' });
+});
+
+test('validateTimelineCommentBody aligns edit limits with 8192 UTF-8 byte creation limit', () => {
+  assert.equal(validateTimelineCommentBody('   \n  ').valid, false);
+  const okLongAscii = validateTimelineCommentBody('x'.repeat(2500));
+  assert.deepEqual(okLongAscii, { valid: true, body: 'x'.repeat(2500) });
+
+  // CRLF is normalized to LF without stripping surrounding spaces
+  assert.deepEqual(validateTimelineCommentBody(' a\r\nb '), {
+    valid: true,
+    body: ' a\nb ',
+  });
+
+  // 2731 Japanese characters * 3 UTF-8 bytes = 8193 bytes > MAX_TIMELINE_COMMENT_BYTES (8192)
+  assert.equal(
+    validateTimelineCommentBody('あ'.repeat(2731)).valid,
+    false
+  );
+  assert.equal(
+    new TextEncoder().encode('x'.repeat(MAX_TIMELINE_COMMENT_BYTES)).length,
+    MAX_TIMELINE_COMMENT_BYTES
+  );
 });
 
 test('comments and activity API client functions call expected endpoints', async () => {
@@ -99,4 +124,27 @@ test('comments and activity API client functions call expected endpoints', async
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('mapTimelineHttpFailureToProviderError distinguishes VIEW_CHANGED from CURSOR_EXPIRED and ACCESS_DENIED', () => {
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, 'VIEW_CHANGED', 'Access version changed').code,
+    'VIEW_CHANGED'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, 'CURSOR_EXPIRED', 'Cursor expired').code,
+    'CURSOR_EXPIRED'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, undefined, 'Fallback').code,
+    'CURSOR_EXPIRED'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(409, 'IDEMPOTENCY_CONFLICT', 'Conflict').code,
+    'IDEMPOTENCY_CONFLICT'
+  );
+  assert.equal(
+    mapTimelineHttpFailureToProviderError(403, undefined, 'Denied').code,
+    'ACCESS_DENIED'
+  );
 });

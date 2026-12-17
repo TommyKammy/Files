@@ -8,6 +8,7 @@ import {
   type ClassificationLabel,
 } from '../domain/capabilities.js';
 import { enqueueOutboxEvent, recordAuditLog } from '../outbox/outbox-service.js';
+import { ingestSourceActivityEvent } from './timeline-repository.js';
 
 export const MAX_FOLDER_DEPTH = 20;
 
@@ -318,6 +319,21 @@ export async function createFolder(
     },
     boss
   );
+
+  await ingestSourceActivityEvent(tx, {
+    tenantId: input.tenantId,
+    itemType: 'folder',
+    itemId: folderId,
+    family: 'activity',
+    eventType: 'folder.created',
+    audience: 'participants',
+    actorKind: 'user',
+    actorId: input.actorId,
+    actorLabel: input.actorEmail ?? input.actorId,
+    summary: `フォルダ「${trimmedName}」を作成しました`,
+    sourceName: 'files-oltp',
+    sourceEventId: operationId,
+  });
 
   const result: CreateFolderResult = {
     folderId,
@@ -658,6 +674,21 @@ export async function moveFolderSubtree(
     },
     boss
   );
+
+  await ingestSourceActivityEvent(tx, {
+    tenantId: input.tenantId,
+    itemType: 'folder',
+    itemId: input.folderId,
+    family: 'activity',
+    eventType: 'folder.moved',
+    audience: 'participants',
+    actorKind: 'user',
+    actorId: input.actorId,
+    actorLabel: input.actorEmail ?? input.actorId,
+    summary: `フォルダ「${source.name}」を移動しました`,
+    sourceName: 'files-oltp',
+    sourceEventId: operationId,
+  });
 
   const result: MoveFolderResult = {
     folderId: input.folderId,

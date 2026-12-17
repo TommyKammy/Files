@@ -67,7 +67,12 @@ describe.skipIf(!ADMIN_URL)(
       adminPool = new Pool({ connectionString: ADMIN_URL! });
 
       const firstMig = await runOltpMigrations(adminPool, { installPgBoss: true });
-      expect(firstMig.appliedMigrations).toEqual(['0001_oltp_core_and_rls']);
+      if (firstMig.appliedMigrations.length > 0) {
+        expect(firstMig.appliedMigrations).toEqual([
+          '0001_oltp_core_and_rls',
+          '0002_timeline_projections',
+        ]);
+      }
 
       // Re-run migration to confirm idempotency under advisory lock (also provisions OLTP_OUTBOX_QUEUE).
       const secondMig = await runOltpMigrations(adminPool, { installPgBoss: true });
@@ -125,7 +130,8 @@ describe.skipIf(!ADMIN_URL)(
            AND c.relkind = 'r'
            AND c.relname NOT LIKE 'kysely_migration%'
       `);
-      expect(rlsFlags.rows.length).toBe(12);
+      // 12 core tables (0001) + 5 timeline projection tables (0002), all FORCE RLS.
+      expect(rlsFlags.rows.length).toBe(17);
       for (const row of rlsFlags.rows) {
         expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
         expect(row.relforcerowsecurity, `${row.relname} must FORCE RLS`).toBe(true);

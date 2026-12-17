@@ -11,6 +11,7 @@ import {
   applyActiveFileLockShadow,
   clearActiveFileLockShadow,
 } from '../services/active-file-lock-index';
+import { recordItemTimelineActivity, sha256Hex } from '../services/timeline-projection';
 import type { OidcHonoEnv } from '../types/oidc';
 
 export const fileLockRoutes = new Hono<OidcHonoEnv>();
@@ -140,6 +141,17 @@ fileLockRoutes.post('/:id/lock', async (c) => {
   }
 
   await applyActiveFileLockShadow(c.env.DB, result.lock);
+  await recordItemTimelineActivity(c.env.DB, {
+    tenantId: user.tenantId,
+    itemType: 'file',
+    itemId: fileId,
+    eventType: 'file.lock',
+    actorKind: 'user',
+    actorId: user.id,
+    actorLabel: user.displayName ?? user.email,
+    summary: `「${loaded.file.name}」をロックしました`,
+    sourceEventId: `lock:${await sha256Hex(`${fileId}:${result.lock.lockId}`)}`,
+  });
 
   return c.json(
     {
@@ -194,6 +206,19 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
       );
     }
     await clearActiveFileLockShadow(c.env.DB, fileId, user.tenantId);
+    if (result.released) {
+      await recordItemTimelineActivity(c.env.DB, {
+        tenantId: user.tenantId,
+        itemType: 'file',
+        itemId: fileId,
+        eventType: 'file.unlock',
+        actorKind: 'user',
+        actorId: user.id,
+        actorLabel: user.displayName ?? user.email,
+        summary: `「${loaded.file.name}」のロックを解除しました`,
+        sourceEventId: `unlock:${await sha256Hex(`${fileId}:${lockId}`)}`,
+      });
+    }
     return c.json({ ok: true, released: result.released });
   }
 
@@ -239,5 +264,18 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
     );
   }
   await clearActiveFileLockShadow(c.env.DB, fileId, user.tenantId);
+  if (result.released) {
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      eventType: 'file.unlock',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `「${loaded.file.name}」のロックを解除しました`,
+      sourceEventId: `unlock:${await sha256Hex(`${fileId}:${current.lock.lockId}`)}`,
+    });
+  }
   return c.json({ ok: true, released: result.released });
 });
