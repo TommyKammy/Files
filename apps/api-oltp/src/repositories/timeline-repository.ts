@@ -267,7 +267,14 @@ export async function ingestSourceActivityEvent(
     input.itemId
   );
 
-  if (input.sourceEventId) {
+  const normalizedSourceEventId =
+    input.sourceEventId && input.sourceEventId.trim().length > 0
+      ? input.sourceEventId.length <= LIMITS.identifierCharsMax
+        ? input.sourceEventId
+        : `sha256:${crypto.createHash('sha256').update(input.sourceEventId).digest('hex')}`
+      : null;
+
+  if (normalizedSourceEventId) {
     const existingDedup = await tx
       .selectFrom('timeline_source_dedup')
       .select('entry_id')
@@ -275,7 +282,7 @@ export async function ingestSourceActivityEvent(
       .where('item_type', '=', input.itemType)
       .where('item_id', '=', input.itemId)
       .where('source_name', '=', input.sourceName)
-      .where('source_event_id', '=', input.sourceEventId)
+      .where('source_event_id', '=', normalizedSourceEventId)
       .executeTakeFirst();
     if (existingDedup) {
       return { entryId: existingDedup.entry_id, deduplicated: true };
@@ -310,12 +317,12 @@ export async function ingestSourceActivityEvent(
         ? (input.changes as unknown as Record<string, unknown>[])
         : null,
       source_name: input.sourceName,
-      source_event_id: input.sourceEventId ?? null,
+      source_event_id: normalizedSourceEventId,
       occurred_at: input.occurredAt ?? null,
     })
     .execute();
 
-  if (input.sourceEventId) {
+  if (normalizedSourceEventId) {
     await tx
       .insertInto('timeline_source_dedup')
       .values({
@@ -323,7 +330,7 @@ export async function ingestSourceActivityEvent(
         item_type: input.itemType,
         item_id: input.itemId,
         source_name: input.sourceName,
-        source_event_id: input.sourceEventId,
+        source_event_id: normalizedSourceEventId,
         entry_id: entryId,
       })
       .execute();

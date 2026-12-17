@@ -318,7 +318,14 @@ export async function recordItemTimelineActivity(
   const safeMeta = sanitizeUserActivityMetadata(input.metadata);
   const metadataJson = safeMeta ? JSON.stringify(safeMeta) : null;
 
-  if (input.sourceEventId) {
+  const normalizedSourceEventId =
+    input.sourceEventId && input.sourceEventId.trim().length > 0
+      ? input.sourceEventId.length <= LIMITS.identifierCharsMax
+        ? input.sourceEventId
+        : `sha256:${await sha256Hex(input.sourceEventId)}`
+      : null;
+
+  if (normalizedSourceEventId) {
     const batchResults = await db.batch([
       db
         .prepare(
@@ -338,7 +345,7 @@ export async function recordItemTimelineActivity(
           input.itemType,
           input.itemId,
           sourceName,
-          input.sourceEventId,
+          normalizedSourceEventId,
           candidateEntryId,
           nowIso
         ),
@@ -379,7 +386,7 @@ export async function recordItemTimelineActivity(
           input.summary,
           metadataJson,
           sourceName,
-          input.sourceEventId,
+          normalizedSourceEventId,
           nowIso,
           nowIso,
           input.tenantId,
@@ -389,7 +396,7 @@ export async function recordItemTimelineActivity(
           input.itemType,
           input.itemId,
           sourceName,
-          input.sourceEventId,
+          normalizedSourceEventId,
           candidateEntryId
         ),
       db
@@ -425,7 +432,7 @@ export async function recordItemTimelineActivity(
           input.itemType,
           input.itemId,
           sourceName,
-          input.sourceEventId
+          normalizedSourceEventId
         ),
     ]);
 

@@ -11,7 +11,7 @@ import {
   applyActiveFileLockShadow,
   clearActiveFileLockShadow,
 } from '../services/active-file-lock-index';
-import { recordItemTimelineActivity } from '../services/timeline-projection';
+import { recordItemTimelineActivity, sha256Hex } from '../services/timeline-projection';
 import type { OidcHonoEnv } from '../types/oidc';
 
 export const fileLockRoutes = new Hono<OidcHonoEnv>();
@@ -150,7 +150,7 @@ fileLockRoutes.post('/:id/lock', async (c) => {
     actorId: user.id,
     actorLabel: user.displayName ?? user.email,
     summary: `「${loaded.file.name}」をロックしました`,
-    sourceEventId: `lock:${fileId}:${result.lock.lockId}`,
+    sourceEventId: `lock:${await sha256Hex(`${fileId}:${result.lock.lockId}`)}`,
   });
 
   return c.json(
@@ -216,7 +216,7 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
         actorId: user.id,
         actorLabel: user.displayName ?? user.email,
         summary: `「${loaded.file.name}」のロックを解除しました`,
-        sourceEventId: `unlock:${fileId}:${lockId}`,
+        sourceEventId: `unlock:${await sha256Hex(`${fileId}:${lockId}`)}`,
       });
     }
     return c.json({ ok: true, released: result.released });
@@ -274,7 +274,7 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
       actorId: user.id,
       actorLabel: user.displayName ?? user.email,
       summary: `「${loaded.file.name}」のロックを解除しました`,
-      sourceEventId: `unlock:${fileId}:${current.lock.lockId}`,
+      sourceEventId: `unlock:${await sha256Hex(`${fileId}:${current.lock.lockId}`)}`,
     });
   }
   return c.json({ ok: true, released: result.released });
