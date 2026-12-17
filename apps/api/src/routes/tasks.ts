@@ -10,6 +10,7 @@ import {
   type ItemTargetType,
 } from '../services/item-target-access';
 import { createUserNotification } from '../services/notifications';
+import { recordItemTimelineActivity } from '../services/timeline-projection';
 import type { OidcHonoEnv } from '../types/oidc';
 
 export type TaskStatus = 'open' | 'approved' | 'rejected' | 'completed';
@@ -300,6 +301,19 @@ itemTasksRoutes.post('/:itemType/:itemId/tasks', async (c) => {
     },
     c.env
   );
+  await recordItemTimelineActivity(c.env.DB, {
+    tenantId: user.tenantId,
+    itemType,
+    itemId,
+    eventType: 'task.create',
+    actorKind: 'user',
+    actorId: user.id,
+    actorLabel: user.displayName ?? user.email,
+    summary: `タスク「${title}」を作成しました`,
+    metadata: { taskId },
+    sourceEventId: `task.create:${taskId}`,
+    nowIso,
+  });
 
   const created = await fetchTaskById(c.env.DB, user.tenantId, taskId);
   return c.json(
@@ -496,6 +510,20 @@ taskRoutes.patch('/:taskId', async (c) => {
       c.env
     );
   }
+
+  await recordItemTimelineActivity(c.env.DB, {
+    tenantId: user.tenantId,
+    itemType: existing.item_type,
+    itemId: existing.item_id,
+    eventType: 'task.update',
+    actorKind: 'user',
+    actorId: user.id,
+    actorLabel: user.displayName ?? user.email,
+    summary: `タスク「${existing.title}」の状態を「${nextStatus}」に更新しました`,
+    metadata: { taskId, status: nextStatus },
+    sourceEventId: `task.update:${taskId}:${nowIso}`,
+    nowIso,
+  });
 
   const updated = await fetchTaskById(c.env.DB, user.tenantId, taskId);
   return c.json({

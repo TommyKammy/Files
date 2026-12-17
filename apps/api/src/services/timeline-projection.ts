@@ -28,6 +28,7 @@ export const USER_ACTIVITY_LABELS: Record<string, string> = {
   'file.upload': 'ファイルをアップロード',
   'file.upload_complete': 'ファイルをアップロード',
   'file.version_upload': '新しい版をアップロード',
+  'file.version_restore': '過去の版を復元',
   'file.create_office': 'Office 文書を作成',
   'file.download': 'ファイルをダウンロード',
   'file.preview': 'ファイルをプレビュー',
@@ -37,6 +38,7 @@ export const USER_ACTIVITY_LABELS: Record<string, string> = {
   'file.delete': 'ファイルをゴミ箱へ移動',
   'file.restore': 'ファイルを復元',
   'file.classification_update': '機密区分を変更',
+  'file.classification_updated': '機密区分を変更',
   'file.lock': 'ファイルをロック',
   'file.unlock': 'ロックを解除',
   'folder.create': 'フォルダを作成',
@@ -308,80 +310,186 @@ export async function recordItemTimelineActivity(
 ): Promise<{ entryId: string; deduplicated: boolean }> {
   const nowIso = input.nowIso ?? new Date().toISOString();
   const sourceName = input.sourceName ?? 'files-api';
-  if (input.sourceEventId) {
-    const dedup = await db
-      .prepare(
-        `SELECT entry_id
-           FROM item_timeline_source_dedup
-          WHERE tenant_id = ? AND item_type = ? AND item_id = ? AND source_name = ? AND source_event_id = ?`
-      )
-      .bind(input.tenantId, input.itemType, input.itemId, sourceName, input.sourceEventId)
-      .first<{ entry_id: string }>();
-    if (dedup) {
-      return { entryId: dedup.entry_id, deduplicated: true };
-    }
-  }
-
-  const { seq } = await ensureAndAllocateSeq(
-    db,
-    input.tenantId,
-    input.itemType,
-    input.itemId,
-    nowIso
-  );
-  const entryId = crypto.randomUUID();
+  const candidateEntryId = crypto.randomUUID();
+  const audience = input.audience ?? 'participants';
+  const actorKind = input.actorKind ?? 'user';
+  const actorId = input.actorId ?? null;
+  const actorLabel = input.actorLabel || 'システム';
   const safeMeta = sanitizeUserActivityMetadata(input.metadata);
   const metadataJson = safeMeta ? JSON.stringify(safeMeta) : null;
 
-  await db
-    .prepare(
-      `INSERT INTO item_timeline_entries (
-         id, tenant_id, item_type, item_id, seq, projection_version,
-         family, event_type, audience, content_state,
-         actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
-         source_name, source_event_id, recorded_at, occurred_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 1, 'activity', ?, ?, 'visible', ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL, ?)`
-    )
-    .bind(
-      entryId,
-      input.tenantId,
-      input.itemType,
-      input.itemId,
-      seq,
-      input.eventType,
-      input.audience ?? 'participants',
-      input.actorKind ?? 'user',
-      input.actorId ?? null,
-      input.actorLabel || 'システム',
-      input.summary,
-      metadataJson,
-      sourceName,
-      input.sourceEventId ?? null,
-      nowIso,
-      nowIso
-    )
-    .run();
-
   if (input.sourceEventId) {
-    await db
-      .prepare(
-        `INSERT OR IGNORE INTO item_timeline_source_dedup (
-           tenant_id, item_type, item_id, source_name, source_event_id, entry_id, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(
-        input.tenantId,
-        input.itemType,
-        input.itemId,
-        sourceName,
-        input.sourceEventId,
-        entryId,
-        nowIso
-      )
-      .run();
+    const batchResults = await db.batch([
+      db
+        .prepare(
+          `INSERT INTO item_timeline_scopes (tenant_id, item_type, item_id, next_seq, projection_epoch, updated_at)
+           VALUES (?, ?, ?, 1, 1, ?)
+           ON CONFLICT (tenant_id, item_type, item_id) DO NOTHING`
+        )
+        .bind(input.tenantId, input.itemType, input.itemId, nowIso),
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO item_timeline_source_dedup (
+             tenant_id, item_type, item_id, source_name, source_event_id, entry_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          input.tenantId,
+          input.itemType,
+          input.itemId,
+          sourceName,
+          input.sourceEventId,
+          candidateEntryId,
+          nowIso
+        ),
+      db
+        .prepare(
+          `INSERT INTO item_timeline_entries (
+             id, tenant_id, item_type, item_id, seq, projection_version,
+             family, event_type, audience, content_state,
+             actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
+             source_name, source_event_id, recorded_at, occurred_at, updated_at
+           )
+           SELECT ?, s.tenant_id, s.item_type, s.item_id, s.next_seq, 1,
+                  'activity', ?, ?, 'visible',
+                  ?, ?, ?, ?, NULL, NULL, ?,
+                  ?, ?, ?, NULL, ?
+             FROM item_timeline_scopes s
+            WHERE s.tenant_id = ?
+              AND s.item_type = ?
+              AND s.item_id = ?
+              AND EXISTS (
+                SELECT 1
+                  FROM item_timeline_source_dedup d
+                 WHERE d.tenant_id = ?
+                   AND d.item_type = ?
+                   AND d.item_id = ?
+                   AND d.source_name = ?
+                   AND d.source_event_id = ?
+                   AND d.entry_id = ?
+              )`
+        )
+        .bind(
+          candidateEntryId,
+          input.eventType,
+          audience,
+          actorKind,
+          actorId,
+          actorLabel,
+          input.summary,
+          metadataJson,
+          sourceName,
+          input.sourceEventId,
+          nowIso,
+          nowIso,
+          input.tenantId,
+          input.itemType,
+          input.itemId,
+          input.tenantId,
+          input.itemType,
+          input.itemId,
+          sourceName,
+          input.sourceEventId,
+          candidateEntryId
+        ),
+      db
+        .prepare(
+          `UPDATE item_timeline_scopes
+              SET next_seq = next_seq + 1, updated_at = ?
+            WHERE tenant_id = ?
+              AND item_type = ?
+              AND item_id = ?
+              AND EXISTS (
+                SELECT 1
+                  FROM item_timeline_entries e
+                 WHERE e.id = ?
+                   AND e.tenant_id = ?
+              )`
+        )
+        .bind(
+          nowIso,
+          input.tenantId,
+          input.itemType,
+          input.itemId,
+          candidateEntryId,
+          input.tenantId
+        ),
+      db
+        .prepare(
+          `SELECT entry_id
+             FROM item_timeline_source_dedup
+            WHERE tenant_id = ? AND item_type = ? AND item_id = ? AND source_name = ? AND source_event_id = ?`
+        )
+        .bind(
+          input.tenantId,
+          input.itemType,
+          input.itemId,
+          sourceName,
+          input.sourceEventId
+        ),
+    ]);
+
+    const winnerRow = (batchResults[4]?.results?.[0] ?? null) as
+      | { entry_id: string }
+      | null;
+    const winnerId = winnerRow?.entry_id ?? candidateEntryId;
+    return {
+      entryId: winnerId,
+      deduplicated: winnerId !== candidateEntryId,
+    };
   }
 
-  return { entryId, deduplicated: false };
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO item_timeline_scopes (tenant_id, item_type, item_id, next_seq, projection_epoch, updated_at)
+         VALUES (?, ?, ?, 1, 1, ?)
+         ON CONFLICT (tenant_id, item_type, item_id) DO NOTHING`
+      )
+      .bind(input.tenantId, input.itemType, input.itemId, nowIso),
+    db
+      .prepare(
+        `INSERT INTO item_timeline_entries (
+           id, tenant_id, item_type, item_id, seq, projection_version,
+           family, event_type, audience, content_state,
+           actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
+           source_name, source_event_id, recorded_at, occurred_at, updated_at
+         )
+         SELECT ?, s.tenant_id, s.item_type, s.item_id, s.next_seq, 1,
+                'activity', ?, ?, 'visible',
+                ?, ?, ?, ?, NULL, NULL, ?,
+                ?, NULL, ?, NULL, ?
+           FROM item_timeline_scopes s
+          WHERE s.tenant_id = ?
+            AND s.item_type = ?
+            AND s.item_id = ?`
+      )
+      .bind(
+        candidateEntryId,
+        input.eventType,
+        audience,
+        actorKind,
+        actorId,
+        actorLabel,
+        input.summary,
+        metadataJson,
+        sourceName,
+        nowIso,
+        nowIso,
+        input.tenantId,
+        input.itemType,
+        input.itemId
+      ),
+    db
+      .prepare(
+        `UPDATE item_timeline_scopes
+            SET next_seq = next_seq + 1, updated_at = ?
+          WHERE tenant_id = ? AND item_type = ? AND item_id = ?`
+      )
+      .bind(nowIso, input.tenantId, input.itemType, input.itemId),
+  ]);
+
+  return { entryId: candidateEntryId, deduplicated: false };
 }
 
 function rowToEdgeTimelineEntry(row: TimelineEntryRow): TimelineEntry {

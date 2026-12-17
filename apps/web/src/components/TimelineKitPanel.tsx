@@ -1,13 +1,16 @@
 'use client';
 
-import type { TimelineKitElement } from '@timelinekit/element';
+import type {
+  TimelineKitElement,
+  TimelineSubmissionHandle,
+} from '@timelinekit/element';
 import { Check, Loader2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   deleteComment,
-  MAX_COMMENT_LENGTH,
+  MAX_TIMELINE_COMMENT_BYTES,
   updateComment,
-  validateCommentBody,
+  validateTimelineCommentBody,
   type ItemTargetType,
 } from '@/lib/files-api/comments-activity';
 import { createFilesTimelineProvider } from '@/lib/files-api/timeline-provider';
@@ -41,6 +44,8 @@ export function TimelineKitPanel({
     id: string;
     body: string;
   } | null>(null);
+  const editingEntryIdRef = useRef<string | null>(null);
+  editingEntryIdRef.current = editingEntry?.id ?? null;
   const [savingEdit, setSavingEdit] = useState(false);
 
   const viewerKey = `${currentUserId ?? 'anonymous'}:${effectiveRole ?? 'none'}:${isPrivilegedAdmin ? 'admin' : 'member'}`;
@@ -117,7 +122,67 @@ export function TimelineKitPanel({
     if (!contextValue || !hostRef.current) return;
     let cancelled = false;
     let mountedEl: TimelineKitElement | null = null;
+    let unsubscribeController: (() => void) | null = null;
+    let subscribedHandle: TimelineSubmissionHandle | null = null;
+    let lastAccessGen: number | null = null;
+    let lastSessionGen: number | null = null;
     const container = hostRef.current;
+
+    const handleControllerState = (
+      state: ReturnType<TimelineSubmissionHandle['getState']>
+    ) => {
+      if (
+        (lastAccessGen !== null && state.generations.access !== lastAccessGen) ||
+        (lastSessionGen !== null && state.generations.session !== lastSessionGen)
+      ) {
+        setEditingEntry(null);
+        setActionError(null);
+      }
+      lastAccessGen = state.generations.access;
+      lastSessionGen = state.generations.session;
+
+      if (
+        state.phase === 'destroyed' ||
+        (state.phase === 'error' &&
+          (state.error?.code === 'ACCESS_DENIED' ||
+            state.error?.code === 'SESSION_EXPIRED' ||
+            state.error?.code === 'VIEW_CHANGED'))
+      ) {
+        setEditingEntry(null);
+      } else if (state.phase === 'ready' && editingEntryIdRef.current) {
+        const stillVisible = state.entries.some(
+          (entry) =>
+            entry.id === editingEntryIdRef.current &&
+            entry.contentState === 'visible'
+        );
+        if (!stillVisible) {
+          setEditingEntry(null);
+        }
+      }
+    };
+
+    const syncControllerSubscription = () => {
+      if (!mountedEl) return;
+      const handle = mountedEl.submissionController;
+      if (!handle || handle === subscribedHandle) return;
+      unsubscribeController?.();
+      subscribedHandle = handle;
+      const initialState = handle.getState();
+      lastAccessGen = initialState.generations.access;
+      lastSessionGen = initialState.generations.session;
+      unsubscribeController = handle.subscribe(handleControllerState);
+    };
+
+    const onTimelineError = (event: Event) => {
+      const code = (event as CustomEvent<{ code?: string }>).detail?.code;
+      if (
+        code === 'ACCESS_DENIED' ||
+        code === 'SESSION_EXPIRED' ||
+        code === 'VIEW_CHANGED'
+      ) {
+        setEditingEntry(null);
+      }
+    };
 
     async function mount() {
       await import('@timelinekit/element/define');
@@ -167,10 +232,14 @@ export function TimelineKitPanel({
             : undefined,
       });
       el.entryActions = entryActionsResolver;
+      el.addEventListener('timeline-ready', syncControllerSubscription);
+      el.addEventListener('timeline-state-change', syncControllerSubscription);
+      el.addEventListener('timeline-error', onTimelineError);
 
       container.replaceChildren(el);
       elementRef.current = el;
       mountedEl = el;
+      syncControllerSubscription();
       setReady(true);
     }
 
@@ -179,7 +248,13 @@ export function TimelineKitPanel({
     return () => {
       cancelled = true;
       setReady(false);
+      unsubscribeController?.();
+      unsubscribeController = null;
+      subscribedHandle = null;
       if (mountedEl) {
+        mountedEl.removeEventListener('timeline-ready', syncControllerSubscription);
+        mountedEl.removeEventListener('timeline-state-change', syncControllerSubscription);
+        mountedEl.removeEventListener('timeline-error', onTimelineError);
         mountedEl.destroy();
         mountedEl.remove();
       }
@@ -206,7 +281,7 @@ export function TimelineKitPanel({
 
   const handleSaveEdit = async () => {
     if (!editingEntry) return;
-    const check = validateCommentBody(editingEntry.body);
+    const check = validateTimelineCommentBody(editingEntry.body);
     if (!check.valid) {
       setActionError(check.error);
       return;
@@ -262,7 +337,7 @@ export function TimelineKitPanel({
               )
             }
             rows={3}
-            maxLength={MAX_COMMENT_LENGTH}
+            aria-label={`コメントを編集（上限 ${MAX_TIMELINE_COMMENT_BYTES} バイト）`}
             data-testid="timeline-comment-edit-input"
             className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-blue-500 focus:outline-none"
           />

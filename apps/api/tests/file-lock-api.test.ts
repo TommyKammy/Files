@@ -360,6 +360,15 @@ describe('Files Drive lock REST API and WOPI/Drive mutual exclusion', () => {
     expect(body.webEditUrl).toContain(FILE_B);
     expect(body.wopiSessionPath).toContain(FILE_B);
 
+    // Finding 4955698462: A 409 lock conflict must NEVER project a successful file.lock event.
+    const conflictActivities = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM item_timeline_entries
+        WHERE tenant_id = ? AND item_type = 'file' AND item_id = ? AND event_type = 'file.lock'`
+    )
+      .bind(TENANT_ID, FILE_B)
+      .first<{ cnt: number }>();
+    expect(Number(conflictActivities?.cnt ?? 0)).toBe(0);
+
     await app.fetch(
       new Request(
         `http://127.0.0.1:8787/wopi/files/${FILE_B}?access_token=${encodeURIComponent(token)}`,

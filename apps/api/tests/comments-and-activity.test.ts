@@ -520,4 +520,165 @@ describe('Comments & Activity API (/api/items, /api/comments)', () => {
     );
     expect(deletedTargetDelete.status).toBe(404);
   });
+
+  it('PR #13 Codex round-1 regressions: backfills legacy comments, deduplicates concurrent source events atomically, aligns 8192-byte create/edit limits, and projects file rename/move', async () => {
+    const testEnv = buildTestEnv();
+
+    // Seed a dedicated active file (`ca-file-2`) for isolated Codex round-1 checks.
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, created_by, updated_by)
+         VALUES ('ca-file-2', 'tenant-ca', 'ca-fld-sub', 'LegacyTarget.pdf', 'pdf', 'application/pdf', 1024, 'active', 'internal', 'ca-owner', 'ca-owner')`
+      ),
+      env.DB.prepare(
+        `INSERT INTO item_comments (id, tenant_id, item_type, item_id, author_id, body, mentions_json, created_at, updated_at)
+         VALUES ('legacy-c-1', 'tenant-ca', 'file', 'ca-file-2', 'ca-owner', 'Pre-migration comment', '[]', '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z')`
+      ),
+    ]);
+
+    // 1. Finding 4955698448: Execute backfill SQL on existing legacy comment -> appears in timeline and advances scope sequence.
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO item_timeline_entries (
+           id, tenant_id, item_type, item_id, seq, projection_version,
+           family, event_type, audience, content_state,
+           actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
+           source_name, source_event_id, recorded_at, occurred_at, updated_at
+         )
+         SELECT c.id, c.tenant_id, c.item_type, c.item_id,
+                ROW_NUMBER() OVER (PARTITION BY c.tenant_id, c.item_type, c.item_id ORDER BY c.created_at ASC, c.id ASC),
+                1, 'comment', 'comment.created', 'participants', 'visible',
+                'user', c.author_id, COALESCE(u.display_name, u.email, '不明なユーザー'),
+                'コメントを投稿しました', c.body, NULL, NULL,
+                'files-api-backfill', c.id, c.created_at, NULL, c.updated_at
+           FROM item_comments c
+           LEFT JOIN users u ON u.id = c.author_id AND u.tenant_id = c.tenant_id
+          WHERE c.deleted_at IS NULL AND c.id = 'legacy-c-1'`
+      ),
+      env.DB.prepare(
+        `INSERT INTO item_timeline_scopes (tenant_id, item_type, item_id, next_seq, projection_epoch, updated_at)
+         SELECT tenant_id, item_type, item_id, MAX(seq) + 1, 1, datetime('now')
+           FROM item_timeline_entries
+          WHERE item_id = 'ca-file-2'
+          GROUP BY tenant_id, item_type, item_id
+         ON CONFLICT (tenant_id, item_type, item_id)
+         DO UPDATE SET next_seq = CASE WHEN excluded.next_seq > item_timeline_scopes.next_seq THEN excluded.next_seq ELSE item_timeline_scopes.next_seq END`
+      ),
+    ]);
+
+    const backfilledTlRes = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline', {
+        headers: authHeaders('ca-owner'),
+      }),
+      testEnv
+    );
+    expect(backfilledTlRes.status).toBe(200);
+    const backfilledPage = (await backfilledTlRes.json()) as {
+      entries: Array<{ id: string; content?: { body?: { text?: string } } }>;
+    };
+    expect(backfilledPage.entries.map((e) => e.id)).toContain('legacy-c-1');
+    expect(
+      backfilledPage.entries.find((e) => e.id === 'legacy-c-1')?.content?.body?.text
+    ).toBe('Pre-migration comment');
+
+    // 2. Finding 4955698456: Comment > 2000 chars (<= 8192 bytes) can be created AND edited via PATCH.
+    const longText = 'x'.repeat(2500);
+    const longCreate = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/timeline/comments', {
+        method: 'POST',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({
+          submissionId: crypto.randomUUID(),
+          audience: 'participants',
+          body: { format: 'plain', text: longText },
+        }),
+      }),
+      testEnv
+    );
+    expect(longCreate.status).toBe(200);
+    const longStatus = (await longCreate.json()) as { receipt: { entryId: string } };
+
+    const longEdit = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${longStatus.receipt.entryId}`, {
+        method: 'PATCH',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({ body: 'y'.repeat(2501) }),
+      }),
+      testEnv
+    );
+    expect(longEdit.status).toBe(200);
+
+    const tooLongEdit = await app.fetch(
+      new Request(`http://127.0.0.1/api/comments/${longStatus.receipt.entryId}`, {
+        method: 'PATCH',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({ body: 'z'.repeat(8193) }),
+      }),
+      testEnv
+    );
+    expect(tooLongEdit.status).toBe(400);
+
+    // 3. Finding 4955698465: Concurrent deliveries of the same sourceEventId produce exactly 1 entry.
+    const concurrentIngests = await Promise.all([
+      recordItemTimelineActivity(env.DB, {
+        tenantId: TENANT_ID,
+        itemType: 'file',
+        itemId: 'ca-file-2',
+        eventType: 'file.upload_complete',
+        actorKind: 'user',
+        actorId: 'ca-owner',
+        actorLabel: 'CA Owner',
+        summary: 'Concurrent upload projection',
+        sourceEventId: 'concurrent-source-key-1',
+      }),
+      recordItemTimelineActivity(env.DB, {
+        tenantId: TENANT_ID,
+        itemType: 'file',
+        itemId: 'ca-file-2',
+        eventType: 'file.upload_complete',
+        actorKind: 'user',
+        actorId: 'ca-owner',
+        actorLabel: 'CA Owner',
+        summary: 'Concurrent upload projection',
+        sourceEventId: 'concurrent-source-key-1',
+      }),
+      recordItemTimelineActivity(env.DB, {
+        tenantId: TENANT_ID,
+        itemType: 'file',
+        itemId: 'ca-file-2',
+        eventType: 'file.upload_complete',
+        actorKind: 'user',
+        actorId: 'ca-owner',
+        actorLabel: 'CA Owner',
+        summary: 'Concurrent upload projection',
+        sourceEventId: 'concurrent-source-key-1',
+      }),
+    ]);
+    expect(concurrentIngests.filter((r) => !r.deduplicated)).toHaveLength(1);
+    expect(concurrentIngests.filter((r) => r.deduplicated)).toHaveLength(2);
+    expect(new Set(concurrentIngests.map((r) => r.entryId)).size).toBe(1);
+
+    // 4. Finding 4955698467: PATCH /api/files/:id projects file.rename into item_timeline_entries / activity.
+    const renameRes = await app.fetch(
+      new Request('http://127.0.0.1/api/files/ca-file-2', {
+        method: 'PATCH',
+        headers: authHeaders('ca-owner'),
+        body: JSON.stringify({ name: 'RenamedTarget.pdf' }),
+      }),
+      testEnv
+    );
+    expect(renameRes.status).toBe(200);
+
+    const activityAfterRename = await app.fetch(
+      new Request('http://127.0.0.1/api/items/file/ca-file-2/activity', {
+        headers: authHeaders('ca-owner'),
+      }),
+      testEnv
+    );
+    expect(activityAfterRename.status).toBe(200);
+    const actJson = (await activityAfterRename.json()) as {
+      activities: Array<{ action: string; actionLabel: string }>;
+    };
+    expect(actJson.activities.some((a) => a.action === 'file.rename')).toBe(true);
+  });
 });

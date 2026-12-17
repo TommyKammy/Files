@@ -118,17 +118,6 @@ fileLockRoutes.post('/:id/lock', async (c) => {
       // A conflicting lock can be older than the shadow index (for example a
       // WOPI lock acquired during a deployment). Heal it while reporting 409.
       await applyActiveFileLockShadow(c.env.DB, result.lock);
-  await recordItemTimelineActivity(c.env.DB, {
-    tenantId: user.tenantId,
-    itemType: 'file',
-    itemId: fileId,
-    eventType: 'file.lock',
-    actorKind: 'user',
-    actorId: user.id,
-    actorLabel: user.displayName ?? user.email,
-    summary: `「${loaded.file.name}」をロックしました`,
-    sourceEventId: `lock:${fileId}:${result.lock.lockId}`,
-  });
     }
     return c.json(
       {
@@ -206,17 +195,6 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
     if (!result.ok) {
       if (result.lock) {
         await applyActiveFileLockShadow(c.env.DB, result.lock);
-  await recordItemTimelineActivity(c.env.DB, {
-    tenantId: user.tenantId,
-    itemType: 'file',
-    itemId: fileId,
-    eventType: 'file.lock',
-    actorKind: 'user',
-    actorId: user.id,
-    actorLabel: user.displayName ?? user.email,
-    summary: `「${loaded.file.name}」をロックしました`,
-    sourceEventId: `lock:${fileId}:${result.lock.lockId}`,
-  });
       }
       return c.json(
         {
@@ -228,17 +206,19 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
       );
     }
     await clearActiveFileLockShadow(c.env.DB, fileId, user.tenantId);
-    await recordItemTimelineActivity(c.env.DB, {
-      tenantId: user.tenantId,
-      itemType: 'file',
-      itemId: fileId,
-      eventType: 'file.unlock',
-      actorKind: 'user',
-      actorId: user.id,
-      actorLabel: user.displayName ?? user.email,
-      summary: `「${loaded.file.name}」のロックを解除しました`,
-      sourceEventId: `unlock:${fileId}:${lockId}`,
-    });
+    if (result.released) {
+      await recordItemTimelineActivity(c.env.DB, {
+        tenantId: user.tenantId,
+        itemType: 'file',
+        itemId: fileId,
+        eventType: 'file.unlock',
+        actorKind: 'user',
+        actorId: user.id,
+        actorLabel: user.displayName ?? user.email,
+        summary: `「${loaded.file.name}」のロックを解除しました`,
+        sourceEventId: `unlock:${fileId}:${lockId}`,
+      });
+    }
     return c.json({ ok: true, released: result.released });
   }
 
@@ -273,17 +253,6 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
   if (!result.ok) {
     if (result.lock) {
       await applyActiveFileLockShadow(c.env.DB, result.lock);
-  await recordItemTimelineActivity(c.env.DB, {
-    tenantId: user.tenantId,
-    itemType: 'file',
-    itemId: fileId,
-    eventType: 'file.lock',
-    actorKind: 'user',
-    actorId: user.id,
-    actorLabel: user.displayName ?? user.email,
-    summary: `「${loaded.file.name}」をロックしました`,
-    sourceEventId: `lock:${fileId}:${result.lock.lockId}`,
-  });
     }
     return c.json(
       {
@@ -295,16 +264,18 @@ fileLockRoutes.delete('/:id/lock', async (c) => {
     );
   }
   await clearActiveFileLockShadow(c.env.DB, fileId, user.tenantId);
-  await recordItemTimelineActivity(c.env.DB, {
-    tenantId: user.tenantId,
-    itemType: 'file',
-    itemId: fileId,
-    eventType: 'file.unlock',
-    actorKind: 'user',
-    actorId: user.id,
-    actorLabel: user.displayName ?? user.email,
-    summary: `「${loaded.file.name}」のロックを解除しました`,
-    sourceEventId: `unlock:${fileId}:${current.lock.lockId}`,
-  });
+  if (result.released) {
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      eventType: 'file.unlock',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `「${loaded.file.name}」のロックを解除しました`,
+      sourceEventId: `unlock:${fileId}:${current.lock.lockId}`,
+    });
+  }
   return c.json({ ok: true, released: result.released });
 });

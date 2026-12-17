@@ -104,6 +104,28 @@ test.describe('Phase 2 Issue 2.2: TimelineKit integration & OBS-01 separation', 
     await member.page.getByTestId('timeline-comment-edit-save').click();
     await expect(tlHost).toContainText(editedText);
 
+    // Finding 4955698473: Opening host comment edit box and losing access on refresh (unchanged props)
+    // must immediately clear editingEntry along with TimelineKit entries.
+    const editBtnAgain = tlHost.getByRole('button', { name: /編集/ }).first();
+    await editBtnAgain.click();
+    await expect(member.page.getByTestId('timeline-comment-edit-box')).toBeVisible();
+    await member.page.route('**/api/items/**/timeline*', (route) =>
+      route.fulfill({
+        status: 403,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'Forbidden' }),
+      })
+    );
+    await member.page.getByTestId('timeline-kit-comments').evaluate((el) => {
+      (el as unknown as { refresh?: () => void }).refresh?.();
+    });
+    await expect(member.page.getByTestId('timeline-comment-edit-box')).toBeHidden();
+    await member.page.unroute('**/api/items/**/timeline*');
+    await member.page.getByTestId('timeline-kit-comments').evaluate((el) => {
+      (el as unknown as { refresh?: () => void }).refresh?.();
+    });
+    await expect(tlHost).toContainText(editedText);
+
     // AC-26 / OBS-01: Activity tab renders projected upload/comment timeline without exposing audit_logs secrets
     await member.page.getByTestId('inspector-tab-activity').click();
     const activityPanel = member.page.getByTestId('inspector-activity-panel');

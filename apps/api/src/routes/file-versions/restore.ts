@@ -9,6 +9,7 @@ import {
 import { buildFileVersionRestoreStatements } from '../../services/file-version-restore';
 import { parseExpectedVersionInput } from '../../services/sync-changes';
 import { emitTenantSyncSignal, extractLastSyncSeq } from '../../services/sync-notifier';
+import { recordItemTimelineActivity } from '../../services/timeline-projection';
 import type { OidcHonoEnv } from '../../types/oidc';
 import {
   type FileVersionListRow,
@@ -153,6 +154,19 @@ export function registerFileVersionRestoreRoute(routes: Hono<OidcHonoEnv>) {
       seq: extractLastSyncSeq(batchResults),
       eventKind: 'file.version_restored',
       scopeFolderIds: [loaded.file.folder_id],
+    });
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      eventType: 'file.version_restore',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `過去の版 (v${sourceVersion.version_num}) を復元しました`,
+      metadata: { restoredFromVersionNum: sourceVersion.version_num, newVersionNum },
+      sourceEventId: `file.version_restore:${fileId}:${newVersionId}`,
+      nowIso,
     });
 
     const [updatedFile, versionRow] = await Promise.all([

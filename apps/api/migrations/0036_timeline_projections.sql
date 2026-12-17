@@ -42,6 +42,10 @@ CREATE INDEX IF NOT EXISTS idx_item_timeline_entries_scope_seq
 CREATE INDEX IF NOT EXISTS idx_item_timeline_entries_scope_type_seq
   ON item_timeline_entries (tenant_id, item_type, item_id, event_type, seq DESC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_item_timeline_entries_source_dedup
+  ON item_timeline_entries (tenant_id, item_type, item_id, source_name, source_event_id)
+  WHERE source_event_id IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS item_timeline_source_dedup (
   tenant_id TEXT NOT NULL,
   item_type TEXT NOT NULL CHECK (item_type IN ('file', 'folder')),
@@ -88,3 +92,55 @@ CREATE TABLE IF NOT EXISTS item_timeline_cursors (
 
 CREATE INDEX IF NOT EXISTS idx_item_timeline_cursors_expires
   ON item_timeline_cursors (tenant_id, expires_at);
+
+-- Backfill existing active item_comments into item_timeline_entries (`4955698448`)
+INSERT OR IGNORE INTO item_timeline_entries (
+  id, tenant_id, item_type, item_id, seq, projection_version,
+  family, event_type, audience, content_state,
+  actor_kind, actor_id, actor_label, summary, body_text, changes_json, metadata_json,
+  source_name, source_event_id, recorded_at, occurred_at, updated_at
+)
+SELECT c.id,
+       c.tenant_id,
+       c.item_type,
+       c.item_id,
+       ROW_NUMBER() OVER (
+         PARTITION BY c.tenant_id, c.item_type, c.item_id
+         ORDER BY c.created_at ASC, c.id ASC
+       ) AS seq,
+       1,
+       'comment',
+       'comment.created',
+       'participants',
+       'visible',
+       'user',
+       c.author_id,
+       COALESCE(u.display_name, u.email, '不明なユーザー'),
+       'コメントを投稿しました',
+       c.body,
+       NULL,
+       NULL,
+       'files-api-backfill',
+       c.id,
+       c.created_at,
+       NULL,
+       c.updated_at
+  FROM item_comments c
+  LEFT JOIN users u
+    ON u.id = c.author_id
+   AND u.tenant_id = c.tenant_id
+ WHERE c.deleted_at IS NULL;
+
+INSERT INTO item_timeline_scopes (
+  tenant_id, item_type, item_id, next_seq, projection_epoch, updated_at
+)
+SELECT tenant_id, item_type, item_id, MAX(seq) + 1, 1, datetime('now')
+  FROM item_timeline_entries
+ GROUP BY tenant_id, item_type, item_id
+ON CONFLICT (tenant_id, item_type, item_id)
+DO UPDATE SET
+  next_seq = CASE
+    WHEN excluded.next_seq > item_timeline_scopes.next_seq THEN excluded.next_seq
+    ELSE item_timeline_scopes.next_seq
+  END,
+  updated_at = excluded.updated_at;

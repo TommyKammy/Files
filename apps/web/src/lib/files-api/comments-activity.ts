@@ -4,6 +4,7 @@ export type ItemTargetType = 'file' | 'folder';
 export type InspectorTab = 'details' | 'comments' | 'activity' | 'tasks';
 
 export const MAX_COMMENT_LENGTH = 2000;
+export const MAX_TIMELINE_COMMENT_BYTES = 8192;
 
 export interface ItemComment {
   id: string;
@@ -103,6 +104,23 @@ export function validateCommentBody(
     };
   }
   return { valid: true, body: trimmed };
+}
+
+export function validateTimelineCommentBody(
+  raw: string
+): { valid: true; body: string } | { valid: false; error: string } {
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  if (normalized.trim().length === 0) {
+    return { valid: false, error: 'コメントを入力してください。' };
+  }
+  const bytes = new TextEncoder().encode(normalized).length;
+  if (bytes > MAX_TIMELINE_COMMENT_BYTES) {
+    return {
+      valid: false,
+      error: `コメントは ${MAX_TIMELINE_COMMENT_BYTES} バイト以内で入力してください。`,
+    };
+  }
+  return { valid: true, body: normalized };
 }
 
 export function listItemComments(

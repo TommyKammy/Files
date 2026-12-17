@@ -7,6 +7,7 @@ import { can } from '../../services/capabilities';
 import { type FileVersionRow, finalizeUploadedVersion } from '../../services/file-upload-common';
 import { type CompletedPartInput, completeMultipartUpload } from '../../services/multipart-storage-provider';
 import { emitTenantSyncSignal } from '../../services/sync-notifier';
+import { recordItemTimelineActivity } from '../../services/timeline-projection';
 import type { OidcHonoEnv } from '../../types/oidc';
 import { normalizeVersionComment } from '../file-versions/shared';
 import {
@@ -95,6 +96,18 @@ export function registerMultipartCompleteRoute(routes: Hono<OidcHonoEnv>) {
         tenantId: user.tenantId,
         eventKind: 'file.upload_complete',
         scopeFolderIds: [result.file.folder_id],
+      });
+      await recordItemTimelineActivity(c.env.DB, {
+        tenantId: user.tenantId,
+        itemType: 'file',
+        itemId: result.file.id,
+        eventType: 'file.upload_complete',
+        actorKind: 'user',
+        actorId: user.id,
+        actorLabel: user.displayName ?? user.email,
+        summary: `「${result.file.name}」をアップロードしました`,
+        metadata: { fileName: result.file.name },
+        sourceEventId: `upload:${result.file.id}:${body.versionId}`,
       });
       return c.json(result);
     } catch (err) {

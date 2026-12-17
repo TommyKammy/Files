@@ -245,12 +245,14 @@ itemCommentsRoutes.post('/:itemType/:itemId/comments', async (c) => {
   const payload = (await c.req.json().catch(() => null)) as {
     body?: unknown;
   } | null;
-  const body = parseCommentBody(payload?.body);
-  if (!body) {
-    return c.json(
-      { error: `body must be 1..${MAX_COMMENT_LENGTH} characters` },
-      400
-    );
+  let body: string;
+  try {
+    body = normalizePlainCommentBodyForTimeline(payload?.body);
+  } catch (err) {
+    if (err instanceof TimelineProjectionError) {
+      return c.json({ error: err.message, code: err.code }, err.status);
+    }
+    throw err;
   }
 
   const mentionedUserIds = await resolveMentionedUserIds(
@@ -675,7 +677,7 @@ itemCommentsRoutes.post('/:itemType/:itemId/timeline/comments', async (c) => {
     }),
   ];
 
-  if (audience === 'participants' && normalizedBody.length <= MAX_COMMENT_LENGTH) {
+  if (audience === 'participants') {
     stmts.unshift(
       c.env.DB.prepare(
         `INSERT INTO item_comments (
@@ -859,12 +861,14 @@ commentRoutes.patch('/:commentId', async (c) => {
   const payload = (await c.req.json().catch(() => null)) as {
     body?: unknown;
   } | null;
-  const body = parseCommentBody(payload?.body);
-  if (!body) {
-    return c.json(
-      { error: `body must be 1..${MAX_COMMENT_LENGTH} characters` },
-      400
-    );
+  let body: string;
+  try {
+    body = normalizePlainCommentBodyForTimeline(payload?.body);
+  } catch (err) {
+    if (err instanceof TimelineProjectionError) {
+      return c.json({ error: err.message, code: err.code }, err.status);
+    }
+    throw err;
   }
 
   const mentionedUserIds = await resolveMentionedUserIds(
