@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { sql } from 'kysely';
 import { Pool } from 'pg';
 import { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -56,6 +57,7 @@ async function readReqBody(req: http.IncomingMessage): Promise<string> {
 
 interface RetracedStubState {
   mode: 'ok' | 'down_503' | 'hang';
+  enforceViewerTtl: boolean;
   expectedToken: string;
   receivedRawRequests: number;
   storedByExternalId: Map<string, Record<string, unknown>>;
@@ -118,12 +120,18 @@ async function startRetracedStub(expectedToken: string): Promise<RetracedStubSta
         query: urlObj.searchParams.toString(),
         auth: req.headers.authorization,
       });
+      const requestedTtlRaw = urlObj.searchParams.get('ttl_seconds');
+      const requestedTtl = requestedTtlRaw ? Number.parseInt(requestedTtlRaw, 10) : 120;
+      const tokenPayload: Record<string, unknown> = {
+        token: `vt_${crypto.randomBytes(12).toString('hex')}`,
+      };
+      if (stub.enforceViewerTtl) {
+        const effectiveTtl = Math.min(300, Math.max(30, requestedTtl || 120));
+        tokenPayload.ttlSeconds = effectiveTtl;
+        tokenPayload.expiresAt = new Date(Date.now() + effectiveTtl * 1000).toISOString();
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(
-        JSON.stringify({
-          token: `vt_${crypto.randomBytes(12).toString('hex')}`,
-        })
-      );
+      res.end(JSON.stringify(tokenPayload));
       return;
     }
 
@@ -137,6 +145,7 @@ async function startRetracedStub(expectedToken: string): Promise<RetracedStubSta
   const addr = server.address() as AddressInfo;
   const stub: RetracedStubState = {
     mode: 'ok',
+    enforceViewerTtl: true,
     expectedToken,
     receivedRawRequests: 0,
     storedByExternalId,
@@ -393,6 +402,82 @@ describe.skipIf(!ADMIN_URL)(
           });
         });
         expect(redrove).toBe(true);
+
+        // 4) Folder move attributes real initiating actor (not 'system') in Retraced delivery.
+        const moveRes = await app.request(`/v1/oltp/folders/${created.folderId}/move`, {
+          method: 'POST',
+          headers: headersFor(tenantId, adminId),
+          body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
+        });
+        expect(moveRes.status).toBe(200);
+        const moved = (await moveRes.json()) as { outboxEventId: string };
+        await worker.processSingleDispatch({
+          tenantId,
+          outboxEventId: moved.outboxEventId,
+        });
+        const movedRetraced = stub.storedByExternalId.get(moved.outboxEventId)!;
+        expect(movedRetraced.actor).toEqual({ id: adminId, name: adminId });
+
+        // 5) Worker stop() while Retraced is hanging releases event to pending AND schedules
+        // a replacement pg-boss dispatch job so restart drains cleanly.
+        const resHang = await app.request('/v1/oltp/folders', {
+          method: 'POST',
+          headers: headersFor(tenantId, adminId),
+          body: JSON.stringify({ parentId: null, name: 'Release Requeue Folder' }),
+        });
+        expect(resHang.status).toBe(201);
+        const hangCreated = (await resHang.json()) as { outboxEventId: string };
+
+        stub.mode = 'hang';
+        const releaseWorker = new OutboxWorker({
+          db: appDbHandle.db,
+          boss,
+          leaseMs: 10_000,
+          deliveryTimeoutMs: 5_000,
+          pollingIntervalSeconds: 0.5,
+          sinks: { retraced: publisher.asOutboxSink() },
+        });
+        await releaseWorker.start();
+        // Wait briefly for releaseWorker to pick up hangCreated, then trigger stop().
+        for (let i = 0; i < 30; i += 1) {
+          const processing = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+            tx
+              .selectFrom('outbox_events')
+              .select('status')
+              .where('tenant_id', '=', tenantId)
+              .where('id', '=', hangCreated.outboxEventId)
+              .executeTakeFirst()
+          );
+          if (processing?.status === 'processing') break;
+          await sleep(50);
+        }
+        await releaseWorker.stop();
+
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const row = await tx
+            .selectFrom('outbox_events')
+            .select(['status', 'attempts'])
+            .where('tenant_id', '=', tenantId)
+            .where('id', '=', hangCreated.outboxEventId)
+            .executeTakeFirstOrThrow();
+          expect(row.status).toBe('pending');
+          expect(row.attempts).toBe(0);
+        });
+
+        stub.mode = 'ok';
+        const restartWorker = new OutboxWorker({
+          db: appDbHandle.db,
+          boss,
+          pollingIntervalSeconds: 0.5,
+          sinks: { retraced: publisher.asOutboxSink() },
+        });
+        await restartWorker.start();
+        for (let i = 0; i < 40; i += 1) {
+          if (stub.storedByExternalId.has(hangCreated.outboxEventId)) break;
+          await sleep(100);
+        }
+        await restartWorker.stop();
+        expect(stub.storedByExternalId.has(hangCreated.outboxEventId)).toBe(true);
       } finally {
         await boss.stop({ graceful: false });
         await stub.close();
@@ -507,6 +592,15 @@ describe.skipIf(!ADMIN_URL)(
                 user_type: 'member',
                 status: 'active',
               },
+              {
+                id: 'u-guest-sec-a',
+                tenant_id: tenantA,
+                email: 'guest-sec@example.com',
+                display_name: 'Guest Sec',
+                role: 'sec_admin',
+                user_type: 'guest',
+                status: 'active',
+              },
             ])
             .execute();
         });
@@ -564,17 +658,23 @@ describe.skipIf(!ADMIN_URL)(
             .execute();
         });
 
-        // Non-admin member cannot view audit logs or request viewer token (pre-retrieval deny).
-        const memberEventsRes = await app.request('/v1/oltp/audit/events', {
-          headers: headersFor(tenantA, memberA),
-        });
-        expect(memberEventsRes.status).toBe(403);
-        const memberTokenRes = await app.request('/v1/oltp/audit/viewer-token', {
-          method: 'POST',
-          headers: headersFor(tenantA, memberA),
-          body: JSON.stringify({ targetType: 'folder', targetId: folderId }),
-        });
-        expect(memberTokenRes.status).toBe(403);
+        // Non-admin member AND guest-with-admin-role cannot view audit logs or viewer tokens.
+        for (const deniedUserId of [memberA, 'u-guest-sec-a']) {
+          const deniedEventsRes = await app.request('/v1/oltp/audit/events', {
+            headers: headersFor(tenantA, deniedUserId),
+          });
+          expect(deniedEventsRes.status).toBe(403);
+          const deniedTokenRes = await app.request('/v1/oltp/audit/viewer-token', {
+            method: 'POST',
+            headers: headersFor(tenantA, deniedUserId),
+            body: JSON.stringify({ targetType: 'folder', targetId: folderId }),
+          });
+          expect(deniedTokenRes.status).toBe(403);
+          const deniedBacklogRes = await app.request('/v1/oltp/audit/backlog', {
+            headers: headersFor(tenantA, deniedUserId),
+          });
+          expect(deniedBacklogRes.status).toBe(403);
+        }
         expect(stub.viewerTokenRequests).toHaveLength(0);
 
         // Cross-tenant sec_admin B sees 0 events from Tenant A (FORCE RLS).
@@ -612,12 +712,74 @@ describe.skipIf(!ADMIN_URL)(
           scope: { retracedTargetId: string };
         };
         expect(tokenBody.ttlSeconds).toBe(60);
+        expect((tokenBody as { expiryEnforced?: boolean }).expiryEnforced).toBe(true);
         expect(tokenBody.scope.retracedTargetId).toBe(
           retracedTargetIdOf({ tenantId: tenantA, targetType: 'folder', targetId: folderId })
         );
         expect(stub.viewerTokenRequests).toHaveLength(1);
 
-        // Issued token value must never be stored in audit_logs or outbox_events.
+        // If issuer omits expiry, ttlSeconds request must fail closed (422) rather than fabricating expiry.
+        stub.enforceViewerTtl = false;
+        const unenforcedTtlRes = await app.request('/v1/oltp/audit/viewer-token', {
+          method: 'POST',
+          headers: headersFor(tenantA, secAdminA),
+          body: JSON.stringify({ targetType: 'folder', targetId: folderId, ttlSeconds: 60 }),
+        });
+        expect(unenforcedTtlRes.status).toBe(422);
+
+        // When ttlSeconds is omitted, unverified issuer expiry returns null/false honestly.
+        const unverifiedTokenRes = await app.request('/v1/oltp/audit/viewer-token', {
+          method: 'POST',
+          headers: headersFor(tenantA, secAdminA),
+          body: JSON.stringify({ targetType: 'folder', targetId: folderId }),
+        });
+        expect(unverifiedTokenRes.status).toBe(201);
+        expect(await unverifiedTokenRes.json()).toMatchObject({
+          expiresAt: null,
+          ttlSeconds: null,
+          expiryEnforced: false,
+        });
+        stub.enforceViewerTtl = true;
+
+        // Microsecond-precision keyset cursor preserves all events sharing a millisecond.
+        const microIds = ['al-us-1', 'al-us-2', 'al-us-3'];
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          for (let i = 0; i < microIds.length; i += 1) {
+            const ts = `2026-12-17T00:00:01.12345${i}Z`;
+            await sql`
+              INSERT INTO audit_logs (
+                id, tenant_id, actor_id, action, target_type, target_id, status, metadata_json, scope_snapshot_json, created_at
+              ) VALUES (
+                ${microIds[i]!}, ${tenantA}, ${secAdminA}, 'micro.cursor.test', 'tenant', ${tenantA}, 'allowed', '{}'::jsonb,
+                ${JSON.stringify({ tenantId: tenantA, targetType: 'tenant', targetId: tenantA, capturedAt: ts })}::jsonb,
+                ${ts}::timestamptz
+              )
+            `.execute(tx);
+          }
+        });
+
+        const pagedIds: string[] = [];
+        let nextCursor: string | null = null;
+        do {
+          const qs = new URLSearchParams({
+            action: 'micro.cursor.test',
+            limit: '1',
+            ...(nextCursor ? { cursor: nextCursor } : {}),
+          });
+          const pRes = await app.request(`/v1/oltp/audit/events?${qs.toString()}`, {
+            headers: headersFor(tenantA, secAdminA),
+          });
+          expect(pRes.status).toBe(200);
+          const pBody = (await pRes.json()) as {
+            events: Array<{ id: string }>;
+            nextCursor: string | null;
+          };
+          for (const ev of pBody.events) pagedIds.push(ev.id);
+          nextCursor = pBody.nextCursor;
+        } while (nextCursor);
+        expect(pagedIds).toEqual(['al-us-3', 'al-us-2', 'al-us-1']);
+
+        // Issued token values must never be stored in audit_logs or outbox_events.
         await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
           const rows = await tx
             .selectFrom('audit_logs')
@@ -625,7 +787,7 @@ describe.skipIf(!ADMIN_URL)(
             .where('tenant_id', '=', tenantA)
             .where('action', '=', 'audit.viewer_token.issue')
             .execute();
-          expect(rows).toHaveLength(1);
+          expect(rows).toHaveLength(2);
           expect(JSON.stringify(rows)).not.toContain(tokenBody.token);
         });
 
@@ -634,7 +796,7 @@ describe.skipIf(!ADMIN_URL)(
           headers: headersFor(tenantA, secAdminA),
         });
         expect(backlogRes.status).toBe(200);
-        expect(((await backlogRes.json()) as { pendingCount: number }).pendingCount).toBe(2);
+        expect(((await backlogRes.json()) as { pendingCount: number }).pendingCount).toBe(3);
 
         // Stale epoch is rejected with 409 STALE_CONTEXT.
         const staleRes = await app.request('/v1/oltp/audit/events', {

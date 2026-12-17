@@ -125,7 +125,8 @@ export class OutboxWorker {
   private async scheduleRetryDispatchInTx(
     tx: Transaction<OltpDatabase>,
     event: Pick<OutboxEventRow, 'id' | 'tenant_id' | 'operation_id' | 'sink' | 'attempts'>,
-    retryDelayMs: number
+    retryDelayMs: number,
+    phase: 'retry' | 'release' = 'retry'
   ): Promise<void> {
     const startAfterSeconds = Math.max(0, Math.ceil(retryDelayMs / 1000));
     await this.boss.send(
@@ -139,7 +140,7 @@ export class OutboxWorker {
       {
         db: kyselyTxAsBossDb(tx),
         startAfter: startAfterSeconds,
-        singletonKey: `${event.id}:retry:${event.attempts}:${Date.now()}`,
+        singletonKey: `${event.id}:${phase}:${event.attempts}:${crypto.randomUUID()}`,
         retryLimit: 3,
         expireInSeconds: 60,
       }
@@ -268,6 +269,7 @@ export class OutboxWorker {
         );
         this.telemetry?.recordOutboxBacklog({
           sink: event.sink,
+          tenantId: data.tenantId,
           pending: stats.pendingCount,
           processing: stats.processingCount,
           deadLetter: stats.deadLetterCount,
@@ -337,13 +339,17 @@ export class OutboxWorker {
     }
 
     if (sinkResult.status === 'retry' && this.stopController.signal.aborted) {
-      const released = await withTenantTransaction(this.db, data.tenantId, (tx) =>
-        releaseOutboxEvent(tx, {
+      const released = await withTenantTransaction(this.db, data.tenantId, async (tx) => {
+        const wasReleased = await releaseOutboxEvent(tx, {
           tenantId: data.tenantId,
           eventId: event.id,
           leaseToken,
-        })
-      );
+        });
+        if (wasReleased) {
+          await this.scheduleRetryDispatchInTx(tx, event, 0, 'release');
+        }
+        return wasReleased;
+      });
       await finalizeTelemetry(released ? 'released' : 'claim_lost', sinkResult.reason);
       return 'released';
     }

@@ -47,8 +47,9 @@ export interface AuditEventsPage {
 
 export interface AuditViewerTokenResult {
   token: string;
-  expiresAt: string;
-  ttlSeconds: number;
+  expiresAt: string | null;
+  ttlSeconds: number | null;
+  expiryEnforced: boolean;
   scope: {
     tenantId: string;
     targetType: string | null;
@@ -94,16 +95,21 @@ export async function authorizeAuditViewer(
   const row = await tx
     .selectFrom('users as u')
     .innerJoin('tenants as t', 't.id', 'u.tenant_id')
-    .select(['u.id', 'u.status', 'u.role', 'u.permission_epoch', 't.authz_epoch'])
+    .select(['u.id', 'u.status', 'u.role', 'u.user_type', 'u.permission_epoch', 't.authz_epoch'])
     .where('u.tenant_id', '=', user.tenantId)
     .where('u.id', '=', user.id)
     .executeTakeFirst();
 
-  if (!row || row.status !== 'active' || !AUDIT_VIEWER_ROLES.has(row.role)) {
+  if (
+    !row ||
+    row.status !== 'active' ||
+    row.user_type === 'guest' ||
+    !AUDIT_VIEWER_ROLES.has(row.role)
+  ) {
     throw new OltpDomainError(
       'AUDIT_ACCESS_DENIED',
       403,
-      'Audit access requires an active sec_admin or sys_admin role'
+      'Audit access requires an active non-guest sec_admin or sys_admin role'
     );
   }
 
@@ -190,9 +196,8 @@ export async function listAuthorizedAuditEvents(
       );
     }
     if (params.cursor) {
-      const cursorDate = new Date(params.cursor.c);
       filters.push(
-        sql`(al.created_at < ${cursorDate} OR (al.created_at = ${cursorDate} AND al.id < ${params.cursor.i}))`
+        sql`(al.created_at < ${params.cursor.c}::timestamptz OR (al.created_at = ${params.cursor.c}::timestamptz AND al.id < ${params.cursor.i}))`
       );
     }
 
@@ -213,6 +218,7 @@ export async function listAuthorizedAuditEvents(
       metadata_json: Record<string, unknown> | null;
       delivery_status: OutboxStatus | null;
       delivered_ref: string | null;
+      created_at_cursor: string;
       created_at: Date | string;
     }>`
       SELECT al.id,
@@ -227,6 +233,7 @@ export async function listAuthorizedAuditEvents(
              al.metadata_json,
              oe.status AS delivery_status,
              oe.delivered_ref,
+             to_char(al.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_cursor,
              al.created_at
         FROM audit_logs al
         LEFT JOIN outbox_events oe
@@ -271,9 +278,11 @@ export async function listAuthorizedAuditEvents(
       };
     });
 
-    const last = events.at(-1);
+    const lastRow = pageRows.at(-1);
     const nextCursor =
-      hasMore && last ? encodeAuditCursor({ c: last.createdAt, i: last.id }) : null;
+      hasMore && lastRow
+        ? encodeAuditCursor({ c: lastRow.created_at_cursor, i: lastRow.id })
+        : null;
 
     return { events, nextCursor };
   });
@@ -303,7 +312,10 @@ export async function issueAuthorizedRetracedViewerToken(
     );
   }
 
-  const ttlSeconds = Math.min(300, Math.max(30, Math.floor(params.ttlSeconds ?? 120)));
+  const requestedTtlSeconds =
+    params.ttlSeconds !== undefined
+      ? Math.min(300, Math.max(30, Math.floor(params.ttlSeconds)))
+      : undefined;
 
   await withTenantTransaction(db, params.user.tenantId, async (tx) => {
     await authorizeAuditViewer(tx, params.user, params.callerExpectedEpoch);
@@ -323,19 +335,33 @@ export async function issueAuthorizedRetracedViewerToken(
     );
   }
 
-  let issued: { token: string };
+  let issued;
   try {
     issued = await params.retracedPublisher.issueViewerToken({
       tenantId: params.user.tenantId,
       actorId: params.user.id,
       targetType: params.targetType,
       targetId: params.targetId,
+      ttlSeconds: requestedTtlSeconds,
     });
   } catch {
     throw new OltpDomainError(
       'RETRACED_UNAVAILABLE',
       503,
       'Failed to issue Retraced viewer token'
+    );
+  }
+
+  if (
+    requestedTtlSeconds !== undefined &&
+    (!issued.expiryEnforced ||
+      issued.ttlSeconds === null ||
+      issued.ttlSeconds > requestedTtlSeconds)
+  ) {
+    throw new OltpDomainError(
+      'UNENFORCED_TOKEN_TTL',
+      422,
+      'Retraced token issuer did not enforce the requested expiration lifetime'
     );
   }
 
@@ -363,7 +389,8 @@ export async function issueAuthorizedRetracedViewerToken(
       scopeSnapshot,
       correlationId: params.correlationId ?? null,
       metadata: {
-        ttlSeconds,
+        ttlSeconds: issued.ttlSeconds ?? null,
+        expiryEnforced: issued.expiryEnforced,
         scoped: Boolean(params.targetType && params.targetId),
       },
     });
@@ -379,7 +406,8 @@ export async function issueAuthorizedRetracedViewerToken(
           targetType: scopedTargetType,
           targetId: scopedTargetId,
           actorId: params.user.id,
-          ttlSeconds,
+          ttlSeconds: issued.ttlSeconds ?? null,
+          expiryEnforced: issued.expiryEnforced,
         },
       },
       params.boss,
@@ -398,8 +426,9 @@ export async function issueAuthorizedRetracedViewerToken(
 
   return {
     token: issued.token,
-    expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
-    ttlSeconds,
+    expiresAt: issued.expiresAt,
+    ttlSeconds: issued.ttlSeconds,
+    expiryEnforced: issued.expiryEnforced,
     scope: {
       tenantId: params.user.tenantId,
       targetType: params.targetType ?? null,

@@ -35,7 +35,15 @@ export interface RetracedViewerTokenRequest {
   actorId: string;
   targetType?: string;
   targetId?: string;
+  ttlSeconds?: number;
   signal?: AbortSignal;
+}
+
+export interface RetracedViewerTokenResponse {
+  token: string;
+  expiresAt: string | null;
+  ttlSeconds: number | null;
+  expiryEnforced: boolean;
 }
 
 export interface RetracedPublisher {
@@ -47,7 +55,7 @@ export interface RetracedPublisher {
   ): Promise<OutboxSinkResult>;
   issueViewerToken(
     req: RetracedViewerTokenRequest
-  ): Promise<{ token: string }>;
+  ): Promise<RetracedViewerTokenResponse>;
   asOutboxSink(): (
     event: OutboxEventRow,
     opts?: { signal?: AbortSignal }
@@ -190,12 +198,16 @@ export function buildRetracedEventPayload(
   }
   const { scope } = scopeResult;
 
+  const rawScope =
+    event.scope_snapshot_json && typeof event.scope_snapshot_json === 'object'
+      ? (event.scope_snapshot_json as Record<string, unknown>)
+      : {};
   const payloadObj =
     event.payload_json && typeof event.payload_json === 'object'
       ? (event.payload_json as Record<string, unknown>)
       : {};
 
-  const actorId = asString(payloadObj.actorId) ?? 'system';
+  const actorId = asString(payloadObj.actorId) ?? asString(rawScope.actorId) ?? 'system';
 
   const candidateFields: Record<string, unknown> = {
     eventId: event.id,
@@ -465,7 +477,7 @@ export function createRetracedPublisher(
 
   async function issueViewerToken(
     req: RetracedViewerTokenRequest
-  ): Promise<{ token: string }> {
+  ): Promise<RetracedViewerTokenResponse> {
     const params = new URLSearchParams({
       group_id: req.tenantId,
       actor_id: req.actorId,
@@ -480,6 +492,9 @@ export function createRetracedPublisher(
         })
       );
     }
+    if (req.ttlSeconds !== undefined) {
+      params.set('ttl_seconds', String(req.ttlSeconds));
+    }
 
     const viewerUrl = `${normalizedBaseUrl}/publisher/v1/project/${encodedProject}/viewertoken?${params.toString()}`;
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -487,6 +502,7 @@ export function createRetracedPublisher(
 
     const release = await semaphore.acquire(signal);
     try {
+      const requestSentAt = Date.now();
       const res = await fetchImpl(viewerUrl, {
         method: 'GET',
         headers: {
@@ -506,11 +522,41 @@ export function createRetracedPublisher(
       if (!text) {
         throw new Error('Retraced viewer token response exceeded byte limit or was empty');
       }
-      const parsed = JSON.parse(text) as { token?: unknown };
+      const parsed = JSON.parse(text) as {
+        token?: unknown;
+        expiresAt?: unknown;
+        expires_at?: unknown;
+        ttlSeconds?: unknown;
+        ttl_seconds?: unknown;
+      };
       if (typeof parsed.token !== 'string' || parsed.token.length === 0) {
         throw new Error('Retraced viewer token response missing token');
       }
-      return { token: parsed.token };
+
+      const rawExpiresAt = parsed.expiresAt ?? parsed.expires_at;
+      const rawTtl = parsed.ttlSeconds ?? parsed.ttl_seconds;
+      let expiresAt: string | null = null;
+      let ttlSeconds: number | null = null;
+
+      if (typeof rawExpiresAt === 'string' && !Number.isNaN(Date.parse(rawExpiresAt))) {
+        const expMs = Date.parse(rawExpiresAt);
+        expiresAt = new Date(expMs).toISOString();
+        ttlSeconds = Math.max(0, Math.round((expMs - requestSentAt) / 1000));
+      }
+      if (typeof rawTtl === 'number' && Number.isFinite(rawTtl) && rawTtl > 0) {
+        ttlSeconds = Math.floor(rawTtl);
+        if (!expiresAt) {
+          expiresAt = new Date(requestSentAt + ttlSeconds * 1000).toISOString();
+        }
+      }
+
+      const expiryEnforced = expiresAt !== null && ttlSeconds !== null && ttlSeconds > 0;
+      return {
+        token: parsed.token,
+        expiresAt: expiryEnforced ? expiresAt : null,
+        ttlSeconds: expiryEnforced ? ttlSeconds : null,
+        expiryEnforced,
+      };
     } finally {
       release();
     }

@@ -665,6 +665,7 @@ export async function moveFolderSubtree(
     tenantId: input.tenantId,
     targetType: 'folder',
     targetId: input.folderId,
+    actorId: input.actorId,
     classification: escalateConfidential ? targetFloor : source.classification,
     parentId: input.targetParentId,
     capturedAt: new Date().toISOString(),
@@ -701,6 +702,7 @@ export async function moveFolderSubtree(
       scopeSnapshot: moveScopeSnapshot,
       payload: {
         folderId: input.folderId,
+        actorId: input.actorId,
         fromParentId: source.parent_id,
         toParentId: input.targetParentId,
         classificationEscalated: escalateConfidential,

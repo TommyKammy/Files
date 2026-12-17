@@ -2,6 +2,7 @@ export interface AuditScopeSnapshot {
   readonly tenantId: string;
   readonly targetType: string;
   readonly targetId: string;
+  readonly actorId?: string | null;
   readonly classification?: string;
   readonly parentId?: string | null;
   readonly capturedAt: string;

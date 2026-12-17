@@ -67,6 +67,7 @@ export interface OutboxDeliveryTelemetryInput {
 
 export interface OutboxBacklogTelemetryInput {
   sink: string;
+  tenantId?: string;
   pending: number;
   processing: number;
   deadLetter: number;
@@ -291,7 +292,30 @@ export function createOltpTelemetry(config: OltpTelemetryConfig = {}): OltpTelem
     unit: 'ms',
   });
 
-  const backlogBySink = new Map<string, OutboxBacklogTelemetryInput>();
+  // Store latest backlog per (sink, tenant) internally and aggregate across
+  // tenants per sink so one tenant finishing never erases another's backlog,
+  // while keeping emitted metric labels strictly low-cardinality (`outbox.sink` only).
+  const backlogBySinkTenant = new Map<
+    string,
+    Map<string, Omit<OutboxBacklogTelemetryInput, 'sink' | 'tenantId'>>
+  >();
+  const aggregateBacklogForSink = (sink: string) => {
+    const byTenant = backlogBySinkTenant.get(sink);
+    let pending = 0;
+    let deadLetter = 0;
+    let oldestPendingAgeMs = 0;
+    if (byTenant) {
+      for (const entry of byTenant.values()) {
+        pending += entry.pending;
+        deadLetter += entry.deadLetter;
+        if (entry.pending + entry.processing > 0) {
+          oldestPendingAgeMs = Math.max(oldestPendingAgeMs, entry.oldestPendingAgeMs);
+        }
+      }
+    }
+    return { pending, deadLetter, oldestPendingAgeMs };
+  };
+
   const pendingGauge = meter.createObservableGauge('oltp.outbox.pending', {
     description: 'Pending outbox events awaiting delivery',
   });
@@ -304,18 +328,24 @@ export function createOltpTelemetry(config: OltpTelemetryConfig = {}): OltpTelem
   });
 
   pendingGauge.addCallback((result) => {
-    for (const [sink, stats] of backlogBySink.entries()) {
-      result.observe(stats.pending, sanitizeMetricLabels({ 'outbox.sink': sink }));
+    for (const sink of backlogBySinkTenant.keys()) {
+      result.observe(aggregateBacklogForSink(sink).pending, sanitizeMetricLabels({ 'outbox.sink': sink }));
     }
   });
   deadLetterGauge.addCallback((result) => {
-    for (const [sink, stats] of backlogBySink.entries()) {
-      result.observe(stats.deadLetter, sanitizeMetricLabels({ 'outbox.sink': sink }));
+    for (const sink of backlogBySinkTenant.keys()) {
+      result.observe(
+        aggregateBacklogForSink(sink).deadLetter,
+        sanitizeMetricLabels({ 'outbox.sink': sink })
+      );
     }
   });
   oldestAgeGauge.addCallback((result) => {
-    for (const [sink, stats] of backlogBySink.entries()) {
-      result.observe(stats.oldestPendingAgeMs, sanitizeMetricLabels({ 'outbox.sink': sink }));
+    for (const sink of backlogBySinkTenant.keys()) {
+      result.observe(
+        aggregateBacklogForSink(sink).oldestPendingAgeMs,
+        sanitizeMetricLabels({ 'outbox.sink': sink })
+      );
     }
   });
 
@@ -385,8 +415,13 @@ export function createOltpTelemetry(config: OltpTelemetryConfig = {}): OltpTelem
     recordOutboxBacklog(input: OutboxBacklogTelemetryInput) {
       try {
         const safeSink = sanitizeMetricLabels({ 'outbox.sink': input.sink })['outbox.sink'] ?? 'other';
-        backlogBySink.set(safeSink, {
-          sink: safeSink,
+        const tenantKey = input.tenantId ?? '__default__';
+        let byTenant = backlogBySinkTenant.get(safeSink);
+        if (!byTenant) {
+          byTenant = new Map();
+          backlogBySinkTenant.set(safeSink, byTenant);
+        }
+        byTenant.set(tenantKey, {
           pending: Math.max(0, input.pending),
           processing: Math.max(0, input.processing),
           deadLetter: Math.max(0, input.deadLetter),

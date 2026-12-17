@@ -215,6 +215,24 @@ describe('Retraced event builder & publisher HTTP contract (OBS-02 / AC-27 / AC-
       })
     );
     expect(tampered).toEqual({ ok: false, reason: 'stored_invalid_scope' });
+
+    const actorFromScope = buildRetracedEventPayload(
+      makeOutboxRow({
+        event_type: 'folder.moved',
+        payload_json: { folderId: 'fld-1' },
+        scope_snapshot_json: {
+          tenantId: 'tenant-alpha',
+          targetType: 'folder',
+          targetId: 'fld-1',
+          actorId: 'u-mover',
+          capturedAt: '2026-12-17T00:00:00.000Z',
+        },
+      })
+    );
+    expect(actorFromScope.ok).toBe(true);
+    if (actorFromScope.ok) {
+      expect(actorFromScope.payload.actor).toEqual({ id: 'u-mover', name: 'u-mover' });
+    }
   });
 
   it('classifies HTTP 201, >64KiB receipt, 409 duplicate, 429 Retry-After, 5xx, 4xx, redirect, timeout, and concurrency cap', async () => {
@@ -389,10 +407,20 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
     });
     telemetry.recordOutboxBacklog({
       sink: 'retraced',
-      pending: 2,
+      tenantId: 'tenant-alpha',
+      pending: 5,
+      processing: 0,
+      deadLetter: 1,
+      oldestPendingAgeMs: 1200,
+    });
+    // Second healthy tenant reporting 0 must NOT wipe tenant-alpha's pending/dead-letter gauges.
+    telemetry.recordOutboxBacklog({
+      sink: 'retraced',
+      tenantId: 'tenant-beta',
+      pending: 0,
       processing: 0,
       deadLetter: 0,
-      oldestPendingAgeMs: 150,
+      oldestPendingAgeMs: 0,
     });
 
     await telemetry.forceFlush();
@@ -411,7 +439,17 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
     expect(metricJson).toContain('oltp.outbox.deliveries');
     expect(metricJson).toContain('oltp.outbox.pending');
     expect(metricJson).not.toContain('tenant_id');
+    expect(metricJson).not.toContain('tenant-alpha');
+    expect(metricJson).not.toContain('tenant-beta');
     expect(metricJson).not.toContain('correlation.id');
+
+    const scopeMetrics = collected.flatMap((rm) => rm.scopeMetrics).flatMap((sm) => sm.metrics);
+    const pendingMetric = scopeMetrics.find((m) => m.descriptor.name === 'oltp.outbox.pending');
+    const ageMetric = scopeMetrics.find(
+      (m) => m.descriptor.name === 'oltp.outbox.oldest_pending_age_ms'
+    );
+    expect(pendingMetric?.dataPoints[0]?.value).toBe(5);
+    expect(ageMetric?.dataPoints[0]?.value).toBe(1200);
 
     await telemetry.shutdown();
 

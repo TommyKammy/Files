@@ -121,6 +121,7 @@ export async function getOutboxBacklogStats(
     FROM outbox_events
     WHERE tenant_id = ${tenantId}
       ${sinkFilter}
+      AND status IN ('pending', 'processing', 'dead_letter')
   `.execute(tx);
 
   const row = res.rows[0];
