@@ -252,6 +252,7 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     CREATE TABLE operation_idempotency (
       tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
       idempotency_key TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
       operation_id TEXT NOT NULL,
       action TEXT NOT NULL,
       payload_hash TEXT NOT NULL,

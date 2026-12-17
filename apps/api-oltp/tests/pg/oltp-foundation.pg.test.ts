@@ -1674,5 +1674,357 @@ describe.skipIf(!ADMIN_URL)(
         ])
       );
     });
+
+    it('PR #12 Codex round-4 regressions: replays actor-bound idempotent move after inherited capability loss and enforces lifecycle checks in authz/check', async () => {
+      const tenantId = `tenant-codex4-${crypto.randomUUID().slice(0, 8)}`;
+      const adminId = 'u-c4-admin';
+      const moverId = 'u-c4-mover';
+      const otherId = 'u-c4-other';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantId, name: 'Codex4 Tenant', slug: tenantId })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: adminId,
+              tenant_id: tenantId,
+              email: 'admin@c4.test',
+              display_name: 'Admin C4',
+              role: 'sys_admin',
+            },
+            {
+              id: moverId,
+              tenant_id: tenantId,
+              email: 'mover@c4.test',
+              display_name: 'Mover C4',
+              role: 'member',
+            },
+            {
+              id: otherId,
+              tenant_id: tenantId,
+              email: 'other@c4.test',
+              display_name: 'Other C4',
+              role: 'member',
+            },
+          ])
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+      const adminHeaders = {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': adminId,
+      };
+      const moverHeaders = {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': moverId,
+      };
+      const otherHeaders = {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantId,
+        'X-Oltp-User-Id': otherId,
+      };
+
+      const { srcRoot, dstRoot, movingChild, deletedFolderId, activeFileId, pendingFileId, failedFileId, deletedFileId } =
+        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+          const src = await createFolder(tx, {
+            tenantId,
+            actorId: adminId,
+            parentId: null,
+            name: 'SourceRoot',
+            classification: 'internal',
+          });
+          const dst = await createFolder(tx, {
+            tenantId,
+            actorId: adminId,
+            parentId: null,
+            name: 'UploadDest',
+            classification: 'internal',
+          });
+          const child = await createFolder(tx, {
+            tenantId,
+            actorId: adminId,
+            parentId: src.folderId,
+            name: 'MovableChild',
+          });
+          const delFolder = await createFolder(tx, {
+            tenantId,
+            actorId: adminId,
+            parentId: src.folderId,
+            name: 'DeletedSubfolder',
+          });
+          await tx
+            .updateTable('folders')
+            .set({ deleted_at: new Date() })
+            .where('tenant_id', '=', tenantId)
+            .where('id', '=', delFolder.folderId)
+            .execute();
+
+          // Grant mover `editor` on SourceRoot (gives inherited `folder.move` + `trash.restore`)
+          // and `uploader` on UploadDest (gives `folder.create`, NOT `folder.move`).
+          await tx
+            .insertInto('permissions')
+            .values([
+              {
+                id: crypto.randomUUID(),
+                tenant_id: tenantId,
+                target_type: 'folder',
+                target_id: src.folderId,
+                grantee_type: 'user',
+                grantee_id: moverId,
+                role: 'editor',
+                granted_by: adminId,
+              },
+              {
+                id: crypto.randomUUID(),
+                tenant_id: tenantId,
+                target_type: 'folder',
+                target_id: dst.folderId,
+                grantee_type: 'user',
+                grantee_id: moverId,
+                role: 'uploader',
+                granted_by: adminId,
+              },
+            ])
+            .execute();
+
+          const activeId = `file-active-${crypto.randomUUID().slice(0, 8)}`;
+          const pendingId = `file-pending-${crypto.randomUUID().slice(0, 8)}`;
+          const failedId = `file-failed-${crypto.randomUUID().slice(0, 8)}`;
+          const deletedId = `file-deleted-${crypto.randomUUID().slice(0, 8)}`;
+
+          await tx
+            .insertInto('files')
+            .values([
+              {
+                id: activeId,
+                tenant_id: tenantId,
+                folder_id: src.folderId,
+                name: 'Active.pdf',
+                mime_type: 'application/pdf',
+                upload_state: 'active',
+                deleted_at: null,
+                created_by: adminId,
+                updated_by: adminId,
+                classification: 'internal',
+              },
+              {
+                id: pendingId,
+                tenant_id: tenantId,
+                folder_id: src.folderId,
+                name: 'Pending.pdf',
+                mime_type: 'application/pdf',
+                upload_state: 'pending',
+                deleted_at: null,
+                created_by: adminId,
+                updated_by: adminId,
+                classification: 'internal',
+              },
+              {
+                id: failedId,
+                tenant_id: tenantId,
+                folder_id: src.folderId,
+                name: 'Failed.pdf',
+                mime_type: 'application/pdf',
+                upload_state: 'failed',
+                deleted_at: null,
+                created_by: adminId,
+                updated_by: adminId,
+                classification: 'internal',
+              },
+              {
+                id: deletedId,
+                tenant_id: tenantId,
+                folder_id: src.folderId,
+                name: 'Deleted.pdf',
+                mime_type: 'application/pdf',
+                upload_state: 'active',
+                deleted_at: new Date(),
+                created_by: adminId,
+                updated_by: adminId,
+                classification: 'internal',
+              },
+            ])
+            .execute();
+
+          return {
+            srcRoot: src,
+            dstRoot: dst,
+            movingChild: child,
+            deletedFolderId: delFolder.folderId,
+            activeFileId: activeId,
+            pendingFileId: pendingId,
+            failedFileId: failedId,
+            deletedFileId: deletedId,
+          };
+        });
+
+      // 1. Finding 4955202569: First move succeeds, detaching mover's inherited `editor` capability.
+      const idemKey = `idem-move-${crypto.randomUUID()}`;
+      const moveBody = JSON.stringify({ targetParentId: dstRoot.folderId, expectedVersion: 1 });
+      const firstMoveRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${movingChild.folderId}/move`, {
+          method: 'POST',
+          headers: { ...moverHeaders, 'Idempotency-Key': idemKey },
+          body: moveBody,
+        })
+      );
+      expect(firstMoveRes.status).toBe(200);
+      const firstMoveJson = (await firstMoveRes.json()) as {
+        operationId: string;
+        parentId: string | null;
+        replayed?: boolean;
+      };
+      expect(firstMoveJson.parentId).toBe(dstRoot.folderId);
+      expect(firstMoveJson.replayed).toBeUndefined();
+
+      // Confirm mover now only inherits `uploader` on the moved child (cannot perform a *new* move).
+      const postMoveCheckRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/authz/check', {
+          method: 'POST',
+          headers: moverHeaders,
+          body: JSON.stringify({
+            targetType: 'folder',
+            targetId: movingChild.folderId,
+            capability: 'folder.move',
+          }),
+        })
+      );
+      expect(postMoveCheckRes.status).toBe(200);
+      expect(((await postMoveCheckRes.json()) as { allowed: boolean }).allowed).toBe(false);
+
+      // Identical retry with same actor + same Idempotency-Key replays stored 200 result instead of 403!
+      const replayMoveRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${movingChild.folderId}/move`, {
+          method: 'POST',
+          headers: { ...moverHeaders, 'Idempotency-Key': idemKey },
+          body: moveBody,
+        })
+      );
+      expect(replayMoveRes.status).toBe(200);
+      const replayMoveJson = (await replayMoveRes.json()) as {
+        operationId: string;
+        parentId: string | null;
+        replayed?: boolean;
+      };
+      expect(replayMoveJson.replayed).toBe(true);
+      expect(replayMoveJson.operationId).toBe(firstMoveJson.operationId);
+      expect(replayMoveJson.parentId).toBe(dstRoot.folderId);
+
+      // Same actor reusing the key with different payload gets 409 IDEMPOTENCY_CONFLICT.
+      const mismatchPayloadRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${movingChild.folderId}/move`, {
+          method: 'POST',
+          headers: { ...moverHeaders, 'Idempotency-Key': idemKey },
+          body: JSON.stringify({ targetParentId: srcRoot.folderId, expectedVersion: 1 }),
+        })
+      );
+      expect(mismatchPayloadRes.status).toBe(409);
+      expect(((await mismatchPayloadRes.json()) as { code?: string }).code).toBe(
+        'IDEMPOTENCY_CONFLICT'
+      );
+
+      // Different actor reusing the same Idempotency-Key receives 409 IDEMPOTENCY_CONFLICT (never another user's result).
+      const otherActorReplayRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/folders/${movingChild.folderId}/move`, {
+          method: 'POST',
+          headers: { ...otherHeaders, 'Idempotency-Key': idemKey },
+          body: moveBody,
+        })
+      );
+      expect(otherActorReplayRes.status).toBe(409);
+      expect(((await otherActorReplayRes.json()) as { code?: string }).code).toBe(
+        'IDEMPOTENCY_CONFLICT'
+      );
+
+      // 2. Finding 4955202577: POST /v1/oltp/authz/check respects upload_state and deleted_at.
+      const checkAuthz = async (
+        hdrs: Record<string, string>,
+        targetType: 'folder' | 'file',
+        targetId: string,
+        capability?: string
+      ) => {
+        const r = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/authz/check', {
+            method: 'POST',
+            headers: hdrs,
+            body: JSON.stringify({ targetType, targetId, ...(capability ? { capability } : {}) }),
+          })
+        );
+        expect(r.status).toBe(200);
+        return (await r.json()) as {
+          allowed: boolean;
+          accessMode: string | null;
+          capabilities: string[];
+          deleted: boolean;
+          uploadState?: string;
+        };
+      };
+
+      const pendingPreview = await checkAuthz(adminHeaders, 'file', pendingFileId, 'item.preview');
+      expect(pendingPreview).toMatchObject({
+        allowed: false,
+        accessMode: null,
+        capabilities: [],
+        deleted: false,
+        uploadState: 'pending',
+      });
+
+      const failedDefault = await checkAuthz(adminHeaders, 'file', failedFileId);
+      expect(failedDefault).toMatchObject({
+        allowed: false,
+        accessMode: null,
+        capabilities: [],
+        deleted: false,
+        uploadState: 'failed',
+      });
+
+      const deletedPreview = await checkAuthz(adminHeaders, 'file', deletedFileId, 'item.preview');
+      expect(deletedPreview.allowed).toBe(false);
+      expect(deletedPreview.accessMode).toBeNull();
+      expect(deletedPreview.deleted).toBe(true);
+      expect(deletedPreview.uploadState).toBe('active');
+      expect(deletedPreview.capabilities).not.toContain('item.preview');
+
+      const deletedRestore = await checkAuthz(moverHeaders, 'file', deletedFileId, 'trash.restore');
+      expect(deletedRestore.allowed).toBe(true);
+      expect(deletedRestore.deleted).toBe(true);
+
+      const activePreview = await checkAuthz(moverHeaders, 'file', activeFileId, 'item.preview');
+      expect(activePreview).toMatchObject({
+        allowed: true,
+        accessMode: 'full',
+        deleted: false,
+        uploadState: 'active',
+      });
+
+      const activeRestore = await checkAuthz(moverHeaders, 'file', activeFileId, 'trash.restore');
+      expect(activeRestore.allowed).toBe(false);
+
+      const deletedFolderList = await checkAuthz(
+        moverHeaders,
+        'folder',
+        deletedFolderId,
+        'folder.list'
+      );
+      expect(deletedFolderList.allowed).toBe(false);
+      expect(deletedFolderList.accessMode).toBeNull();
+      expect(deletedFolderList.deleted).toBe(true);
+
+      const deletedFolderRestore = await checkAuthz(
+        moverHeaders,
+        'folder',
+        deletedFolderId,
+        'trash.restore'
+      );
+      expect(deletedFolderRestore.allowed).toBe(true);
+      expect(deletedFolderRestore.deleted).toBe(true);
+    });
   }
 );

@@ -3,6 +3,9 @@ import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+
+const { Client } = pg;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgDir = path.resolve(__dirname, '..');
@@ -63,25 +66,24 @@ async function main() {
       throw new Error(`Unexpected docker port output: ${portRes.stdout}`);
     }
     const port = match[1];
+    const adminUrl = `postgres://postgres:${pgPassword}@127.0.0.1:${port}/${dbName}`;
 
     let ready = false;
     for (let attempt = 0; attempt < 60; attempt += 1) {
-      const probe = run('docker', [
-        'exec',
-        containerName,
-        'psql',
-        '-h',
-        '127.0.0.1',
-        '-U',
-        'postgres',
-        '-d',
-        dbName,
-        '-c',
-        'SELECT 1',
-      ]);
-      if (probe.status === 0) {
+      const client = new Client({
+        connectionString: adminUrl,
+        connectionTimeoutMillis: 1000,
+      });
+      client.on('error', () => {});
+      try {
+        await client.connect();
+        await client.query('SELECT 1');
         ready = true;
         break;
+      } catch {
+        // Wait for both PostgreSQL initdb/restart and host port-forwarding readiness.
+      } finally {
+        await client.end().catch(() => {});
       }
       await sleep(250);
     }
@@ -90,7 +92,6 @@ async function main() {
       throw new Error('Timed out waiting for ephemeral PostgreSQL readiness');
     }
 
-    const adminUrl = `postgres://postgres:${pgPassword}@127.0.0.1:${port}/${dbName}`;
     console.log(`[test:pg:docker] PostgreSQL ready at 127.0.0.1:${port} (${containerName})`);
 
     const testRes = run('pnpm', ['exec', 'vitest', 'run', 'tests/pg'], {

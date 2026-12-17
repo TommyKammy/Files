@@ -56,29 +56,68 @@ export async function lockIdempotencyKey(
   `.execute(tx);
 }
 
-async function checkOrLockIdempotency<T>(
+export function buildCreateFolderPayloadHash(input: {
+  parentId: string | null;
+  name: string;
+  classification?: ClassificationLabel;
+}): string {
+  return hashPayload({
+    parentId: input.parentId,
+    name: input.name.trim(),
+    classification: input.classification ?? null,
+  });
+}
+
+export function buildMoveFolderPayloadHash(input: {
+  folderId: string;
+  targetParentId: string | null;
+  expectedVersion?: number;
+}): string {
+  return hashPayload({
+    folderId: input.folderId,
+    targetParentId: input.targetParentId,
+    expectedVersion: input.expectedVersion ?? null,
+  });
+}
+
+/**
+ * Look up an idempotency record bound to `(tenantId, actorId, idempotencyKey, action, payloadHash)`.
+ * Acquires the transaction-scoped `(tenantId, idempotencyKey)` advisory lock first so
+ * concurrent retries reconcile before touching hierarchy locks or mutation ACLs.
+ */
+export async function lookupIdempotentOperation<T>(
   tx: Transaction<OltpDatabase>,
-  tenantId: string,
-  idempotencyKey: string | undefined,
-  action: string,
-  payloadHash: string
+  params: {
+    tenantId: string;
+    actorId: string;
+    idempotencyKey: string | undefined;
+    action: string;
+    payloadHash: string;
+  }
 ): Promise<{ replay: T } | null> {
-  if (!idempotencyKey) return null;
-  await lockIdempotencyKey(tx, tenantId, idempotencyKey);
+  if (!params.idempotencyKey) return null;
+  await lockIdempotencyKey(tx, params.tenantId, params.idempotencyKey);
 
   const existing = await tx
     .selectFrom('operation_idempotency')
-    .select(['payload_hash', 'result_json'])
-    .where('tenant_id', '=', tenantId)
-    .where('idempotency_key', '=', idempotencyKey)
+    .select(['actor_id', 'action', 'payload_hash', 'result_json'])
+    .where('tenant_id', '=', params.tenantId)
+    .where('idempotency_key', '=', params.idempotencyKey)
     .executeTakeFirst();
 
   if (!existing) return null;
-  if (existing.payload_hash !== payloadHash) {
+  if (existing.actor_id !== params.actorId) {
     throw new OltpDomainError(
       'IDEMPOTENCY_CONFLICT',
       409,
-      `Idempotency key reused with different ${action} payload`
+      'Idempotency key belongs to another actor'
+    );
+  }
+  if (existing.action !== params.action || existing.payload_hash !== params.payloadHash) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_CONFLICT',
+      409,
+      `Idempotency key reused with different ${params.action} payload`
     );
   }
   return { replay: existing.result_json as T };
@@ -137,19 +176,19 @@ export async function createFolder(
     throw new OltpDomainError('INVALID_NAME', 400, 'Folder name must be 1..255 characters');
   }
 
-  const payloadHash = hashPayload({
+  const payloadHash = buildCreateFolderPayloadHash({
     parentId: input.parentId,
     name: trimmedName,
-    classification: input.classification ?? null,
+    classification: input.classification,
   });
 
-  const replayed = await checkOrLockIdempotency<CreateFolderResult>(
-    tx,
-    input.tenantId,
-    input.idempotencyKey,
-    'folder.create',
-    payloadHash
-  );
+  const replayed = await lookupIdempotentOperation<CreateFolderResult>(tx, {
+    tenantId: input.tenantId,
+    actorId: input.actorId,
+    idempotencyKey: input.idempotencyKey,
+    action: 'folder.create',
+    payloadHash,
+  });
   if (replayed) {
     return { ...replayed.replay, replayed: true };
   }
@@ -297,6 +336,7 @@ export async function createFolder(
       .values({
         tenant_id: input.tenantId,
         idempotency_key: input.idempotencyKey,
+        actor_id: input.actorId,
         operation_id: operationId,
         action: 'folder.create',
         payload_hash: payloadHash,
@@ -349,19 +389,19 @@ export async function moveFolderSubtree(
     throw new OltpDomainError('CYCLE_DETECTED', 400, 'Cannot move a folder into itself');
   }
 
-  const payloadHash = hashPayload({
+  const payloadHash = buildMoveFolderPayloadHash({
     folderId: input.folderId,
     targetParentId: input.targetParentId,
-    expectedVersion: input.expectedVersion ?? null,
+    expectedVersion: input.expectedVersion,
   });
 
-  const replayed = await checkOrLockIdempotency<MoveFolderResult>(
-    tx,
-    input.tenantId,
-    input.idempotencyKey,
-    'folder.move',
-    payloadHash
-  );
+  const replayed = await lookupIdempotentOperation<MoveFolderResult>(tx, {
+    tenantId: input.tenantId,
+    actorId: input.actorId,
+    idempotencyKey: input.idempotencyKey,
+    action: 'folder.move',
+    payloadHash,
+  });
   if (replayed) {
     return { ...replayed.replay, replayed: true };
   }
@@ -635,6 +675,7 @@ export async function moveFolderSubtree(
       .values({
         tenant_id: input.tenantId,
         idempotency_key: input.idempotencyKey,
+        actor_id: input.actorId,
         operation_id: operationId,
         action: 'folder.move',
         payload_hash: payloadHash,

@@ -148,6 +148,7 @@ export interface OutboxEventsTable {
 export interface OperationIdempotencyTable {
   tenant_id: string;
   idempotency_key: string;
+  actor_id: string;
   operation_id: string;
   action: string;
   payload_hash: string;

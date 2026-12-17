@@ -18,12 +18,18 @@ import {
   type OltpAuthUser,
 } from './repositories/authorization-repository.js';
 import {
+  buildCreateFolderPayloadHash,
+  buildMoveFolderPayloadHash,
   createFolder,
-  lockIdempotencyKey,
   lockTenantFolderHierarchy,
+  lookupIdempotentOperation,
   moveFolderSubtree,
   OltpDomainError,
+  type CreateFolderResult,
+  type MoveFolderResult,
 } from './repositories/folder-repository.js';
+
+const TRASH_CAPABILITIES = new Set(['trash.restore', 'trash.purge']);
 
 export type RequestAuthenticator = (headers: Headers) => Promise<OltpAuthUser | null>;
 
@@ -139,14 +145,26 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'Target not found', code: 'NOT_FOUND' }, 404);
     }
 
+    const isInactiveUpload = access.targetType === 'file' && access.uploadState !== 'active';
+    const isDeleted = access.deletedAt !== null;
+    const effectiveCapabilities = isInactiveUpload
+      ? []
+      : isDeleted
+        ? access.capabilities.filter((cap) => TRASH_CAPABILITIES.has(cap))
+        : access.capabilities.filter((cap) => !TRASH_CAPABILITIES.has(cap));
+    const isActiveResource = !isInactiveUpload && !isDeleted;
+    const allowed =
+      typeof body.capability === 'string'
+        ? can(effectiveCapabilities, body.capability as never)
+        : isActiveResource && access.accessMode !== null;
+
     return c.json({
-      allowed:
-        typeof body.capability === 'string'
-          ? can(access.capabilities, body.capability as never)
-          : access.accessMode !== null,
-      accessMode: access.accessMode,
+      allowed,
+      accessMode: isActiveResource ? access.accessMode : null,
       effectiveRole: access.effectiveRole,
-      capabilities: access.capabilities,
+      capabilities: effectiveCapabilities,
+      deleted: isDeleted,
+      ...(access.targetType === 'file' ? { uploadState: access.uploadState } : {}),
     });
   });
 
@@ -216,6 +234,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       classification = body.classification as ClassificationLabel;
     }
+    const trimmedName = body.name.trim();
+    if (trimmedName.length === 0 || trimmedName.length > 255) {
+      return c.json(
+        { error: 'Folder name must be 1..255 characters', code: 'INVALID_NAME' },
+        400
+      );
+    }
+
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() ||
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
@@ -223,13 +249,26 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     try {
       const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
         if (idempotencyKey) {
-          await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+          const replayed = await lookupIdempotentOperation<CreateFolderResult>(tx, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            idempotencyKey,
+            action: 'folder.create',
+            payloadHash: buildCreateFolderPayloadHash({
+              parentId,
+              name: trimmedName,
+              classification,
+            }),
+          });
+          if (replayed) {
+            return { created: { ...replayed.replay, replayed: true } } as const;
+          }
         }
         await lockTenantFolderHierarchy(tx, user.tenantId);
 
         if (parentId !== null) {
           const access = await resolveTargetAccess(tx, user, 'folder', parentId);
-          if (!access) {
+          if (!access || access.deletedAt !== null) {
             throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
           }
           if (!can(access.capabilities, 'folder.create')) {
@@ -328,6 +367,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (expectedVersion !== undefined && !Number.isSafeInteger(expectedVersion)) {
       return c.json({ error: 'expectedVersion must be an integer', code: 'INVALID_REQUEST' }, 400);
     }
+    if (targetParentId === folderId) {
+      return c.json({ error: 'Cannot move a folder into itself', code: 'CYCLE_DETECTED' }, 400);
+    }
+
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() ||
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
@@ -335,12 +378,25 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     try {
       const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
         if (idempotencyKey) {
-          await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+          const replayed = await lookupIdempotentOperation<MoveFolderResult>(tx, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            idempotencyKey,
+            action: 'folder.move',
+            payloadHash: buildMoveFolderPayloadHash({
+              folderId,
+              targetParentId,
+              expectedVersion,
+            }),
+          });
+          if (replayed) {
+            return { moved: { ...replayed.replay, replayed: true } } as const;
+          }
         }
         await lockTenantFolderHierarchy(tx, user.tenantId);
 
         const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
-        if (!srcAccess) {
+        if (!srcAccess || srcAccess.deletedAt !== null) {
           throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
         }
         if (!can(srcAccess.capabilities, 'folder.move')) {
@@ -356,7 +412,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         }
         if (targetParentId !== null) {
           const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId);
-          if (!dstAccess) {
+          if (!dstAccess || dstAccess.deletedAt !== null) {
             throw new OltpDomainError('TARGET_NOT_FOUND', 404, 'Target parent folder not found');
           }
           if (!can(dstAccess.capabilities, 'folder.create')) {
