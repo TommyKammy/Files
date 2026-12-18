@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { sessionAuthMiddleware } from '../middleware/session-auth';
 import { buildAuditLogStmt } from '../services/audit';
+import type { ConditionalWriteGuard } from '../services/statement-guard';
 import {
   getAuthenticatedUser,
   resolveTargetAccess,
@@ -124,39 +125,68 @@ function buildStorageDeltaStatements(
     classification: ClassificationLabel;
     deltaBytes: number;
     nowIso: string;
-  }
+  },
+  guard?: ConditionalWriteGuard
 ): D1PreparedStatement[] {
+  const tenantStatsStmt = guard
+    ? db
+        .prepare(
+          `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
+           SELECT ?, ?, 0, MAX(0, ?), ?
+            WHERE ${guard.sql}
+           ON CONFLICT (tenant_id, classification)
+           DO UPDATE SET total_bytes = MAX(0, total_bytes + ?),
+                         updated_at = excluded.updated_at`
+        )
+        .bind(
+          input.tenantId,
+          input.classification,
+          input.deltaBytes,
+          input.nowIso,
+          ...(guard.bindings ?? []),
+          input.deltaBytes
+        )
+    : db
+        .prepare(
+          `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
+           VALUES (?, ?, 0, ?, ?)
+           ON CONFLICT (tenant_id, classification)
+           DO UPDATE SET total_bytes = MAX(0, total_bytes + ?),
+                         updated_at = excluded.updated_at`
+        )
+        .bind(
+          input.tenantId,
+          input.classification,
+          Math.max(0, input.deltaBytes),
+          input.nowIso,
+          input.deltaBytes
+        );
+
   return [
-    db
-      .prepare(
-        `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
-         VALUES (?, ?, 0, ?, ?)
-         ON CONFLICT (tenant_id, classification)
-         DO UPDATE SET total_bytes = MAX(0, total_bytes + ?),
-                       updated_at = excluded.updated_at`
-      )
-      .bind(
-        input.tenantId,
-        input.classification,
-        Math.max(0, input.deltaBytes),
-        input.nowIso,
-        input.deltaBytes
-      ),
-    buildUserStorageDeltaStmt(db, {
-      tenantId: input.tenantId,
-      userId: input.ownerUserId,
-      countDelta: 0,
-      bytesDelta: input.deltaBytes,
-      nowIso: input.nowIso,
-    }),
+    tenantStatsStmt,
+    buildUserStorageDeltaStmt(
+      db,
+      {
+        tenantId: input.tenantId,
+        userId: input.ownerUserId,
+        countDelta: 0,
+        bytesDelta: input.deltaBytes,
+        nowIso: input.nowIso,
+      },
+      guard
+    ),
     ...(input.folderId
-      ? buildRootFolderDeltaByFolderStmts(db, {
-          tenantId: input.tenantId,
-          folderId: input.folderId,
-          countDelta: 0,
-          bytesDelta: input.deltaBytes,
-          nowIso: input.nowIso,
-        })
+      ? buildRootFolderDeltaByFolderStmts(
+          db,
+          {
+            tenantId: input.tenantId,
+            folderId: input.folderId,
+            countDelta: 0,
+            bytesDelta: input.deltaBytes,
+            nowIso: input.nowIso,
+          },
+          guard
+        )
       : []),
   ];
 }
@@ -516,7 +546,7 @@ noteRoutes.post('/', async (c) => {
         entityType: 'file',
         entityId: fileId,
         folderId,
-        action: 'note.create',
+        action: 'file.upload_complete',
         payload: {
           name,
           extension: 'nobita.json',
@@ -874,10 +904,15 @@ noteRoutes.put('/:fileId', async (c) => {
       },
     });
 
+    const savedVersionGuard: ConditionalWriteGuard = {
+      sql: 'EXISTS (SELECT 1 FROM file_versions WHERE id = ?)',
+      bindings: [nextVersionId],
+    };
+
     const statements: D1PreparedStatement[] = [
       c.env.DB.prepare(
         `UPDATE files
-            SET size_bytes = ?,
+            SET size_bytes = MAX(?, size_bytes + ?),
                 current_version_id = ?,
                 current_version_num = ?,
                 content_excerpt = ?,
@@ -889,7 +924,8 @@ noteRoutes.put('/:fileId', async (c) => {
             AND current_version_num = ?
             AND deleted_at IS NULL`
       ).bind(
-        nextTotalFileSizeBytes,
+        newSizeBytes,
+        netDeltaBytes,
         nextVersionId,
         nextVersionNum,
         validated.plainTextExcerpt,
@@ -903,7 +939,15 @@ noteRoutes.put('/:fileId', async (c) => {
         `INSERT INTO file_versions (
            id, tenant_id, file_id, version_num, r2_object_key, r2_upload_id,
            size_bytes, mime_type, upload_status, uploaded_by, created_at
-         ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'completed', ?, ?)`
+         )
+         SELECT ?, ?, ?, ?, ?, NULL, ?, ?, 'completed', ?, ?
+           FROM files
+          WHERE tenant_id = ?
+            AND id = ?
+            AND deleted_at IS NULL
+            AND upload_state = 'active'
+            AND current_version_id = ?
+            AND current_version_num = ?`
       ).bind(
         nextVersionId,
         user.tenantId,
@@ -913,12 +957,20 @@ noteRoutes.put('/:fileId', async (c) => {
         newSizeBytes,
         FILES_NOTE_MIME_TYPE,
         user.id,
-        nowIso
+        nowIso,
+        user.tenantId,
+        fileId,
+        nextVersionId,
+        nextVersionNum
       ),
-      c.env.DB.prepare('DELETE FROM files_fts WHERE file_id = ?').bind(fileId),
+      c.env.DB.prepare(
+        `DELETE FROM files_fts
+          WHERE file_id = ? AND EXISTS (SELECT 1 FROM file_versions WHERE id = ?)`
+      ).bind(fileId, nextVersionId),
       c.env.DB.prepare(
         `INSERT INTO files_fts (file_id, tenant_id, classification, name, extension, ai_reason, content_excerpt)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+         SELECT ?, ?, ?, ?, ?, ?, ?
+          WHERE EXISTS (SELECT 1 FROM file_versions WHERE id = ?)`
       ).bind(
         fileId,
         user.tenantId,
@@ -926,48 +978,64 @@ noteRoutes.put('/:fileId', async (c) => {
         fileRow.name,
         fileRow.extension ?? 'nobita.json',
         fileRow.ai_reason ?? '',
-        validated.plainTextExcerpt
+        validated.plainTextExcerpt,
+        nextVersionId
       ),
-      ...buildStorageDeltaStatements(c.env.DB, {
-        tenantId: user.tenantId,
-        ownerUserId: fileRow.created_by,
-        folderId: fileRow.folder_id,
-        classification: fileRow.classification,
-        deltaBytes: netDeltaBytes,
-        nowIso,
-      }),
-      buildAuditLogStmt(c.env.DB, {
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorIp: user.ipAddress,
-        action: 'note.update',
-        targetType: 'file',
-        targetId: fileId,
-        classificationSnapshot: fileRow.classification,
-        metadata: {
-          previousVersionNum: prevVersionNum,
-          versionNum: nextVersionNum,
-          sizeBytes: newSizeBytes,
-          totalSizeBytes: nextTotalFileSizeBytes,
-          contentSha256: validated.contentSha256,
+      ...buildStorageDeltaStatements(
+        c.env.DB,
+        {
+          tenantId: user.tenantId,
+          ownerUserId: fileRow.created_by,
+          folderId: fileRow.folder_id,
+          classification: fileRow.classification,
+          deltaBytes: netDeltaBytes,
+          nowIso,
         },
-        nowIso,
-      }),
-      buildSyncChangeStmt(c.env.DB, {
-        tenantId: user.tenantId,
-        entityType: 'file',
-        entityId: fileId,
-        folderId: fileRow.folder_id,
-        action: 'note.update',
-        payload: {
-          sizeBytes: nextTotalFileSizeBytes,
-          currentVersionNum: nextVersionNum,
-          metaVersion: fileRow.meta_version + 1,
-          updatedAt: nowIso,
+        savedVersionGuard
+      ),
+      buildAuditLogStmt(
+        c.env.DB,
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: user.ipAddress,
+          action: 'note.update',
+          targetType: 'file',
+          targetId: fileId,
+          classificationSnapshot: fileRow.classification,
+          metadata: {
+            previousVersionNum: prevVersionNum,
+            versionNum: nextVersionNum,
+            sizeBytes: newSizeBytes,
+            totalSizeBytes: nextTotalFileSizeBytes,
+            contentSha256: validated.contentSha256,
+          },
+          nowIso,
         },
-        nowIso,
-      }),
+        savedVersionGuard
+      ),
+      buildSyncChangeStmt(
+        c.env.DB,
+        {
+          tenantId: user.tenantId,
+          entityType: 'file',
+          entityId: fileId,
+          folderId: fileRow.folder_id,
+          action: 'file.version_finalized',
+          payload: {
+            name: fileRow.name,
+            mimeType: FILES_NOTE_MIME_TYPE,
+            versionId: nextVersionId,
+            sizeBytes: nextTotalFileSizeBytes,
+            currentVersionNum: nextVersionNum,
+            metaVersion: fileRow.meta_version + 1,
+            updatedAt: nowIso,
+          },
+          nowIso,
+        },
+        savedVersionGuard
+      ),
     ];
 
     const respondSaveConflictOrNotFound = async () => {

@@ -541,6 +541,86 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(conflictIdlessCreate.status).toBe(409);
+
+      // 13. Revoked / downgraded access revalidates cached snapshot on idempotent replay
+      const saveReplayKey = `save-replay-${crypto.randomUUID()}`;
+      const saveBeforeRevoke = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${firstIdlessCreatedBody.file.id}`, {
+          method: 'PUT',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': saveReplayKey }),
+          body: JSON.stringify({
+            doc: { ...idlessCreateDoc, blocks: [{ type: 'paragraph', text: 'updated v2' }] },
+            expectedVersion: 1,
+          }),
+        })
+      );
+      expect(saveBeforeRevoke.status).toBe(200);
+
+      // Downgrade editorId on childFolderId to viewer (loses item.edit_content, keeps item.preview)
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .updateTable('permissions')
+          .set({ role: 'viewer' })
+          .where('tenant_id', '=', tenantA)
+          .where('target_id', '=', parentFolderId)
+          .where('grantee_id', '=', editorId)
+          .execute();
+      });
+
+      const downgradedCreateReplay = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': idlessCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'IdlessRetry',
+            doc: idlessCreateDoc,
+          }),
+        })
+      );
+      expect(downgradedCreateReplay.status).toBe(200);
+      const downgradedCreateBody = (await downgradedCreateReplay.json()) as {
+        replayed?: boolean;
+        permissions: { effectiveRole: string; canEdit: boolean };
+      };
+      expect(downgradedCreateBody.replayed).toBe(true);
+      expect(downgradedCreateBody.permissions.effectiveRole).toBe('viewer');
+      expect(downgradedCreateBody.permissions.canEdit).toBe(false);
+
+      const downgradedSaveReplay = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${firstIdlessCreatedBody.file.id}`, {
+          method: 'PUT',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': saveReplayKey }),
+          body: JSON.stringify({
+            doc: { ...idlessCreateDoc, blocks: [{ type: 'paragraph', text: 'updated v2' }] },
+            expectedVersion: 1,
+          }),
+        })
+      );
+      expect(downgradedSaveReplay.status).toBe(403);
+
+      // Full revocation also blocks create replay (403)
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .deleteFrom('permissions')
+          .where('tenant_id', '=', tenantA)
+          .where('target_id', '=', parentFolderId)
+          .where('grantee_id', '=', editorId)
+          .execute();
+      });
+
+      const fullyRevokedCreateReplay = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': idlessCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'IdlessRetry',
+            doc: idlessCreateDoc,
+          }),
+        })
+      );
+      expect(fullyRevokedCreateReplay.status).toBe(403);
     });
   }
 );

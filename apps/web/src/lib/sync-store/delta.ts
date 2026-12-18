@@ -424,7 +424,10 @@ export function applyDeltaChangesToCache(
         continue;
       }
 
-      if (change.action === 'file.upload_complete') {
+      if (
+        change.action === 'file.upload_complete' ||
+        change.action === 'note.create'
+      ) {
         const item: FileItem = {
           id: change.entityId,
           folder_id: targetFolderId,
@@ -447,7 +450,8 @@ export function applyDeltaChangesToCache(
 
       if (
         change.action === 'file.version_finalized' ||
-        change.action === 'file.version_restored'
+        change.action === 'file.version_restored' ||
+        change.action === 'note.update'
       ) {
         if (applyFileVersionDelta(ctx, change, p, targetFolderId)) {
           shouldRevalidateActive = true;

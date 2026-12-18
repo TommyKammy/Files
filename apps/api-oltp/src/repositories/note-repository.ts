@@ -210,6 +210,51 @@ export interface NoteDeniedResult {
   };
 }
 
+async function reauthorizeIdempotentNoteReplay(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  cached: FilesNoteSnapshot,
+  mode: 'create' | 'save'
+): Promise<FilesNoteSnapshot | NoteDeniedResult> {
+  const access = await resolveTargetAccess(tx, user, 'file', cached.file.id);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  const requiredCap: Capability = mode === 'save' ? 'item.edit_content' : 'item.preview';
+  if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+    return {
+      denied: {
+        action: mode === 'create' ? 'note.create.denied' : 'note.update.denied',
+        targetType: 'file',
+        targetId: cached.file.id,
+        reason: 'access revoked before idempotent replay',
+        message: 'Forbidden: access to note has been revoked',
+      },
+    };
+  }
+  const liveFile = await tx
+    .selectFrom('files')
+    .select('version')
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', cached.file.id)
+    .where('deleted_at', 'is', null)
+    .executeTakeFirst();
+  if (!liveFile) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  return {
+    ...cached,
+    permissions: buildPermissionsSummary(
+      access.effectiveRole,
+      access.capabilities,
+      cached.note.unsupportedVersion
+    ),
+    accessVersion: `v1:${authzEpoch}:${access.effectiveRole ?? 'none'}:${liveFile.version}`,
+    replayed: true,
+  };
+}
+
 export async function createFilesNote(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
@@ -253,7 +298,7 @@ export async function createFilesNote(
       payloadHash,
     });
     if (replay) {
-      return { ...replay.replay, replayed: true };
+      return reauthorizeIdempotentNoteReplay(tx, user, replay.replay, 'create');
     }
   }
 
@@ -612,7 +657,7 @@ export async function saveFilesNote(
       payloadHash,
     });
     if (replay) {
-      return { ...replay.replay, replayed: true };
+      return reauthorizeIdempotentNoteReplay(tx, user, replay.replay, 'save');
     }
   }
 

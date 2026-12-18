@@ -755,5 +755,114 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
     );
     expect(await testEnv.BUCKET.get(committedKey)).not.toBeNull();
     expect(await testEnv.BUCKET.get(uncommittedKey)).toBeNull();
+
+    // 5. Soft-delete race leaves zero orphaned file_versions & restore permits subsequent save
+    const softRaceCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'SoftDeleteRace' }),
+      }),
+      testEnv
+    );
+    expect(softRaceCreate.status).toBe(201);
+    const softRaceNote = (await softRaceCreate.json()) as {
+      file: { id: string; size_bytes: number };
+      note: { doc: ReturnType<typeof createDoc> };
+    };
+    const softRaceId = softRaceNote.file.id;
+    let simulatedSoftDeleteFired = false;
+    const softDeleteRaceDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!simulatedSoftDeleteFired && stmts.length >= 4) {
+              simulatedSoftDeleteFired = true;
+              await target
+                .prepare(`UPDATE files SET deleted_at = ? WHERE tenant_id = ? AND id = ?`)
+                .bind(new Date().toISOString(), TENANT_ID, softRaceId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const softRacePut = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${softRaceId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: { ...softRaceNote.note.doc, title: 'After SoftDelete Race' },
+          expectedVersion: 1,
+        }),
+      }),
+      buildTestEnv({ DB: softDeleteRaceDb })
+    );
+    expect(softRacePut.status).toBe(404);
+    const versionsAfterSoftRace = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM file_versions WHERE tenant_id = ? AND file_id = ?`
+    )
+      .bind(TENANT_ID, softRaceId)
+      .first<{ cnt: number }>();
+    expect(Number(versionsAfterSoftRace?.cnt ?? 0)).toBe(1);
+
+    // Restoring note lets v2 save succeed cleanly with no orphaned v2 unique constraint collision
+    await env.DB.prepare(`UPDATE files SET deleted_at = NULL WHERE tenant_id = ? AND id = ?`)
+      .bind(TENANT_ID, softRaceId)
+      .run();
+
+    // 6. Concurrent attachment upload between PUT read and DB batch preserves attachment bytes in size_bytes
+    let simulatedAttCommitFired = false;
+    const concurrentAttDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!simulatedAttCommitFired && stmts.length >= 4) {
+              simulatedAttCommitFired = true;
+              await target
+                .prepare(`UPDATE files SET size_bytes = size_bytes + 123 WHERE tenant_id = ? AND id = ?`)
+                .bind(TENANT_ID, softRaceId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const concurrentAttDoc = {
+      ...softRaceNote.note.doc,
+      title: 'Preserves Concurrent Att',
+      blocks: [createBlock('paragraph', { text: 'hello concurrent att' })],
+    };
+    const concurrentAttPut = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${softRaceId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: concurrentAttDoc, expectedVersion: 1 }),
+      }),
+      buildTestEnv({ DB: concurrentAttDb })
+    );
+    expect(concurrentAttPut.status).toBe(200);
+    const concurrentAttPutBody = (await concurrentAttPut.json()) as {
+      file: { size_bytes: number };
+      note: { sizeBytes: number };
+    };
+    expect(concurrentAttPutBody.file.size_bytes).toBe(concurrentAttPutBody.note.sizeBytes + 123);
+
+    // 7. Verify workspace sync_changes actions use file.upload_complete / file.version_finalized
+    const syncRows = await env.DB.prepare(
+      `SELECT action FROM sync_changes WHERE tenant_id = ? AND entity_id = ? ORDER BY seq ASC`
+    )
+      .bind(TENANT_ID, softRaceId)
+      .all<{ action: string }>();
+    expect(syncRows.results.map((r) => r.action)).toEqual([
+      'file.upload_complete',
+      'file.version_finalized',
+    ]);
   });
 });
