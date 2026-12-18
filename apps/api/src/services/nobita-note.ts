@@ -443,3 +443,111 @@ export function detectImageMagicMime(bytes: Uint8Array): string | null {
   }
   return null;
 }
+
+export interface ClonedNoteCopyArtifacts {
+  r2ObjectKey: string;
+  sizeBytes: number;
+  createdR2Keys: string[];
+}
+
+export async function cloneNoteR2ArtifactsForCopy(input: {
+  bucket: R2Bucket;
+  tenantId: string;
+  sourceFileId: string;
+  sourceR2ObjectKey: string;
+  targetFileId: string;
+  targetVersionId: string;
+}): Promise<ClonedNoteCopyArtifacts | null> {
+  const { bucket, tenantId, sourceFileId, sourceR2ObjectKey, targetFileId, targetVersionId } = input;
+  const srcObj = await bucket.get(sourceR2ObjectKey);
+  if (!srcObj) {
+    return null;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(await srcObj.text());
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return null;
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const createdR2Keys: string[] = [];
+  const attachmentIdMap = new Map<string, string>();
+
+  async function rewriteBlocks(rawBlocks: unknown, depth = 1): Promise<void> {
+    if (!Array.isArray(rawBlocks) || depth > MAX_NOTE_DEPTH) return;
+    for (const item of rawBlocks) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const obj = item as Record<string, unknown>;
+      if (obj.props && typeof obj.props === 'object' && !Array.isArray(obj.props)) {
+        const props = obj.props as Record<string, unknown>;
+        if (typeof props.src === 'string') {
+          const match = NOTE_ATTACHMENT_URL_RE.exec(props.src.trim());
+          if (match && match[1] === sourceFileId) {
+            const oldAttachmentId = match[2];
+            if (!attachmentIdMap.has(oldAttachmentId)) {
+              const srcAttKey = `tenants/${tenantId}/note-attachments/${sourceFileId}/${oldAttachmentId}`;
+              const srcAttObj = await bucket.get(srcAttKey);
+              if (srcAttObj) {
+                const newAttachmentId = crypto.randomUUID();
+                const destAttKey = `tenants/${tenantId}/note-attachments/${targetFileId}/${newAttachmentId}`;
+                const attBytes = await srcAttObj.arrayBuffer();
+                await bucket.put(destAttKey, attBytes, {
+                  httpMetadata: srcAttObj.httpMetadata,
+                  customMetadata: {
+                    ...(srcAttObj.customMetadata ?? {}),
+                    tenantId,
+                    fileId: targetFileId,
+                    attachmentId: newAttachmentId,
+                    copiedFromFileId: sourceFileId,
+                  },
+                });
+                createdR2Keys.push(destAttKey);
+                attachmentIdMap.set(oldAttachmentId, newAttachmentId);
+              }
+            }
+            const clonedAttachmentId = attachmentIdMap.get(oldAttachmentId);
+            if (clonedAttachmentId) {
+              props.src = `/api/notes/${encodeURIComponent(targetFileId)}/attachments/${encodeURIComponent(clonedAttachmentId)}`;
+            }
+          }
+        }
+      }
+      if (Array.isArray(obj.children)) {
+        await rewriteBlocks(obj.children, depth + 1);
+      }
+    }
+  }
+
+  try {
+    if (typeof parsed.id === 'string') {
+      parsed.id = targetFileId;
+    }
+    await rewriteBlocks(parsed.blocks);
+
+    const serialized = JSON.stringify(parsed);
+    const bytes = utf8Encoder.encode(serialized);
+    const targetR2Key = `tenants/${tenantId}/objects/${targetFileId}/v1-${targetVersionId}`;
+    await bucket.put(targetR2Key, bytes, {
+      httpMetadata: { contentType: FILES_NOTE_MIME_TYPE },
+      customMetadata: {
+        tenantId,
+        fileId: targetFileId,
+        versionNum: '1',
+      },
+    });
+    createdR2Keys.push(targetR2Key);
+
+    return {
+      r2ObjectKey: targetR2Key,
+      sizeBytes: bytes.byteLength,
+      createdR2Keys,
+    };
+  } catch (err) {
+    await Promise.allSettled(createdR2Keys.map((key) => bucket.delete(key)));
+    throw err;
+  }
+}

@@ -43,6 +43,7 @@ export function NobitaNoteEditor({
   const elementRef = useRef<NobitaEditorElement | null>(null);
   const loadGenRef = useRef(0);
   const saveGenRef = useRef(0);
+  const editSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const saveAbortRef = useRef<AbortController | null>(null);
   const applyingHostDocRef = useRef(false);
@@ -73,6 +74,7 @@ export function NobitaNoteEditor({
   const resetFencedDrafts = useCallback(() => {
     loadGenRef.current += 1;
     saveGenRef.current += 1;
+    editSeqRef.current += 1;
     loadAbortRef.current?.abort();
     loadAbortRef.current = null;
     saveAbortRef.current?.abort();
@@ -182,6 +184,7 @@ export function NobitaNoteEditor({
       saveAbortRef.current = controller;
       const gen = ++saveGenRef.current;
       const loadGenAtStart = loadGenRef.current;
+      const editSeqAtStart = editSeqRef.current;
       const expectedVersion =
         options?.expectedVersion ?? currentSnapshot.note.currentVersionNum;
 
@@ -203,8 +206,12 @@ export function NobitaNoteEditor({
           return;
         }
         setSnapshot(updated);
-        setSaveState('saved');
-        draftDocRef.current = updated.note.doc as Doc;
+        if (editSeqRef.current === editSeqAtStart) {
+          setSaveState('saved');
+          draftDocRef.current = updated.note.doc as Doc;
+        } else {
+          setSaveState('dirty');
+        }
       } catch (err) {
         if (
           controller.signal.aborted ||
@@ -268,6 +275,7 @@ export function NobitaNoteEditor({
         return;
       }
       draftDocRef.current = detail.doc;
+      editSeqRef.current += 1;
       setSaveState((prev) => (prev === 'saving' ? 'saving' : 'dirty'));
       setSaveError(null);
     };

@@ -1277,6 +1277,39 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
   });
 
+  const recordNoteDenialAndRespond = async (
+    c: {
+      req: { header: (name: string) => string | undefined };
+      get: (key: 'correlationId') => string;
+      json: (data: unknown, status: 403) => Response;
+    },
+    user: { tenantId: string; id: string; email: string },
+    denied: {
+      action: 'note.create.denied' | 'note.update.denied';
+      targetType: 'folder' | 'file';
+      targetId: string;
+      reason: string;
+      message: string;
+    }
+  ) => {
+    await withTenantTransaction(db, user.tenantId, (tx) =>
+      recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: crypto.randomUUID(),
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: c.req.header('x-forwarded-for') ?? undefined,
+        action: denied.action,
+        targetType: denied.targetType,
+        targetId: denied.targetId,
+        status: 'blocked',
+        correlationId: c.get('correlationId') ?? null,
+        metadata: { reason: denied.reason },
+      })
+    );
+    return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
+  };
+
   app.post('/v1/oltp/notes', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
@@ -1327,7 +1360,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
 
     try {
-      const snapshot = await withTenantTransaction(db, user.tenantId, (tx) =>
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
         createFilesNote(
           tx,
           user,
@@ -1344,7 +1377,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           boss
         )
       );
-      return c.json(snapshot, snapshot.replayed ? 200 : 201);
+      if ('denied' in outcome) {
+        return recordNoteDenialAndRespond(c, user, outcome.denied);
+      }
+      return c.json(outcome, outcome.replayed ? 200 : 201);
     } catch (err) {
       if (err instanceof NoteValidationError) {
         return c.json({ error: err.message, code: err.code }, err.status);
@@ -1422,7 +1458,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
 
     try {
-      const snapshot = await withTenantTransaction(db, user.tenantId, (tx) =>
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
         saveFilesNote(
           tx,
           user,
@@ -1439,7 +1475,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           boss
         )
       );
-      return c.json(snapshot);
+      if ('denied' in outcome) {
+        return recordNoteDenialAndRespond(c, user, outcome.denied);
+      }
+      return c.json(outcome);
     } catch (err) {
       if (err instanceof NoteVersionConflictError) {
         return c.json(
@@ -1510,7 +1549,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         : undefined);
 
     try {
-      const snapshot = await withTenantTransaction(db, user.tenantId, (tx) =>
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
         restoreNoteVersion(
           tx,
           user,
@@ -1526,7 +1565,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           boss
         )
       );
-      return c.json(snapshot);
+      if ('denied' in outcome) {
+        return recordNoteDenialAndRespond(c, user, outcome.denied);
+      }
+      return c.json(outcome);
     } catch (err) {
       if (err instanceof NoteVersionConflictError) {
         return c.json(
@@ -1576,6 +1618,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.post('/v1/oltp/notes/:fileId/attachments', async (c) => {
     c.header('Cache-Control', 'private, no-store');
+    if (!noteAttachmentStore) {
+      return c.json(
+        {
+          error: 'Note attachment storage is not configured',
+          code: 'ATTACHMENT_STORE_UNCONFIGURED',
+        },
+        503
+      );
+    }
     const user = c.get('authUser');
     const fileId = c.req.param('fileId');
     const contentType = c.req.header('content-type')?.toLowerCase() ?? '';
@@ -1626,9 +1677,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           },
           boss
         );
-        if (noteAttachmentStore) {
-          await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
-        }
+        await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
         return created;
       });
       return c.json(record, 201);
@@ -1645,6 +1694,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.get('/v1/oltp/notes/:fileId/attachments/:attachmentId', async (c) => {
     c.header('Cache-Control', 'private, no-store');
+    if (!noteAttachmentStore) {
+      return c.json(
+        {
+          error: 'Note attachment storage is not configured',
+          code: 'ATTACHMENT_STORE_UNCONFIGURED',
+        },
+        503
+      );
+    }
     const user = c.get('authUser');
     const fileId = c.req.param('fileId');
     const attachmentId = c.req.param('attachmentId');
@@ -1652,22 +1710,19 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       const record = await withTenantTransaction(db, user.tenantId, (tx) =>
         getAuthorizedNoteAttachment(tx, user, fileId, attachmentId)
       );
-      if (noteAttachmentStore) {
-        const stored = await noteAttachmentStore.getObject(record.objectKey);
-        if (!stored) {
-          return c.json({ error: 'Attachment payload missing', code: 'NOT_FOUND' }, 404);
-        }
-        return new Response(Buffer.from(stored.bytes), {
-          status: 200,
-          headers: {
-            'Content-Type': stored.mimeType,
-            'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy': "default-src 'none'; sandbox",
-            'Cache-Control': 'private, no-store',
-          },
-        });
+      const stored = await noteAttachmentStore.getObject(record.objectKey);
+      if (!stored) {
+        return c.json({ error: 'Attachment payload missing', code: 'NOT_FOUND' }, 404);
       }
-      return c.json(record);
+      return new Response(Buffer.from(stored.bytes), {
+        status: 200,
+        headers: {
+          'Content-Type': stored.mimeType,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cache-Control': 'private, no-store',
+        },
+      });
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(

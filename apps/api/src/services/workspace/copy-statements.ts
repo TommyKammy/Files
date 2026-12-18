@@ -6,25 +6,37 @@ import type { FolderRow } from '../folder-closure-service';
 import { buildSyncChangeStmt } from '../sync-changes';
 import { buildRootFolderDeltaByFolderStmts } from '../root-folder-stats';
 import { buildUserStorageDeltaStmt } from '../user-storage-stats';
+import {
+  cloneNoteR2ArtifactsForCopy,
+  FILES_NOTE_MIME_TYPE,
+} from '../nobita-note';
 import type { CopyableFileRow } from './shared';
+
+export interface BuildCoWFileCopyParams {
+  tenantId: string;
+  actor: { id: string; email: string; ipAddress: string };
+  orig: CopyableFileRow;
+  destFolderId: string | null;
+  targetName: string;
+  destFloor: ClassificationLabel;
+  nowIso: string;
+  stmts: D1PreparedStatement[];
+  statsDeltas: Map<ClassificationLabel, { count: number; bytes: number }>;
+  createdFiles: FileRow[];
+  newFileId?: string;
+  newVersionId?: string;
+  overrideR2ObjectKey?: string;
+  overrideSizeBytes?: number;
+}
 
 export function buildCoWFileCopyStatements(
   db: D1Database,
-  params: {
-    tenantId: string;
-    actor: { id: string; email: string; ipAddress: string };
-    orig: CopyableFileRow;
-    destFolderId: string | null;
-    targetName: string;
-    destFloor: ClassificationLabel;
-    nowIso: string;
-    stmts: D1PreparedStatement[];
-    statsDeltas: Map<ClassificationLabel, { count: number; bytes: number }>;
-    createdFiles: FileRow[];
-  }
+  params: BuildCoWFileCopyParams
 ): void {
-  const newFileId = crypto.randomUUID();
-  const newVersionId = crypto.randomUUID();
+  const newFileId = params.newFileId ?? crypto.randomUUID();
+  const newVersionId = params.newVersionId ?? crypto.randomUUID();
+  const effectiveR2ObjectKey = params.overrideR2ObjectKey ?? params.orig.r2_object_key;
+  const effectiveSizeBytes = params.overrideSizeBytes ?? params.orig.size_bytes;
   const parsed = validateFileNameAndExt(params.targetName);
   const nextClassification = pickStricterClassification(
     params.orig.classification,
@@ -49,7 +61,7 @@ export function buildCoWFileCopyStatements(
         parsed.name,
         parsed.extension,
         params.orig.mime_type,
-        params.orig.size_bytes,
+        effectiveSizeBytes,
         newVersionId,
         nextClassification,
         nextClassification !== 'unset' ? params.actor.id : null,
@@ -70,8 +82,8 @@ export function buildCoWFileCopyStatements(
         newVersionId,
         params.tenantId,
         newFileId,
-        params.orig.r2_object_key,
-        params.orig.size_bytes,
+        effectiveR2ObjectKey,
+        effectiveSizeBytes,
         params.orig.mime_type,
         params.actor.id,
         params.nowIso
@@ -106,7 +118,7 @@ export function buildCoWFileCopyStatements(
   const prev = params.statsDeltas.get(nextClassification) ?? { count: 0, bytes: 0 };
   params.statsDeltas.set(nextClassification, {
     count: prev.count + 1,
-    bytes: prev.bytes + params.orig.size_bytes,
+    bytes: prev.bytes + effectiveSizeBytes,
   });
 
   params.stmts.push(
@@ -114,14 +126,14 @@ export function buildCoWFileCopyStatements(
       tenantId: params.tenantId,
       userId: params.actor.id,
       countDelta: 1,
-      bytesDelta: params.orig.size_bytes,
+      bytesDelta: effectiveSizeBytes,
       nowIso: params.nowIso,
     }),
     ...buildRootFolderDeltaByFolderStmts(db, {
       tenantId: params.tenantId,
       folderId: params.destFolderId,
       countDelta: 1,
-      bytesDelta: params.orig.size_bytes,
+      bytesDelta: effectiveSizeBytes,
       nowIso: params.nowIso,
     })
   );
@@ -138,8 +150,8 @@ export function buildCoWFileCopyStatements(
       classificationSnapshot: nextClassification,
       metadata: {
         sourceFileId: params.orig.id,
-        r2ObjectKey: params.orig.r2_object_key,
-        cow: true,
+        r2ObjectKey: effectiveR2ObjectKey,
+        cow: !params.overrideR2ObjectKey,
         targetFolderId: params.destFolderId,
       },
       nowIso: params.nowIso,
@@ -154,7 +166,7 @@ export function buildCoWFileCopyStatements(
         name: parsed.name,
         extension: parsed.extension,
         mimeType: params.orig.mime_type,
-        sizeBytes: params.orig.size_bytes,
+        sizeBytes: effectiveSizeBytes,
         currentVersionNum: 1,
         metaVersion: 1,
         classification: nextClassification,
@@ -173,7 +185,7 @@ export function buildCoWFileCopyStatements(
     name: parsed.name,
     extension: parsed.extension,
     mime_type: params.orig.mime_type,
-    size_bytes: params.orig.size_bytes,
+    size_bytes: effectiveSizeBytes,
     upload_state: 'active',
     current_version_id: newVersionId,
     current_version_num: 1,
@@ -189,6 +201,39 @@ export function buildCoWFileCopyStatements(
     created_at: params.nowIso,
     updated_at: params.nowIso,
   });
+}
+
+export async function appendFileCopyWithOptionalNoteClone(
+  db: D1Database,
+  params: BuildCoWFileCopyParams & {
+    bucket?: R2Bucket;
+    createdR2Keys?: string[];
+  }
+): Promise<void> {
+  if (params.bucket && params.orig.mime_type === FILES_NOTE_MIME_TYPE) {
+    const newFileId = crypto.randomUUID();
+    const newVersionId = crypto.randomUUID();
+    const cloned = await cloneNoteR2ArtifactsForCopy({
+      bucket: params.bucket,
+      tenantId: params.tenantId,
+      sourceFileId: params.orig.id,
+      sourceR2ObjectKey: params.orig.r2_object_key,
+      targetFileId: newFileId,
+      targetVersionId: newVersionId,
+    });
+    if (cloned) {
+      params.createdR2Keys?.push(...cloned.createdR2Keys);
+      buildCoWFileCopyStatements(db, {
+        ...params,
+        newFileId,
+        newVersionId,
+        overrideR2ObjectKey: cloned.r2ObjectKey,
+        overrideSizeBytes: cloned.sizeBytes,
+      });
+      return;
+    }
+  }
+  buildCoWFileCopyStatements(db, params);
 }
 
 export function appendStatsAndFolderCopyStatements(

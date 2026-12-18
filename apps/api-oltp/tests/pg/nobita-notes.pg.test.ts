@@ -394,6 +394,97 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(deletedAncestorAtt.status).toBe(404);
+
+      // 10. App without `noteAttachmentStore` fails closed (503) without creating DB rows
+      const appWithoutStore = createOltpApp({
+        db: appDbHandle.db,
+        allowTestHeaderAuth: true,
+      });
+      const missingStorePost = await appWithoutStore.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${fileId}/attachments`, {
+          method: 'POST',
+          headers: {
+            'X-Oltp-Tenant-Id': tenantA,
+            'X-Oltp-User-Id': editorId,
+            'Content-Type': 'image/png',
+            'X-File-Name': 'lost.png',
+          },
+          body: PNG_BYTES,
+        })
+      );
+      expect(missingStorePost.status).toBe(503);
+      expect(((await missingStorePost.json()) as { code?: string }).code).toBe(
+        'ATTACHMENT_STORE_UNCONFIGURED'
+      );
+
+      const missingStoreGet = await appWithoutStore.fetch(
+        new Request(`http://127.0.0.1${uploadedAtt.url}`, {
+          headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': editorId },
+        })
+      );
+      expect(missingStoreGet.status).toBe(503);
+
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const lostRows = await tx
+          .selectFrom('note_attachments')
+          .select('id')
+          .where('tenant_id', '=', tenantA)
+          .where('file_name', '=', 'lost.png')
+          .execute();
+        expect(lostRows).toHaveLength(0);
+      });
+
+      // 11. Denied note.create.denied / note.update.denied are committed in audit_logs despite 403
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .updateTable('folders')
+          .set({ deleted_at: null })
+          .where('tenant_id', '=', tenantA)
+          .where('id', '=', parentFolderId)
+          .execute();
+      });
+
+      const deniedCreateRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, viewerId),
+          body: JSON.stringify({ folderId: childFolderId, name: 'ViewerDenied' }),
+        })
+      );
+      expect(deniedCreateRes.status).toBe(403);
+
+      const deniedUpdateRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${fileId}`, {
+          method: 'PUT',
+          headers: headersFor(tenantA, viewerId),
+          body: JSON.stringify({ doc: docV2, expectedVersion: 3 }),
+        })
+      );
+      expect(deniedUpdateRes.status).toBe(403);
+
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const audits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantA)
+          .where('actor_id', '=', viewerId)
+          .where('action', 'in', ['note.create.denied', 'note.update.denied'])
+          .execute();
+        expect(audits).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              action: 'note.create.denied',
+              target_id: childFolderId,
+              status: 'blocked',
+            }),
+            expect.objectContaining({
+              action: 'note.update.denied',
+              target_id: fileId,
+              status: 'blocked',
+            }),
+          ])
+        );
+      });
     });
   }
 );

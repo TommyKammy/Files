@@ -3,9 +3,9 @@ import { chunkArray, executeBatchChunks } from '../../utils/batch';
 import type { FileRow } from '../file-upload-common';
 import type { FolderRow } from '../folder-closure-service';
 import {
+  appendFileCopyWithOptionalNoteClone,
   appendStatsAndFolderCopyStatements,
   appendStatsDeltasStatements,
-  buildCoWFileCopyStatements,
 } from './copy-statements';
 import {
   resolveLatestSyncSeq,
@@ -16,6 +16,7 @@ import {
 
 export async function executeSyncCopySubtree({
   db,
+  bucket,
   user,
   dest,
   rootFolders,
@@ -26,6 +27,7 @@ export async function executeSyncCopySubtree({
   nowIso,
 }: {
   db: D1Database;
+  bucket?: R2Bucket;
   user: AuthUser;
   dest: DestinationContext;
   rootFolders: Array<{ row: FolderRow }>;
@@ -138,44 +140,56 @@ export async function executeSyncCopySubtree({
   }
 
   // Copy files inside copied folders (deduped) + root selected files
-  const seenSubtreeFiles = new Set<string>();
-  for (const orig of subtreeFilesList) {
-    if (seenSubtreeFiles.has(orig.id)) continue;
-    seenSubtreeFiles.add(orig.id);
-    const destFolderId = folderIdMap.get(orig.folder_id!)!;
-    buildCoWFileCopyStatements(db, {
-      tenantId: user.tenantId,
-      actor: user,
-      orig,
-      destFolderId,
-      targetName: orig.name,
-      destFloor: dest.floorClassification,
-      nowIso,
-      stmts,
-      statsDeltas,
-      createdFiles,
-    });
-  }
+  const createdR2Keys: string[] = [];
+  try {
+    const seenSubtreeFiles = new Set<string>();
+    for (const orig of subtreeFilesList) {
+      if (seenSubtreeFiles.has(orig.id)) continue;
+      seenSubtreeFiles.add(orig.id);
+      const destFolderId = folderIdMap.get(orig.folder_id!)!;
+      await appendFileCopyWithOptionalNoteClone(db, {
+        tenantId: user.tenantId,
+        actor: user,
+        orig,
+        destFolderId,
+        targetName: orig.name,
+        destFloor: dest.floorClassification,
+        nowIso,
+        stmts,
+        statsDeltas,
+        createdFiles,
+        bucket,
+        createdR2Keys,
+      });
+    }
 
-  for (const entry of rootFiles) {
-    buildCoWFileCopyStatements(db, {
-      tenantId: user.tenantId,
-      actor: user,
-      orig: entry.row,
-      destFolderId: dest.parentId,
-      targetName: rootFileTargetNames.get(entry.row.id)!,
-      destFloor: dest.floorClassification,
-      nowIso,
-      stmts,
-      statsDeltas,
-      createdFiles,
-    });
-  }
+    for (const entry of rootFiles) {
+      await appendFileCopyWithOptionalNoteClone(db, {
+        tenantId: user.tenantId,
+        actor: user,
+        orig: entry.row,
+        destFolderId: dest.parentId,
+        targetName: rootFileTargetNames.get(entry.row.id)!,
+        destFloor: dest.floorClassification,
+        nowIso,
+        stmts,
+        statsDeltas,
+        createdFiles,
+        bucket,
+        createdR2Keys,
+      });
+    }
 
-  appendStatsDeltasStatements(db, user.tenantId, nowIso, statsDeltas, stmts);
+    appendStatsDeltasStatements(db, user.tenantId, nowIso, statsDeltas, stmts);
 
-  if (stmts.length > 0) {
-    await executeBatchChunks(db, stmts, 30);
+    if (stmts.length > 0) {
+      await executeBatchChunks(db, stmts, 30);
+    }
+  } catch (err) {
+    if (bucket && createdR2Keys.length > 0) {
+      await Promise.allSettled(createdR2Keys.map((key) => bucket.delete(key)));
+    }
+    throw err;
   }
 
   const syncSeq = await resolveLatestSyncSeq(db, user.tenantId);

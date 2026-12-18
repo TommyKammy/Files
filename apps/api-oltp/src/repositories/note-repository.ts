@@ -172,6 +172,16 @@ async function computeInheritedFolderClassification(
   return effective;
 }
 
+export interface NoteDeniedResult {
+  denied: {
+    action: 'note.create.denied' | 'note.update.denied';
+    targetType: 'folder' | 'file';
+    targetId: string;
+    reason: string;
+    message: string;
+  };
+}
+
 export async function createFilesNote(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
@@ -186,7 +196,7 @@ export async function createFilesNote(
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<FilesNoteSnapshot> {
+): Promise<FilesNoteSnapshot | NoteDeniedResult> {
   const normalizedName = normalizeNoteFileName(input.name);
   const fileId = crypto.randomUUID();
   const title = deriveTitleFromNoteFileName(normalizedName);
@@ -225,24 +235,15 @@ export async function createFilesNote(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
   }
   if (!can(folderAccess.capabilities, 'item.upload_new')) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId: crypto.randomUUID(),
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'note.create.denied',
-      targetType: 'folder',
-      targetId: input.folderId,
-      status: 'blocked',
-      correlationId: input.correlationId ?? null,
-      metadata: { reason: 'missing item.upload_new capability' },
-    });
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Forbidden: missing item.upload_new capability on parent folder'
-    );
+    return {
+      denied: {
+        action: 'note.create.denied',
+        targetType: 'folder',
+        targetId: input.folderId,
+        reason: 'missing item.upload_new capability',
+        message: 'Forbidden: missing item.upload_new capability on parent folder',
+      },
+    };
   }
 
   const duplicate = await tx
@@ -561,7 +562,7 @@ export async function saveFilesNote(
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<FilesNoteSnapshot> {
+): Promise<FilesNoteSnapshot | NoteDeniedResult> {
   const validated = validateAndNormalizeNoteDoc(input.doc, {
     fileId: input.fileId,
   });
@@ -611,24 +612,15 @@ export async function saveFilesNote(
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId: crypto.randomUUID(),
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'note.update.denied',
-      targetType: 'file',
-      targetId: input.fileId,
-      status: 'blocked',
-      correlationId: input.correlationId ?? null,
-      metadata: { reason: 'missing item.edit_content capability' },
-    });
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Forbidden: item.edit_content capability required to save note'
-    );
+    return {
+      denied: {
+        action: 'note.update.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        reason: 'missing item.edit_content capability',
+        message: 'Forbidden: item.edit_content capability required to save note',
+      },
+    };
   }
 
   if (noteRow.doc_schema_version > SUPPORTED_NOTE_DOC_VERSION) {
@@ -887,7 +879,7 @@ export async function restoreNoteVersion(
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<FilesNoteSnapshot> {
+): Promise<FilesNoteSnapshot | NoteDeniedResult> {
   const versionRow = await tx
     .selectFrom('note_versions')
     .select(['version_num', 'doc_json', 'doc_schema_version'])

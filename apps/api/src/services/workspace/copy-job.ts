@@ -12,9 +12,9 @@ import {
   resolveLatestSyncSeq,
 } from './shared';
 import {
+  appendFileCopyWithOptionalNoteClone,
   appendStatsAndFolderCopyStatements,
   appendStatsDeltasStatements,
-  buildCoWFileCopyStatements,
 } from './copy-statements';
 
 export async function processCopySubtreeJobChunk(
@@ -50,6 +50,7 @@ export async function processCopySubtreeJobChunk(
   const stmts: D1PreparedStatement[] = [];
   const createdFolders: FolderRow[] = [];
   const createdFiles: FileRow[] = [];
+  const createdR2Keys: string[] = [];
   const statsDeltas = new Map<ClassificationLabel, { count: number; bytes: number }>();
 
   let processedInTurn = 0;
@@ -134,7 +135,7 @@ export async function processCopySubtreeJobChunk(
         if (!orig) continue;
 
         scopeSet.add(next.destParentId);
-        buildCoWFileCopyStatements(env.DB, {
+        await appendFileCopyWithOptionalNoteClone(env.DB, {
           tenantId: msg.tenantId,
           actor,
           orig,
@@ -145,6 +146,8 @@ export async function processCopySubtreeJobChunk(
           stmts,
           statsDeltas,
           createdFiles,
+          bucket: env.BUCKET,
+          createdR2Keys,
         });
       }
     }
@@ -197,6 +200,9 @@ export async function processCopySubtreeJobChunk(
       });
     }
   } catch (err) {
+    if (env.BUCKET && createdR2Keys.length > 0) {
+      await Promise.allSettled(createdR2Keys.map((key) => env.BUCKET.delete(key)));
+    }
     const message = err instanceof Error ? err.message : 'Async subtree copy failed';
     await env.DB.prepare(
       `UPDATE workspace_jobs

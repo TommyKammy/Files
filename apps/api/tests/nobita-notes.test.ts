@@ -4,6 +4,7 @@ import { env } from 'cloudflare:workers';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../src/index';
 import { FILES_NOTE_MIME_TYPE } from '../src/services/nobita-note';
+import { purgeFileRows, type PurgeFileRow } from '../src/services/trash-purge';
 import type { OidcEnv } from '../src/types/oidc';
 
 const TENANT_ID = 'tenant-edge-notes';
@@ -298,5 +299,244 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
       testEnv
     );
     expect(futureOverwrite.status).toBe(422);
+  });
+
+  it('prevents concurrent save R2 deletion race, checks owner quota, enforces required DLP fail-closed, clones attachments on duplicate, and purges note attachments', async () => {
+    const testEnv = buildTestEnv();
+
+    // Seed second editor for owner-quota test
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO users (id, tenant_id, email, display_name, role, user_type, status)
+         VALUES ('nb-editor-2', ?, 'nb-editor-2@example.com', 'Editor Two', 'member', 'member', 'active')`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES ('perm-nb-ed2', ?, 'folder', 'nb-fld-root', 'user', 'nb-editor-2', 'editor', 'nb-editor')`
+      ).bind(TENANT_ID),
+    ]);
+
+    // 1. Create note and upload attachment
+    const createRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'RaceAndCopy' }),
+      }),
+      testEnv
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      file: { id: string };
+      note: { doc: ReturnType<typeof createDoc>; currentVersionNum: number };
+    };
+    const fileId = created.file.id;
+
+    const form = new FormData();
+    form.append('file', new File([PNG_BYTES], 'diagram.png', { type: 'image/png' }));
+    const uploadHeaders = authHeaders('nb-editor');
+    delete uploadHeaders['Content-Type'];
+    const uploadRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}/attachments`, {
+        method: 'POST',
+        headers: uploadHeaders,
+        body: form,
+      }),
+      testEnv
+    );
+    expect(uploadRes.status).toBe(201);
+    const uploadedAtt = (await uploadRes.json()) as { attachmentId: string; url: string };
+
+    // 2. Concurrent saves at expectedVersion = 1 must NOT let loser delete winner's R2 object
+    const docA = {
+      ...created.note.doc,
+      title: 'Concurrent A',
+      blocks: [
+        createBlock('paragraph', { text: 'winner or loser A' }),
+        createBlock('image', { props: { src: uploadedAtt.url, alt: 'diagram' } }),
+      ],
+    };
+    const docB = {
+      ...created.note.doc,
+      title: 'Concurrent B',
+      blocks: [
+        createBlock('paragraph', { text: 'winner or loser B' }),
+        createBlock('image', { props: { src: uploadedAtt.url, alt: 'diagram' } }),
+      ],
+    };
+    const [raceResA, raceResB] = await Promise.all([
+      app.fetch(
+        new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+          method: 'PUT',
+          headers: authHeaders('nb-editor'),
+          body: JSON.stringify({ doc: docA, expectedVersion: 1 }),
+        }),
+        testEnv
+      ),
+      app.fetch(
+        new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+          method: 'PUT',
+          headers: authHeaders('nb-editor'),
+          body: JSON.stringify({ doc: docB, expectedVersion: 1 }),
+        }),
+        testEnv
+      ),
+    ]);
+    const raceStatuses = [raceResA.status, raceResB.status].sort((a, b) => a - b);
+    expect(raceStatuses).toEqual([200, 409]);
+
+    const afterRaceGet = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      testEnv
+    );
+    expect(afterRaceGet.status).toBe(200);
+    const afterRaceBody = (await afterRaceGet.json()) as {
+      note: { doc: { title: string }; currentVersionNum: number };
+    };
+    expect(afterRaceBody.note.currentVersionNum).toBe(2);
+    expect(['Concurrent A', 'Concurrent B']).toContain(afterRaceBody.note.doc.title);
+
+    // 3. Non-owner editor save enforces file owner's personal quota
+    await env.DB.prepare(
+      `UPDATE users SET storage_quota_bytes = 10 WHERE tenant_id = ? AND id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .run();
+    const largerDoc = {
+      ...created.note.doc,
+      title: 'Larger Note',
+      blocks: [createBlock('paragraph', { text: 'x'.repeat(250) })],
+    };
+    const ownerQuotaExceeded = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor-2'),
+        body: JSON.stringify({ doc: largerDoc, expectedVersion: 2 }),
+      }),
+      testEnv
+    );
+    expect(ownerQuotaExceeded.status).toBe(413);
+    expect(((await ownerQuotaExceeded.json()) as { code?: string }).code).toBe(
+      'USER_QUOTA_EXCEEDED'
+    );
+    await env.DB.prepare(
+      `UPDATE users SET storage_quota_bytes = NULL WHERE tenant_id = ? AND id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .run();
+
+    // 4. Required DLP profile fails closed when Content Engine is unconfigured / unsupported
+    const dlpEnv = buildTestEnv({ CONTENT_ENGINE_DLP_PROFILE: 'required' });
+    const blockedNoteRead = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      dlpEnv
+    );
+    expect(blockedNoteRead.status).toBe(503);
+
+    const blockedAttRead = await app.fetch(
+      new Request(`http://127.0.0.1${uploadedAtt.url}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      dlpEnv
+    );
+    expect(blockedAttRead.status).toBe(503);
+
+    const invalidDlpEnv = buildTestEnv({ CONTENT_ENGINE_DLP_PROFILE: 'bogus-profile' });
+    const invalidDlpRead = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      invalidDlpEnv
+    );
+    expect(invalidDlpRead.status).toBe(500);
+    const blockedAudits = await env.DB.prepare(
+      `SELECT COUNT(*) AS cnt FROM audit_logs
+        WHERE tenant_id = ? AND target_id = ? AND action = 'file.content_delivery_blocked'`
+    )
+      .bind(TENANT_ID, fileId)
+      .first<{ cnt: number }>();
+    expect(Number(blockedAudits?.cnt ?? 0)).toBeGreaterThanOrEqual(3);
+
+    // 5. Duplicate `.nobita.json` clones R2 JSON + attachments under copiedFile.id
+    const dupRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/workspace/duplicate', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ items: [{ type: 'file', id: fileId }] }),
+      }),
+      testEnv
+    );
+    expect(dupRes.status).toBe(201);
+    const dupBody = (await dupRes.json()) as {
+      copiedFiles: Array<{ id: string }>;
+    };
+    const copyId = dupBody.copiedFiles[0].id;
+    expect(copyId).not.toBe(fileId);
+
+    const copyGet = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${copyId}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      testEnv
+    );
+    expect(copyGet.status).toBe(200);
+    const copyPayload = (await copyGet.json()) as {
+      note: {
+        doc: {
+          id: string;
+          blocks: Array<{ type: string; props?: { src?: string } }>;
+        };
+      };
+    };
+    expect(copyPayload.note.doc.id).toBe(copyId);
+    const copiedImgSrc = copyPayload.note.doc.blocks.find((b) => b.type === 'image')?.props?.src;
+    expect(copiedImgSrc).toMatch(new RegExp(`^/api/notes/${copyId}/attachments/[A-Za-z0-9-]+$`));
+
+    // Saving the copied note passes boundFileId validation (`INVALID_MEDIA_URL` is NOT thrown)
+    const copySave = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${copyId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: copyPayload.note.doc, expectedVersion: 1 }),
+      }),
+      testEnv
+    );
+    expect(copySave.status).toBe(200);
+
+    // 6. Purging the original note deletes its `note-attachments/{fileId}/` objects without affecting the duplicate's attachment
+    const srcPurgeRow = await env.DB.prepare(
+      `SELECT id, folder_id, deleted_at, classification, size_bytes, upload_state, created_by
+         FROM files
+        WHERE tenant_id = ? AND id = ?`
+    )
+      .bind(TENANT_ID, fileId)
+      .first<PurgeFileRow>();
+    expect(srcPurgeRow).toBeTruthy();
+
+    await purgeFileRows({
+      db: testEnv.DB,
+      bucket: testEnv.BUCKET,
+      tenantId: TENANT_ID,
+      files: [srcPurgeRow!],
+      nowIso: new Date().toISOString(),
+    });
+
+    const srcAttRemaining = await testEnv.BUCKET.list({
+      prefix: `tenants/${TENANT_ID}/note-attachments/${fileId}/`,
+    });
+    expect(srcAttRemaining.objects).toHaveLength(0);
+
+    const copiedAttFetch = await app.fetch(
+      new Request(`http://127.0.0.1${copiedImgSrc}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      testEnv
+    );
+    expect(copiedAttFetch.status).toBe(200);
+    expect(new Uint8Array(await copiedAttFetch.arrayBuffer())).toEqual(PNG_BYTES);
   });
 });

@@ -13,6 +13,12 @@ import {
   getTenantQuotaStatus,
 } from '../services/file-upload-common';
 import {
+  ContentEngineError,
+  resolveContentEngineDlpProfile,
+  type InspectionProfile,
+} from '../services/content-engine-client';
+import { inspectBufferedDeliveryContentWithDlp } from '../services/file-content-access';
+import {
   ALLOWED_ATTACHMENT_MIME_TYPES,
   createInitialNoteDoc,
   deriveTitleFromNoteFileName,
@@ -41,6 +47,7 @@ import {
 } from '../utils/classification';
 
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
 
 export const noteRoutes = new Hono<OidcHonoEnv>();
 
@@ -67,10 +74,59 @@ function handleNoteError(
   throw err;
 }
 
+async function resolveNoteDeliveryDlpProfile(
+  env: OidcHonoEnv['Bindings'],
+  user: ReturnType<typeof getAuthenticatedUser>,
+  fileId: string,
+  nowIso: string
+): Promise<
+  | { ok: true; profile: InspectionProfile }
+  | { ok: false; status: 500; body: { error: string; code: string } }
+> {
+  try {
+    return {
+      ok: true,
+      profile: resolveContentEngineDlpProfile(
+        env.CONTENT_ENGINE_DLP_PROFILE,
+        'not-required'
+      ),
+    };
+  } catch (err) {
+    const normalized =
+      err instanceof ContentEngineError
+        ? err
+        : new ContentEngineError('INVALID_CONFIG', 500, 'invalid DLP profile configuration');
+    await env.DB.batch([
+      buildAuditLogStmt(env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'file.content_delivery_blocked',
+        targetType: 'file',
+        targetId: fileId,
+        status: 'blocked',
+        metadata: {
+          intent: 'preview',
+          reason: 'dlp_invalid_config',
+          errorCode: normalized.code,
+        },
+        nowIso,
+      }),
+    ]);
+    return {
+      ok: false,
+      status: 500,
+      body: { error: normalized.message, code: normalized.code },
+    };
+  }
+}
+
 async function readR2NotePayload(
   bucket: R2Bucket,
   r2ObjectKey: string
 ): Promise<{
+  rawBytes: Uint8Array;
   rawText: string;
   doc: Record<string, unknown>;
   docSchemaVersion: number;
@@ -84,7 +140,8 @@ async function readR2NotePayload(
       'Stored note content not found'
     );
   }
-  const rawText = await obj.text();
+  const rawBytes = new Uint8Array(await obj.arrayBuffer());
+  const rawText = utf8Decoder.decode(rawBytes);
   let parsedRaw: Record<string, unknown>;
   try {
     parsedRaw = JSON.parse(rawText) as Record<string, unknown>;
@@ -101,6 +158,7 @@ async function readR2NotePayload(
       : SUPPORTED_NOTE_DOC_VERSION;
   const unsupportedVersion = rawVer > SUPPORTED_NOTE_DOC_VERSION;
   return {
+    rawBytes,
     rawText,
     doc: parsedRaw,
     docSchemaVersion: rawVer,
@@ -491,13 +549,41 @@ noteRoutes.get('/:fileId', async (c) => {
     return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
   }
 
+  const nowIso = new Date().toISOString();
+  const profileCheck = await resolveNoteDeliveryDlpProfile(c.env, user, fileId, nowIso);
+  if (!profileCheck.ok) {
+    return c.json(profileCheck.body, profileCheck.status);
+  }
+
   try {
     const payload = await readR2NotePayload(c.env.BUCKET, fileRow.r2_object_key);
+    const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
+      env: c.env,
+      tenantId: user.tenantId,
+      actor: user,
+      fileId,
+      intent: 'preview',
+      fileName: fileRow.name,
+      contentType: fileRow.mime_type,
+      classification: fileRow.classification,
+      profile: profileCheck.profile,
+      nowIso,
+      bytes: payload.rawBytes,
+      knownByteLength: payload.rawBytes.byteLength,
+    });
+    if (!dlpCheck.ok) {
+      return c.json(dlpCheck.body, dlpCheck.status);
+    }
+
     const canEdit =
       !payload.unsupportedVersion && can(access.capabilities, 'item.edit_content');
+    const returnedFile =
+      dlpCheck.classification === fileRow.classification
+        ? fileRow
+        : { ...fileRow, classification: dlpCheck.classification };
 
     return c.json({
-      file: fileRow,
+      file: returnedFile,
       note: {
         fileId: fileRow.id,
         docSchemaVersion: payload.docSchemaVersion,
@@ -653,7 +739,7 @@ noteRoutes.put('/:fileId', async (c) => {
       const userQuota = await getUserStorageQuotaStatus(
         c.env.DB,
         user.tenantId,
-        user.id
+        fileRow.created_by
       );
       if (
         userQuota.quotaBytes !== null &&
@@ -672,7 +758,7 @@ noteRoutes.put('/:fileId', async (c) => {
     const prevVersionNum = fileRow.current_version_num;
     const nextVersionNum = prevVersionNum + 1;
     const nextVersionId = crypto.randomUUID();
-    const nextR2Key = buildR2ObjectKey(user.tenantId, fileId, nextVersionNum);
+    const nextR2Key = `tenants/${user.tenantId}/objects/${fileId}/v${nextVersionNum}-${nextVersionId}`;
     const nowIso = new Date().toISOString();
 
     await c.env.BUCKET.put(nextR2Key, validated.serializedJson, {
@@ -1064,6 +1150,12 @@ noteRoutes.get('/:fileId/attachments/:attachmentId', async (c) => {
     return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
   }
 
+  const nowIso = new Date().toISOString();
+  const profileCheck = await resolveNoteDeliveryDlpProfile(c.env, user, fileId, nowIso);
+  if (!profileCheck.ok) {
+    return c.json(profileCheck.body, profileCheck.status);
+  }
+
   const objectKey = `tenants/${user.tenantId}/note-attachments/${fileId}/${attachmentId}`;
   const obj = await c.env.BUCKET.get(objectKey);
   if (!obj) {
@@ -1085,6 +1177,25 @@ noteRoutes.get('/:fileId/attachments/:attachmentId', async (c) => {
   }
 
   const body = await obj.arrayBuffer();
+  const bytes = new Uint8Array(body);
+  const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
+    env: c.env,
+    tenantId: user.tenantId,
+    actor: user,
+    fileId,
+    intent: 'preview',
+    fileName: obj.customMetadata?.fileName || attachmentId,
+    contentType: mimeType,
+    classification: access.classification,
+    profile: profileCheck.profile,
+    nowIso,
+    bytes,
+    knownByteLength: bytes.byteLength,
+  });
+  if (!dlpCheck.ok) {
+    return c.json(dlpCheck.body, dlpCheck.status);
+  }
+
   return new Response(body, {
     status: 200,
     headers: {
