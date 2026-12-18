@@ -74,8 +74,8 @@ export function DynamicWatermarkOverlay({
       onContextMenu={(e) => {
         if (enabled) e.preventDefault();
       }}
-      className={`relative overflow-hidden select-none ${
-        enabled ? 'watermark-protected-viewport' : ''
+      className={`relative overflow-hidden ${
+        enabled ? 'select-none watermark-protected-viewport' : ''
       }`}
     >
       {children}

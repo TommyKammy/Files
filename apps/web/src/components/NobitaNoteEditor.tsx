@@ -633,16 +633,12 @@ export function NobitaNoteEditor({
                 }
               }}
             >
-              {requireWatermark ? (
-                <DynamicWatermarkOverlay
-                  enabled
-                  watermarkText={watermarkText}
-                >
-                  <div ref={hostRef} />
-                </DynamicWatermarkOverlay>
-              ) : (
+              <DynamicWatermarkOverlay
+                enabled={requireWatermark}
+                watermarkText={watermarkText}
+              >
                 <div ref={hostRef} />
-              )}
+              </DynamicWatermarkOverlay>
             </div>
           )}
         </div>
