@@ -1304,43 +1304,62 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
     },
   });
 
+  const liveFileGuard: ConditionalWriteGuard = {
+    sql: "EXISTS (SELECT 1 FROM files WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active')",
+    bindings: [user.tenantId, fileId],
+  };
+
+  let batchResults: D1Result[];
   try {
-    await c.env.DB.batch([
+    batchResults = await c.env.DB.batch([
       c.env.DB.prepare(
         `UPDATE files
             SET size_bytes = size_bytes + ?,
                 updated_at = ?
-          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL`
+          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active'`
       ).bind(bytes.byteLength, nowIso, user.tenantId, fileId),
-      ...buildStorageDeltaStatements(c.env.DB, {
-        tenantId: user.tenantId,
-        ownerUserId: fileRow.created_by,
-        folderId: fileRow.folder_id,
-        classification: fileRow.classification,
-        deltaBytes: bytes.byteLength,
-        nowIso,
-      }),
-      buildAuditLogStmt(c.env.DB, {
-        tenantId: user.tenantId,
-        actorId: user.id,
-        actorEmail: user.email,
-        actorIp: user.ipAddress,
-        action: 'note.attachment_upload',
-        targetType: 'file',
-        targetId: fileId,
-        classificationSnapshot: fileRow.classification,
-        metadata: {
-          attachmentId,
-          fileName: safeName,
-          mimeType: detectedMime,
-          sizeBytes: bytes.byteLength,
+      ...buildStorageDeltaStatements(
+        c.env.DB,
+        {
+          tenantId: user.tenantId,
+          ownerUserId: fileRow.created_by,
+          folderId: fileRow.folder_id,
+          classification: fileRow.classification,
+          deltaBytes: bytes.byteLength,
+          nowIso,
         },
-        nowIso,
-      }),
+        liveFileGuard
+      ),
+      buildAuditLogStmt(
+        c.env.DB,
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: user.ipAddress,
+          action: 'note.attachment_upload',
+          targetType: 'file',
+          targetId: fileId,
+          classificationSnapshot: fileRow.classification,
+          metadata: {
+            attachmentId,
+            fileName: safeName,
+            mimeType: detectedMime,
+            sizeBytes: bytes.byteLength,
+          },
+          nowIso,
+        },
+        liveFileGuard
+      ),
     ]);
   } catch (err) {
     await c.env.BUCKET.delete(objectKey).catch(() => {});
     throw err;
+  }
+
+  if ((batchResults[0]?.meta?.changes ?? 0) === 0) {
+    await c.env.BUCKET.delete(objectKey).catch(() => {});
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
   }
 
   return c.json(

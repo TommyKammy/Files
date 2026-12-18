@@ -864,5 +864,137 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
       'file.upload_complete',
       'file.version_finalized',
     ]);
+
+    // 8. Restoring a historical note version via POST /api/files/:id/versions/:versionId/restore preserves attachment totals
+    const restoreTestCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'RestoreWithAttachments' }),
+      }),
+      testEnv
+    );
+    expect(restoreTestCreate.status).toBe(201);
+    const restoreCreated = (await restoreTestCreate.json()) as {
+      file: { id: string; size_bytes: number; current_version_id: string };
+      note: { doc: ReturnType<typeof createDoc>; sizeBytes: number };
+    };
+    const restoreFileId = restoreCreated.file.id;
+    const v1Id = restoreCreated.file.current_version_id;
+    const v1JsonSize = restoreCreated.note.sizeBytes;
+
+    const formRestoreAtt = new FormData();
+    formRestoreAtt.append('file', new File([PNG_BYTES], 'keep.png', { type: 'image/png' }));
+    const restoreAttRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${restoreFileId}/attachments`, {
+        method: 'POST',
+        headers: uploadHeaders,
+        body: formRestoreAtt,
+      }),
+      testEnv
+    );
+    expect(restoreAttRes.status).toBe(201);
+
+    const v2LargeDoc = {
+      ...restoreCreated.note.doc,
+      title: 'Larger v2',
+      blocks: [createBlock('paragraph', { text: 'y'.repeat(200) })],
+    };
+    const restorePutV2 = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${restoreFileId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: v2LargeDoc, expectedVersion: 1 }),
+      }),
+      testEnv
+    );
+    expect(restorePutV2.status).toBe(200);
+    const v2Body = (await restorePutV2.json()) as { note: { sizeBytes: number } };
+    const v2JsonSize = v2Body.note.sizeBytes;
+
+    const userStatsBeforeRestore = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+
+    const restoredVersionRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/files/${restoreFileId}/versions/${v1Id}/restore`, {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }),
+      testEnv
+    );
+    expect(restoredVersionRes.status).toBe(200);
+
+    const fileAfterRestore = await env.DB.prepare(
+      'SELECT size_bytes FROM files WHERE tenant_id = ? AND id = ?'
+    )
+      .bind(TENANT_ID, restoreFileId)
+      .first<{ size_bytes: number }>();
+    expect(fileAfterRestore?.size_bytes).toBe(v1JsonSize + PNG_BYTES.byteLength);
+
+    const userStatsAfterRestore = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+    expect(userStatsAfterRestore?.total_bytes).toBe(
+      Number(userStatsBeforeRestore?.total_bytes ?? 0) + (v1JsonSize - v2JsonSize)
+    );
+
+    // 9. Soft-delete race during POST /:fileId/attachments returns 404, skips stats/audit, and deletes R2 object
+    const attBeforeRace = (
+      await testEnv.BUCKET.list({
+        prefix: `tenants/${TENANT_ID}/note-attachments/${restoreFileId}/`,
+      })
+    ).objects.length;
+    const statsBeforeAttRace = Number(userStatsAfterRestore?.total_bytes ?? 0);
+
+    let attRaceFired = false;
+    const attRaceDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!attRaceFired && stmts.length >= 4) {
+              attRaceFired = true;
+              await target
+                .prepare(`UPDATE files SET deleted_at = ? WHERE tenant_id = ? AND id = ?`)
+                .bind(new Date().toISOString(), TENANT_ID, restoreFileId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const formRaceAtt = new FormData();
+    formRaceAtt.append('file', new File([PNG_BYTES], 'orphan.png', { type: 'image/png' }));
+    const attRaceRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${restoreFileId}/attachments`, {
+        method: 'POST',
+        headers: uploadHeaders,
+        body: formRaceAtt,
+      }),
+      buildTestEnv({ DB: attRaceDb })
+    );
+    expect(attRaceRes.status).toBe(404);
+
+    const attAfterRace = (
+      await testEnv.BUCKET.list({
+        prefix: `tenants/${TENANT_ID}/note-attachments/${restoreFileId}/`,
+      })
+    ).objects.length;
+    expect(attAfterRace).toBe(attBeforeRace);
+
+    const statsAfterAttRace = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+    expect(statsAfterAttRace?.total_bytes).toBe(statsBeforeAttRace);
   });
 });

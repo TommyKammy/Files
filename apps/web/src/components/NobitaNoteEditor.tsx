@@ -127,13 +127,19 @@ export function NobitaNoteEditor({
       }
     } catch (err) {
       if (controller.signal.aborted || gen !== loadGenRef.current) return;
-      if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
-        setRevokedReason(
-          err.status === 403
-            ? 'このノートを閲覧・編集する権限が失効しました。'
-            : 'このノートは削除または移動されました。'
-        );
+      if (
+        err instanceof ApiClientError &&
+        (err.status === 401 || err.status === 403 || err.status === 404)
+      ) {
+        resetFencedDrafts();
+        setSnapshot(null);
         elementRef.current?.setReadonly(true);
+        setLoading(false);
+        setRevokedReason(
+          err.status === 404
+            ? 'このノートは削除または移動されました。'
+            : 'このノートを閲覧・編集する権限が失効しました。'
+        );
       }
       setLoadError(
         err instanceof Error ? err.message : 'ノートの読み込みに失敗しました。'
@@ -143,7 +149,7 @@ export function NobitaNoteEditor({
         setLoading(false);
       }
     }
-  }, [applyDocToElement, fileId]);
+  }, [applyDocToElement, fileId, resetFencedDrafts]);
 
   useEffect(() => {
     resetFencedDrafts();
@@ -234,6 +240,8 @@ export function NobitaNoteEditor({
           err instanceof ApiClientError &&
           (err.status === 401 || err.status === 403 || err.status === 404)
         ) {
+          resetFencedDrafts();
+          setSnapshot(null);
           elementRef.current?.setReadonly(true);
           setRevokedReason(
             err.status === 404
@@ -251,7 +259,7 @@ export function NobitaNoteEditor({
         );
       }
     },
-    [fileId]
+    [fileId, resetFencedDrafts]
   );
 
   // Mount `<nobita-editor>` Web Component in Open Shadow DOM when note is readable.
