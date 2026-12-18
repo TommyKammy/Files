@@ -835,6 +835,7 @@ noteRoutes.put('/:fileId', async (c) => {
     ]).catch(() => {});
     return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
   }
+  let activeAccess = access;
 
   try {
     await assertFileNotLocked(c.env, fileId);
@@ -1186,6 +1187,39 @@ noteRoutes.put('/:fileId', async (c) => {
           latestMeta.current_version_num === prevVersionNum &&
           latestMeta.meta_version !== activeFileRow.meta_version
         ) {
+          const refreshedAccess = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+          if (
+            !refreshedAccess ||
+            !refreshedAccess.exists ||
+            refreshedAccess.deletedAt !== null ||
+            refreshedAccess.uploadState !== 'active'
+          ) {
+            await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+            return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+          }
+          if (
+            refreshedAccess.accessMode !== 'full' ||
+            !can(refreshedAccess.capabilities, 'item.edit_content')
+          ) {
+            await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+            await c.env.DB.batch([
+              buildAuditLogStmt(c.env.DB, {
+                tenantId: user.tenantId,
+                actorId: user.id,
+                actorEmail: user.email,
+                actorIp: user.ipAddress,
+                action: 'note.update.denied',
+                targetType: 'file',
+                targetId: fileId,
+                classificationSnapshot: refreshedAccess.classification,
+                status: 'blocked',
+                metadata: { reason: 'missing item.edit_content' },
+                nowIso: new Date().toISOString(),
+              }),
+            ]).catch(() => {});
+            return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+          }
+          activeAccess = refreshedAccess;
           activeFileRow = latestMeta;
           continue;
         }
@@ -1233,7 +1267,7 @@ noteRoutes.put('/:fileId', async (c) => {
       c.env.DB,
       user.tenantId,
       user.email,
-      access.capabilities,
+      activeAccess.capabilities,
       refreshedFile?.classification ?? activeFileRow.classification,
       nowIso
     );
@@ -1253,11 +1287,11 @@ noteRoutes.put('/:fileId', async (c) => {
         updatedAt: nowIso,
       },
       permissions: {
-        effectiveRole: access.effectiveRole,
-        capabilities: access.capabilities,
+        effectiveRole: activeAccess.effectiveRole,
+        capabilities: activeAccess.capabilities,
         canEdit: true,
         canUploadAttachment: true,
-        canDelete: can(access.capabilities, 'item.delete'),
+        canDelete: can(activeAccess.capabilities, 'item.delete'),
       },
       requireWatermark: watermark.requireWatermark,
       watermarkText: watermark.watermarkText,
@@ -1503,6 +1537,23 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
           created_by: string;
         }>();
       if (latestAttFile) {
+        const refreshedAccess = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+        if (
+          !refreshedAccess ||
+          !refreshedAccess.exists ||
+          refreshedAccess.deletedAt !== null ||
+          refreshedAccess.uploadState !== 'active'
+        ) {
+          await c.env.BUCKET.delete(objectKey).catch(() => {});
+          return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+        }
+        if (
+          refreshedAccess.accessMode !== 'full' ||
+          !can(refreshedAccess.capabilities, 'item.edit_content')
+        ) {
+          await c.env.BUCKET.delete(objectKey).catch(() => {});
+          return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+        }
         activeAttFileRow = latestAttFile;
         continue;
       }

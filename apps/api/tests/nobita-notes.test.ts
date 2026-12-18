@@ -1201,5 +1201,185 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
       .bind(metaRaceId)
       .first<{ classification: string }>();
     expect(ftsRow?.classification).toBe('confidential');
+
+    // 13. Metadata-retry loops reauthorize after concurrent folder move downgrades access (PUT & POST /attachments)
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folders (id, tenant_id, parent_id, name, depth, classification, created_by)
+         VALUES ('nb-fld-readonly', ?, NULL, 'NotesReadonly', 0, 'internal', 'nb-viewer')`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
+         VALUES (?, 'nb-fld-readonly', 'nb-fld-readonly', 0)`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES ('perm-nb-ro-viewer', ?, 'folder', 'nb-fld-readonly', 'user', 'nb-viewer', 'owner', 'nb-viewer')`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES ('perm-nb-ro-editor-downgrade', ?, 'folder', 'nb-fld-readonly', 'user', 'nb-editor', 'viewer', 'nb-viewer')`
+      ).bind(TENANT_ID),
+    ]);
+
+    const authRaceCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'AuthRaceNote' }),
+      }),
+      testEnv
+    );
+    expect(authRaceCreate.status).toBe(201);
+    const authRaceNote = (await authRaceCreate.json()) as {
+      file: { id: string; size_bytes: number };
+      note: { doc: ReturnType<typeof createDoc> };
+    };
+    const authRaceId = authRaceNote.file.id;
+
+    const putObjBefore = (
+      await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/objects/${authRaceId}/` })
+    ).objects.length;
+
+    let moveBeforePutFired = false;
+    const putMoveDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!moveBeforePutFired && stmts.length >= 4) {
+              moveBeforePutFired = true;
+              await target
+                .prepare(
+                  `UPDATE files
+                      SET folder_id = 'nb-fld-readonly',
+                          meta_version = meta_version + 1
+                    WHERE tenant_id = ? AND id = ?`
+                )
+                .bind(TENANT_ID, authRaceId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const authRacePut = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${authRaceId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: { ...authRaceNote.note.doc, title: 'Unauthorized retry save' },
+          expectedVersion: 1,
+        }),
+      }),
+      buildTestEnv({ DB: putMoveDb })
+    );
+    expect(authRacePut.status).toBe(403);
+    expect(moveBeforePutFired).toBe(true);
+
+    const putObjAfter = (
+      await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/objects/${authRaceId}/` })
+    ).objects.length;
+    expect(putObjAfter).toBe(putObjBefore);
+
+    const fileAfterAuthRacePut = await env.DB.prepare(
+      `SELECT current_version_num, size_bytes FROM files WHERE tenant_id = ? AND id = ?`
+    )
+      .bind(TENANT_ID, authRaceId)
+      .first<{ current_version_num: number; size_bytes: number }>();
+    expect(fileAfterAuthRacePut?.current_version_num).toBe(1);
+
+    const deniedPutAudit = await env.DB.prepare(
+      `SELECT action, status FROM audit_logs
+        WHERE tenant_id = ? AND target_id = ? AND action = 'note.update.denied'
+        ORDER BY created_at DESC LIMIT 1`
+    )
+      .bind(TENANT_ID, authRaceId)
+      .first<{ action: string; status: string }>();
+    expect(deniedPutAudit).toEqual({ action: 'note.update.denied', status: 'blocked' });
+
+    // Move back to writable folder for attachment retry downgrade test
+    await env.DB.prepare(
+      `UPDATE files
+          SET folder_id = 'nb-fld-root',
+              meta_version = meta_version + 1
+        WHERE tenant_id = ? AND id = ?`
+    )
+      .bind(TENANT_ID, authRaceId)
+      .run();
+
+    const attObjBefore = (
+      await testEnv.BUCKET.list({
+        prefix: `tenants/${TENANT_ID}/note-attachments/${authRaceId}/`,
+      })
+    ).objects.length;
+    const statsBeforeAttMove = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+
+    let moveBeforeAttFired = false;
+    const attMoveDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!moveBeforeAttFired && stmts.length >= 4) {
+              moveBeforeAttFired = true;
+              await target
+                .prepare(
+                  `UPDATE files
+                      SET folder_id = 'nb-fld-readonly',
+                          meta_version = meta_version + 1
+                    WHERE tenant_id = ? AND id = ?`
+                )
+                .bind(TENANT_ID, authRaceId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const { 'Content-Type': _omitContentType, ...attAuthHeaders } = authHeaders('nb-editor');
+    const attDowngradeForm = new FormData();
+    attDowngradeForm.append('file', new File([PNG_BYTES], 'downgraded.png', { type: 'image/png' }));
+    const authRaceAtt = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${authRaceId}/attachments`, {
+        method: 'POST',
+        headers: attAuthHeaders,
+        body: attDowngradeForm,
+      }),
+      buildTestEnv({ DB: attMoveDb })
+    );
+    expect(authRaceAtt.status).toBe(403);
+    expect(moveBeforeAttFired).toBe(true);
+
+    const attObjAfter = (
+      await testEnv.BUCKET.list({
+        prefix: `tenants/${TENANT_ID}/note-attachments/${authRaceId}/`,
+      })
+    ).objects.length;
+    expect(attObjAfter).toBe(attObjBefore);
+
+    const fileAfterAuthRaceAtt = await env.DB.prepare(
+      `SELECT size_bytes FROM files WHERE tenant_id = ? AND id = ?`
+    )
+      .bind(TENANT_ID, authRaceId)
+      .first<{ size_bytes: number }>();
+    expect(fileAfterAuthRaceAtt?.size_bytes).toBe(fileAfterAuthRacePut?.size_bytes);
+
+    const statsAfterAttMove = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+    expect(statsAfterAttMove?.total_bytes).toBe(statsBeforeAttMove?.total_bytes);
   });
 });
