@@ -1101,5 +1101,105 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
     );
     expect(rawOverwriteRes.status).toBe(409);
     expect(((await rawOverwriteRes.json()) as { code?: string }).code).toBe('USE_NOTES_API');
+
+    // 12. Concurrent classification change during PUT retries cleanly with fresh classification for stats, FTS, and watermark
+    const metaRaceCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'MetaRaceNote' }),
+      }),
+      testEnv
+    );
+    expect(metaRaceCreate.status).toBe(201);
+    const metaRaceNote = (await metaRaceCreate.json()) as {
+      file: { id: string; size_bytes: number };
+      note: { doc: ReturnType<typeof createDoc>; sizeBytes: number };
+    };
+    const metaRaceId = metaRaceNote.file.id;
+
+    const tenantStatsBeforeMetaRace = await env.DB.batch([
+      env.DB.prepare(
+        `SELECT classification, total_bytes FROM tenant_storage_stats WHERE tenant_id = ?`
+      ).bind(TENANT_ID),
+    ]);
+    const statsRowsBefore = (tenantStatsBeforeMetaRace[0]?.results ?? []) as Array<{
+      classification: string;
+      total_bytes: number;
+    }>;
+    const beforeInternal =
+      statsRowsBefore.find((r) => r.classification === 'internal')?.total_bytes ?? 0;
+    const beforeConfidential =
+      statsRowsBefore.find((r) => r.classification === 'confidential')?.total_bytes ?? 0;
+
+    let metaRaceInjected = false;
+    const metaRaceDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!metaRaceInjected && stmts.length >= 4) {
+              metaRaceInjected = true;
+              await target
+                .prepare(
+                  `UPDATE files
+                      SET classification = 'confidential',
+                          meta_version = meta_version + 1
+                    WHERE tenant_id = ? AND id = ?`
+                )
+                .bind(TENANT_ID, metaRaceId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const grownDoc = {
+      ...metaRaceNote.note.doc,
+      title: 'Grown During Classification Change',
+      blocks: [createBlock('paragraph', { text: 'z'.repeat(160) })],
+    };
+    const metaRacePut = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${metaRaceId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: grownDoc, expectedVersion: 1 }),
+      }),
+      buildTestEnv({ DB: metaRaceDb })
+    );
+    expect(metaRacePut.status).toBe(200);
+    const metaRacePutBody = (await metaRacePut.json()) as {
+      file: { classification: string };
+      note: { sizeBytes: number };
+      requireWatermark: boolean;
+    };
+    expect(metaRacePutBody.file.classification).toBe('confidential');
+    expect(metaRacePutBody.requireWatermark).toBe(true);
+    const grownDelta = metaRacePutBody.note.sizeBytes - metaRaceNote.note.sizeBytes;
+    expect(grownDelta).toBeGreaterThan(0);
+
+    const tenantStatsAfterMetaRace = (
+      await env.DB.prepare(
+        `SELECT classification, total_bytes FROM tenant_storage_stats WHERE tenant_id = ?`
+      )
+        .bind(TENANT_ID)
+        .all<{ classification: string; total_bytes: number }>()
+    ).results;
+    const afterInternal =
+      tenantStatsAfterMetaRace.find((r) => r.classification === 'internal')?.total_bytes ?? 0;
+    const afterConfidential =
+      tenantStatsAfterMetaRace.find((r) => r.classification === 'confidential')?.total_bytes ?? 0;
+    expect(afterInternal).toBe(beforeInternal);
+    expect(afterConfidential).toBe(beforeConfidential + grownDelta);
+
+    const ftsRow = await env.DB.prepare(
+      `SELECT classification FROM files_fts WHERE file_id = ?`
+    )
+      .bind(metaRaceId)
+      .first<{ classification: string }>();
+    expect(ftsRow?.classification).toBe('confidential');
   });
 });

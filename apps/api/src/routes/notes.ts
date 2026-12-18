@@ -940,134 +940,147 @@ noteRoutes.put('/:fileId', async (c) => {
       bindings: [nextVersionId],
     };
 
-    const statements: D1PreparedStatement[] = [
-      c.env.DB.prepare(
-        `UPDATE files
-            SET size_bytes = MAX(?, size_bytes + ?),
-                current_version_id = ?,
-                current_version_num = ?,
-                content_excerpt = ?,
-                meta_version = meta_version + 1,
-                updated_by = ?,
-                updated_at = ?
-          WHERE tenant_id = ?
-            AND id = ?
-            AND current_version_num = ?
-            AND deleted_at IS NULL`
-      ).bind(
+    const buildSaveStatements = (
+      row: FileRow & { r2_object_key?: string | null; current_version_size_bytes?: number | null }
+    ): D1PreparedStatement[] => {
+      const nextMetaVersion = row.meta_version + 1;
+      const rowTotalSizeBytes = Math.max(
         newSizeBytes,
-        netDeltaBytes,
-        nextVersionId,
-        nextVersionNum,
-        validated.plainTextExcerpt,
-        user.id,
-        nowIso,
-        user.tenantId,
-        fileId,
-        prevVersionNum
-      ),
-      c.env.DB.prepare(
-        `INSERT INTO file_versions (
-           id, tenant_id, file_id, version_num, r2_object_key, r2_upload_id,
-           size_bytes, mime_type, upload_status, uploaded_by, created_at
-         )
-         SELECT ?, ?, ?, ?, ?, NULL, ?, ?, 'completed', ?, ?
-           FROM files
-          WHERE tenant_id = ?
-            AND id = ?
-            AND deleted_at IS NULL
-            AND upload_state = 'active'
-            AND current_version_id = ?
-            AND current_version_num = ?`
-      ).bind(
-        nextVersionId,
-        user.tenantId,
-        fileId,
-        nextVersionNum,
-        nextR2Key,
-        newSizeBytes,
-        FILES_NOTE_MIME_TYPE,
-        user.id,
-        nowIso,
-        user.tenantId,
-        fileId,
-        nextVersionId,
-        nextVersionNum
-      ),
-      c.env.DB.prepare(
-        `DELETE FROM files_fts
-          WHERE file_id = ? AND EXISTS (SELECT 1 FROM file_versions WHERE id = ?)`
-      ).bind(fileId, nextVersionId),
-      c.env.DB.prepare(
-        `INSERT INTO files_fts (file_id, tenant_id, classification, name, extension, ai_reason, content_excerpt)
-         SELECT ?, ?, ?, ?, ?, ?, ?
-          WHERE EXISTS (SELECT 1 FROM file_versions WHERE id = ?)`
-      ).bind(
-        fileId,
-        user.tenantId,
-        fileRow.classification,
-        fileRow.name,
-        fileRow.extension ?? 'nobita.json',
-        fileRow.ai_reason ?? '',
-        validated.plainTextExcerpt,
-        nextVersionId
-      ),
-      ...buildStorageDeltaStatements(
-        c.env.DB,
-        {
-          tenantId: user.tenantId,
-          ownerUserId: fileRow.created_by,
-          folderId: fileRow.folder_id,
-          classification: fileRow.classification,
-          deltaBytes: netDeltaBytes,
+        row.size_bytes + netDeltaBytes
+      );
+      return [
+        c.env.DB.prepare(
+          `UPDATE files
+              SET size_bytes = MAX(?, size_bytes + ?),
+                  current_version_id = ?,
+                  current_version_num = ?,
+                  content_excerpt = ?,
+                  meta_version = meta_version + 1,
+                  updated_by = ?,
+                  updated_at = ?
+            WHERE tenant_id = ?
+              AND id = ?
+              AND current_version_num = ?
+              AND meta_version = ?
+              AND deleted_at IS NULL`
+        ).bind(
+          newSizeBytes,
+          netDeltaBytes,
+          nextVersionId,
+          nextVersionNum,
+          validated.plainTextExcerpt,
+          user.id,
           nowIso,
-        },
-        savedVersionGuard
-      ),
-      buildAuditLogStmt(
-        c.env.DB,
-        {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: user.ipAddress,
-          action: 'note.update',
-          targetType: 'file',
-          targetId: fileId,
-          classificationSnapshot: fileRow.classification,
-          metadata: {
-            previousVersionNum: prevVersionNum,
-            versionNum: nextVersionNum,
-            sizeBytes: newSizeBytes,
-            totalSizeBytes: nextTotalFileSizeBytes,
-            contentSha256: validated.contentSha256,
+          user.tenantId,
+          fileId,
+          prevVersionNum,
+          row.meta_version
+        ),
+        c.env.DB.prepare(
+          `INSERT INTO file_versions (
+             id, tenant_id, file_id, version_num, r2_object_key, r2_upload_id,
+             size_bytes, mime_type, upload_status, uploaded_by, created_at
+           )
+           SELECT ?, ?, ?, ?, ?, NULL, ?, ?, 'completed', ?, ?
+             FROM files
+            WHERE tenant_id = ?
+              AND id = ?
+              AND deleted_at IS NULL
+              AND upload_state = 'active'
+              AND current_version_id = ?
+              AND current_version_num = ?
+              AND meta_version = ?`
+        ).bind(
+          nextVersionId,
+          user.tenantId,
+          fileId,
+          nextVersionNum,
+          nextR2Key,
+          newSizeBytes,
+          FILES_NOTE_MIME_TYPE,
+          user.id,
+          nowIso,
+          user.tenantId,
+          fileId,
+          nextVersionId,
+          nextVersionNum,
+          nextMetaVersion
+        ),
+        c.env.DB.prepare(
+          `DELETE FROM files_fts
+            WHERE file_id = ? AND EXISTS (SELECT 1 FROM file_versions WHERE id = ?)`
+        ).bind(fileId, nextVersionId),
+        c.env.DB.prepare(
+          `INSERT INTO files_fts (file_id, tenant_id, classification, name, extension, ai_reason, content_excerpt)
+           SELECT ?, ?, ?, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM file_versions WHERE id = ?)`
+        ).bind(
+          fileId,
+          user.tenantId,
+          row.classification,
+          row.name,
+          row.extension ?? 'nobita.json',
+          row.ai_reason ?? '',
+          validated.plainTextExcerpt,
+          nextVersionId
+        ),
+        ...buildStorageDeltaStatements(
+          c.env.DB,
+          {
+            tenantId: user.tenantId,
+            ownerUserId: row.created_by,
+            folderId: row.folder_id,
+            classification: row.classification,
+            deltaBytes: netDeltaBytes,
+            nowIso,
           },
-          nowIso,
-        },
-        savedVersionGuard
-      ),
-      buildSyncChangeStmt(
-        c.env.DB,
-        {
-          tenantId: user.tenantId,
-          entityType: 'file',
-          entityId: fileId,
-          folderId: fileRow.folder_id,
-          action: 'file.version_finalized',
-          payload: {
-            name: fileRow.name,
-            mimeType: FILES_NOTE_MIME_TYPE,
-            versionId: nextVersionId,
-            sizeBytes: nextTotalFileSizeBytes,
-            currentVersionNum: nextVersionNum,
-            metaVersion: fileRow.meta_version + 1,
-            updatedAt: nowIso,
+          savedVersionGuard
+        ),
+        buildAuditLogStmt(
+          c.env.DB,
+          {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: user.ipAddress,
+            action: 'note.update',
+            targetType: 'file',
+            targetId: fileId,
+            classificationSnapshot: row.classification,
+            metadata: {
+              previousVersionNum: prevVersionNum,
+              versionNum: nextVersionNum,
+              sizeBytes: newSizeBytes,
+              totalSizeBytes: rowTotalSizeBytes,
+              contentSha256: validated.contentSha256,
+            },
+            nowIso,
           },
-          nowIso,
-        },
-        savedVersionGuard
-      ),
-    ];
+          savedVersionGuard
+        ),
+        buildSyncChangeStmt(
+          c.env.DB,
+          {
+            tenantId: user.tenantId,
+            entityType: 'file',
+            entityId: fileId,
+            folderId: row.folder_id,
+            action: 'file.version_finalized',
+            payload: {
+              name: row.name,
+              mimeType: FILES_NOTE_MIME_TYPE,
+              versionId: nextVersionId,
+              sizeBytes: rowTotalSizeBytes,
+              currentVersionNum: nextVersionNum,
+              metaVersion: nextMetaVersion,
+              updatedAt: nowIso,
+            },
+            nowIso,
+          },
+          savedVersionGuard
+        ),
+      ];
+    };
 
     const respondSaveConflictOrNotFound = async () => {
       const latestFile = await c.env.DB.prepare(
@@ -1112,33 +1125,75 @@ noteRoutes.put('/:fileId', async (c) => {
       );
     };
 
-    let batchResults: D1Result[];
-    try {
-      batchResults = await c.env.DB.batch(statements);
-    } catch (err) {
-      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
-      const errMessage = err instanceof Error ? err.message : String(err);
-      if (/UNIQUE constraint failed/i.test(errMessage)) {
-        const latestState = await c.env.DB.prepare(
-          `SELECT current_version_num, deleted_at
-             FROM files
-            WHERE tenant_id = ? AND id = ?`
+    const MAX_META_RETRIES = 2;
+    let activeFileRow: FileRow & {
+      r2_object_key: string | null;
+      current_version_size_bytes: number | null;
+    } = fileRow;
+    let batchResults: D1Result[] = [];
+    let saved = false;
+
+    for (let attempt = 0; attempt <= MAX_META_RETRIES; attempt += 1) {
+      try {
+        batchResults = await c.env.DB.batch(buildSaveStatements(activeFileRow));
+      } catch (err) {
+        await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+        const errMessage = err instanceof Error ? err.message : String(err);
+        if (/UNIQUE constraint failed/i.test(errMessage)) {
+          const latestState = await c.env.DB.prepare(
+            `SELECT current_version_num, deleted_at
+               FROM files
+              WHERE tenant_id = ? AND id = ?`
+          )
+            .bind(user.tenantId, fileId)
+            .first<{ current_version_num: number; deleted_at: string | null }>();
+          if (
+            !latestState ||
+            latestState.deleted_at !== null ||
+            latestState.current_version_num !== prevVersionNum
+          ) {
+            return respondSaveConflictOrNotFound();
+          }
+        }
+        throw err;
+      }
+
+      if ((batchResults[0]?.meta?.changes ?? 0) > 0) {
+        saved = true;
+        break;
+      }
+
+      if (attempt < MAX_META_RETRIES) {
+        const latestMeta = await c.env.DB.prepare(
+          `SELECT f.*, v.r2_object_key, v.size_bytes AS current_version_size_bytes
+             FROM files f
+             LEFT JOIN file_versions v
+               ON v.tenant_id = f.tenant_id
+              AND v.id = f.current_version_id
+            WHERE f.tenant_id = ? AND f.id = ?`
         )
           .bind(user.tenantId, fileId)
-          .first<{ current_version_num: number; deleted_at: string | null }>();
+          .first<
+            FileRow & {
+              r2_object_key: string | null;
+              current_version_size_bytes: number | null;
+            }
+          >();
         if (
-          !latestState ||
-          latestState.deleted_at !== null ||
-          latestState.current_version_num !== prevVersionNum
+          latestMeta &&
+          latestMeta.deleted_at === null &&
+          latestMeta.upload_state === 'active' &&
+          latestMeta.current_version_num === prevVersionNum &&
+          latestMeta.meta_version !== activeFileRow.meta_version
         ) {
-          return respondSaveConflictOrNotFound();
+          activeFileRow = latestMeta;
+          continue;
         }
       }
-      throw err;
+      break;
     }
 
-    const updatedChanges = batchResults[0]?.meta?.changes ?? 0;
-    if (updatedChanges === 0) {
+    if (!saved) {
       await c.env.BUCKET.delete(nextR2Key).catch(() => {});
       return respondSaveConflictOrNotFound();
     }
@@ -1147,7 +1202,7 @@ noteRoutes.put('/:fileId', async (c) => {
       tenantId: user.tenantId,
       seq: extractLastSyncSeq(batchResults),
       eventKind: 'note.update',
-      scopeFolderIds: fileRow.folder_id ? [fileRow.folder_id] : undefined,
+      scopeFolderIds: activeFileRow.folder_id ? [activeFileRow.folder_id] : undefined,
     });
 
     await recordItemTimelineActivity(c.env.DB, {
@@ -1179,7 +1234,7 @@ noteRoutes.put('/:fileId', async (c) => {
       user.tenantId,
       user.email,
       access.capabilities,
-      fileRow.classification,
+      refreshedFile?.classification ?? activeFileRow.classification,
       nowIso
     );
 
@@ -1346,60 +1401,116 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
     },
   });
 
-  const liveFileGuard: ConditionalWriteGuard = {
-    sql: "EXISTS (SELECT 1 FROM files WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active')",
-    bindings: [user.tenantId, fileId],
-  };
+  const MAX_ATT_META_RETRIES = 2;
+  let activeAttFileRow = fileRow;
+  let attSaved = false;
 
-  let batchResults: D1Result[];
-  try {
-    batchResults = await c.env.DB.batch([
-      c.env.DB.prepare(
-        `UPDATE files
-            SET size_bytes = size_bytes + ?,
-                updated_at = ?
-          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active'`
-      ).bind(bytes.byteLength, nowIso, user.tenantId, fileId),
-      ...buildStorageDeltaStatements(
-        c.env.DB,
-        {
-          tenantId: user.tenantId,
-          ownerUserId: fileRow.created_by,
-          folderId: fileRow.folder_id,
-          classification: fileRow.classification,
-          deltaBytes: bytes.byteLength,
+  for (let attempt = 0; attempt <= MAX_ATT_META_RETRIES; attempt += 1) {
+    const liveFileGuard: ConditionalWriteGuard = {
+      sql: `EXISTS (
+        SELECT 1 FROM files
+         WHERE tenant_id = ?
+           AND id = ?
+           AND deleted_at IS NULL
+           AND upload_state = 'active'
+           AND classification = ?
+           AND COALESCE(folder_id, '__ROOT__') = COALESCE(?, '__ROOT__')
+      )`,
+      bindings: [
+        user.tenantId,
+        fileId,
+        activeAttFileRow.classification,
+        activeAttFileRow.folder_id,
+      ],
+    };
+
+    let batchResults: D1Result[];
+    try {
+      batchResults = await c.env.DB.batch([
+        c.env.DB.prepare(
+          `UPDATE files
+              SET size_bytes = size_bytes + ?,
+                  updated_at = ?
+            WHERE tenant_id = ?
+              AND id = ?
+              AND deleted_at IS NULL
+              AND upload_state = 'active'
+              AND classification = ?
+              AND COALESCE(folder_id, '__ROOT__') = COALESCE(?, '__ROOT__')`
+        ).bind(
+          bytes.byteLength,
           nowIso,
-        },
-        liveFileGuard
-      ),
-      buildAuditLogStmt(
-        c.env.DB,
-        {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: user.ipAddress,
-          action: 'note.attachment_upload',
-          targetType: 'file',
-          targetId: fileId,
-          classificationSnapshot: fileRow.classification,
-          metadata: {
-            attachmentId,
-            fileName: safeName,
-            mimeType: detectedMime,
-            sizeBytes: bytes.byteLength,
+          user.tenantId,
+          fileId,
+          activeAttFileRow.classification,
+          activeAttFileRow.folder_id
+        ),
+        ...buildStorageDeltaStatements(
+          c.env.DB,
+          {
+            tenantId: user.tenantId,
+            ownerUserId: activeAttFileRow.created_by,
+            folderId: activeAttFileRow.folder_id,
+            classification: activeAttFileRow.classification,
+            deltaBytes: bytes.byteLength,
+            nowIso,
           },
-          nowIso,
-        },
-        liveFileGuard
-      ),
-    ]);
-  } catch (err) {
-    await c.env.BUCKET.delete(objectKey).catch(() => {});
-    throw err;
+          liveFileGuard
+        ),
+        buildAuditLogStmt(
+          c.env.DB,
+          {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: user.ipAddress,
+            action: 'note.attachment_upload',
+            targetType: 'file',
+            targetId: fileId,
+            classificationSnapshot: activeAttFileRow.classification,
+            metadata: {
+              attachmentId,
+              fileName: safeName,
+              mimeType: detectedMime,
+              sizeBytes: bytes.byteLength,
+            },
+            nowIso,
+          },
+          liveFileGuard
+        ),
+      ]);
+    } catch (err) {
+      await c.env.BUCKET.delete(objectKey).catch(() => {});
+      throw err;
+    }
+
+    if ((batchResults[0]?.meta?.changes ?? 0) > 0) {
+      attSaved = true;
+      break;
+    }
+
+    if (attempt < MAX_ATT_META_RETRIES) {
+      const latestAttFile = await c.env.DB.prepare(
+        `SELECT id, folder_id, classification, created_by
+           FROM files
+          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active'`
+      )
+        .bind(user.tenantId, fileId)
+        .first<{
+          id: string;
+          folder_id: string | null;
+          classification: ClassificationLabel;
+          created_by: string;
+        }>();
+      if (latestAttFile) {
+        activeAttFileRow = latestAttFile;
+        continue;
+      }
+    }
+    break;
   }
 
-  if ((batchResults[0]?.meta?.changes ?? 0) === 0) {
+  if (!attSaved) {
     await c.env.BUCKET.delete(objectKey).catch(() => {});
     return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
   }
