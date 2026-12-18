@@ -8,7 +8,7 @@ import {
   ROOT_CREATION_ADMIN_ONLY_MESSAGE,
 } from '../folder-structure';
 import { getUserStorageQuotaStatus } from '../user-storage-stats';
-import { FILES_NOTE_MIME_TYPE, FILES_NOTE_SUFFIX } from '../nobita-note';
+import { FILES_NOTE_MIME_TYPE } from '../nobita-note';
 import {
   FileUploadError,
   MULTIPART_MAX_BYTES,
@@ -43,6 +43,13 @@ export async function initializePendingUpload(
 }> {
   const { name, extension } = validateFileNameAndExt(input.fileName);
   const mimeType = input.mimeType.trim() || 'application/octet-stream';
+  if (mimeType.split(';')[0]?.trim().toLowerCase() === FILES_NOTE_MIME_TYPE) {
+    throw new FileUploadError(
+      409,
+      'USE_NOTES_API',
+      'Files Notes cannot be uploaded via raw file upload; use /api/notes instead'
+    );
+  }
 
   if (!Number.isInteger(input.sizeBytes) || input.sizeBytes < 0) {
     throw new FileUploadError(400, 'INVALID_SIZE', 'sizeBytes must be a non-negative integer');
@@ -111,11 +118,7 @@ export async function initializePendingUpload(
       classification: ClassificationLabel;
     }>();
 
-  if (
-    existing &&
-    (existing.mime_type === FILES_NOTE_MIME_TYPE ||
-      name.toLowerCase().endsWith(FILES_NOTE_SUFFIX))
-  ) {
+  if (existing && existing.mime_type === FILES_NOTE_MIME_TYPE) {
     throw new FileUploadError(
       409,
       'USE_NOTES_API',

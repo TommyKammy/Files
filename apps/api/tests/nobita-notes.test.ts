@@ -1587,5 +1587,21 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
       testEnv
     );
     expect(pdfPutNoteRes.status).toBe(404);
+
+    const forgedMimeUploadRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/upload-init', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          folderId: 'nb-fld-root',
+          fileName: 'forged-note.json',
+          mimeType: FILES_NOTE_MIME_TYPE,
+          sizeBytes: 42,
+        }),
+      }),
+      testEnv
+    );
+    expect(forgedMimeUploadRes.status).toBe(409);
+    expect(((await forgedMimeUploadRes.json()) as { code?: string }).code).toBe('USE_NOTES_API');
   });
 });

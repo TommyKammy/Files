@@ -1,6 +1,6 @@
 import type { AuthUser } from '../../types/api';
 import { buildAuditLogStmt } from '../audit';
-import { FILES_NOTE_MIME_TYPE, FILES_NOTE_SUFFIX } from '../nobita-note';
+import { FILES_NOTE_MIME_TYPE } from '../nobita-note';
 import { resolveTargetAccess } from '../authorization';
 import { can } from '../capabilities';
 import {
@@ -139,9 +139,8 @@ export async function verifyFinalizeUpload(
   const quota = await getTenantQuotaStatus(db, user.tenantId);
   const wasActive = file.upload_state === 'active';
   if (
-    wasActive &&
-    (file.mime_type === FILES_NOTE_MIME_TYPE ||
-      file.name.toLowerCase().endsWith(FILES_NOTE_SUFFIX))
+    (wasActive && file.mime_type === FILES_NOTE_MIME_TYPE) ||
+    version.mime_type.split(';')[0]?.trim().toLowerCase() === FILES_NOTE_MIME_TYPE
   ) {
     await markFailedCleanup(
       409,

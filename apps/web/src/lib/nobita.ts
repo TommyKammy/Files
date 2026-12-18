@@ -12,14 +12,7 @@ export type FilesNoteFileLike = {
  * rather than Collabora/WOPI or the binary/watermark previewer.
  */
 export function isNobitaNoteFile(file: FilesNoteFileLike): boolean {
-  if (file.mime_type === FILES_NOTE_MIME_TYPE) {
-    return true;
-  }
-  const lower = file.name.toLowerCase();
-  if (lower.endsWith(FILES_NOTE_SUFFIX)) {
-    return true;
-  }
-  return (file.extension ?? '').toLowerCase() === 'nobita.json';
+  return file.mime_type === FILES_NOTE_MIME_TYPE;
 }
 
 /**

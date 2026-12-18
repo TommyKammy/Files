@@ -31,6 +31,19 @@ test('isNobitaNoteFile detects .nobita.json and stays disjoint from WOPI Office 
 
   assert.equal(isNobitaNoteFile(docxFile), false);
   assert.equal(isWopiEditableFile(docxFile), true);
+
+  const ordinaryUploadedJson = {
+    name: 'imported.nobita.json',
+    extension: 'nobita.json',
+    mime_type: 'application/json',
+  };
+  const ordinaryNullMime = {
+    name: 'imported.nobita.json',
+    extension: 'nobita.json',
+    mime_type: null,
+  };
+  assert.equal(isNobitaNoteFile(ordinaryUploadedJson), false);
+  assert.equal(isNobitaNoteFile(ordinaryNullMime), false);
 });
 
 test('normalizeNoteFileName appends .nobita.json cleanly', () => {
