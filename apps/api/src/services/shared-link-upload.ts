@@ -7,6 +7,7 @@ import {
   getTenantQuotaStatus,
   validateFileNameAndExt,
 } from './file-upload/shared';
+import { FILES_NOTE_MIME_TYPE, FILES_NOTE_SUFFIX } from './nobita-note';
 
 interface SharedLinkUploadFileRow {
   id: string;
@@ -205,6 +206,18 @@ export async function initializeSharedLinkPendingUpload(
       )
       .bind(input.tenantId, input.targetId, validated.name)
       .first<SharedLinkUploadFileRow>();
+  }
+
+  if (
+    existing &&
+    (existing.mime_type === FILES_NOTE_MIME_TYPE ||
+      existing.name.toLowerCase().endsWith(FILES_NOTE_SUFFIX))
+  ) {
+    throw new FileUploadError(
+      409,
+      'USE_NOTES_API',
+      'Files Notes cannot be overwritten via shared link upload; use /api/notes instead'
+    );
   }
 
   if (existing && input.conflictPolicy !== 'new_version') {

@@ -996,5 +996,110 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
       .bind(TENANT_ID)
       .first<{ total_bytes: number }>();
     expect(statsAfterAttRace?.total_bytes).toBe(statsBeforeAttRace);
+
+    // 10. PUT conflict paths inspect stored note under required DLP before returning currentDoc
+    const conflictDlpCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'ConflictDlpGuard' }),
+      }),
+      testEnv
+    );
+    expect(conflictDlpCreate.status).toBe(201);
+    const conflictDlpNote = (await conflictDlpCreate.json()) as {
+      file: { id: string; name: string; size_bytes: number };
+      note: { doc: ReturnType<typeof createDoc> };
+    };
+    const conflictDlpId = conflictDlpNote.file.id;
+    const conflictDlpPutV2 = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${conflictDlpId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: { ...conflictDlpNote.note.doc, title: 'Secret v2' },
+          expectedVersion: 1,
+        }),
+      }),
+      testEnv
+    );
+    expect(conflictDlpPutV2.status).toBe(200);
+
+    const requiredDlpEnv = buildTestEnv({ CONTENT_ENGINE_DLP_PROFILE: 'required' });
+    const earlyConflictDlpRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${conflictDlpId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: { ...conflictDlpNote.note.doc, title: 'Stale client save' },
+          expectedVersion: 1,
+        }),
+      }),
+      requiredDlpEnv
+    );
+    expect(earlyConflictDlpRes.status).toBe(503);
+    const earlyConflictDlpBody = (await earlyConflictDlpRes.json()) as {
+      code?: string;
+      currentDoc?: unknown;
+    };
+    expect(earlyConflictDlpBody.currentDoc).toBeUndefined();
+
+    // Concurrent race conflict path (respondSaveConflictOrNotFound) also fails closed without leaking currentDoc
+    let raceDlpFired = false;
+    const raceDlpDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!raceDlpFired && stmts.length >= 4) {
+              raceDlpFired = true;
+              await target
+                .prepare(`UPDATE files SET current_version_num = 3 WHERE tenant_id = ? AND id = ?`)
+                .bind(TENANT_ID, conflictDlpId)
+                .run();
+              throw new Error(
+                'D1_ERROR: UNIQUE constraint failed: file_versions.file_id, file_versions.version_num'
+              );
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const raceConflictDlpRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${conflictDlpId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: { ...conflictDlpNote.note.doc, title: 'Race save v3' },
+          expectedVersion: 2,
+        }),
+      }),
+      buildTestEnv({ DB: raceDlpDb, CONTENT_ENGINE_DLP_PROFILE: 'required' })
+    );
+    expect(raceConflictDlpRes.status).toBe(503);
+    const raceConflictDlpBody = (await raceConflictDlpRes.json()) as {
+      currentDoc?: unknown;
+    };
+    expect(raceConflictDlpBody.currentDoc).toBeUndefined();
+
+    // 11. Ordinary /api/files/upload-init with conflictPolicy: 'new_version' is disallowed for `.nobita.json` notes
+    const rawOverwriteRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/files/upload-init', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          folderId: 'nb-fld-root',
+          fileName: conflictDlpNote.file.name,
+          mimeType: FILES_NOTE_MIME_TYPE,
+          sizeBytes: 42,
+          conflictPolicy: 'new_version',
+        }),
+      }),
+      testEnv
+    );
+    expect(rawOverwriteRes.status).toBe(409);
+    expect(((await rawOverwriteRes.json()) as { code?: string }).code).toBe('USE_NOTES_API');
   });
 });

@@ -217,6 +217,38 @@ async function resolveNoteWatermarkPolicy(
   };
 }
 
+async function inspectStoredNoteForDelivery(
+  env: OidcHonoEnv['Bindings'],
+  user: ReturnType<typeof getAuthenticatedUser>,
+  fileRow: Pick<FileRow, 'id' | 'name' | 'mime_type' | 'classification'>,
+  payload: { rawBytes: Uint8Array },
+  nowIso: string
+) {
+  const profileCheck = await resolveNoteDeliveryDlpProfile(
+    env,
+    user,
+    fileRow.id,
+    nowIso
+  );
+  if (!profileCheck.ok) {
+    return profileCheck;
+  }
+  return inspectBufferedDeliveryContentWithDlp({
+    env,
+    tenantId: user.tenantId,
+    actor: user,
+    fileId: fileRow.id,
+    intent: 'preview',
+    fileName: fileRow.name,
+    contentType: fileRow.mime_type,
+    classification: fileRow.classification,
+    profile: profileCheck.profile,
+    nowIso,
+    bytes: payload.rawBytes,
+    knownByteLength: payload.rawBytes.byteLength,
+  });
+}
+
 async function resolveNoteDeliveryDlpProfile(
   env: OidcHonoEnv['Bindings'],
   user: ReturnType<typeof getAuthenticatedUser>,
@@ -683,27 +715,16 @@ noteRoutes.get('/:fileId', async (c) => {
   }
 
   const nowIso = new Date().toISOString();
-  const profileCheck = await resolveNoteDeliveryDlpProfile(c.env, user, fileId, nowIso);
-  if (!profileCheck.ok) {
-    return c.json(profileCheck.body, profileCheck.status);
-  }
 
   try {
     const payload = await readR2NotePayload(c.env.BUCKET, fileRow.r2_object_key);
-    const dlpCheck = await inspectBufferedDeliveryContentWithDlp({
-      env: c.env,
-      tenantId: user.tenantId,
-      actor: user,
-      fileId,
-      intent: 'preview',
-      fileName: fileRow.name,
-      contentType: fileRow.mime_type,
-      classification: fileRow.classification,
-      profile: profileCheck.profile,
-      nowIso,
-      bytes: payload.rawBytes,
-      knownByteLength: payload.rawBytes.byteLength,
-    });
+    const dlpCheck = await inspectStoredNoteForDelivery(
+      c.env,
+      user,
+      fileRow,
+      payload,
+      nowIso
+    );
     if (!dlpCheck.ok) {
       return c.json(dlpCheck.body, dlpCheck.status);
     }
@@ -853,6 +874,16 @@ noteRoutes.put('/:fileId', async (c) => {
       expectedVersion !== undefined &&
       expectedVersion !== fileRow.current_version_num
     ) {
+      const dlpCheck = await inspectStoredNoteForDelivery(
+        c.env,
+        user,
+        fileRow,
+        currentPayload,
+        new Date().toISOString()
+      );
+      if (!dlpCheck.ok) {
+        return c.json(dlpCheck.body, dlpCheck.status);
+      }
       return c.json(
         {
           error: `Version conflict: expected v${expectedVersion}, current is v${fileRow.current_version_num}`,
@@ -1057,12 +1088,23 @@ noteRoutes.put('/:fileId', async (c) => {
             () => null
           )
         : null;
+      const deliveredPayload = latestPayload ?? currentPayload;
+      const dlpCheck = await inspectStoredNoteForDelivery(
+        c.env,
+        user,
+        latestFile,
+        deliveredPayload,
+        new Date().toISOString()
+      );
+      if (!dlpCheck.ok) {
+        return c.json(dlpCheck.body, dlpCheck.status);
+      }
       return c.json(
         {
           error: 'Version conflict during save',
           code: 'VERSION_CONFLICT',
           currentVersionNum: latestFile.current_version_num,
-          currentDoc: latestPayload?.doc ?? currentPayload.doc,
+          currentDoc: deliveredPayload.doc,
           currentUpdatedAt: latestFile.updated_at,
           currentUpdatedBy: latestFile.updated_by,
         },
