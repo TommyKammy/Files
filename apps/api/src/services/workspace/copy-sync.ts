@@ -6,6 +6,8 @@ import {
   appendFileCopyWithOptionalNoteClone,
   appendStatsAndFolderCopyStatements,
   appendStatsDeltasStatements,
+  cleanupUncommittedR2Artifacts,
+  type PendingClonedR2Artifact,
 } from './copy-statements';
 import {
   resolveLatestSyncSeq,
@@ -140,7 +142,8 @@ export async function executeSyncCopySubtree({
   }
 
   // Copy files inside copied folders (deduped) + root selected files
-  const createdR2Keys: string[] = [];
+  const pendingR2Artifacts: PendingClonedR2Artifact[] = [];
+  let committedStatementCount = 0;
   try {
     const seenSubtreeFiles = new Set<string>();
     for (const orig of subtreeFilesList) {
@@ -159,7 +162,7 @@ export async function executeSyncCopySubtree({
         statsDeltas,
         createdFiles,
         bucket,
-        createdR2Keys,
+        pendingR2Artifacts,
       });
     }
 
@@ -176,19 +179,19 @@ export async function executeSyncCopySubtree({
         statsDeltas,
         createdFiles,
         bucket,
-        createdR2Keys,
+        pendingR2Artifacts,
       });
     }
 
     appendStatsDeltasStatements(db, user.tenantId, nowIso, statsDeltas, stmts);
 
     if (stmts.length > 0) {
-      await executeBatchChunks(db, stmts, 30);
+      await executeBatchChunks(db, stmts, 30, (count) => {
+        committedStatementCount = count;
+      });
     }
   } catch (err) {
-    if (bucket && createdR2Keys.length > 0) {
-      await Promise.allSettled(createdR2Keys.map((key) => bucket.delete(key)));
-    }
+    await cleanupUncommittedR2Artifacts(bucket, pendingR2Artifacts, committedStatementCount);
     throw err;
   }
 

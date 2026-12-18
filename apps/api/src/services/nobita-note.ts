@@ -447,6 +447,7 @@ export function detectImageMagicMime(bytes: Uint8Array): string | null {
 export interface ClonedNoteCopyArtifacts {
   r2ObjectKey: string;
   sizeBytes: number;
+  totalSizeBytes: number;
   createdR2Keys: string[];
 }
 
@@ -476,6 +477,7 @@ export async function cloneNoteR2ArtifactsForCopy(input: {
 
   const createdR2Keys: string[] = [];
   const attachmentIdMap = new Map<string, string>();
+  let clonedAttachmentBytes = 0;
 
   async function rewriteBlocks(rawBlocks: unknown, depth = 1): Promise<void> {
     if (!Array.isArray(rawBlocks) || depth > MAX_NOTE_DEPTH) return;
@@ -506,6 +508,7 @@ export async function cloneNoteR2ArtifactsForCopy(input: {
                   },
                 });
                 createdR2Keys.push(destAttKey);
+                clonedAttachmentBytes += attBytes.byteLength;
                 attachmentIdMap.set(oldAttachmentId, newAttachmentId);
               }
             }
@@ -544,6 +547,7 @@ export async function cloneNoteR2ArtifactsForCopy(input: {
     return {
       r2ObjectKey: targetR2Key,
       sizeBytes: bytes.byteLength,
+      totalSizeBytes: bytes.byteLength + clonedAttachmentBytes,
       createdR2Keys,
     };
   } catch (err) {

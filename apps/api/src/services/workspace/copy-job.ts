@@ -15,6 +15,8 @@ import {
   appendFileCopyWithOptionalNoteClone,
   appendStatsAndFolderCopyStatements,
   appendStatsDeltasStatements,
+  cleanupUncommittedR2Artifacts,
+  type PendingClonedR2Artifact,
 } from './copy-statements';
 
 export async function processCopySubtreeJobChunk(
@@ -50,7 +52,8 @@ export async function processCopySubtreeJobChunk(
   const stmts: D1PreparedStatement[] = [];
   const createdFolders: FolderRow[] = [];
   const createdFiles: FileRow[] = [];
-  const createdR2Keys: string[] = [];
+  const pendingR2Artifacts: PendingClonedR2Artifact[] = [];
+  let committedStatementCount = 0;
   const statsDeltas = new Map<ClassificationLabel, { count: number; bytes: number }>();
 
   let processedInTurn = 0;
@@ -147,7 +150,7 @@ export async function processCopySubtreeJobChunk(
           statsDeltas,
           createdFiles,
           bucket: env.BUCKET,
-          createdR2Keys,
+          pendingR2Artifacts,
         });
       }
     }
@@ -186,7 +189,9 @@ export async function processCopySubtreeJobChunk(
       )
     );
 
-    await executeBatchChunks(env.DB, stmts, 30);
+    await executeBatchChunks(env.DB, stmts, 30, (count) => {
+      committedStatementCount = count;
+    });
 
     if (hasMore) {
       await env.JOBS_QUEUE.send(msg);
@@ -200,9 +205,7 @@ export async function processCopySubtreeJobChunk(
       });
     }
   } catch (err) {
-    if (env.BUCKET && createdR2Keys.length > 0) {
-      await Promise.allSettled(createdR2Keys.map((key) => env.BUCKET.delete(key)));
-    }
+    await cleanupUncommittedR2Artifacts(env.BUCKET, pendingR2Artifacts, committedStatementCount);
     const message = err instanceof Error ? err.message : 'Async subtree copy failed';
     await env.DB.prepare(
       `UPDATE workspace_jobs

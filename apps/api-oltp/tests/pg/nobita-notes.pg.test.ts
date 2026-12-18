@@ -485,6 +485,62 @@ describe.skipIf(!ADMIN_URL)(
           ])
         );
       });
+
+      // 12. Retrying POST/PUT with ID-less explicit doc & same Idempotency-Key replays cleanly (200) instead of 409
+      const idlessCreateKey = `idless-create-${crypto.randomUUID()}`;
+      const idlessCreateDoc = {
+        version: 1,
+        title: 'ID-less Idempotent Note',
+        blocks: [{ type: 'paragraph', text: 'first run without ids' }],
+      };
+      const firstIdlessCreate = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': idlessCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'IdlessRetry',
+            doc: idlessCreateDoc,
+          }),
+        })
+      );
+      expect(firstIdlessCreate.status).toBe(201);
+      const firstIdlessCreatedBody = (await firstIdlessCreate.json()) as {
+        file: { id: string };
+        note: { currentVersionNum: number };
+      };
+
+      const retryIdlessCreate = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': idlessCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'IdlessRetry',
+            doc: idlessCreateDoc,
+          }),
+        })
+      );
+      expect(retryIdlessCreate.status).toBe(200);
+      const retryIdlessBody = (await retryIdlessCreate.json()) as {
+        file: { id: string };
+        replayed?: boolean;
+      };
+      expect(retryIdlessBody.replayed).toBe(true);
+      expect(retryIdlessBody.file.id).toBe(firstIdlessCreatedBody.file.id);
+
+      const conflictIdlessCreate = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': idlessCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'IdlessRetry',
+            doc: { ...idlessCreateDoc, title: 'Mutated Title' },
+          }),
+        })
+      );
+      expect(conflictIdlessCreate.status).toBe(409);
     });
   }
 );

@@ -120,6 +120,34 @@ export interface NoteAttachmentRecord {
   createdAt: string;
 }
 
+function canonicalizeForHash(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return canonicalizeForHash(JSON.parse(trimmed));
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeForHash(item));
+  }
+  if (value && typeof value === 'object') {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeForHash(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
 function hashPayload(payload: unknown): string {
   return crypto
     .createHash('sha256')
@@ -212,7 +240,8 @@ export async function createFilesNote(
     folderId: input.folderId,
     name: normalizedName,
     classification: input.classification ?? null,
-    explicitDocSha256: input.doc !== undefined ? validated.contentSha256 : null,
+    explicitDocHash:
+      input.doc !== undefined ? hashPayload(canonicalizeForHash(input.doc)) : null,
   });
 
   if (input.idempotencyKey) {
@@ -570,7 +599,7 @@ export async function saveFilesNote(
   const payloadHash = hashPayload({
     fileId: input.fileId,
     expectedVersion: input.expectedVersion ?? null,
-    contentSha256: validated.contentSha256,
+    rawDocHash: hashPayload(canonicalizeForHash(input.doc)),
     comment: input.comment ?? null,
   });
 

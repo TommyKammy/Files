@@ -27,6 +27,8 @@ export interface FilesNoteResponse {
   file: FileItem;
   note: FilesNoteRecord;
   permissions: FilesNotePermissions;
+  requireWatermark?: boolean;
+  watermarkText?: string | null;
 }
 
 export interface NoteConflictDetails {

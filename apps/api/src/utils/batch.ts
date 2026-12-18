@@ -12,12 +12,16 @@ export function chunkArray<T>(items: readonly T[], size = 30): T[][] {
 export async function executeBatchChunks(
   db: D1Database,
   statements: D1PreparedStatement[],
-  batchSize = 30
+  batchSize = 30,
+  onChunkCommitted?: (committedStatementCount: number) => void
 ): Promise<D1Result[]> {
   const results: D1Result[] = [];
+  let committedCount = 0;
   for (const chunk of chunkArray(statements, batchSize)) {
     const chunkResults = await db.batch(chunk);
     results.push(...chunkResults);
+    committedCount += chunk.length;
+    onChunkCommitted?.(committedCount);
   }
   return results;
 }

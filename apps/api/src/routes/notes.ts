@@ -74,6 +74,119 @@ function handleNoteError(
   throw err;
 }
 
+async function checkStorageQuotaForPositiveDelta(
+  db: D1Database,
+  tenantId: string,
+  ownerUserId: string,
+  deltaBytes: number
+): Promise<
+  | { ok: true }
+  | { ok: false; status: 413; body: { error: string; code: 'QUOTA_EXCEEDED' | 'USER_QUOTA_EXCEEDED' } }
+> {
+  if (deltaBytes <= 0) {
+    return { ok: true };
+  }
+  const quota = await getTenantQuotaStatus(db, tenantId);
+  if (quota.usedBytes + deltaBytes > quota.quotaBytes) {
+    return {
+      ok: false,
+      status: 413,
+      body: {
+        error: `Tenant storage quota exceeded (remaining ${quota.remainingBytes} bytes)`,
+        code: 'QUOTA_EXCEEDED',
+      },
+    };
+  }
+  const userQuota = await getUserStorageQuotaStatus(db, tenantId, ownerUserId);
+  if (
+    userQuota.quotaBytes !== null &&
+    userQuota.usedBytes + deltaBytes > userQuota.quotaBytes
+  ) {
+    const remainingBytes = Math.max(0, userQuota.quotaBytes - userQuota.usedBytes);
+    return {
+      ok: false,
+      status: 413,
+      body: {
+        error: `Personal storage quota exceeded (remaining ${remainingBytes} bytes)`,
+        code: 'USER_QUOTA_EXCEEDED',
+      },
+    };
+  }
+  return { ok: true };
+}
+
+function buildStorageDeltaStatements(
+  db: D1Database,
+  input: {
+    tenantId: string;
+    ownerUserId: string;
+    folderId: string | null;
+    classification: ClassificationLabel;
+    deltaBytes: number;
+    nowIso: string;
+  }
+): D1PreparedStatement[] {
+  return [
+    db
+      .prepare(
+        `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
+         VALUES (?, ?, 0, ?, ?)
+         ON CONFLICT (tenant_id, classification)
+         DO UPDATE SET total_bytes = MAX(0, total_bytes + ?),
+                       updated_at = excluded.updated_at`
+      )
+      .bind(
+        input.tenantId,
+        input.classification,
+        Math.max(0, input.deltaBytes),
+        input.nowIso,
+        input.deltaBytes
+      ),
+    buildUserStorageDeltaStmt(db, {
+      tenantId: input.tenantId,
+      userId: input.ownerUserId,
+      countDelta: 0,
+      bytesDelta: input.deltaBytes,
+      nowIso: input.nowIso,
+    }),
+    ...(input.folderId
+      ? buildRootFolderDeltaByFolderStmts(db, {
+          tenantId: input.tenantId,
+          folderId: input.folderId,
+          countDelta: 0,
+          bytesDelta: input.deltaBytes,
+          nowIso: input.nowIso,
+        })
+      : []),
+  ];
+}
+
+async function resolveNoteWatermarkPolicy(
+  db: D1Database,
+  tenantId: string,
+  userEmail: string,
+  capabilities: readonly string[],
+  classification: ClassificationLabel,
+  nowIso: string
+): Promise<{ requireWatermark: boolean; watermarkText: string | null }> {
+  const canDownload = capabilities.includes('item.download');
+  const policyRow = await db
+    .prepare(
+      `SELECT COALESCE(require_watermark_confidential, 1) AS require_wm
+         FROM tenant_policies
+        WHERE tenant_id = ?`
+    )
+    .bind(tenantId)
+    .first<{ require_wm: number }>();
+  const requireWmConfidential = (policyRow?.require_wm ?? 1) === 1;
+  const requireWatermark =
+    !canDownload || (requireWmConfidential && classification === 'confidential');
+  return {
+    requireWatermark,
+    watermarkText: requireWatermark ? `${userEmail} • ${nowIso}` : null,
+  };
+}
+
 async function resolveNoteDeliveryDlpProfile(
   env: OidcHonoEnv['Bindings'],
   user: ReturnType<typeof getAuthenticatedUser>,
@@ -287,34 +400,14 @@ noteRoutes.post('/', async (c) => {
     });
 
     const sizeBytes = validated.sizeBytes;
-    const quota = await getTenantQuotaStatus(c.env.DB, user.tenantId);
-    if (quota.usedBytes + sizeBytes > quota.quotaBytes) {
-      return c.json(
-        {
-          error: `Tenant storage quota exceeded (remaining ${quota.remainingBytes} bytes)`,
-          code: 'QUOTA_EXCEEDED',
-        },
-        413
-      );
-    }
-
-    const userQuota = await getUserStorageQuotaStatus(
+    const quotaCheck = await checkStorageQuotaForPositiveDelta(
       c.env.DB,
       user.tenantId,
-      user.id
+      user.id,
+      sizeBytes
     );
-    if (
-      userQuota.quotaBytes !== null &&
-      userQuota.usedBytes + sizeBytes > userQuota.quotaBytes
-    ) {
-      const remainingBytes = Math.max(0, userQuota.quotaBytes - userQuota.usedBytes);
-      return c.json(
-        {
-          error: `Personal storage quota exceeded (remaining ${remainingBytes} bytes)`,
-          code: 'USER_QUOTA_EXCEEDED',
-        },
-        413
-      );
+    if (!quotaCheck.ok) {
+      return c.json(quotaCheck.body, quotaCheck.status);
     }
 
     const nowIso = new Date().toISOString();
@@ -484,6 +577,14 @@ noteRoutes.post('/', async (c) => {
     )
       .bind(user.tenantId, fileId)
       .first<FileRow>();
+    const watermark = await resolveNoteWatermarkPolicy(
+      c.env.DB,
+      user.tenantId,
+      user.email,
+      folderAccess.capabilities,
+      classification,
+      nowIso
+    );
 
     return c.json(
       {
@@ -507,6 +608,8 @@ noteRoutes.post('/', async (c) => {
           canUploadAttachment: can(folderAccess.capabilities, 'item.edit_content'),
           canDelete: can(folderAccess.capabilities, 'item.delete'),
         },
+        requireWatermark: watermark.requireWatermark,
+        watermarkText: watermark.watermarkText,
       },
       201
     );
@@ -581,6 +684,14 @@ noteRoutes.get('/:fileId', async (c) => {
       dlpCheck.classification === fileRow.classification
         ? fileRow
         : { ...fileRow, classification: dlpCheck.classification };
+    const watermark = await resolveNoteWatermarkPolicy(
+      c.env.DB,
+      user.tenantId,
+      user.email,
+      access.capabilities,
+      returnedFile.classification,
+      nowIso
+    );
 
     return c.json({
       file: returnedFile,
@@ -602,6 +713,8 @@ noteRoutes.get('/:fileId', async (c) => {
         canUploadAttachment: canEdit,
         canDelete: can(access.capabilities, 'item.delete'),
       },
+      requireWatermark: watermark.requireWatermark,
+      watermarkText: watermark.watermarkText,
     });
   } catch (err) {
     return handleNoteError(c, err);
@@ -676,7 +789,7 @@ noteRoutes.put('/:fileId', async (c) => {
     await assertFileNotLocked(c.env, fileId);
 
     const fileRow = await c.env.DB.prepare(
-      `SELECT f.*, v.r2_object_key
+      `SELECT f.*, v.r2_object_key, v.size_bytes AS current_version_size_bytes
          FROM files f
          LEFT JOIN file_versions v
            ON v.tenant_id = f.tenant_id
@@ -684,7 +797,12 @@ noteRoutes.put('/:fileId', async (c) => {
         WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL`
     )
       .bind(user.tenantId, fileId)
-      .first<FileRow & { r2_object_key: string | null }>();
+      .first<
+        FileRow & {
+          r2_object_key: string | null;
+          current_version_size_bytes: number | null;
+        }
+      >();
 
     if (!fileRow || !fileRow.r2_object_key) {
       return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
@@ -724,35 +842,20 @@ noteRoutes.put('/:fileId', async (c) => {
     });
 
     const newSizeBytes = validated.sizeBytes;
-    const netDeltaBytes = newSizeBytes - fileRow.size_bytes;
-    if (netDeltaBytes > 0) {
-      const quota = await getTenantQuotaStatus(c.env.DB, user.tenantId);
-      if (quota.usedBytes + netDeltaBytes > quota.quotaBytes) {
-        return c.json(
-          {
-            error: `Tenant storage quota exceeded (remaining ${quota.remainingBytes} bytes)`,
-            code: 'QUOTA_EXCEEDED',
-          },
-          413
-        );
-      }
-      const userQuota = await getUserStorageQuotaStatus(
-        c.env.DB,
-        user.tenantId,
-        fileRow.created_by
-      );
-      if (
-        userQuota.quotaBytes !== null &&
-        userQuota.usedBytes + netDeltaBytes > userQuota.quotaBytes
-      ) {
-        return c.json(
-          {
-            error: 'Personal storage quota exceeded',
-            code: 'USER_QUOTA_EXCEEDED',
-          },
-          413
-        );
-      }
+    const prevJsonSizeBytes = fileRow.current_version_size_bytes ?? fileRow.size_bytes;
+    const netDeltaBytes = newSizeBytes - prevJsonSizeBytes;
+    const nextTotalFileSizeBytes = Math.max(
+      newSizeBytes,
+      fileRow.size_bytes + netDeltaBytes
+    );
+    const quotaCheck = await checkStorageQuotaForPositiveDelta(
+      c.env.DB,
+      user.tenantId,
+      fileRow.created_by,
+      netDeltaBytes
+    );
+    if (!quotaCheck.ok) {
+      return c.json(quotaCheck.body, quotaCheck.status);
     }
 
     const prevVersionNum = fileRow.current_version_num;
@@ -786,7 +889,7 @@ noteRoutes.put('/:fileId', async (c) => {
             AND current_version_num = ?
             AND deleted_at IS NULL`
       ).bind(
-        newSizeBytes,
+        nextTotalFileSizeBytes,
         nextVersionId,
         nextVersionNum,
         validated.plainTextExcerpt,
@@ -825,35 +928,14 @@ noteRoutes.put('/:fileId', async (c) => {
         fileRow.ai_reason ?? '',
         validated.plainTextExcerpt
       ),
-      c.env.DB.prepare(
-        `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
-         VALUES (?, ?, 0, ?, ?)
-         ON CONFLICT (tenant_id, classification)
-         DO UPDATE SET total_bytes = MAX(0, total_bytes + ?),
-                       updated_at = excluded.updated_at`
-      ).bind(
-        user.tenantId,
-        fileRow.classification,
-        Math.max(0, netDeltaBytes),
-        nowIso,
-        netDeltaBytes
-      ),
-      buildUserStorageDeltaStmt(c.env.DB, {
+      ...buildStorageDeltaStatements(c.env.DB, {
         tenantId: user.tenantId,
-        userId: fileRow.created_by,
-        countDelta: 0,
-        bytesDelta: netDeltaBytes,
+        ownerUserId: fileRow.created_by,
+        folderId: fileRow.folder_id,
+        classification: fileRow.classification,
+        deltaBytes: netDeltaBytes,
         nowIso,
       }),
-      ...(fileRow.folder_id
-        ? buildRootFolderDeltaByFolderStmts(c.env.DB, {
-            tenantId: user.tenantId,
-            folderId: fileRow.folder_id,
-            countDelta: 0,
-            bytesDelta: netDeltaBytes,
-            nowIso,
-          })
-        : []),
       buildAuditLogStmt(c.env.DB, {
         tenantId: user.tenantId,
         actorId: user.id,
@@ -867,6 +949,7 @@ noteRoutes.put('/:fileId', async (c) => {
           previousVersionNum: prevVersionNum,
           versionNum: nextVersionNum,
           sizeBytes: newSizeBytes,
+          totalSizeBytes: nextTotalFileSizeBytes,
           contentSha256: validated.contentSha256,
         },
         nowIso,
@@ -878,7 +961,7 @@ noteRoutes.put('/:fileId', async (c) => {
         folderId: fileRow.folder_id,
         action: 'note.update',
         payload: {
-          sizeBytes: newSizeBytes,
+          sizeBytes: nextTotalFileSizeBytes,
           currentVersionNum: nextVersionNum,
           metaVersion: fileRow.meta_version + 1,
           updatedAt: nowIso,
@@ -887,17 +970,7 @@ noteRoutes.put('/:fileId', async (c) => {
       }),
     ];
 
-    let batchResults: D1Result[];
-    try {
-      batchResults = await c.env.DB.batch(statements);
-    } catch (err) {
-      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
-      throw err;
-    }
-
-    const updatedChanges = batchResults[0]?.meta?.changes ?? 0;
-    if (updatedChanges === 0) {
-      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+    const respondSaveConflictOrNotFound = async () => {
       const latestFile = await c.env.DB.prepare(
         `SELECT f.*, v.r2_object_key
            FROM files f
@@ -908,7 +981,10 @@ noteRoutes.put('/:fileId', async (c) => {
       )
         .bind(user.tenantId, fileId)
         .first<FileRow & { r2_object_key: string | null }>();
-      const latestPayload = latestFile?.r2_object_key
+      if (!latestFile || latestFile.deleted_at !== null) {
+        return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+      }
+      const latestPayload = latestFile.r2_object_key
         ? await readR2NotePayload(c.env.BUCKET, latestFile.r2_object_key).catch(
             () => null
           )
@@ -917,13 +993,44 @@ noteRoutes.put('/:fileId', async (c) => {
         {
           error: 'Version conflict during save',
           code: 'VERSION_CONFLICT',
-          currentVersionNum: latestFile?.current_version_num ?? prevVersionNum,
+          currentVersionNum: latestFile.current_version_num,
           currentDoc: latestPayload?.doc ?? currentPayload.doc,
-          currentUpdatedAt: latestFile?.updated_at ?? nowIso,
-          currentUpdatedBy: latestFile?.updated_by ?? fileRow.updated_by,
+          currentUpdatedAt: latestFile.updated_at,
+          currentUpdatedBy: latestFile.updated_by,
         },
         409
       );
+    };
+
+    let batchResults: D1Result[];
+    try {
+      batchResults = await c.env.DB.batch(statements);
+    } catch (err) {
+      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+      const errMessage = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed/i.test(errMessage)) {
+        const latestState = await c.env.DB.prepare(
+          `SELECT current_version_num, deleted_at
+             FROM files
+            WHERE tenant_id = ? AND id = ?`
+        )
+          .bind(user.tenantId, fileId)
+          .first<{ current_version_num: number; deleted_at: string | null }>();
+        if (
+          !latestState ||
+          latestState.deleted_at !== null ||
+          latestState.current_version_num !== prevVersionNum
+        ) {
+          return respondSaveConflictOrNotFound();
+        }
+      }
+      throw err;
+    }
+
+    const updatedChanges = batchResults[0]?.meta?.changes ?? 0;
+    if (updatedChanges === 0) {
+      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+      return respondSaveConflictOrNotFound();
     }
 
     await emitTenantSyncSignal(c, {
@@ -957,6 +1064,14 @@ noteRoutes.put('/:fileId', async (c) => {
     )
       .bind(user.tenantId, fileId)
       .first<FileRow>();
+    const watermark = await resolveNoteWatermarkPolicy(
+      c.env.DB,
+      user.tenantId,
+      user.email,
+      access.capabilities,
+      fileRow.classification,
+      nowIso
+    );
 
     return c.json({
       file: refreshedFile,
@@ -979,6 +1094,8 @@ noteRoutes.put('/:fileId', async (c) => {
         canUploadAttachment: true,
         canDelete: can(access.capabilities, 'item.delete'),
       },
+      requireWatermark: watermark.requireWatermark,
+      watermarkText: watermark.watermarkText,
     });
   } catch (err) {
     return handleNoteError(c, err);
@@ -1077,6 +1194,32 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
     );
   }
 
+  const fileRow = await c.env.DB.prepare(
+    `SELECT id, folder_id, classification, created_by
+       FROM files
+      WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active'`
+  )
+    .bind(user.tenantId, fileId)
+    .first<{
+      id: string;
+      folder_id: string | null;
+      classification: ClassificationLabel;
+      created_by: string;
+    }>();
+  if (!fileRow) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+  }
+
+  const quotaCheck = await checkStorageQuotaForPositiveDelta(
+    c.env.DB,
+    user.tenantId,
+    fileRow.created_by,
+    bytes.byteLength
+  );
+  if (!quotaCheck.ok) {
+    return c.json(quotaCheck.body, quotaCheck.status);
+  }
+
   const attachmentId = crypto.randomUUID();
   const safeName = fileName.replace(/[/\\\u0000-\u001f\u007f]/g, '_').slice(0, 128) || 'image';
   const objectKey = `tenants/${user.tenantId}/note-attachments/${fileId}/${attachmentId}`;
@@ -1093,25 +1236,44 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
     },
   });
 
-  await c.env.DB.batch([
-    buildAuditLogStmt(c.env.DB, {
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: user.ipAddress,
-      action: 'note.attachment_upload',
-      targetType: 'file',
-      targetId: fileId,
-      classificationSnapshot: access.classification,
-      metadata: {
-        attachmentId,
-        fileName: safeName,
-        mimeType: detectedMime,
-        sizeBytes: bytes.byteLength,
-      },
-      nowIso,
-    }),
-  ]);
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE files
+            SET size_bytes = size_bytes + ?,
+                updated_at = ?
+          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL`
+      ).bind(bytes.byteLength, nowIso, user.tenantId, fileId),
+      ...buildStorageDeltaStatements(c.env.DB, {
+        tenantId: user.tenantId,
+        ownerUserId: fileRow.created_by,
+        folderId: fileRow.folder_id,
+        classification: fileRow.classification,
+        deltaBytes: bytes.byteLength,
+        nowIso,
+      }),
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'note.attachment_upload',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: fileRow.classification,
+        metadata: {
+          attachmentId,
+          fileName: safeName,
+          mimeType: detectedMime,
+          sizeBytes: bytes.byteLength,
+        },
+        nowIso,
+      }),
+    ]);
+  } catch (err) {
+    await c.env.BUCKET.delete(objectKey).catch(() => {});
+    throw err;
+  }
 
   return c.json(
     {

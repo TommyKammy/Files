@@ -14,7 +14,9 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClassificationBadge } from '@/components/ClassificationBadge';
+import { DynamicWatermarkOverlay } from '@/components/DynamicWatermarkOverlay';
 import { ApiClientError, registerAuthPurgeHook } from '@/lib/files-api/core';
+import { canAccess } from '@/lib/capabilities';
 import {
   extractNoteConflict,
   getFilesNote,
@@ -365,6 +367,18 @@ export function NobitaNoteEditor({
   }, [handleSave]);
 
   const currentVersion = snapshot?.note.currentVersionNum ?? 1;
+  const previewOnlyWatermark = !canAccess(
+    {
+      capabilities: fileInfo.capabilities,
+      effectiveRole: fileInfo.effectiveRole,
+    },
+    'item.download'
+  );
+  const requireWatermark =
+    Boolean(snapshot?.requireWatermark) || previewOnlyWatermark;
+  const watermarkText =
+    snapshot?.watermarkText ??
+    (requireWatermark ? 'CONFIDENTIAL • PROTECTED PREVIEW' : null);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#efeff1]">
@@ -603,8 +617,24 @@ export function NobitaNoteEditor({
           )}
 
           {shouldRenderEditor && (
-            <div className="overflow-hidden rounded-xl border border-[#e7e7ea] bg-white shadow-xs">
-              <div ref={hostRef} />
+            <div
+              className="overflow-hidden rounded-xl border border-[#e7e7ea] bg-white shadow-xs"
+              onContextMenu={(e) => {
+                if (requireWatermark && !canEdit) {
+                  e.preventDefault();
+                }
+              }}
+            >
+              {requireWatermark ? (
+                <DynamicWatermarkOverlay
+                  enabled
+                  watermarkText={watermarkText}
+                >
+                  <div ref={hostRef} />
+                </DynamicWatermarkOverlay>
+              ) : (
+                <div ref={hostRef} />
+              )}
             </div>
           )}
         </div>

@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../src/index';
 import { FILES_NOTE_MIME_TYPE } from '../src/services/nobita-note';
 import { purgeFileRows, type PurgeFileRow } from '../src/services/trash-purge';
+import { cleanupUncommittedR2Artifacts } from '../src/services/workspace/copy-statements';
 import type { OidcEnv } from '../src/types/oidc';
 
 const TENANT_ID = 'tenant-edge-notes';
@@ -538,5 +539,221 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
     );
     expect(copiedAttFetch.status).toBe(200);
     expect(new Uint8Array(await copiedAttFetch.arrayBuffer())).toEqual(PNG_BYTES);
+  });
+
+  it('accounts for attachment quota & storage stats, translates UNIQUE version collisions to 409, preserves committed copy R2 objects, and returns watermark policy', async () => {
+    const testEnv = buildTestEnv();
+
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO users (id, tenant_id, email, display_name, role, user_type, status)
+         VALUES ('nb-previewer', ?, 'nb-previewer@example.com', 'Previewer', 'member', 'member', 'active')`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES ('perm-nb-pv', ?, 'folder', 'nb-fld-root', 'user', 'nb-previewer', 'previewer', 'nb-editor')`
+      ).bind(TENANT_ID),
+    ]);
+
+    const userStatsBefore = await env.DB.prepare(
+      `SELECT COALESCE(total_bytes, 0) AS bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ bytes: number }>();
+    const startUserBytes = Number(userStatsBefore?.bytes ?? 0);
+
+    // 1. Create note -> attach image -> verify size_bytes & user_storage_stats include attachment bytes
+    const createRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'QuotaWatermark' }),
+      }),
+      testEnv
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      file: { id: string; size_bytes: number };
+      note: { doc: ReturnType<typeof createDoc> };
+      requireWatermark: boolean;
+      watermarkText: string | null;
+    };
+    expect(created.requireWatermark).toBe(false);
+    expect(created.watermarkText).toBeNull();
+    const fileId = created.file.id;
+    const jsonSizeV1 = created.file.size_bytes;
+
+    // Upload image attachment -> file size_bytes & user_storage_stats increase by PNG_BYTES.byteLength
+    const uploadHeaders = authHeaders('nb-editor');
+    delete uploadHeaders['Content-Type'];
+    const form = new FormData();
+    form.append('file', new File([PNG_BYTES], 'chart.png', { type: 'image/png' }));
+    const attRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}/attachments`, {
+        method: 'POST',
+        headers: uploadHeaders,
+        body: form,
+      }),
+      testEnv
+    );
+    expect(attRes.status).toBe(201);
+    const attBody = (await attRes.json()) as { url: string; sizeBytes: number };
+    expect(attBody.sizeBytes).toBe(PNG_BYTES.byteLength);
+
+    const fileAfterAtt = await env.DB.prepare(
+      'SELECT size_bytes FROM files WHERE tenant_id = ? AND id = ?'
+    )
+      .bind(TENANT_ID, fileId)
+      .first<{ size_bytes: number }>();
+    expect(fileAfterAtt?.size_bytes).toBe(jsonSizeV1 + PNG_BYTES.byteLength);
+
+    const userStatsAfterAtt = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+    expect(userStatsAfterAtt?.total_bytes).toBe(startUserBytes + jsonSizeV1 + PNG_BYTES.byteLength);
+
+    // Owner quota blocks over-quota attachment BEFORE writing R2
+    await env.DB.prepare(
+      `UPDATE users SET storage_quota_bytes = ? WHERE tenant_id = ? AND id = 'nb-editor'`
+    )
+      .bind(startUserBytes + jsonSizeV1 + PNG_BYTES.byteLength, TENANT_ID)
+      .run();
+    const formQuota = new FormData();
+    formQuota.append('file', new File([PNG_BYTES], 'blocked.png', { type: 'image/png' }));
+    const quotaAttRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}/attachments`, {
+        method: 'POST',
+        headers: uploadHeaders,
+        body: formQuota,
+      }),
+      testEnv
+    );
+    expect(quotaAttRes.status).toBe(413);
+    expect(((await quotaAttRes.json()) as { code?: string }).code).toBe('USER_QUOTA_EXCEEDED');
+    await env.DB.prepare(
+      `UPDATE users SET storage_quota_bytes = NULL WHERE tenant_id = ? AND id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .run();
+
+    // Subsequent PUT preserves attachment bytes inside files.size_bytes
+    const docV2 = {
+      ...created.note.doc,
+      title: 'QuotaWatermark v2',
+      blocks: [
+        createBlock('paragraph', { text: 'updated body text' }),
+        createBlock('image', { props: { src: attBody.url, alt: 'chart' } }),
+      ],
+    };
+    const saveV2 = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: docV2, expectedVersion: 1 }),
+      }),
+      testEnv
+    );
+    expect(saveV2.status).toBe(200);
+    const savedV2Body = (await saveV2.json()) as {
+      file: { size_bytes: number };
+      note: { sizeBytes: number };
+    };
+    expect(savedV2Body.file.size_bytes).toBe(savedV2Body.note.sizeBytes + PNG_BYTES.byteLength);
+
+    // 2. Watermark policy: previewer without item.download AND confidential notes both receive requireWatermark=true
+    const previewerGet = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        headers: authHeaders('nb-previewer'),
+      }),
+      testEnv
+    );
+    expect(previewerGet.status).toBe(200);
+    const previewerBody = (await previewerGet.json()) as {
+      requireWatermark: boolean;
+      watermarkText: string | null;
+      permissions: { canEdit: boolean };
+    };
+    expect(previewerBody.permissions.canEdit).toBe(false);
+    expect(previewerBody.requireWatermark).toBe(true);
+    expect(previewerBody.watermarkText).toContain('nb-previewer@example.com');
+
+    const confCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          folderId: 'nb-fld-root',
+          name: 'ConfNote',
+          classification: 'confidential',
+        }),
+      }),
+      testEnv
+    );
+    expect(confCreate.status).toBe(201);
+    const confBody = (await confCreate.json()) as {
+      requireWatermark: boolean;
+      watermarkText: string | null;
+    };
+    expect(confBody.requireWatermark).toBe(true);
+    expect(confBody.watermarkText).toContain('nb-editor@example.com');
+
+    // 3. Simulate UNIQUE(file_id, version_num) batch collision -> returns 409 VERSION_CONFLICT & cleans loser R2 key
+    const r2BeforeRace = (await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/objects/${fileId}/` })).objects.length;
+    const simulatedRaceDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (stmts.length >= 2) {
+              // Advance current_version_num to v3 before throwing UNIQUE on v3 insert
+              await target
+                .prepare(
+                  `UPDATE files SET current_version_num = 3, updated_by = 'nb-editor-2' WHERE tenant_id = ? AND id = ?`
+                )
+                .bind(TENANT_ID, fileId)
+                .run();
+              throw new Error('D1_ERROR: UNIQUE constraint failed: file_versions.file_id, file_versions.version_num');
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const raceCollisionRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${fileId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: docV2, expectedVersion: 2 }),
+      }),
+      buildTestEnv({ DB: simulatedRaceDb })
+    );
+    expect(raceCollisionRes.status).toBe(409);
+    const raceCollisionBody = (await raceCollisionRes.json()) as {
+      code?: string;
+      currentVersionNum?: number;
+    };
+    expect(raceCollisionBody.code).toBe('VERSION_CONFLICT');
+    expect(raceCollisionBody.currentVersionNum).toBe(3);
+    const r2AfterRace = (await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/objects/${fileId}/` })).objects.length;
+    expect(r2AfterRace).toBe(r2BeforeRace);
+
+    // 4. cleanupUncommittedR2Artifacts preserves committed batches and deletes uncommitted ones only
+    const committedKey = `tenants/${TENANT_ID}/test-committed/obj.json`;
+    const uncommittedKey = `tenants/${TENANT_ID}/test-uncommitted/obj.json`;
+    await testEnv.BUCKET.put(committedKey, 'committed');
+    await testEnv.BUCKET.put(uncommittedKey, 'uncommitted');
+    await cleanupUncommittedR2Artifacts(
+      testEnv.BUCKET,
+      [
+        { commitIndex: 0, keys: [committedKey] },
+        { commitIndex: 30, keys: [uncommittedKey] },
+      ],
+      30
+    );
+    expect(await testEnv.BUCKET.get(committedKey)).not.toBeNull();
+    expect(await testEnv.BUCKET.get(uncommittedKey)).toBeNull();
   });
 });

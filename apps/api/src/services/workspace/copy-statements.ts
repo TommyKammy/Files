@@ -27,6 +27,29 @@ export interface BuildCoWFileCopyParams {
   newVersionId?: string;
   overrideR2ObjectKey?: string;
   overrideSizeBytes?: number;
+  overrideVersionSizeBytes?: number;
+}
+
+export interface PendingClonedR2Artifact {
+  commitIndex: number;
+  keys: string[];
+}
+
+export async function cleanupUncommittedR2Artifacts(
+  bucket: R2Bucket | undefined,
+  artifacts: readonly PendingClonedR2Artifact[],
+  committedStatementCount: number
+): Promise<void> {
+  if (!bucket || artifacts.length === 0) return;
+  const uncommittedKeys: string[] = [];
+  for (const artifact of artifacts) {
+    if (artifact.commitIndex >= committedStatementCount) {
+      uncommittedKeys.push(...artifact.keys);
+    }
+  }
+  if (uncommittedKeys.length > 0) {
+    await Promise.allSettled(uncommittedKeys.map((key) => bucket.delete(key)));
+  }
 }
 
 export function buildCoWFileCopyStatements(
@@ -37,6 +60,7 @@ export function buildCoWFileCopyStatements(
   const newVersionId = params.newVersionId ?? crypto.randomUUID();
   const effectiveR2ObjectKey = params.overrideR2ObjectKey ?? params.orig.r2_object_key;
   const effectiveSizeBytes = params.overrideSizeBytes ?? params.orig.size_bytes;
+  const effectiveVersionSizeBytes = params.overrideVersionSizeBytes ?? effectiveSizeBytes;
   const parsed = validateFileNameAndExt(params.targetName);
   const nextClassification = pickStricterClassification(
     params.orig.classification,
@@ -83,7 +107,7 @@ export function buildCoWFileCopyStatements(
         params.tenantId,
         newFileId,
         effectiveR2ObjectKey,
-        effectiveSizeBytes,
+        effectiveVersionSizeBytes,
         params.orig.mime_type,
         params.actor.id,
         params.nowIso
@@ -207,7 +231,7 @@ export async function appendFileCopyWithOptionalNoteClone(
   db: D1Database,
   params: BuildCoWFileCopyParams & {
     bucket?: R2Bucket;
-    createdR2Keys?: string[];
+    pendingR2Artifacts?: PendingClonedR2Artifact[];
   }
 ): Promise<void> {
   if (params.bucket && params.orig.mime_type === FILES_NOTE_MIME_TYPE) {
@@ -222,13 +246,17 @@ export async function appendFileCopyWithOptionalNoteClone(
       targetVersionId: newVersionId,
     });
     if (cloned) {
-      params.createdR2Keys?.push(...cloned.createdR2Keys);
+      params.pendingR2Artifacts?.push({
+        commitIndex: params.stmts.length,
+        keys: cloned.createdR2Keys,
+      });
       buildCoWFileCopyStatements(db, {
         ...params,
         newFileId,
         newVersionId,
         overrideR2ObjectKey: cloned.r2ObjectKey,
-        overrideSizeBytes: cloned.sizeBytes,
+        overrideSizeBytes: cloned.totalSizeBytes,
+        overrideVersionSizeBytes: cloned.sizeBytes,
       });
       return;
     }
