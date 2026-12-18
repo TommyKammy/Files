@@ -148,5 +148,82 @@ describe('Nobita Files Note domain validation & route normalization', () => {
     expect(normalizeHttpRoute('GET', '/v1/oltp/notes/1234/attachments/att-9')).toBe(
       '/v1/oltp/notes/:fileId/attachments/:attachmentId'
     );
+
+    const dbFileId = '33333333-3333-4333-8333-333333333333';
+    const validDbDoc = createDoc({
+      id: dbFileId,
+      title: 'DB Columns',
+      blocks: [
+        createBlock('database', {
+          props: {
+            database: {
+              variant: 'database',
+              columns: [
+                { id: 'c_img', name: 'Cover', type: 'image' },
+                { id: 'c_url', name: 'Website', type: 'url' },
+              ],
+              rows: [
+                {
+                  id: 'r1',
+                  cells: {
+                    c_img: { text: `/api/notes/${dbFileId}/attachments/att-ok` },
+                    c_url: { text: 'https://example.com' },
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      ],
+    });
+    expect(validateAndNormalizeNoteDoc(validDbDoc, { fileId: dbFileId }).doc.id).toBe(dbFileId);
+
+    const badDbImgDoc = createDoc({
+      id: dbFileId,
+      title: 'Bad DB Img',
+      blocks: [
+        createBlock('database', {
+          props: {
+            database: {
+              variant: 'database',
+              columns: [{ id: 'c_img', name: 'Cover', type: 'image' }],
+              rows: [
+                {
+                  id: 'r1',
+                  cells: { c_img: { text: 'https://evil.example.com/tracker.png' } },
+                },
+              ],
+            },
+          },
+        }),
+      ],
+    });
+    expect(() => validateAndNormalizeNoteDoc(badDbImgDoc, { fileId: dbFileId })).toThrow(
+      NoteValidationError
+    );
+
+    const badDbUrlDoc = createDoc({
+      id: dbFileId,
+      title: 'Bad DB Url',
+      blocks: [
+        createBlock('database', {
+          props: {
+            database: {
+              variant: 'database',
+              columns: [{ id: 'c_url', name: 'Website', type: 'url' }],
+              rows: [
+                {
+                  id: 'r1',
+                  cells: { c_url: { text: 'javascript:alert(1)' } },
+                },
+              ],
+            },
+          },
+        }),
+      ],
+    });
+    expect(() => validateAndNormalizeNoteDoc(badDbUrlDoc, { fileId: dbFileId })).toThrow(
+      NoteValidationError
+    );
   });
 });

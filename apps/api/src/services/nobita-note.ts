@@ -231,8 +231,36 @@ function validateBlockTree(
       );
     }
     if (block.props.database) {
+      const colTypeById = new Map(
+        block.props.database.columns.map((col) => [col.id, col.type])
+      );
       for (const row of block.props.database.rows) {
-        for (const cell of Object.values(row.cells)) {
+        for (const [colId, cell] of Object.entries(row.cells)) {
+          const colType = colTypeById.get(colId);
+          if (
+            colType === 'image' &&
+            typeof cell.text === 'string' &&
+            cell.text.trim() !== '' &&
+            !isAllowedNoteMediaUrl(cell.text, boundFileId)
+          ) {
+            throw new EdgeNoteValidationError(
+              422,
+              'INVALID_MEDIA_URL',
+              'Disallowed image URL in database cell'
+            );
+          }
+          if (
+            colType === 'url' &&
+            typeof cell.text === 'string' &&
+            cell.text.trim() !== '' &&
+            !isAllowedNoteLinkHref(cell.text)
+          ) {
+            throw new EdgeNoteValidationError(
+              422,
+              'INVALID_LINK_URL',
+              'Disallowed link URL scheme in database cell'
+            );
+          }
           if (cell.runs) {
             for (const run of cell.runs) {
               const link = run.marks?.link;
@@ -479,6 +507,40 @@ export async function cloneNoteR2ArtifactsForCopy(input: {
   const attachmentIdMap = new Map<string, string>();
   let clonedAttachmentBytes = 0;
 
+  async function cloneAttachmentUrl(rawUrl: string): Promise<string> {
+    const match = NOTE_ATTACHMENT_URL_RE.exec(rawUrl.trim());
+    if (!match || match[1] !== sourceFileId) {
+      return rawUrl;
+    }
+    const oldAttachmentId = match[2];
+    if (!attachmentIdMap.has(oldAttachmentId)) {
+      const srcAttKey = `tenants/${tenantId}/note-attachments/${sourceFileId}/${oldAttachmentId}`;
+      const srcAttObj = await bucket.get(srcAttKey);
+      if (srcAttObj) {
+        const newAttachmentId = crypto.randomUUID();
+        const destAttKey = `tenants/${tenantId}/note-attachments/${targetFileId}/${newAttachmentId}`;
+        const attBytes = await srcAttObj.arrayBuffer();
+        await bucket.put(destAttKey, attBytes, {
+          httpMetadata: srcAttObj.httpMetadata,
+          customMetadata: {
+            ...(srcAttObj.customMetadata ?? {}),
+            tenantId,
+            fileId: targetFileId,
+            attachmentId: newAttachmentId,
+            copiedFromFileId: sourceFileId,
+          },
+        });
+        createdR2Keys.push(destAttKey);
+        clonedAttachmentBytes += attBytes.byteLength;
+        attachmentIdMap.set(oldAttachmentId, newAttachmentId);
+      }
+    }
+    const clonedAttachmentId = attachmentIdMap.get(oldAttachmentId);
+    return clonedAttachmentId
+      ? `/api/notes/${encodeURIComponent(targetFileId)}/attachments/${encodeURIComponent(clonedAttachmentId)}`
+      : rawUrl;
+  }
+
   async function rewriteBlocks(rawBlocks: unknown, depth = 1): Promise<void> {
     if (!Array.isArray(rawBlocks) || depth > MAX_NOTE_DEPTH) return;
     for (const item of rawBlocks) {
@@ -487,34 +549,72 @@ export async function cloneNoteR2ArtifactsForCopy(input: {
       if (obj.props && typeof obj.props === 'object' && !Array.isArray(obj.props)) {
         const props = obj.props as Record<string, unknown>;
         if (typeof props.src === 'string') {
-          const match = NOTE_ATTACHMENT_URL_RE.exec(props.src.trim());
-          if (match && match[1] === sourceFileId) {
-            const oldAttachmentId = match[2];
-            if (!attachmentIdMap.has(oldAttachmentId)) {
-              const srcAttKey = `tenants/${tenantId}/note-attachments/${sourceFileId}/${oldAttachmentId}`;
-              const srcAttObj = await bucket.get(srcAttKey);
-              if (srcAttObj) {
-                const newAttachmentId = crypto.randomUUID();
-                const destAttKey = `tenants/${tenantId}/note-attachments/${targetFileId}/${newAttachmentId}`;
-                const attBytes = await srcAttObj.arrayBuffer();
-                await bucket.put(destAttKey, attBytes, {
-                  httpMetadata: srcAttObj.httpMetadata,
-                  customMetadata: {
-                    ...(srcAttObj.customMetadata ?? {}),
-                    tenantId,
-                    fileId: targetFileId,
-                    attachmentId: newAttachmentId,
-                    copiedFromFileId: sourceFileId,
-                  },
-                });
-                createdR2Keys.push(destAttKey);
-                clonedAttachmentBytes += attBytes.byteLength;
-                attachmentIdMap.set(oldAttachmentId, newAttachmentId);
+          props.src = await cloneAttachmentUrl(props.src);
+        }
+        if (
+          props.database &&
+          typeof props.database === 'object' &&
+          !Array.isArray(props.database)
+        ) {
+          const database = props.database as Record<string, unknown>;
+          const columnTypeById = new Map<string, string>();
+          if (Array.isArray(database.columns)) {
+            for (const col of database.columns) {
+              if (col && typeof col === 'object' && !Array.isArray(col)) {
+                const rec = col as Record<string, unknown>;
+                if (typeof rec.id === 'string' && typeof rec.type === 'string') {
+                  columnTypeById.set(rec.id, rec.type);
+                }
               }
             }
-            const clonedAttachmentId = attachmentIdMap.get(oldAttachmentId);
-            if (clonedAttachmentId) {
-              props.src = `/api/notes/${encodeURIComponent(targetFileId)}/attachments/${encodeURIComponent(clonedAttachmentId)}`;
+          }
+          if (Array.isArray(database.rows)) {
+            for (const rawRow of database.rows) {
+              if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) {
+                continue;
+              }
+              const row = rawRow as Record<string, unknown>;
+              if (!row.cells || typeof row.cells !== 'object' || Array.isArray(row.cells)) {
+                continue;
+              }
+              for (const [colId, rawCell] of Object.entries(
+                row.cells as Record<string, unknown>
+              )) {
+                if (!rawCell || typeof rawCell !== 'object' || Array.isArray(rawCell)) {
+                  continue;
+                }
+                const cell = rawCell as Record<string, unknown>;
+                if (
+                  columnTypeById.get(colId) === 'image' &&
+                  typeof cell.text === 'string'
+                ) {
+                  cell.text = await cloneAttachmentUrl(cell.text);
+                }
+                if (Array.isArray(cell.files)) {
+                  for (const rawFile of cell.files) {
+                    if (rawFile && typeof rawFile === 'object' && !Array.isArray(rawFile)) {
+                      const fileEntry = rawFile as Record<string, unknown>;
+                      if (typeof fileEntry.url === 'string') {
+                        fileEntry.url = await cloneAttachmentUrl(fileEntry.url);
+                      }
+                    }
+                  }
+                }
+                if (Array.isArray(cell.people)) {
+                  for (const rawPerson of cell.people) {
+                    if (
+                      rawPerson &&
+                      typeof rawPerson === 'object' &&
+                      !Array.isArray(rawPerson)
+                    ) {
+                      const person = rawPerson as Record<string, unknown>;
+                      if (typeof person.avatarUrl === 'string') {
+                        person.avatarUrl = await cloneAttachmentUrl(person.avatarUrl);
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         }

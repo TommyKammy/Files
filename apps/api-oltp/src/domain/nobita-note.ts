@@ -199,8 +199,36 @@ function validateBlockTree(
     }
 
     if (block.props.database) {
+      const colTypeById = new Map(
+        block.props.database.columns.map((col) => [col.id, col.type])
+      );
       for (const row of block.props.database.rows) {
-        for (const cell of Object.values(row.cells)) {
+        for (const [colId, cell] of Object.entries(row.cells)) {
+          const colType = colTypeById.get(colId);
+          if (
+            colType === 'image' &&
+            typeof cell.text === 'string' &&
+            cell.text.trim() !== '' &&
+            !isAllowedNoteMediaUrl(cell.text, boundFileId)
+          ) {
+            throw new NoteValidationError(
+              422,
+              'INVALID_MEDIA_URL',
+              'Disallowed image URL in database cell'
+            );
+          }
+          if (
+            colType === 'url' &&
+            typeof cell.text === 'string' &&
+            cell.text.trim() !== '' &&
+            !isAllowedNoteLinkHref(cell.text)
+          ) {
+            throw new NoteValidationError(
+              422,
+              'INVALID_LINK_URL',
+              'Disallowed link URL scheme in database cell'
+            );
+          }
           if (cell.runs) {
             for (const run of cell.runs) {
               const link = run.marks?.link;

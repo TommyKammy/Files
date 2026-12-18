@@ -1603,5 +1603,225 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
     );
     expect(forgedMimeUploadRes.status).toBe(409);
     expect(((await forgedMimeUploadRes.json()) as { code?: string }).code).toBe('USE_NOTES_API');
+
+    // 16. Duplicating a note clones database-cell attachments (files, people.avatarUrl, image column) and passes subsequent edits
+    const dbCopyCreateRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'DbAttachmentNote' }),
+      }),
+      testEnv
+    );
+    expect(dbCopyCreateRes.status).toBe(201);
+    const dbCopySrc = (await dbCopyCreateRes.json()) as {
+      file: { id: string };
+      note: { doc: ReturnType<typeof createDoc> };
+    };
+    const dbSrcId = dbCopySrc.file.id;
+
+    const uploadAttAForm = new FormData();
+    uploadAttAForm.append('file', new File([PNG_BYTES], 'cell-file.png', { type: 'image/png' }));
+    const uploadAttARes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${dbSrcId}/attachments`, {
+        method: 'POST',
+        headers: attAuthHeaders,
+        body: uploadAttAForm,
+      }),
+      testEnv
+    );
+    expect(uploadAttARes.status).toBe(201);
+    const attAResult = (await uploadAttARes.json()) as { url: string };
+
+    const uploadAttBForm = new FormData();
+    uploadAttBForm.append('file', new File([PNG_BYTES], 'avatar.png', { type: 'image/png' }));
+    const uploadAttBRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${dbSrcId}/attachments`, {
+        method: 'POST',
+        headers: attAuthHeaders,
+        body: uploadAttBForm,
+      }),
+      testEnv
+    );
+    expect(uploadAttBRes.status).toBe(201);
+    const attBResult = (await uploadAttBRes.json()) as { url: string };
+
+    const dbBlockDoc = createDoc({
+      id: dbSrcId,
+      title: 'DbAttachmentNote',
+      blocks: [
+        createBlock('database', {
+          props: {
+            database: {
+              variant: 'database',
+              columns: [
+                { id: 'c_files', name: 'Files', type: 'files' },
+                { id: 'c_people', name: 'Owner', type: 'people' },
+                { id: 'c_img', name: 'Cover', type: 'image' },
+              ],
+              rows: [
+                {
+                  id: 'r_1',
+                  cells: {
+                    c_files: {
+                      files: [
+                        {
+                          id: 'f_1',
+                          name: 'cell-file.png',
+                          url: attAResult.url,
+                          mime: 'image/png',
+                          size: PNG_BYTES.byteLength,
+                        },
+                      ],
+                    },
+                    c_people: {
+                      people: [
+                        {
+                          id: 'p_1',
+                          label: 'Alice',
+                          avatarUrl: attBResult.url,
+                        },
+                      ],
+                    },
+                    c_img: {
+                      text: attAResult.url,
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        }),
+      ],
+    });
+
+    const saveDbDocRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${dbSrcId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: dbBlockDoc, expectedVersion: 1 }),
+      }),
+      testEnv
+    );
+    expect(saveDbDocRes.status).toBe(200);
+
+    // Reject disallowed external image URL or javascript: URL in database columns
+    const badDbUrlDoc = createDoc({
+      id: dbSrcId,
+      title: 'DbAttachmentNote',
+      blocks: [
+        createBlock('database', {
+          props: {
+            database: {
+              variant: 'database',
+              columns: [
+                { id: 'c_img', name: 'Cover', type: 'image' },
+                { id: 'c_url', name: 'Link', type: 'url' },
+              ],
+              rows: [
+                {
+                  id: 'r_bad_img',
+                  cells: { c_img: { text: 'https://evil.example.com/pixel.png' } },
+                },
+              ],
+            },
+          },
+        }),
+      ],
+    });
+    const badDbImgRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${dbSrcId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ doc: badDbUrlDoc, expectedVersion: 2 }),
+      }),
+      testEnv
+    );
+    expect(badDbImgRes.status).toBe(422);
+
+    const dbDupRes = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/workspace/duplicate', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ items: [{ type: 'file', id: dbSrcId }] }),
+      }),
+      testEnv
+    );
+    expect(dbDupRes.status).toBe(201);
+    const dbCopyId = ((await dbDupRes.json()) as { copiedFiles: Array<{ id: string }> }).copiedFiles[0].id;
+    expect(dbCopyId).not.toBe(dbSrcId);
+
+    const dbCopyGetRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${dbCopyId}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      testEnv
+    );
+    expect(dbCopyGetRes.status).toBe(200);
+    const dbCopyPayload = (await dbCopyGetRes.json()) as {
+      note: {
+        currentVersionNum: number;
+        doc: {
+          blocks: Array<{
+            id: string;
+            type: string;
+            text: Array<{ text: string }>;
+            props: {
+              database?: {
+                rows: Array<{
+                  cells: {
+                    c_files?: { files?: Array<{ url: string }> };
+                    c_people?: { people?: Array<{ avatarUrl?: string }> };
+                    c_img?: { text?: string };
+                  };
+                }>;
+              };
+            };
+          }>;
+        };
+      };
+    };
+
+    const copiedCells = dbCopyPayload.note.doc.blocks[0]?.props.database?.rows[0]?.cells;
+    const clonedFileUrl = copiedCells?.c_files?.files?.[0]?.url;
+    const clonedAvatarUrl = copiedCells?.c_people?.people?.[0]?.avatarUrl;
+    const clonedImageColUrl = copiedCells?.c_img?.text;
+
+    expect(clonedFileUrl).toMatch(new RegExp(`^/api/notes/${dbCopyId}/attachments/`));
+    expect(clonedAvatarUrl).toMatch(new RegExp(`^/api/notes/${dbCopyId}/attachments/`));
+    expect(clonedImageColUrl).toBe(clonedFileUrl);
+    expect(clonedAvatarUrl).not.toBe(clonedFileUrl);
+
+    const clonedAttAFetch = await app.fetch(
+      new Request(`http://127.0.0.1:8787${clonedFileUrl}`, { headers: authHeaders('nb-editor') }),
+      testEnv
+    );
+    expect(clonedAttAFetch.status).toBe(200);
+    const clonedAttBFetch = await app.fetch(
+      new Request(`http://127.0.0.1:8787${clonedAvatarUrl}`, { headers: authHeaders('nb-editor') }),
+      testEnv
+    );
+    expect(clonedAttBFetch.status).toBe(200);
+
+    // Editing text on the duplicated note keeps copied database cell attachments valid (no INVALID_MEDIA_URL)
+    const editedCopyDoc = {
+      ...dbCopyPayload.note.doc,
+      blocks: [
+        ...dbCopyPayload.note.doc.blocks,
+        createBlock('paragraph', { text: 'Post-copy text edit' }),
+      ],
+    };
+    const editCopyRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${dbCopyId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: editedCopyDoc,
+          expectedVersion: dbCopyPayload.note.currentVersionNum,
+        }),
+      }),
+      testEnv
+    );
+    expect(editCopyRes.status).toBe(200);
   });
 });
