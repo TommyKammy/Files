@@ -1124,6 +1124,16 @@ export async function registerNoteAttachment(
     );
   }
 
+  const noteDoc = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .executeTakeFirst();
+  if (!noteDoc) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+
   const attachmentId = crypto.randomUUID();
   const safeName = normalizeAttachmentFileName(input.fileName);
   const sha256 = crypto.createHash('sha256').update(input.bytes).digest('hex');

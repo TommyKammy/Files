@@ -705,9 +705,9 @@ noteRoutes.get('/:fileId', async (c) => {
        LEFT JOIN file_versions v
          ON v.tenant_id = f.tenant_id
         AND v.id = f.current_version_id
-      WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL`
+      WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL AND f.mime_type = ?`
   )
-    .bind(user.tenantId, fileId)
+    .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
     .first<FileRow & { r2_object_key: string | null }>();
 
   if (!fileRow || !fileRow.r2_object_key) {
@@ -846,9 +846,9 @@ noteRoutes.put('/:fileId', async (c) => {
          LEFT JOIN file_versions v
            ON v.tenant_id = f.tenant_id
           AND v.id = f.current_version_id
-        WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL`
+        WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL AND f.mime_type = ?`
     )
-      .bind(user.tenantId, fileId)
+      .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
       .first<
         FileRow & {
           r2_object_key: string | null;
@@ -1084,17 +1084,57 @@ noteRoutes.put('/:fileId', async (c) => {
     };
 
     const respondSaveConflictOrNotFound = async () => {
+      const refreshedAccess = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+      if (
+        !refreshedAccess ||
+        !refreshedAccess.exists ||
+        refreshedAccess.deletedAt !== null ||
+        refreshedAccess.uploadState !== 'active'
+      ) {
+        return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+      }
+      if (
+        refreshedAccess.accessMode !== 'full' ||
+        !can(refreshedAccess.capabilities, 'item.preview') ||
+        !can(refreshedAccess.capabilities, 'item.edit_content')
+      ) {
+        await c.env.DB.batch([
+          buildAuditLogStmt(c.env.DB, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: user.ipAddress,
+            action: 'note.update.denied',
+            targetType: 'file',
+            targetId: fileId,
+            classificationSnapshot: refreshedAccess.classification,
+            status: 'blocked',
+            metadata: {
+              reason: !can(refreshedAccess.capabilities, 'item.preview')
+                ? 'missing item.preview'
+                : 'missing item.edit_content',
+            },
+            nowIso: new Date().toISOString(),
+          }),
+        ]).catch(() => {});
+        return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+      }
+
       const latestFile = await c.env.DB.prepare(
         `SELECT f.*, v.r2_object_key
            FROM files f
            LEFT JOIN file_versions v
              ON v.tenant_id = f.tenant_id
             AND v.id = f.current_version_id
-          WHERE f.tenant_id = ? AND f.id = ?`
+          WHERE f.tenant_id = ? AND f.id = ? AND f.mime_type = ?`
       )
-        .bind(user.tenantId, fileId)
+        .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
         .first<FileRow & { r2_object_key: string | null }>();
-      if (!latestFile || latestFile.deleted_at !== null) {
+      if (
+        !latestFile ||
+        latestFile.deleted_at !== null ||
+        latestFile.upload_state !== 'active'
+      ) {
         return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
       }
       const latestPayload = latestFile.r2_object_key
@@ -1171,9 +1211,9 @@ noteRoutes.put('/:fileId', async (c) => {
              LEFT JOIN file_versions v
                ON v.tenant_id = f.tenant_id
               AND v.id = f.current_version_id
-            WHERE f.tenant_id = ? AND f.id = ?`
+            WHERE f.tenant_id = ? AND f.id = ? AND f.mime_type = ?`
         )
-          .bind(user.tenantId, fileId)
+          .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
           .first<
             FileRow & {
               r2_object_key: string | null;
@@ -1396,9 +1436,9 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
   const fileRow = await c.env.DB.prepare(
     `SELECT id, folder_id, classification, created_by
        FROM files
-      WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active'`
+      WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active' AND mime_type = ?`
   )
-    .bind(user.tenantId, fileId)
+    .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
     .first<{
       id: string;
       folder_id: string | null;
@@ -1447,12 +1487,14 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
            AND id = ?
            AND deleted_at IS NULL
            AND upload_state = 'active'
+           AND mime_type = ?
            AND classification = ?
            AND COALESCE(folder_id, '__ROOT__') = COALESCE(?, '__ROOT__')
       )`,
       bindings: [
         user.tenantId,
         fileId,
+        FILES_NOTE_MIME_TYPE,
         activeAttFileRow.classification,
         activeAttFileRow.folder_id,
       ],
@@ -1469,6 +1511,7 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
               AND id = ?
               AND deleted_at IS NULL
               AND upload_state = 'active'
+              AND mime_type = ?
               AND classification = ?
               AND COALESCE(folder_id, '__ROOT__') = COALESCE(?, '__ROOT__')`
         ).bind(
@@ -1476,6 +1519,7 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
           nowIso,
           user.tenantId,
           fileId,
+          FILES_NOTE_MIME_TYPE,
           activeAttFileRow.classification,
           activeAttFileRow.folder_id
         ),
@@ -1527,9 +1571,9 @@ noteRoutes.post('/:fileId/attachments', async (c) => {
       const latestAttFile = await c.env.DB.prepare(
         `SELECT id, folder_id, classification, created_by
            FROM files
-          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active'`
+          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active' AND mime_type = ?`
       )
-        .bind(user.tenantId, fileId)
+        .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
         .first<{
           id: string;
           folder_id: string | null;
@@ -1601,6 +1645,16 @@ noteRoutes.get('/:fileId/attachments/:attachmentId', async (c) => {
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
     return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+  }
+
+  const noteFileRow = await c.env.DB.prepare(
+    `SELECT id FROM files
+      WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND upload_state = 'active' AND mime_type = ?`
+  )
+    .bind(user.tenantId, fileId, FILES_NOTE_MIME_TYPE)
+    .first<{ id: string }>();
+  if (!noteFileRow) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
   }
 
   const nowIso = new Date().toISOString();

@@ -1381,5 +1381,211 @@ describe('Edge API /api/notes (Nobita Files Notes on D1 + R2)', () => {
       .bind(TENANT_ID)
       .first<{ total_bytes: number }>();
     expect(statsAfterAttMove?.total_bytes).toBe(statsBeforeAttMove?.total_bytes);
+
+    // 14. Save conflict reauthorizes preview/edit access before returning currentDoc
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folders (id, tenant_id, parent_id, name, depth, classification, created_by)
+         VALUES ('nb-fld-private', ?, NULL, 'NotesPrivate', 0, 'internal', 'nb-viewer')`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO folder_closures (tenant_id, ancestor_id, descendant_id, depth)
+         VALUES (?, 'nb-fld-private', 'nb-fld-private', 0)`
+      ).bind(TENANT_ID),
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+         VALUES ('perm-nb-private-viewer', ?, 'folder', 'nb-fld-private', 'user', 'nb-viewer', 'owner', 'nb-viewer')`
+      ).bind(TENANT_ID),
+    ]);
+
+    const conflictAuthCreate = await app.fetch(
+      new Request('http://127.0.0.1:8787/api/notes', {
+        method: 'POST',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({ folderId: 'nb-fld-root', name: 'ConflictAuthGuard' }),
+      }),
+      testEnv
+    );
+    expect(conflictAuthCreate.status).toBe(201);
+    const conflictAuthNote = (await conflictAuthCreate.json()) as {
+      file: { id: string };
+      note: { doc: ReturnType<typeof createDoc> };
+    };
+    const conflictAuthId = conflictAuthNote.file.id;
+
+    const secretV2Doc = createDoc({
+      id: conflictAuthId,
+      title: 'ConflictAuthGuard',
+      blocks: [createBlock('paragraph', { text: 'Confidential concurrent v2 body' })],
+    });
+    const secretV2Json = JSON.stringify(secretV2Doc);
+    const secretV2Id = crypto.randomUUID();
+    const secretV2Key = `tenants/${TENANT_ID}/objects/${conflictAuthId}/v2-${secretV2Id}`;
+    await testEnv.BUCKET.put(secretV2Key, secretV2Json, {
+      httpMetadata: { contentType: FILES_NOTE_MIME_TYPE },
+    });
+
+    const beforeConflictObjs = (
+      await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/objects/${conflictAuthId}/` })
+    ).objects.length;
+
+    let conflictMoveFired = false;
+    const conflictMoveDb = new Proxy(testEnv.DB, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            if (!conflictMoveFired && stmts.length >= 4) {
+              conflictMoveFired = true;
+              await target
+                .prepare(
+                  `INSERT INTO file_versions (id, tenant_id, file_id, version_num, r2_object_key, size_bytes, mime_type, upload_status, uploaded_by)
+                   VALUES (?, ?, ?, 2, ?, ?, ?, 'completed', 'nb-viewer')`
+                )
+                .bind(
+                  secretV2Id,
+                  TENANT_ID,
+                  conflictAuthId,
+                  secretV2Key,
+                  Buffer.byteLength(secretV2Json, 'utf8'),
+                  FILES_NOTE_MIME_TYPE
+                )
+                .run();
+              await target
+                .prepare(
+                  `UPDATE files
+                      SET current_version_id = ?,
+                          current_version_num = 2,
+                          folder_id = 'nb-fld-private',
+                          meta_version = meta_version + 1
+                    WHERE tenant_id = ? AND id = ?`
+                )
+                .bind(secretV2Id, TENANT_ID, conflictAuthId)
+                .run();
+            }
+            return target.batch(stmts);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const conflictAuthPut = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${conflictAuthId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: {
+            ...conflictAuthNote.note.doc,
+            blocks: [createBlock('paragraph', { text: 'Stale write after move' })],
+          },
+          expectedVersion: 1,
+        }),
+      }),
+      buildTestEnv({ DB: conflictMoveDb })
+    );
+    expect(conflictAuthPut.status).toBe(403);
+    expect(conflictMoveFired).toBe(true);
+    const conflictAuthPutBody = (await conflictAuthPut.json()) as {
+      code?: string;
+      currentDoc?: unknown;
+    };
+    expect(conflictAuthPutBody.code).toBe('FORBIDDEN');
+    expect(conflictAuthPutBody.currentDoc).toBeUndefined();
+
+    const afterConflictObjs = (
+      await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/objects/${conflictAuthId}/` })
+    ).objects.length;
+    expect(afterConflictObjs).toBe(beforeConflictObjs);
+
+    const deniedConflictAudit = await env.DB.prepare(
+      `SELECT action, status FROM audit_logs
+        WHERE tenant_id = ? AND target_id = ? AND action = 'note.update.denied'
+        ORDER BY created_at DESC LIMIT 1`
+    )
+      .bind(TENANT_ID, conflictAuthId)
+      .first<{ action: string; status: string }>();
+    expect(deniedConflictAudit).toEqual({ action: 'note.update.denied', status: 'blocked' });
+
+    // 15. Non-note files (e.g. ordinary PDF) are rejected across note routes & attachment uploads
+    const ordinaryPdfId = 'nb-ordinary-pdf';
+    const ordinaryPdfKey = `tenants/${TENANT_ID}/objects/${ordinaryPdfId}/v1`;
+    await testEnv.BUCKET.put(ordinaryPdfKey, new Uint8Array([0x25, 0x50, 0x44, 0x46]), {
+      httpMetadata: { contentType: 'application/pdf' },
+    });
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO files (
+           id, tenant_id, folder_id, name, extension, mime_type, size_bytes,
+           upload_state, current_version_id, current_version_num, classification,
+           created_by, updated_by
+         ) VALUES (?, ?, 'nb-fld-root', 'report.pdf', 'pdf', 'application/pdf', 512, 'active', 'nb-pdf-v1', 1, 'internal', 'nb-editor', 'nb-editor')`
+      ).bind(ordinaryPdfId, TENANT_ID),
+      env.DB.prepare(
+        `INSERT INTO file_versions (
+           id, tenant_id, file_id, version_num, r2_object_key, size_bytes,
+           mime_type, upload_status, uploaded_by
+         ) VALUES ('nb-pdf-v1', ?, ?, 1, ?, 512, 'application/pdf', 'completed', 'nb-editor')`
+      ).bind(TENANT_ID, ordinaryPdfId, ordinaryPdfKey),
+    ]);
+
+    const statsBeforePdfAtt = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+
+    const pdfAttForm = new FormData();
+    pdfAttForm.append('file', new File([PNG_BYTES], 'illegal.png', { type: 'image/png' }));
+    const pdfAttRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${ordinaryPdfId}/attachments`, {
+        method: 'POST',
+        headers: attAuthHeaders,
+        body: pdfAttForm,
+      }),
+      testEnv
+    );
+    expect(pdfAttRes.status).toBe(404);
+    expect(((await pdfAttRes.json()) as { code?: string }).code).toBe('NOT_FOUND');
+
+    const pdfAttObjs = (
+      await testEnv.BUCKET.list({ prefix: `tenants/${TENANT_ID}/note-attachments/${ordinaryPdfId}/` })
+    ).objects.length;
+    expect(pdfAttObjs).toBe(0);
+
+    const pdfRowAfter = await env.DB.prepare(
+      `SELECT size_bytes FROM files WHERE tenant_id = ? AND id = ?`
+    )
+      .bind(TENANT_ID, ordinaryPdfId)
+      .first<{ size_bytes: number }>();
+    expect(pdfRowAfter?.size_bytes).toBe(512);
+
+    const statsAfterPdfAtt = await env.DB.prepare(
+      `SELECT total_bytes FROM user_storage_stats WHERE tenant_id = ? AND user_id = 'nb-editor'`
+    )
+      .bind(TENANT_ID)
+      .first<{ total_bytes: number }>();
+    expect(statsAfterPdfAtt?.total_bytes).toBe(statsBeforePdfAtt?.total_bytes);
+
+    const pdfGetNoteRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${ordinaryPdfId}`, {
+        headers: authHeaders('nb-editor'),
+      }),
+      testEnv
+    );
+    expect(pdfGetNoteRes.status).toBe(404);
+
+    const pdfPutNoteRes = await app.fetch(
+      new Request(`http://127.0.0.1:8787/api/notes/${ordinaryPdfId}`, {
+        method: 'PUT',
+        headers: authHeaders('nb-editor'),
+        body: JSON.stringify({
+          doc: createDoc({ id: ordinaryPdfId, title: 'report.pdf', blocks: [] }),
+          expectedVersion: 1,
+        }),
+      }),
+      testEnv
+    );
+    expect(pdfPutNoteRes.status).toBe(404);
   });
 });

@@ -621,6 +621,68 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(fullyRevokedCreateReplay.status).toBe(403);
+
+      // 14. Attachment upload rejects non-note files (ordinary PDF without note_documents row)
+      const plainFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: parentFolderId,
+            grantee_type: 'user',
+            grantee_id: editorId,
+            role: 'owner',
+            granted_by: editorId,
+          })
+          .execute();
+        await tx
+          .insertInto('files')
+          .values({
+            id: plainFileId,
+            tenant_id: tenantA,
+            folder_id: childFolderId,
+            name: 'plain-document.pdf',
+            extension: 'pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '256',
+            upload_state: 'active',
+            classification: 'internal',
+            current_version_id: null,
+            version: '1',
+            created_by: editorId,
+            updated_by: editorId,
+            deleted_at: null,
+          })
+          .execute();
+      });
+
+      const plainAttRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${plainFileId}/attachments`, {
+          method: 'POST',
+          headers: {
+            'X-Oltp-Tenant-Id': tenantA,
+            'X-Oltp-User-Id': editorId,
+            'Content-Type': 'image/png',
+            'X-File-Name': 'illegal-plain.png',
+          },
+          body: PNG_BYTES,
+        })
+      );
+      expect(plainAttRes.status).toBe(404);
+      expect(((await plainAttRes.json()) as { code?: string }).code).toBe('NOTE_NOT_FOUND');
+
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const rows = await tx
+          .selectFrom('note_attachments')
+          .select('id')
+          .where('tenant_id', '=', tenantA)
+          .where('file_id', '=', plainFileId)
+          .execute();
+        expect(rows).toHaveLength(0);
+      });
     });
   }
 );
