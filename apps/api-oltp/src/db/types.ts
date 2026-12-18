@@ -255,6 +255,48 @@ export interface DlpRulesTable {
   updated_at: Generated<Date>;
 }
 
+export interface NoteDocumentsTable {
+  tenant_id: string;
+  file_id: string;
+  doc_schema_version: Generated<number>;
+  current_version_num: Generated<number>;
+  doc_json: Record<string, unknown>;
+  content_sha256: string;
+  plain_text_excerpt: Generated<string>;
+  size_bytes: string;
+  updated_by: string;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export interface NoteVersionsTable {
+  id: string;
+  tenant_id: string;
+  file_id: string;
+  version_num: number;
+  doc_schema_version: Generated<number>;
+  doc_json: Record<string, unknown>;
+  content_sha256: string;
+  size_bytes: string;
+  comment: string | null;
+  created_by: string;
+  created_at: Generated<Date>;
+}
+
+export interface NoteAttachmentsTable {
+  id: string;
+  tenant_id: string;
+  file_id: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: string;
+  content_sha256: string;
+  object_key: string;
+  uploaded_by: string;
+  deleted_at: Date | null;
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -274,6 +316,9 @@ export interface OltpDatabase {
   timeline_submissions: TimelineSubmissionsTable;
   timeline_cursors: TimelineCursorsTable;
   dlp_rules: DlpRulesTable;
+  note_documents: NoteDocumentsTable;
+  note_versions: NoteVersionsTable;
+  note_attachments: NoteAttachmentsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;

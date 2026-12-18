@@ -37,6 +37,8 @@
       "@accesskit/enforcement": "file:./vendor/accesskit/accesskit-enforcement-0.0.0.tgz",
       "@accesskit/protector-json": "file:./vendor/accesskit/accesskit-protector-json-0.0.0.tgz",
       "@accesskit/provider-casl": "file:./vendor/accesskit/accesskit-provider-casl-0.0.0.tgz",
+      "@nobita/core": "file:./vendor/nobita/nobita-core-0.1.0.tgz",
+      "@nobita/element": "file:./vendor/nobita/nobita-element-0.1.0.tgz",
       "@timelinekit/core": "file:./vendor/timelinekit/timelinekit-core-0.4.0.tgz"
     }
   },

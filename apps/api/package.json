@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@nobita/core": "file:../../vendor/nobita/nobita-core-0.1.0.tgz",
     "@timelinekit/core": "file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz",
     "aws4fetch": "^1.0.20",
     "hono": "^4.13.18"

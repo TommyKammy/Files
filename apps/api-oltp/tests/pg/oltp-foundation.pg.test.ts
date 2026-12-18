@@ -73,6 +73,7 @@ describe.skipIf(!ADMIN_URL)(
           '0002_timeline_projections',
           '0003_governance_and_accesskit',
           '0004_audit_observability',
+          '0005_files_notes',
         ]);
       }
 
@@ -132,8 +133,8 @@ describe.skipIf(!ADMIN_URL)(
            AND c.relkind = 'r'
            AND c.relname NOT LIKE 'kysely_migration%'
       `);
-      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003), all FORCE RLS.
-      expect(rlsFlags.rows.length).toBe(18);
+      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003) + 3 Files Notes tables (0005), all FORCE RLS.
+      expect(rlsFlags.rows.length).toBe(21);
       for (const row of rlsFlags.rows) {
         expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
         expect(row.relforcerowsecurity, `${row.relname} must FORCE RLS`).toBe(true);

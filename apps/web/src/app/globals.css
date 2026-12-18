@@ -286,3 +286,26 @@ dialog.modal-shell:focus {
   --timeline-meta-font-size: 0.6875rem;
   --timeline-composer-min-height: 4.5rem;
 }
+
+/* Linear light theme adapter for Nobita Web Component (<nobita-editor>) */
+.files-nobita-host {
+  display: block;
+  width: 100%;
+  --nb-font: var(--font-sans);
+  --nb-bg: var(--surface-raised);
+  --nb-surface: var(--surface-raised);
+  --nb-bg-subtle: var(--surface);
+  --nb-hover: var(--surface-hover);
+  --nb-text: var(--text);
+  --nb-text-secondary: var(--text-secondary);
+  --nb-text-tertiary: var(--text-muted);
+  --nb-border: var(--border);
+  --nb-border-strong: #d7d7dc;
+  --nb-accent: #5e6ad2;
+  --nb-accent-soft: var(--accent-soft);
+  --nb-selection: rgba(94, 106, 210, 0.2);
+  --nb-code-bg: var(--surface);
+  --nb-min-height: 520px;
+  --nb-page-padding-y: 36px;
+  --nb-page-padding-x: 48px;
+}

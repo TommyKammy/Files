@@ -13,20 +13,27 @@ import {
   LayoutGrid,
   Link2,
   List,
+  NotebookPen,
   Presentation,
   Shield,
   Star,
 } from 'lucide-react';
-import type { OfficeDocumentKind } from '@/lib/files-api/create-office';
+import type { CreateDocumentKind } from '@/lib/files-api/create-office';
 import type { FolderSummary } from '@/types/files';
 import { ROOT_CREATION_NOTICE } from '@/lib/workspace-actions';
 
-const OFFICE_DOC_OPTIONS: ReadonlyArray<{
-  kind: OfficeDocumentKind;
+const DOC_OPTIONS: ReadonlyArray<{
+  kind: CreateDocumentKind;
   label: string;
   extLabel: string;
   iconClass: string;
 }> = [
+  {
+    kind: 'note',
+    label: 'Files ノート',
+    extLabel: '.nobita.json',
+    iconClass: 'text-[#5e6ad2]',
+  },
   {
     kind: 'docx',
     label: 'Word ドキュメント',
@@ -85,7 +92,7 @@ export function WorkspaceToolbar({
   inspectorOpen: boolean;
   rootCreationRestricted?: boolean;
   onNewFolder: () => void;
-  onCreateOfficeDoc?: (kind: OfficeDocumentKind) => void;
+  onCreateOfficeDoc?: (kind: CreateDocumentKind) => void;
   onTogglePin: (folder: FolderSummary) => void;
   onOpenFileRequest: () => void;
   onOpenShare: () => void;
@@ -166,20 +173,27 @@ export function WorkspaceToolbar({
                 <div
                   role="menu"
                   aria-label="新規ドキュメントの種類"
-                  className="absolute left-0 top-8 z-30 w-60 rounded-lg border border-[#e1e1e4] bg-white py-1 shadow-lg"
+                  className="absolute left-0 top-8 z-30 w-64 rounded-lg border border-[#e1e1e4] bg-white py-1 shadow-lg"
                 >
-                  {OFFICE_DOC_OPTIONS.map((opt) => {
+                  {DOC_OPTIONS.map((opt) => {
                     const Icon =
-                      opt.kind === 'docx'
-                        ? FileText
-                        : opt.kind === 'xlsx'
-                          ? FileSpreadsheet
-                          : Presentation;
+                      opt.kind === 'note'
+                        ? NotebookPen
+                        : opt.kind === 'docx'
+                          ? FileText
+                          : opt.kind === 'xlsx'
+                            ? FileSpreadsheet
+                            : Presentation;
                     return (
                       <button
                         key={opt.kind}
                         type="button"
                         role="menuitem"
+                        data-testid={
+                          opt.kind === 'note'
+                            ? 'create-files-note-menuitem'
+                            : `create-office-${opt.kind}-menuitem`
+                        }
                         onClick={() => {
                           setDocMenuOpen(false);
                           onCreateOfficeDoc(opt.kind);

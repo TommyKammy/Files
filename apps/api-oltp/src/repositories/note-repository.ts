@@ -1,0 +1,1183 @@
+import crypto from 'node:crypto';
+import type { PgBoss } from 'pg-boss';
+import { sql, type Transaction } from 'kysely';
+import type { Doc } from '@nobita/core';
+import type { OltpDatabase } from '../db/types.js';
+import {
+  can,
+  pickStricterClassification,
+  type Capability,
+  type ClassificationLabel,
+  type ResourceRole,
+} from '../domain/capabilities.js';
+import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  createInitialNoteDoc,
+  deriveTitleFromNoteFileName,
+  detectImageMagicMime,
+  FILES_NOTE_MIME_TYPE,
+  MAX_ATTACHMENT_BYTES,
+  normalizeAttachmentFileName,
+  normalizeNoteFileName,
+  SUPPORTED_NOTE_DOC_VERSION,
+  validateAndNormalizeNoteDoc,
+} from '../domain/nobita-note.js';
+import {
+  type AuditScopeSnapshot,
+  enqueueOutboxEvent,
+  type OutboxCapacityPolicy,
+  recordAuditLog,
+} from '../outbox/outbox-service.js';
+import {
+  resolveAuthzEpoch,
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './authorization-repository.js';
+import {
+  lockTenantFolderHierarchy,
+  lookupIdempotentOperation,
+  OltpDomainError,
+} from './folder-repository.js';
+import { ingestSourceActivityEvent } from './timeline-repository.js';
+
+export class NoteVersionConflictError extends Error {
+  readonly code = 'VERSION_CONFLICT';
+  readonly status = 409;
+
+  constructor(
+    message: string,
+    readonly details: {
+      currentVersionNum: number;
+      currentDoc: Record<string, unknown>;
+      currentUpdatedAt: string;
+      currentUpdatedBy: string;
+    }
+  ) {
+    super(message);
+    this.name = 'NoteVersionConflictError';
+  }
+}
+
+export interface NotePermissionsSummary {
+  effectiveRole: ResourceRole | null;
+  capabilities: Capability[];
+  canEdit: boolean;
+  canUploadAttachment: boolean;
+  canDelete: boolean;
+}
+
+export interface FilesNoteSnapshot {
+  file: {
+    id: string;
+    tenantId: string;
+    folderId: string | null;
+    name: string;
+    mimeType: string;
+    sizeBytes: number;
+    classification: ClassificationLabel;
+    version: string;
+    currentVersionNum: number;
+    createdAt: string;
+    updatedAt: string;
+  };
+  note: {
+    fileId: string;
+    docSchemaVersion: number;
+    currentVersionNum: number;
+    doc: Record<string, unknown>;
+    contentSha256: string;
+    plainTextExcerpt: string;
+    sizeBytes: number;
+    unsupportedVersion: boolean;
+    updatedBy: string;
+    updatedAt: string;
+  };
+  permissions: NotePermissionsSummary;
+  accessVersion: string;
+  replayed?: boolean;
+}
+
+export interface NoteVersionSummary {
+  id: string;
+  versionNum: number;
+  docSchemaVersion: number;
+  contentSha256: string;
+  sizeBytes: number;
+  comment: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface NoteAttachmentRecord {
+  id: string;
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  contentSha256: string;
+  objectKey: string;
+  url: string;
+  createdAt: string;
+}
+
+function hashPayload(payload: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(payload))
+    .digest('hex');
+}
+
+function toIso(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function buildPermissionsSummary(
+  effectiveRole: ResourceRole | null,
+  capabilities: Capability[],
+  unsupportedVersion: boolean
+): NotePermissionsSummary {
+  const canEdit = !unsupportedVersion && can(capabilities, 'item.edit_content');
+  return {
+    effectiveRole,
+    capabilities,
+    canEdit,
+    canUploadAttachment: canEdit,
+    canDelete: can(capabilities, 'item.delete'),
+  };
+}
+
+async function computeInheritedFolderClassification(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string,
+  requested?: ClassificationLabel
+): Promise<ClassificationLabel> {
+  const res = await tx
+    .selectFrom('folder_closures as fc')
+    .innerJoin('folders as anc', (join) =>
+      join
+        .onRef('anc.tenant_id', '=', 'fc.tenant_id')
+        .onRef('anc.id', '=', 'fc.ancestor_id')
+    )
+    .select(['anc.classification'])
+    .where('fc.tenant_id', '=', tenantId)
+    .where('fc.descendant_id', '=', folderId)
+    .where('anc.deleted_at', 'is', null)
+    .execute();
+
+  let effective: ClassificationLabel = requested ?? 'unset';
+  for (const row of res) {
+    effective = pickStricterClassification(effective, row.classification);
+  }
+  return effective;
+}
+
+export async function createFilesNote(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  input: {
+    folderId: string;
+    name: string;
+    doc?: unknown;
+    classification?: ClassificationLabel;
+    idempotencyKey?: string;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<FilesNoteSnapshot> {
+  const normalizedName = normalizeNoteFileName(input.name);
+  const fileId = crypto.randomUUID();
+  const title = deriveTitleFromNoteFileName(normalizedName);
+
+  const initialRaw =
+    input.doc !== undefined ? input.doc : createInitialNoteDoc(title, fileId);
+  const validated = validateAndNormalizeNoteDoc(initialRaw, {
+    fileId,
+    expectedTitle: title,
+  });
+
+  const payloadHash = hashPayload({
+    folderId: input.folderId,
+    name: normalizedName,
+    classification: input.classification ?? null,
+    explicitDocSha256: input.doc !== undefined ? validated.contentSha256 : null,
+  });
+
+  if (input.idempotencyKey) {
+    const replay = await lookupIdempotentOperation<FilesNoteSnapshot>(tx, {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      idempotencyKey: input.idempotencyKey,
+      action: 'note.create',
+      payloadHash,
+    });
+    if (replay) {
+      return { ...replay.replay, replayed: true };
+    }
+  }
+
+  await lockTenantFolderHierarchy(tx, user.tenantId);
+
+  const folderAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+  if (!folderAccess || folderAccess.deletedAt !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
+  }
+  if (!can(folderAccess.capabilities, 'item.upload_new')) {
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId: crypto.randomUUID(),
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'note.create.denied',
+      targetType: 'folder',
+      targetId: input.folderId,
+      status: 'blocked',
+      correlationId: input.correlationId ?? null,
+      metadata: { reason: 'missing item.upload_new capability' },
+    });
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: missing item.upload_new capability on parent folder'
+    );
+  }
+
+  const duplicate = await tx
+    .selectFrom('files')
+    .select('id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('folder_id', '=', input.folderId)
+    .where('name', '=', normalizedName)
+    .where('deleted_at', 'is', null)
+    .where('upload_state', '=', 'active')
+    .executeTakeFirst();
+
+  if (duplicate) {
+    throw new OltpDomainError(
+      'NAME_CONFLICT',
+      409,
+      `Note "${normalizedName}" already exists in this folder`
+    );
+  }
+
+  const effectiveClassification = await computeInheritedFolderClassification(
+    tx,
+    user.tenantId,
+    input.folderId,
+    input.classification
+  );
+
+  // Align embedded Doc.id to persistent host fileId unless caller explicitly bound one.
+  const boundDoc: Doc = { ...validated.doc, id: fileId };
+  const boundValidated = validateAndNormalizeNoteDoc(boundDoc, {
+    fileId,
+    expectedTitle: title,
+  });
+  const docJsonRecord = boundValidated.doc as unknown as Record<string, unknown>;
+  const now = new Date();
+  const versionId = crypto.randomUUID();
+  const operationId = crypto.randomUUID();
+
+  await tx
+    .insertInto('files')
+    .values({
+      id: fileId,
+      tenant_id: user.tenantId,
+      folder_id: input.folderId,
+      name: normalizedName,
+      extension: 'nobita.json',
+      mime_type: FILES_NOTE_MIME_TYPE,
+      size_bytes: String(boundValidated.sizeBytes),
+      upload_state: 'active',
+      classification: effectiveClassification,
+      current_version_id: versionId,
+      version: '1',
+      created_by: user.id,
+      updated_by: user.id,
+      deleted_at: null,
+      created_at: now,
+      updated_at: now,
+    })
+    .execute();
+
+  await tx
+    .insertInto('note_documents')
+    .values({
+      tenant_id: user.tenantId,
+      file_id: fileId,
+      doc_schema_version: SUPPORTED_NOTE_DOC_VERSION,
+      current_version_num: 1,
+      doc_json: docJsonRecord,
+      content_sha256: boundValidated.contentSha256,
+      plain_text_excerpt: boundValidated.plainTextExcerpt,
+      size_bytes: String(boundValidated.sizeBytes),
+      updated_by: user.id,
+      created_at: now,
+      updated_at: now,
+    })
+    .execute();
+
+  await tx
+    .insertInto('note_versions')
+    .values({
+      id: versionId,
+      tenant_id: user.tenantId,
+      file_id: fileId,
+      version_num: 1,
+      doc_schema_version: SUPPORTED_NOTE_DOC_VERSION,
+      doc_json: docJsonRecord,
+      content_sha256: boundValidated.contentSha256,
+      size_bytes: String(boundValidated.sizeBytes),
+      comment: 'Initial note created',
+      created_by: user.id,
+      created_at: now,
+    })
+    .execute();
+
+  const scopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: 'file',
+    targetId: fileId,
+    classification: effectiveClassification,
+    capturedAt: now.toISOString(),
+  };
+
+  await recordAuditLog(tx, {
+    tenantId: user.tenantId,
+    operationId,
+    actorId: user.id,
+    actorEmail: user.email,
+    actorIp: input.actorIp,
+    action: 'note.create',
+    targetType: 'file',
+    targetId: fileId,
+    status: 'allowed',
+    scopeSnapshot,
+    correlationId: input.correlationId ?? null,
+    metadata: {
+      folderId: input.folderId,
+      name: normalizedName,
+      versionNum: 1,
+      classification: effectiveClassification,
+      sizeBytes: boundValidated.sizeBytes,
+    },
+  });
+
+  await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: user.tenantId,
+      operationId,
+      eventType: 'note.created',
+      sink: 'retraced',
+      scopeSnapshot,
+      payload: {
+        fileId,
+        folderId: input.folderId,
+        name: normalizedName,
+        versionNum: 1,
+        classification: effectiveClassification,
+        actorId: user.id,
+      },
+    },
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
+  );
+
+  await ingestSourceActivityEvent(tx, {
+    tenantId: user.tenantId,
+    itemType: 'file',
+    itemId: fileId,
+    family: 'activity',
+    eventType: 'note.created',
+    audience: 'participants',
+    actorKind: 'user',
+    actorId: user.id,
+    actorLabel: user.email,
+    summary: `Files ノート「${normalizedName}」を作成しました`,
+    sourceName: 'files-host',
+    sourceEventId: operationId,
+    occurredAt: now,
+  });
+
+  const fileAccess = await resolveTargetAccess(tx, user, 'file', fileId);
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const effectiveRole = fileAccess?.effectiveRole ?? folderAccess.effectiveRole;
+  const capabilities = fileAccess?.capabilities ?? folderAccess.capabilities;
+
+  const snapshot: FilesNoteSnapshot = {
+    file: {
+      id: fileId,
+      tenantId: user.tenantId,
+      folderId: input.folderId,
+      name: normalizedName,
+      mimeType: FILES_NOTE_MIME_TYPE,
+      sizeBytes: boundValidated.sizeBytes,
+      classification: effectiveClassification,
+      version: '1',
+      currentVersionNum: 1,
+      createdAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+    },
+    note: {
+      fileId,
+      docSchemaVersion: SUPPORTED_NOTE_DOC_VERSION,
+      currentVersionNum: 1,
+      doc: docJsonRecord,
+      contentSha256: boundValidated.contentSha256,
+      plainTextExcerpt: boundValidated.plainTextExcerpt,
+      sizeBytes: boundValidated.sizeBytes,
+      unsupportedVersion: false,
+      updatedBy: user.id,
+      updatedAt: now.toISOString(),
+    },
+    permissions: buildPermissionsSummary(effectiveRole, capabilities, false),
+    accessVersion: `v1:${authzEpoch}:${effectiveRole ?? 'none'}:1`,
+  };
+
+  if (input.idempotencyKey) {
+    await tx
+      .insertInto('operation_idempotency')
+      .values({
+        tenant_id: user.tenantId,
+        idempotency_key: input.idempotencyKey,
+        actor_id: user.id,
+        operation_id: operationId,
+        action: 'note.create',
+        payload_hash: payloadHash,
+        result_json: snapshot as unknown as Record<string, unknown>,
+      })
+      .execute();
+  }
+
+  return snapshot;
+}
+
+export async function getFilesNote(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  fileId: string
+): Promise<FilesNoteSnapshot> {
+  const access = await resolveTargetAccess(tx, user, 'file', fileId);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: item.preview capability required'
+    );
+  }
+
+  const row = await tx
+    .selectFrom('files as f')
+    .innerJoin('note_documents as nd', (join) =>
+      join
+        .onRef('nd.tenant_id', '=', 'f.tenant_id')
+        .onRef('nd.file_id', '=', 'f.id')
+    )
+    .select([
+      'f.id',
+      'f.tenant_id',
+      'f.folder_id',
+      'f.name',
+      'f.mime_type',
+      'f.size_bytes',
+      'f.classification',
+      'f.version',
+      'f.created_at',
+      'f.updated_at',
+      'nd.doc_schema_version',
+      'nd.current_version_num',
+      'nd.doc_json',
+      'nd.content_sha256',
+      'nd.plain_text_excerpt',
+      'nd.size_bytes as note_size_bytes',
+      'nd.updated_by as note_updated_by',
+      'nd.updated_at as note_updated_at',
+    ])
+    .where('f.tenant_id', '=', user.tenantId)
+    .where('f.id', '=', fileId)
+    .where('f.deleted_at', 'is', null)
+    .executeTakeFirst();
+
+  if (!row) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+
+  const unsupportedVersion = row.doc_schema_version > SUPPORTED_NOTE_DOC_VERSION;
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+
+  return {
+    file: {
+      id: row.id,
+      tenantId: row.tenant_id,
+      folderId: row.folder_id,
+      name: row.name,
+      mimeType: row.mime_type,
+      sizeBytes: Number.parseInt(row.size_bytes, 10) || 0,
+      classification: row.classification,
+      version: String(row.version),
+      currentVersionNum: row.current_version_num,
+      createdAt: toIso(row.created_at),
+      updatedAt: toIso(row.updated_at),
+    },
+    note: {
+      fileId: row.id,
+      docSchemaVersion: row.doc_schema_version,
+      currentVersionNum: row.current_version_num,
+      doc: row.doc_json,
+      contentSha256: row.content_sha256,
+      plainTextExcerpt: row.plain_text_excerpt,
+      sizeBytes: Number.parseInt(row.note_size_bytes, 10) || 0,
+      unsupportedVersion,
+      updatedBy: row.note_updated_by,
+      updatedAt: toIso(row.note_updated_at),
+    },
+    permissions: buildPermissionsSummary(
+      access.effectiveRole,
+      access.capabilities,
+      unsupportedVersion
+    ),
+    accessVersion: `v1:${authzEpoch}:${access.effectiveRole ?? 'none'}:${row.version}`,
+  };
+}
+
+export async function saveFilesNote(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  input: {
+    fileId: string;
+    doc: unknown;
+    expectedVersion?: number;
+    comment?: string;
+    idempotencyKey?: string;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<FilesNoteSnapshot> {
+  const validated = validateAndNormalizeNoteDoc(input.doc, {
+    fileId: input.fileId,
+  });
+
+  const payloadHash = hashPayload({
+    fileId: input.fileId,
+    expectedVersion: input.expectedVersion ?? null,
+    contentSha256: validated.contentSha256,
+    comment: input.comment ?? null,
+  });
+
+  if (input.idempotencyKey) {
+    const replay = await lookupIdempotentOperation<FilesNoteSnapshot>(tx, {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      idempotencyKey: input.idempotencyKey,
+      action: 'note.save',
+      payloadHash,
+    });
+    if (replay) {
+      return { ...replay.replay, replayed: true };
+    }
+  }
+
+  const fileRow = await tx
+    .selectFrom('files')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .forUpdate()
+    .executeTakeFirst();
+
+  const noteRow = await tx
+    .selectFrom('note_documents')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .forUpdate()
+    .executeTakeFirst();
+
+  if (!fileRow || !noteRow) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId: crypto.randomUUID(),
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'note.update.denied',
+      targetType: 'file',
+      targetId: input.fileId,
+      status: 'blocked',
+      correlationId: input.correlationId ?? null,
+      metadata: { reason: 'missing item.edit_content capability' },
+    });
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: item.edit_content capability required to save note'
+    );
+  }
+
+  if (noteRow.doc_schema_version > SUPPORTED_NOTE_DOC_VERSION) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_DOC_VERSION',
+      422,
+      'Stored note uses a newer schema version and cannot be modified by this host'
+    );
+  }
+
+  if (
+    input.expectedVersion !== undefined &&
+    input.expectedVersion !== noteRow.current_version_num
+  ) {
+    throw new NoteVersionConflictError(
+      `Note version conflict: expected v${input.expectedVersion}, current is v${noteRow.current_version_num}`,
+      {
+        currentVersionNum: noteRow.current_version_num,
+        currentDoc: noteRow.doc_json,
+        currentUpdatedAt: toIso(noteRow.updated_at),
+        currentUpdatedBy: noteRow.updated_by,
+      }
+    );
+  }
+
+  const nextVersionNum = noteRow.current_version_num + 1;
+  const nextFileVersion = String(Number.parseInt(String(fileRow.version), 10) + 1);
+  const now = new Date();
+  const nextVersionId = crypto.randomUUID();
+  const boundDoc: Doc = { ...validated.doc, id: input.fileId };
+  const docJsonRecord = boundDoc as unknown as Record<string, unknown>;
+  const normalizedSize = Buffer.byteLength(JSON.stringify(docJsonRecord), 'utf8');
+  const normalizedSha = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(docJsonRecord))
+    .digest('hex');
+
+  await tx
+    .insertInto('note_versions')
+    .values({
+      id: nextVersionId,
+      tenant_id: user.tenantId,
+      file_id: input.fileId,
+      version_num: nextVersionNum,
+      doc_schema_version: SUPPORTED_NOTE_DOC_VERSION,
+      doc_json: docJsonRecord,
+      content_sha256: normalizedSha,
+      size_bytes: String(normalizedSize),
+      comment: input.comment?.trim() ? input.comment.trim().slice(0, 500) : null,
+      created_by: user.id,
+      created_at: now,
+    })
+    .execute();
+
+  await tx
+    .updateTable('note_documents')
+    .set({
+      current_version_num: nextVersionNum,
+      doc_json: docJsonRecord,
+      content_sha256: normalizedSha,
+      plain_text_excerpt: validated.plainTextExcerpt,
+      size_bytes: String(normalizedSize),
+      updated_by: user.id,
+      updated_at: now,
+    })
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .execute();
+
+  await tx
+    .updateTable('files')
+    .set({
+      size_bytes: String(normalizedSize),
+      current_version_id: nextVersionId,
+      version: sql<string>`version + 1`,
+      updated_by: user.id,
+      updated_at: now,
+    })
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .execute();
+
+  const operationId = crypto.randomUUID();
+  const scopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: 'file',
+    targetId: input.fileId,
+    classification: fileRow.classification,
+    capturedAt: now.toISOString(),
+  };
+
+  await recordAuditLog(tx, {
+    tenantId: user.tenantId,
+    operationId,
+    actorId: user.id,
+    actorEmail: user.email,
+    actorIp: input.actorIp,
+    action: 'note.update',
+    targetType: 'file',
+    targetId: input.fileId,
+    status: 'allowed',
+    scopeSnapshot,
+    correlationId: input.correlationId ?? null,
+    metadata: {
+      previousVersionNum: noteRow.current_version_num,
+      versionNum: nextVersionNum,
+      sizeBytes: normalizedSize,
+      contentSha256: normalizedSha,
+    },
+  });
+
+  await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: user.tenantId,
+      operationId,
+      eventType: 'note.updated',
+      sink: 'retraced',
+      scopeSnapshot,
+      payload: {
+        fileId: input.fileId,
+        previousVersionNum: noteRow.current_version_num,
+        versionNum: nextVersionNum,
+        actorId: user.id,
+      },
+    },
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
+  );
+
+  await ingestSourceActivityEvent(tx, {
+    tenantId: user.tenantId,
+    itemType: 'file',
+    itemId: input.fileId,
+    family: 'change',
+    eventType: 'note.updated',
+    audience: 'participants',
+    actorKind: 'user',
+    actorId: user.id,
+    actorLabel: user.email,
+    summary: `Files ノートを v${nextVersionNum} へ保存しました`,
+    changes: [
+      {
+        fieldId: 'version',
+        label: 'バージョン',
+        before: { state: 'value', value: `v${noteRow.current_version_num}` },
+        after: { state: 'value', value: `v${nextVersionNum}` },
+      },
+    ],
+    sourceName: 'files-host',
+    sourceEventId: operationId,
+    occurredAt: now,
+  });
+
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const snapshot: FilesNoteSnapshot = {
+    file: {
+      id: fileRow.id,
+      tenantId: fileRow.tenant_id,
+      folderId: fileRow.folder_id,
+      name: fileRow.name,
+      mimeType: fileRow.mime_type,
+      sizeBytes: normalizedSize,
+      classification: fileRow.classification,
+      version: nextFileVersion,
+      currentVersionNum: nextVersionNum,
+      createdAt: toIso(fileRow.created_at),
+      updatedAt: now.toISOString(),
+    },
+    note: {
+      fileId: fileRow.id,
+      docSchemaVersion: SUPPORTED_NOTE_DOC_VERSION,
+      currentVersionNum: nextVersionNum,
+      doc: docJsonRecord,
+      contentSha256: normalizedSha,
+      plainTextExcerpt: validated.plainTextExcerpt,
+      sizeBytes: normalizedSize,
+      unsupportedVersion: false,
+      updatedBy: user.id,
+      updatedAt: now.toISOString(),
+    },
+    permissions: buildPermissionsSummary(access.effectiveRole, access.capabilities, false),
+    accessVersion: `v1:${authzEpoch}:${access.effectiveRole ?? 'none'}:${nextFileVersion}`,
+  };
+
+  if (input.idempotencyKey) {
+    await tx
+      .insertInto('operation_idempotency')
+      .values({
+        tenant_id: user.tenantId,
+        idempotency_key: input.idempotencyKey,
+        actor_id: user.id,
+        operation_id: operationId,
+        action: 'note.save',
+        payload_hash: payloadHash,
+        result_json: snapshot as unknown as Record<string, unknown>,
+      })
+      .execute();
+  }
+
+  return snapshot;
+}
+
+export async function listNoteVersions(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  fileId: string
+): Promise<NoteVersionSummary[]> {
+  const access = await resolveTargetAccess(tx, user, 'file', fileId);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.preview required');
+  }
+
+  const rows = await tx
+    .selectFrom('note_versions')
+    .select([
+      'id',
+      'version_num',
+      'doc_schema_version',
+      'content_sha256',
+      'size_bytes',
+      'comment',
+      'created_by',
+      'created_at',
+    ])
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileId)
+    .orderBy('version_num', 'desc')
+    .execute();
+
+  return rows.map((row) => ({
+    id: row.id,
+    versionNum: row.version_num,
+    docSchemaVersion: row.doc_schema_version,
+    contentSha256: row.content_sha256,
+    sizeBytes: Number.parseInt(row.size_bytes, 10) || 0,
+    comment: row.comment,
+    createdBy: row.created_by,
+    createdAt: toIso(row.created_at),
+  }));
+}
+
+export async function restoreNoteVersion(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  input: {
+    fileId: string;
+    targetVersionNum: number;
+    expectedVersion?: number;
+    idempotencyKey?: string;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<FilesNoteSnapshot> {
+  const versionRow = await tx
+    .selectFrom('note_versions')
+    .select(['version_num', 'doc_json', 'doc_schema_version'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .where('version_num', '=', input.targetVersionNum)
+    .executeTakeFirst();
+
+  if (!versionRow) {
+    throw new OltpDomainError('VERSION_NOT_FOUND', 404, 'Requested note version not found');
+  }
+  if (versionRow.doc_schema_version > SUPPORTED_NOTE_DOC_VERSION) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_DOC_VERSION',
+      422,
+      'Historical version uses unsupported schema version'
+    );
+  }
+
+  return saveFilesNote(
+    tx,
+    user,
+    {
+      fileId: input.fileId,
+      doc: versionRow.doc_json,
+      expectedVersion: input.expectedVersion,
+      comment: `Restored from v${input.targetVersionNum}`,
+      idempotencyKey: input.idempotencyKey,
+      actorIp: input.actorIp,
+      correlationId: input.correlationId,
+      auditCapacityPolicy: input.auditCapacityPolicy,
+    },
+    boss
+  );
+}
+
+export async function softDeleteFilesNote(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  input: {
+    fileId: string;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<{ ok: true; fileId: string; deletedAt: string }> {
+  const fileRow = await tx
+    .selectFrom('files')
+    .select(['id', 'classification', 'deleted_at'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .forUpdate()
+    .executeTakeFirst();
+
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  if (!fileRow || !access || !access.exists || access.deletedAt !== null) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.delete capability required');
+  }
+
+  const now = new Date();
+  await tx
+    .updateTable('files')
+    .set({
+      deleted_at: now,
+      updated_by: user.id,
+      updated_at: now,
+    })
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .execute();
+
+  const operationId = crypto.randomUUID();
+  const scopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: 'file',
+    targetId: input.fileId,
+    classification: fileRow.classification,
+    capturedAt: now.toISOString(),
+  };
+
+  await recordAuditLog(tx, {
+    tenantId: user.tenantId,
+    operationId,
+    actorId: user.id,
+    actorEmail: user.email,
+    actorIp: input.actorIp,
+    action: 'note.delete',
+    targetType: 'file',
+    targetId: input.fileId,
+    status: 'allowed',
+    scopeSnapshot,
+    correlationId: input.correlationId ?? null,
+    metadata: { softDeleted: true },
+  });
+
+  await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: user.tenantId,
+      operationId,
+      eventType: 'note.deleted',
+      sink: 'retraced',
+      scopeSnapshot,
+      payload: {
+        fileId: input.fileId,
+        actorId: user.id,
+      },
+    },
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
+  );
+
+  return { ok: true, fileId: input.fileId, deletedAt: now.toISOString() };
+}
+
+export async function registerNoteAttachment(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  input: {
+    fileId: string;
+    fileName: string;
+    declaredMimeType: string;
+    bytes: Uint8Array;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<NoteAttachmentRecord> {
+  const normalizedDeclaredMime = input.declaredMimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(normalizedDeclaredMime)) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_MEDIA_TYPE',
+      415,
+      'Unsupported attachment MIME type; only PNG, JPEG, WebP, and GIF images are allowed'
+    );
+  }
+  if (input.bytes.byteLength === 0 || input.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+    throw new OltpDomainError(
+      'PAYLOAD_TOO_LARGE',
+      413,
+      `Attachment size must be 1..${MAX_ATTACHMENT_BYTES} bytes`
+    );
+  }
+
+  const detectedMime = detectImageMagicMime(input.bytes);
+  if (!detectedMime || detectedMime !== normalizedDeclaredMime) {
+    throw new OltpDomainError(
+      'MIME_MISMATCH',
+      415,
+      'Attachment content does not match declared image MIME type'
+    );
+  }
+
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: item.edit_content required to upload note attachment'
+    );
+  }
+
+  const attachmentId = crypto.randomUUID();
+  const safeName = normalizeAttachmentFileName(input.fileName);
+  const sha256 = crypto.createHash('sha256').update(input.bytes).digest('hex');
+  const objectKey = `tenants/${user.tenantId}/note-attachments/${input.fileId}/${attachmentId}`;
+  const now = new Date();
+
+  await tx
+    .insertInto('note_attachments')
+    .values({
+      id: attachmentId,
+      tenant_id: user.tenantId,
+      file_id: input.fileId,
+      file_name: safeName,
+      mime_type: detectedMime,
+      size_bytes: String(input.bytes.byteLength),
+      content_sha256: sha256,
+      object_key: objectKey,
+      uploaded_by: user.id,
+      deleted_at: null,
+      created_at: now,
+    })
+    .execute();
+
+  const operationId = crypto.randomUUID();
+  const scopeSnapshot: AuditScopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: 'file',
+    targetId: input.fileId,
+    classification: access.classification,
+    capturedAt: now.toISOString(),
+  };
+
+  await recordAuditLog(tx, {
+    tenantId: user.tenantId,
+    operationId,
+    actorId: user.id,
+    actorEmail: user.email,
+    actorIp: input.actorIp,
+    action: 'note.attachment_upload',
+    targetType: 'file',
+    targetId: input.fileId,
+    status: 'allowed',
+    scopeSnapshot,
+    correlationId: input.correlationId ?? null,
+    metadata: {
+      attachmentId,
+      mimeType: detectedMime,
+      sizeBytes: input.bytes.byteLength,
+    },
+  });
+
+  await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: user.tenantId,
+      operationId,
+      eventType: 'note.attachment_uploaded',
+      sink: 'retraced',
+      scopeSnapshot,
+      payload: {
+        fileId: input.fileId,
+        attachmentId,
+        mimeType: detectedMime,
+        sizeBytes: input.bytes.byteLength,
+        actorId: user.id,
+      },
+    },
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
+  );
+
+  return {
+    id: attachmentId,
+    fileId: input.fileId,
+    fileName: safeName,
+    mimeType: detectedMime,
+    sizeBytes: input.bytes.byteLength,
+    contentSha256: sha256,
+    objectKey,
+    url: `/v1/oltp/notes/${input.fileId}/attachments/${attachmentId}`,
+    createdAt: now.toISOString(),
+  };
+}
+
+export async function getAuthorizedNoteAttachment(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  fileId: string,
+  attachmentId: string
+): Promise<NoteAttachmentRecord> {
+  const access = await resolveTargetAccess(tx, user, 'file', fileId);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.preview required');
+  }
+
+  const row = await tx
+    .selectFrom('note_attachments')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileId)
+    .where('id', '=', attachmentId)
+    .where('deleted_at', 'is', null)
+    .executeTakeFirst();
+
+  if (!row) {
+    throw new OltpDomainError('ATTACHMENT_NOT_FOUND', 404, 'Note attachment not found');
+  }
+
+  return {
+    id: row.id,
+    fileId: row.file_id,
+    fileName: row.file_name,
+    mimeType: row.mime_type,
+    sizeBytes: Number.parseInt(row.size_bytes, 10) || 0,
+    contentSha256: row.content_sha256,
+    objectKey: row.object_key,
+    url: `/v1/oltp/notes/${row.file_id}/attachments/${row.id}`,
+    createdAt: toIso(row.created_at),
+  };
+}

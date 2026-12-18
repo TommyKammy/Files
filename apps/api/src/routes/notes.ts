@@ -1,0 +1,1097 @@
+import { Hono } from 'hono';
+import { sessionAuthMiddleware } from '../middleware/session-auth';
+import { buildAuditLogStmt } from '../services/audit';
+import {
+  getAuthenticatedUser,
+  resolveTargetAccess,
+} from '../services/authorization';
+import { can } from '../services/capabilities';
+import { assertFileNotLocked, FileLockedError } from '../services/file-lock';
+import {
+  buildR2ObjectKey,
+  type FileRow,
+  getTenantQuotaStatus,
+} from '../services/file-upload-common';
+import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  createInitialNoteDoc,
+  deriveTitleFromNoteFileName,
+  detectImageMagicMime,
+  EdgeNoteValidationError,
+  FILES_NOTE_MIME_TYPE,
+  MAX_EDGE_ATTACHMENT_BYTES,
+  MAX_NOTE_DOC_BYTES,
+  normalizeNoteFileName,
+  SUPPORTED_NOTE_DOC_VERSION,
+  validateAndNormalizeNoteDoc,
+} from '../services/nobita-note';
+import { buildRootFolderDeltaByFolderStmts } from '../services/root-folder-stats';
+import { buildSyncChangeStmt } from '../services/sync-changes';
+import { emitTenantSyncSignal, extractLastSyncSeq } from '../services/sync-notifier';
+import { recordItemTimelineActivity } from '../services/timeline-projection';
+import {
+  buildUserStorageDeltaStmt,
+  getUserStorageQuotaStatus,
+} from '../services/user-storage-stats';
+import type { ClassificationLabel } from '../types/api';
+import type { OidcHonoEnv } from '../types/oidc';
+import {
+  pickStricterClassification,
+  VALID_CLASSIFICATIONS,
+} from '../utils/classification';
+
+const utf8Encoder = new TextEncoder();
+
+export const noteRoutes = new Hono<OidcHonoEnv>();
+
+noteRoutes.use('*', sessionAuthMiddleware({ required: true }));
+
+function handleNoteError(
+  c: {
+    json: (
+      body: unknown,
+      status: 400 | 403 | 404 | 409 | 413 | 415 | 422
+    ) => Response;
+  },
+  err: unknown
+): Response {
+  if (err instanceof FileLockedError) {
+    return c.json(
+      { error: 'File is locked', code: err.code, lock: err.lock },
+      409
+    );
+  }
+  if (err instanceof EdgeNoteValidationError) {
+    return c.json({ error: err.message, code: err.code }, err.status);
+  }
+  throw err;
+}
+
+async function readR2NotePayload(
+  bucket: R2Bucket,
+  r2ObjectKey: string
+): Promise<{
+  rawText: string;
+  doc: Record<string, unknown>;
+  docSchemaVersion: number;
+  unsupportedVersion: boolean;
+}> {
+  const obj = await bucket.get(r2ObjectKey);
+  if (!obj) {
+    throw new EdgeNoteValidationError(
+      404,
+      'NOTE_CONTENT_MISSING',
+      'Stored note content not found'
+    );
+  }
+  const rawText = await obj.text();
+  let parsedRaw: Record<string, unknown>;
+  try {
+    parsedRaw = JSON.parse(rawText) as Record<string, unknown>;
+  } catch {
+    throw new EdgeNoteValidationError(
+      422,
+      'CORRUPT_NOTE_JSON',
+      'Stored note content is not valid JSON'
+    );
+  }
+  const rawVer =
+    typeof parsedRaw?.version === 'number' && Number.isFinite(parsedRaw.version)
+      ? parsedRaw.version
+      : SUPPORTED_NOTE_DOC_VERSION;
+  const unsupportedVersion = rawVer > SUPPORTED_NOTE_DOC_VERSION;
+  return {
+    rawText,
+    doc: parsedRaw,
+    docSchemaVersion: rawVer,
+    unsupportedVersion,
+  };
+}
+
+/** POST /api/notes — Create a new `.nobita.json` Files Note in D1 + R2 */
+noteRoutes.post('/', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const rawText = await c.req.text();
+  if (utf8Encoder.encode(rawText).byteLength > MAX_NOTE_DOC_BYTES + 16_384) {
+    return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
+  }
+
+  let body: {
+    folderId?: unknown;
+    name?: unknown;
+    doc?: unknown;
+    classification?: unknown;
+  } | null;
+  try {
+    body = JSON.parse(rawText) as {
+      folderId?: unknown;
+      name?: unknown;
+      doc?: unknown;
+      classification?: unknown;
+    } | null;
+  } catch {
+    body = null;
+  }
+
+  if (!body || typeof body.folderId !== 'string' || !body.folderId.trim()) {
+    return c.json(
+      { error: 'Target folderId is required', code: 'FOLDER_ID_REQUIRED' },
+      400
+    );
+  }
+  const folderId = body.folderId.trim();
+
+  let requestedClassification: ClassificationLabel | undefined;
+  if (body.classification !== undefined) {
+    if (
+      typeof body.classification !== 'string' ||
+      !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+    ) {
+      return c.json({ error: 'Invalid classification', code: 'INVALID_REQUEST' }, 400);
+    }
+    requestedClassification = body.classification as ClassificationLabel;
+  }
+
+  try {
+    const name = normalizeNoteFileName(body.name);
+    const title = deriveTitleFromNoteFileName(name);
+    const folderAccess = await resolveTargetAccess(
+      c.env.DB,
+      user,
+      'folder',
+      folderId
+    );
+    if (!folderAccess || folderAccess.deletedAt !== null) {
+      return c.json({ error: 'Target folder not found', code: 'FOLDER_NOT_FOUND' }, 404);
+    }
+    if (!can(folderAccess.capabilities, 'item.upload_new')) {
+      return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+    }
+
+    let classification = requestedClassification
+      ? pickStricterClassification(folderAccess.classification, requestedClassification)
+      : folderAccess.classification;
+
+    const ancClassRow = await c.env.DB.prepare(
+      `SELECT MAX(CASE f.classification
+         WHEN 'confidential' THEN 3
+         WHEN 'internal' THEN 2
+         WHEN 'public' THEN 1
+         ELSE 0
+       END) AS max_cls
+         FROM folder_closures fc
+         JOIN folders f ON f.id = fc.ancestor_id
+        WHERE fc.tenant_id = ? AND fc.descendant_id = ?`
+    )
+      .bind(user.tenantId, folderId)
+      .first<{ max_cls: number | null }>();
+    const mapCls: Record<number, ClassificationLabel> = {
+      0: 'unset',
+      1: 'public',
+      2: 'internal',
+      3: 'confidential',
+    };
+    const ancLabel = ancClassRow?.max_cls
+      ? (mapCls[ancClassRow.max_cls] ?? 'unset')
+      : 'unset';
+    classification = pickStricterClassification(classification, ancLabel);
+
+    const existing = await c.env.DB.prepare(
+      `SELECT id
+         FROM files
+        WHERE tenant_id = ?
+          AND folder_id = ?
+          AND name = ?
+          AND deleted_at IS NULL
+          AND upload_state = 'active'`
+    )
+      .bind(user.tenantId, folderId, name)
+      .first<{ id: string }>();
+
+    if (existing) {
+      return c.json(
+        {
+          error: `File "${name}" already exists in this folder`,
+          code: 'NAME_CONFLICT',
+        },
+        409
+      );
+    }
+
+    const fileId = crypto.randomUUID();
+    const versionId = crypto.randomUUID();
+    const initialRaw =
+      body.doc !== undefined ? body.doc : createInitialNoteDoc(title, fileId);
+    const validated = await validateAndNormalizeNoteDoc(initialRaw, {
+      fileId,
+      expectedTitle: title,
+    });
+
+    const sizeBytes = validated.sizeBytes;
+    const quota = await getTenantQuotaStatus(c.env.DB, user.tenantId);
+    if (quota.usedBytes + sizeBytes > quota.quotaBytes) {
+      return c.json(
+        {
+          error: `Tenant storage quota exceeded (remaining ${quota.remainingBytes} bytes)`,
+          code: 'QUOTA_EXCEEDED',
+        },
+        413
+      );
+    }
+
+    const userQuota = await getUserStorageQuotaStatus(
+      c.env.DB,
+      user.tenantId,
+      user.id
+    );
+    if (
+      userQuota.quotaBytes !== null &&
+      userQuota.usedBytes + sizeBytes > userQuota.quotaBytes
+    ) {
+      const remainingBytes = Math.max(0, userQuota.quotaBytes - userQuota.usedBytes);
+      return c.json(
+        {
+          error: `Personal storage quota exceeded (remaining ${remainingBytes} bytes)`,
+          code: 'USER_QUOTA_EXCEEDED',
+        },
+        413
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const r2ObjectKey = buildR2ObjectKey(user.tenantId, fileId, 1);
+
+    await c.env.BUCKET.put(r2ObjectKey, validated.serializedJson, {
+      httpMetadata: { contentType: FILES_NOTE_MIME_TYPE },
+      customMetadata: {
+        tenantId: user.tenantId,
+        fileId,
+        versionNum: '1',
+        contentSha256: validated.contentSha256,
+      },
+    });
+
+    const statements: D1PreparedStatement[] = [
+      c.env.DB.prepare(
+        `INSERT INTO files (
+           id, tenant_id, folder_id, name, extension, mime_type, size_bytes,
+           upload_state, current_version_id, current_version_num, classification,
+           content_excerpt, created_by, updated_by, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 1, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        fileId,
+        user.tenantId,
+        folderId,
+        name,
+        'nobita.json',
+        FILES_NOTE_MIME_TYPE,
+        sizeBytes,
+        versionId,
+        classification,
+        validated.plainTextExcerpt,
+        user.id,
+        user.id,
+        nowIso,
+        nowIso
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO file_versions (
+           id, tenant_id, file_id, version_num, r2_object_key, r2_upload_id,
+           size_bytes, mime_type, upload_status, uploaded_by, created_at
+         ) VALUES (?, ?, ?, 1, ?, NULL, ?, ?, 'completed', ?, ?)`
+      ).bind(
+        versionId,
+        user.tenantId,
+        fileId,
+        r2ObjectKey,
+        sizeBytes,
+        FILES_NOTE_MIME_TYPE,
+        user.id,
+        nowIso
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO files_fts (file_id, tenant_id, classification, name, extension, ai_reason, content_excerpt)
+         VALUES (?, ?, ?, ?, ?, '', ?)`
+      ).bind(
+        fileId,
+        user.tenantId,
+        classification,
+        name,
+        'nobita.json',
+        validated.plainTextExcerpt
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
+         VALUES (?, ?, 1, ?, ?)
+         ON CONFLICT (tenant_id, classification)
+         DO UPDATE SET file_count = file_count + 1,
+                       total_bytes = total_bytes + ?,
+                       updated_at = excluded.updated_at`
+      ).bind(user.tenantId, classification, sizeBytes, nowIso, sizeBytes),
+      buildUserStorageDeltaStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        userId: user.id,
+        countDelta: 1,
+        bytesDelta: sizeBytes,
+        nowIso,
+      }),
+      ...buildRootFolderDeltaByFolderStmts(c.env.DB, {
+        tenantId: user.tenantId,
+        folderId,
+        countDelta: 1,
+        bytesDelta: sizeBytes,
+        nowIso,
+      }),
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'note.create',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: classification,
+        metadata: {
+          name,
+          folderId,
+          sizeBytes,
+          contentSha256: validated.contentSha256,
+        },
+        nowIso,
+      }),
+      buildSyncChangeStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        entityType: 'file',
+        entityId: fileId,
+        folderId,
+        action: 'note.create',
+        payload: {
+          name,
+          extension: 'nobita.json',
+          folderId,
+          sizeBytes,
+          mimeType: FILES_NOTE_MIME_TYPE,
+          currentVersionNum: 1,
+          metaVersion: 1,
+          classification,
+          updatedAt: nowIso,
+        },
+        nowIso,
+      }),
+    ];
+
+    let batchResults: D1Result[];
+    try {
+      batchResults = await c.env.DB.batch(statements);
+    } catch (err) {
+      await c.env.BUCKET.delete(r2ObjectKey).catch(() => {});
+      if (((err as Error).message ?? '').includes('UNIQUE constraint failed')) {
+        return c.json(
+          {
+            error: `File "${name}" already exists in this folder`,
+            code: 'NAME_CONFLICT',
+          },
+          409
+        );
+      }
+      throw err;
+    }
+
+    await emitTenantSyncSignal(c, {
+      tenantId: user.tenantId,
+      seq: extractLastSyncSeq(batchResults),
+      eventKind: 'note.create',
+      scopeFolderIds: [folderId],
+    });
+
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      eventType: 'note.create',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `Files ノート「${name}」を作成しました`,
+      metadata: { fileName: name },
+      sourceEventId: `note.create:${fileId}`,
+      nowIso,
+    }).catch((err) => {
+      console.warn('[notes] failed to project timeline activity:', err);
+    });
+
+    const createdFile = await c.env.DB.prepare(
+      'SELECT * FROM files WHERE tenant_id = ? AND id = ?'
+    )
+      .bind(user.tenantId, fileId)
+      .first<FileRow>();
+
+    return c.json(
+      {
+        file: createdFile,
+        note: {
+          fileId,
+          docSchemaVersion: SUPPORTED_NOTE_DOC_VERSION,
+          currentVersionNum: 1,
+          doc: validated.doc,
+          contentSha256: validated.contentSha256,
+          sizeBytes,
+          unsupportedVersion: false,
+          rawBytesPreserved: false,
+          updatedBy: user.id,
+          updatedAt: nowIso,
+        },
+        permissions: {
+          effectiveRole: folderAccess.effectiveRole,
+          capabilities: folderAccess.capabilities,
+          canEdit: can(folderAccess.capabilities, 'item.edit_content'),
+          canUploadAttachment: can(folderAccess.capabilities, 'item.edit_content'),
+          canDelete: can(folderAccess.capabilities, 'item.delete'),
+        },
+      },
+      201
+    );
+  } catch (err) {
+    return handleNoteError(c, err);
+  }
+});
+
+/** GET /api/notes/:fileId — Load current note document & host permissions */
+noteRoutes.get('/:fileId', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const fileId = c.req.param('fileId');
+
+  const access = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+  if (
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null ||
+    access.uploadState !== 'active'
+  ) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
+    return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+  }
+
+  const fileRow = await c.env.DB.prepare(
+    `SELECT f.*, v.r2_object_key
+       FROM files f
+       LEFT JOIN file_versions v
+         ON v.tenant_id = f.tenant_id
+        AND v.id = f.current_version_id
+      WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL`
+  )
+    .bind(user.tenantId, fileId)
+    .first<FileRow & { r2_object_key: string | null }>();
+
+  if (!fileRow || !fileRow.r2_object_key) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+  }
+
+  try {
+    const payload = await readR2NotePayload(c.env.BUCKET, fileRow.r2_object_key);
+    const canEdit =
+      !payload.unsupportedVersion && can(access.capabilities, 'item.edit_content');
+
+    return c.json({
+      file: fileRow,
+      note: {
+        fileId: fileRow.id,
+        docSchemaVersion: payload.docSchemaVersion,
+        currentVersionNum: fileRow.current_version_num,
+        doc: payload.doc,
+        sizeBytes: fileRow.size_bytes,
+        unsupportedVersion: payload.unsupportedVersion,
+        rawBytesPreserved: payload.unsupportedVersion,
+        updatedBy: fileRow.updated_by,
+        updatedAt: fileRow.updated_at,
+      },
+      permissions: {
+        effectiveRole: access.effectiveRole,
+        capabilities: access.capabilities,
+        canEdit,
+        canUploadAttachment: canEdit,
+        canDelete: can(access.capabilities, 'item.delete'),
+      },
+    });
+  } catch (err) {
+    return handleNoteError(c, err);
+  }
+});
+
+/** PUT /api/notes/:fileId — Save a new version of a Files Note with optimistic concurrency */
+noteRoutes.put('/:fileId', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const fileId = c.req.param('fileId');
+
+  const rawText = await c.req.text();
+  if (utf8Encoder.encode(rawText).byteLength > MAX_NOTE_DOC_BYTES + 16_384) {
+    return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
+  }
+
+  let body: { doc?: unknown; expectedVersion?: unknown } | null;
+  try {
+    body = JSON.parse(rawText) as {
+      doc?: unknown;
+      expectedVersion?: unknown;
+    } | null;
+  } catch {
+    body = null;
+  }
+  if (!body || body.doc === undefined) {
+    return c.json({ error: 'doc payload is required', code: 'INVALID_REQUEST' }, 400);
+  }
+
+  let expectedVersion: number | undefined;
+  if (body.expectedVersion !== undefined) {
+    if (
+      typeof body.expectedVersion !== 'number' ||
+      !Number.isSafeInteger(body.expectedVersion) ||
+      body.expectedVersion < 1
+    ) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
+    expectedVersion = body.expectedVersion;
+  }
+
+  const access = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+  if (
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null ||
+    access.uploadState !== 'active'
+  ) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
+    await c.env.DB.batch([
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'note.update.denied',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: access.classification,
+        status: 'blocked',
+        metadata: { reason: 'missing item.edit_content' },
+        nowIso: new Date().toISOString(),
+      }),
+    ]).catch(() => {});
+    return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+  }
+
+  try {
+    await assertFileNotLocked(c.env, fileId);
+
+    const fileRow = await c.env.DB.prepare(
+      `SELECT f.*, v.r2_object_key
+         FROM files f
+         LEFT JOIN file_versions v
+           ON v.tenant_id = f.tenant_id
+          AND v.id = f.current_version_id
+        WHERE f.tenant_id = ? AND f.id = ? AND f.deleted_at IS NULL`
+    )
+      .bind(user.tenantId, fileId)
+      .first<FileRow & { r2_object_key: string | null }>();
+
+    if (!fileRow || !fileRow.r2_object_key) {
+      return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+    }
+
+    const currentPayload = await readR2NotePayload(c.env.BUCKET, fileRow.r2_object_key);
+    if (currentPayload.unsupportedVersion) {
+      return c.json(
+        {
+          error: 'Stored note uses a newer schema version and cannot be overwritten',
+          code: 'UNSUPPORTED_DOC_VERSION',
+        },
+        422
+      );
+    }
+
+    if (
+      expectedVersion !== undefined &&
+      expectedVersion !== fileRow.current_version_num
+    ) {
+      return c.json(
+        {
+          error: `Version conflict: expected v${expectedVersion}, current is v${fileRow.current_version_num}`,
+          code: 'VERSION_CONFLICT',
+          currentVersionNum: fileRow.current_version_num,
+          currentDoc: currentPayload.doc,
+          currentUpdatedAt: fileRow.updated_at,
+          currentUpdatedBy: fileRow.updated_by,
+        },
+        409
+      );
+    }
+
+    const validated = await validateAndNormalizeNoteDoc(body.doc, {
+      fileId,
+      expectedTitle: deriveTitleFromNoteFileName(fileRow.name),
+    });
+
+    const newSizeBytes = validated.sizeBytes;
+    const netDeltaBytes = newSizeBytes - fileRow.size_bytes;
+    if (netDeltaBytes > 0) {
+      const quota = await getTenantQuotaStatus(c.env.DB, user.tenantId);
+      if (quota.usedBytes + netDeltaBytes > quota.quotaBytes) {
+        return c.json(
+          {
+            error: `Tenant storage quota exceeded (remaining ${quota.remainingBytes} bytes)`,
+            code: 'QUOTA_EXCEEDED',
+          },
+          413
+        );
+      }
+      const userQuota = await getUserStorageQuotaStatus(
+        c.env.DB,
+        user.tenantId,
+        user.id
+      );
+      if (
+        userQuota.quotaBytes !== null &&
+        userQuota.usedBytes + netDeltaBytes > userQuota.quotaBytes
+      ) {
+        return c.json(
+          {
+            error: 'Personal storage quota exceeded',
+            code: 'USER_QUOTA_EXCEEDED',
+          },
+          413
+        );
+      }
+    }
+
+    const prevVersionNum = fileRow.current_version_num;
+    const nextVersionNum = prevVersionNum + 1;
+    const nextVersionId = crypto.randomUUID();
+    const nextR2Key = buildR2ObjectKey(user.tenantId, fileId, nextVersionNum);
+    const nowIso = new Date().toISOString();
+
+    await c.env.BUCKET.put(nextR2Key, validated.serializedJson, {
+      httpMetadata: { contentType: FILES_NOTE_MIME_TYPE },
+      customMetadata: {
+        tenantId: user.tenantId,
+        fileId,
+        versionNum: String(nextVersionNum),
+        contentSha256: validated.contentSha256,
+      },
+    });
+
+    const statements: D1PreparedStatement[] = [
+      c.env.DB.prepare(
+        `UPDATE files
+            SET size_bytes = ?,
+                current_version_id = ?,
+                current_version_num = ?,
+                content_excerpt = ?,
+                meta_version = meta_version + 1,
+                updated_by = ?,
+                updated_at = ?
+          WHERE tenant_id = ?
+            AND id = ?
+            AND current_version_num = ?
+            AND deleted_at IS NULL`
+      ).bind(
+        newSizeBytes,
+        nextVersionId,
+        nextVersionNum,
+        validated.plainTextExcerpt,
+        user.id,
+        nowIso,
+        user.tenantId,
+        fileId,
+        prevVersionNum
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO file_versions (
+           id, tenant_id, file_id, version_num, r2_object_key, r2_upload_id,
+           size_bytes, mime_type, upload_status, uploaded_by, created_at
+         ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 'completed', ?, ?)`
+      ).bind(
+        nextVersionId,
+        user.tenantId,
+        fileId,
+        nextVersionNum,
+        nextR2Key,
+        newSizeBytes,
+        FILES_NOTE_MIME_TYPE,
+        user.id,
+        nowIso
+      ),
+      c.env.DB.prepare('DELETE FROM files_fts WHERE file_id = ?').bind(fileId),
+      c.env.DB.prepare(
+        `INSERT INTO files_fts (file_id, tenant_id, classification, name, extension, ai_reason, content_excerpt)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        fileId,
+        user.tenantId,
+        fileRow.classification,
+        fileRow.name,
+        fileRow.extension ?? 'nobita.json',
+        fileRow.ai_reason ?? '',
+        validated.plainTextExcerpt
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO tenant_storage_stats (tenant_id, classification, file_count, total_bytes, updated_at)
+         VALUES (?, ?, 0, ?, ?)
+         ON CONFLICT (tenant_id, classification)
+         DO UPDATE SET total_bytes = MAX(0, total_bytes + ?),
+                       updated_at = excluded.updated_at`
+      ).bind(
+        user.tenantId,
+        fileRow.classification,
+        Math.max(0, netDeltaBytes),
+        nowIso,
+        netDeltaBytes
+      ),
+      buildUserStorageDeltaStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        userId: fileRow.created_by,
+        countDelta: 0,
+        bytesDelta: netDeltaBytes,
+        nowIso,
+      }),
+      ...(fileRow.folder_id
+        ? buildRootFolderDeltaByFolderStmts(c.env.DB, {
+            tenantId: user.tenantId,
+            folderId: fileRow.folder_id,
+            countDelta: 0,
+            bytesDelta: netDeltaBytes,
+            nowIso,
+          })
+        : []),
+      buildAuditLogStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: user.ipAddress,
+        action: 'note.update',
+        targetType: 'file',
+        targetId: fileId,
+        classificationSnapshot: fileRow.classification,
+        metadata: {
+          previousVersionNum: prevVersionNum,
+          versionNum: nextVersionNum,
+          sizeBytes: newSizeBytes,
+          contentSha256: validated.contentSha256,
+        },
+        nowIso,
+      }),
+      buildSyncChangeStmt(c.env.DB, {
+        tenantId: user.tenantId,
+        entityType: 'file',
+        entityId: fileId,
+        folderId: fileRow.folder_id,
+        action: 'note.update',
+        payload: {
+          sizeBytes: newSizeBytes,
+          currentVersionNum: nextVersionNum,
+          metaVersion: fileRow.meta_version + 1,
+          updatedAt: nowIso,
+        },
+        nowIso,
+      }),
+    ];
+
+    let batchResults: D1Result[];
+    try {
+      batchResults = await c.env.DB.batch(statements);
+    } catch (err) {
+      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+      throw err;
+    }
+
+    const updatedChanges = batchResults[0]?.meta?.changes ?? 0;
+    if (updatedChanges === 0) {
+      await c.env.BUCKET.delete(nextR2Key).catch(() => {});
+      const latestFile = await c.env.DB.prepare(
+        `SELECT f.*, v.r2_object_key
+           FROM files f
+           LEFT JOIN file_versions v
+             ON v.tenant_id = f.tenant_id
+            AND v.id = f.current_version_id
+          WHERE f.tenant_id = ? AND f.id = ?`
+      )
+        .bind(user.tenantId, fileId)
+        .first<FileRow & { r2_object_key: string | null }>();
+      const latestPayload = latestFile?.r2_object_key
+        ? await readR2NotePayload(c.env.BUCKET, latestFile.r2_object_key).catch(
+            () => null
+          )
+        : null;
+      return c.json(
+        {
+          error: 'Version conflict during save',
+          code: 'VERSION_CONFLICT',
+          currentVersionNum: latestFile?.current_version_num ?? prevVersionNum,
+          currentDoc: latestPayload?.doc ?? currentPayload.doc,
+          currentUpdatedAt: latestFile?.updated_at ?? nowIso,
+          currentUpdatedBy: latestFile?.updated_by ?? fileRow.updated_by,
+        },
+        409
+      );
+    }
+
+    await emitTenantSyncSignal(c, {
+      tenantId: user.tenantId,
+      seq: extractLastSyncSeq(batchResults),
+      eventKind: 'note.update',
+      scopeFolderIds: fileRow.folder_id ? [fileRow.folder_id] : undefined,
+    });
+
+    await recordItemTimelineActivity(c.env.DB, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      eventType: 'note.update',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: user.displayName ?? user.email,
+      summary: `Files ノートを v${nextVersionNum} へ保存しました`,
+      metadata: {
+        previousVersionNum: prevVersionNum,
+        versionNum: nextVersionNum,
+      },
+      sourceEventId: `note.update:${fileId}:v${nextVersionNum}`,
+      nowIso,
+    }).catch((err) => {
+      console.warn('[notes] failed to project note update activity:', err);
+    });
+
+    const refreshedFile = await c.env.DB.prepare(
+      'SELECT * FROM files WHERE tenant_id = ? AND id = ?'
+    )
+      .bind(user.tenantId, fileId)
+      .first<FileRow>();
+
+    return c.json({
+      file: refreshedFile,
+      note: {
+        fileId,
+        docSchemaVersion: SUPPORTED_NOTE_DOC_VERSION,
+        currentVersionNum: nextVersionNum,
+        doc: validated.doc,
+        contentSha256: validated.contentSha256,
+        sizeBytes: newSizeBytes,
+        unsupportedVersion: false,
+        rawBytesPreserved: false,
+        updatedBy: user.id,
+        updatedAt: nowIso,
+      },
+      permissions: {
+        effectiveRole: access.effectiveRole,
+        capabilities: access.capabilities,
+        canEdit: true,
+        canUploadAttachment: true,
+        canDelete: can(access.capabilities, 'item.delete'),
+      },
+    });
+  } catch (err) {
+    return handleNoteError(c, err);
+  }
+});
+
+/** POST /api/notes/:fileId/attachments — Upload authorized raster image attachment for a note */
+noteRoutes.post('/:fileId/attachments', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const fileId = c.req.param('fileId');
+
+  const access = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+  if (
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null ||
+    access.uploadState !== 'active'
+  ) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
+    return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+  }
+
+  const contentType = c.req.header('content-type')?.toLowerCase() ?? '';
+  let declaredMime = '';
+  let fileName = c.req.header('x-file-name')?.trim() || 'image';
+  let bytes: Uint8Array;
+
+  if (contentType.startsWith('multipart/form-data')) {
+    const form = await c.req.formData().catch(() => null);
+    const uploaded = form?.get('file');
+    if (!uploaded || typeof uploaded === 'string') {
+      return c.json(
+        { error: 'Multipart file field is required', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    declaredMime = uploaded.type || '';
+    fileName = uploaded.name || fileName;
+    if (uploaded.size > MAX_EDGE_ATTACHMENT_BYTES) {
+      return c.json(
+        {
+          error: `Attachment exceeds ${MAX_EDGE_ATTACHMENT_BYTES} bytes`,
+          code: 'PAYLOAD_TOO_LARGE',
+        },
+        413
+      );
+    }
+    bytes = new Uint8Array(await uploaded.arrayBuffer());
+  } else {
+    declaredMime = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
+    const buf = await c.req.arrayBuffer();
+    if (buf.byteLength > MAX_EDGE_ATTACHMENT_BYTES) {
+      return c.json(
+        {
+          error: `Attachment exceeds ${MAX_EDGE_ATTACHMENT_BYTES} bytes`,
+          code: 'PAYLOAD_TOO_LARGE',
+        },
+        413
+      );
+    }
+    bytes = new Uint8Array(buf);
+  }
+
+  const normalizedMime = declaredMime.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(normalizedMime)) {
+    return c.json(
+      {
+        error:
+          'Unsupported attachment MIME type; only PNG, JPEG, WebP, and GIF images are allowed',
+        code: 'UNSUPPORTED_MEDIA_TYPE',
+      },
+      415
+    );
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_EDGE_ATTACHMENT_BYTES) {
+    return c.json(
+      {
+        error: `Attachment size must be 1..${MAX_EDGE_ATTACHMENT_BYTES} bytes`,
+        code: 'PAYLOAD_TOO_LARGE',
+      },
+      413
+    );
+  }
+
+  const detectedMime = detectImageMagicMime(bytes);
+  if (!detectedMime || detectedMime !== normalizedMime) {
+    return c.json(
+      {
+        error: 'Attachment bytes do not match declared MIME type',
+        code: 'MIME_MISMATCH',
+      },
+      415
+    );
+  }
+
+  const attachmentId = crypto.randomUUID();
+  const safeName = fileName.replace(/[/\\\u0000-\u001f\u007f]/g, '_').slice(0, 128) || 'image';
+  const objectKey = `tenants/${user.tenantId}/note-attachments/${fileId}/${attachmentId}`;
+  const nowIso = new Date().toISOString();
+
+  await c.env.BUCKET.put(objectKey, bytes, {
+    httpMetadata: { contentType: detectedMime },
+    customMetadata: {
+      tenantId: user.tenantId,
+      fileId,
+      attachmentId,
+      fileName: safeName,
+      uploadedBy: user.id,
+    },
+  });
+
+  await c.env.DB.batch([
+    buildAuditLogStmt(c.env.DB, {
+      tenantId: user.tenantId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: user.ipAddress,
+      action: 'note.attachment_upload',
+      targetType: 'file',
+      targetId: fileId,
+      classificationSnapshot: access.classification,
+      metadata: {
+        attachmentId,
+        fileName: safeName,
+        mimeType: detectedMime,
+        sizeBytes: bytes.byteLength,
+      },
+      nowIso,
+    }),
+  ]);
+
+  return c.json(
+    {
+      attachmentId,
+      fileId,
+      fileName: safeName,
+      mimeType: detectedMime,
+      sizeBytes: bytes.byteLength,
+      url: `/api/notes/${encodeURIComponent(fileId)}/attachments/${encodeURIComponent(attachmentId)}`,
+    },
+    201
+  );
+});
+
+/** GET /api/notes/:fileId/attachments/:attachmentId — Serve authorized note image attachment */
+noteRoutes.get('/:fileId/attachments/:attachmentId', async (c) => {
+  c.header('Cache-Control', 'private, no-store');
+  const user = getAuthenticatedUser(c);
+  const fileId = c.req.param('fileId');
+  const attachmentId = c.req.param('attachmentId');
+
+  if (!/^[A-Za-z0-9-]+$/.test(attachmentId)) {
+    return c.json({ error: 'Invalid attachmentId', code: 'INVALID_REQUEST' }, 400);
+  }
+
+  const access = await resolveTargetAccess(c.env.DB, user, 'file', fileId);
+  if (
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null ||
+    access.uploadState !== 'active'
+  ) {
+    return c.json({ error: 'Note not found', code: 'NOT_FOUND' }, 404);
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
+    return c.json({ error: 'Forbidden', code: 'FORBIDDEN' }, 403);
+  }
+
+  const objectKey = `tenants/${user.tenantId}/note-attachments/${fileId}/${attachmentId}`;
+  const obj = await c.env.BUCKET.get(objectKey);
+  if (!obj) {
+    return c.json({ error: 'Attachment not found', code: 'NOT_FOUND' }, 404);
+  }
+
+  const metaTenant = obj.customMetadata?.tenantId;
+  const metaFileId = obj.customMetadata?.fileId;
+  if (
+    (metaTenant && metaTenant !== user.tenantId) ||
+    (metaFileId && metaFileId !== fileId)
+  ) {
+    return c.json({ error: 'Attachment not found', code: 'NOT_FOUND' }, 404);
+  }
+
+  const mimeType = obj.httpMetadata?.contentType;
+  if (!mimeType || !ALLOWED_ATTACHMENT_MIME_TYPES.has(mimeType)) {
+    return c.json({ error: 'Unsupported stored media type', code: 'FORBIDDEN' }, 403);
+  }
+
+  const body = await obj.arrayBuffer();
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': mimeType,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'private, no-store',
+    },
+  });
+});
