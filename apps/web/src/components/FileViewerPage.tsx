@@ -4,10 +4,12 @@ import { AlertTriangle, ArrowLeft, Download, Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ClassificationBadge } from '@/components/ClassificationBadge';
+import { NobitaNoteEditor } from '@/components/NobitaNoteEditor';
 import { SecurePreviewContent } from '@/components/SecurePreviewContent';
 import { WopiEditorFrame } from '@/components/WopiEditorFrame';
 import { getFileViewerInfo } from '@/lib/files-api';
 import { formatBytes } from '@/lib/formatters';
+import { isNobitaNoteFile } from '@/lib/nobita';
 import { useSecurePreview } from '@/lib/use-secure-preview';
 import { isWopiEditableFile, type WopiEditorFile } from '@/lib/wopi';
 import { canAccess } from '@/lib/capabilities';
@@ -122,6 +124,16 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
     name: info.file.name,
     extension: info.file.extension,
   };
+
+  if (isNobitaNoteFile(info.file)) {
+    return (
+      <NobitaNoteEditor
+        fileId={info.file.id}
+        fileInfo={info}
+        onClose={closeViewer}
+      />
+    );
+  }
 
   if (isWopiEditableFile(viewerFile)) {
     return (

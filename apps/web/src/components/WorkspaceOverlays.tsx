@@ -14,7 +14,7 @@ import { WorkspaceToastStack } from '@/components/WorkspaceToastStack';
 import { WorkspaceTrashBulkDialogs } from '@/components/WorkspaceTrashBulkDialogs';
 import { WorkspaceTrashRestoreModal } from '@/components/WorkspaceTrashRestoreModal';
 import { WorkspaceUtilityOverlays } from '@/components/WorkspaceUtilityOverlays';
-import type { OfficeDocumentKind } from '@/lib/files-api/create-office';
+import type { CreateDocumentKind } from '@/lib/files-api/create-office';
 import type { WorkspaceSyncStore } from '@/lib/sync-store';
 import type { Capability, FileItem, ResourceRole } from '@/types/files';
 
@@ -36,7 +36,7 @@ export interface WorkspaceOverlaysProps {
   } | null;
   toastStack: ComponentProps<typeof WorkspaceToastStack>;
   createOffice: {
-    kind: OfficeDocumentKind | null;
+    kind: CreateDocumentKind | null;
     folderId: string | null;
     onClose: () => void;
   };

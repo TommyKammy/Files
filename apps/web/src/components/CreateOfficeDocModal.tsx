@@ -4,12 +4,13 @@ import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import {
   createOfficeFile,
-  type OfficeDocumentKind,
+  type CreateDocumentKind,
 } from '@/lib/files-api/create-office';
+import { createFilesNote } from '@/lib/files-api/notes';
 import type { WorkspaceSyncStore } from '@/lib/sync-store';
 
 export interface CreateOfficeDocModalProps {
-  kind: OfficeDocumentKind | null;
+  kind: CreateDocumentKind | null;
   folderId: string | null;
   syncStore: WorkspaceSyncStore;
   onClose: () => void;
@@ -56,17 +57,27 @@ export function CreateOfficeDocModal({
           setSubmitting(true);
           setError(null);
           try {
-            const res = await createOfficeFile({
-              folderId,
-              name: name.trim(),
-              kind,
-            });
-            syncStore.upsertFileInCache(res.file);
+            const createdFile =
+              kind === 'note'
+                ? (
+                    await createFilesNote({
+                      folderId,
+                      name: name.trim(),
+                    })
+                  ).file
+                : (
+                    await createOfficeFile({
+                      folderId,
+                      name: name.trim(),
+                      kind,
+                    })
+                  ).file;
+            syncStore.upsertFileInCache(createdFile);
             void syncStore
               .ensureDirectoryLoaded(folderId, { force: true })
               .catch(() => undefined);
             onClose();
-            router.push(`/workspace/file/${encodeURIComponent(res.file.id)}`);
+            router.push(`/workspace/file/${encodeURIComponent(createdFile.id)}`);
           } catch (err) {
             setSubmitting(false);
             setError(
@@ -80,12 +91,14 @@ export function CreateOfficeDocModal({
       >
         <h2 className="text-sm font-semibold text-[#111214]">
           新規{' '}
-          {kind === 'docx'
-            ? 'Word (.docx)'
-            : kind === 'xlsx'
-              ? 'Excel (.xlsx)'
-              : 'PowerPoint (.pptx)'}{' '}
-          ドキュメントを作成
+          {kind === 'note'
+            ? 'Files ノート (.nobita.json)'
+            : kind === 'docx'
+              ? 'Word (.docx)'
+              : kind === 'xlsx'
+                ? 'Excel (.xlsx)'
+                : 'PowerPoint (.pptx)'}{' '}
+          を作成
         </h2>
         <p className="mt-1 text-xs text-[#6b6f76]">
           ドキュメント名を入力してください（拡張子は自動で補完されます）。
@@ -98,7 +111,12 @@ export function CreateOfficeDocModal({
             setName(e.target.value);
             setError(null);
           }}
-          placeholder={`例: 新規ドキュメント.${kind}`}
+          placeholder={
+            kind === 'note'
+              ? '例: 議事録.nobita.json'
+              : `例: 新規ドキュメント.${kind}`
+          }
+          data-testid="create-document-name-input"
           className="mt-3 w-full rounded-lg border border-[#d6d7dc] px-3 py-2 text-sm text-[#111214] focus:border-[#5e6ad2] focus:outline-none"
         />
         {error && (
@@ -118,6 +136,7 @@ export function CreateOfficeDocModal({
           <button
             type="submit"
             disabled={submitting || !name.trim()}
+            data-testid="create-document-submit-button"
             className="rounded-lg bg-[#5e6ad2] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#4f5ac2] disabled:opacity-50"
           >
             {submitting ? '作成中...' : '作成して開く'}

@@ -5,12 +5,14 @@ import { buildUserStorageDeltaStmt } from './user-storage-stats';
 import type { ConditionalWriteGuard } from './statement-guard';
 import type { AuthUser } from '../types/api';
 import type { FileRow, FileVersionRow } from './file-upload-common';
+import { FILES_NOTE_MIME_TYPE } from './nobita-note';
 
 export interface FileVersionRestoreBatchInput {
   db: D1Database;
   user: AuthUser;
   file: FileRow;
   sourceVersion: FileVersionRow;
+  currentVersionSizeBytes?: number | null;
   newVersionId: string;
   newVersionNum: number;
   nowIso: string;
@@ -27,42 +29,78 @@ export function buildFileVersionRestoreStatements({
   user,
   file,
   sourceVersion,
+  currentVersionSizeBytes,
   newVersionId,
   newVersionNum,
   nowIso,
 }: FileVersionRestoreBatchInput): D1PreparedStatement[] {
   const nextMetaVersion = file.meta_version + 1;
-  const netDeltaBytes = sourceVersion.size_bytes - file.size_bytes;
+  const isNote =
+    file.mime_type === FILES_NOTE_MIME_TYPE ||
+    sourceVersion.mime_type === FILES_NOTE_MIME_TYPE;
+  const baselineSizeBytes = isNote
+    ? (currentVersionSizeBytes ?? file.size_bytes)
+    : file.size_bytes;
+  const netDeltaBytes = sourceVersion.size_bytes - baselineSizeBytes;
+  const nextSyncSizeBytes = isNote
+    ? Math.max(sourceVersion.size_bytes, file.size_bytes + netDeltaBytes)
+    : sourceVersion.size_bytes;
   const restoredVersionGuard: ConditionalWriteGuard = {
     sql: 'EXISTS (SELECT 1 FROM file_versions WHERE id = ?)',
     bindings: [newVersionId],
   };
 
   return [
-    db
-      .prepare(
-        `UPDATE files
-            SET upload_state = 'active',
-                size_bytes = ?,
-                mime_type = ?,
-                current_version_id = ?,
-                current_version_num = ?,
-                meta_version = meta_version + 1,
-                updated_by = ?,
-                updated_at = ?
-          WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND meta_version = ?`
-      )
-      .bind(
-        sourceVersion.size_bytes,
-        sourceVersion.mime_type,
-        newVersionId,
-        newVersionNum,
-        user.id,
-        nowIso,
-        user.tenantId,
-        file.id,
-        file.meta_version
-      ),
+    isNote
+      ? db
+          .prepare(
+            `UPDATE files
+                SET upload_state = 'active',
+                    size_bytes = MAX(?, size_bytes + ?),
+                    mime_type = ?,
+                    current_version_id = ?,
+                    current_version_num = ?,
+                    meta_version = meta_version + 1,
+                    updated_by = ?,
+                    updated_at = ?
+              WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND meta_version = ?`
+          )
+          .bind(
+            sourceVersion.size_bytes,
+            netDeltaBytes,
+            sourceVersion.mime_type,
+            newVersionId,
+            newVersionNum,
+            user.id,
+            nowIso,
+            user.tenantId,
+            file.id,
+            file.meta_version
+          )
+      : db
+          .prepare(
+            `UPDATE files
+                SET upload_state = 'active',
+                    size_bytes = ?,
+                    mime_type = ?,
+                    current_version_id = ?,
+                    current_version_num = ?,
+                    meta_version = meta_version + 1,
+                    updated_by = ?,
+                    updated_at = ?
+              WHERE tenant_id = ? AND id = ? AND deleted_at IS NULL AND meta_version = ?`
+          )
+          .bind(
+            sourceVersion.size_bytes,
+            sourceVersion.mime_type,
+            newVersionId,
+            newVersionNum,
+            user.id,
+            nowIso,
+            user.tenantId,
+            file.id,
+            file.meta_version
+          ),
     db
       .prepare(
         `INSERT INTO file_versions (
@@ -181,7 +219,7 @@ export function buildFileVersionRestoreStatements({
         action: 'file.version_restored',
         payload: {
           name: file.name,
-          sizeBytes: sourceVersion.size_bytes,
+          sizeBytes: nextSyncSizeBytes,
           mimeType: sourceVersion.mime_type,
           currentVersionNum: newVersionNum,
           metaVersion: nextMetaVersion,

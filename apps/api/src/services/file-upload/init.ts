@@ -8,6 +8,7 @@ import {
   ROOT_CREATION_ADMIN_ONLY_MESSAGE,
 } from '../folder-structure';
 import { getUserStorageQuotaStatus } from '../user-storage-stats';
+import { FILES_NOTE_MIME_TYPE } from '../nobita-note';
 import {
   FileUploadError,
   MULTIPART_MAX_BYTES,
@@ -42,6 +43,13 @@ export async function initializePendingUpload(
 }> {
   const { name, extension } = validateFileNameAndExt(input.fileName);
   const mimeType = input.mimeType.trim() || 'application/octet-stream';
+  if (mimeType.split(';')[0]?.trim().toLowerCase() === FILES_NOTE_MIME_TYPE) {
+    throw new FileUploadError(
+      409,
+      'USE_NOTES_API',
+      'Files Notes cannot be uploaded via raw file upload; use /api/notes instead'
+    );
+  }
 
   if (!Number.isInteger(input.sizeBytes) || input.sizeBytes < 0) {
     throw new FileUploadError(400, 'INVALID_SIZE', 'sizeBytes must be a non-negative integer');
@@ -93,7 +101,7 @@ export async function initializePendingUpload(
 
   const existing = await db
     .prepare(
-      `SELECT id, size_bytes, current_version_num, classification
+      `SELECT id, mime_type, size_bytes, current_version_num, classification
          FROM files
         WHERE tenant_id = ?
           AND COALESCE(folder_id, '__ROOT__') = COALESCE(?, '__ROOT__')
@@ -104,10 +112,19 @@ export async function initializePendingUpload(
     .bind(user.tenantId, input.folderId, name)
     .first<{
       id: string;
+      mime_type: string;
       size_bytes: number;
       current_version_num: number;
       classification: ClassificationLabel;
     }>();
+
+  if (existing && existing.mime_type === FILES_NOTE_MIME_TYPE) {
+    throw new FileUploadError(
+      409,
+      'USE_NOTES_API',
+      'Files Notes cannot be overwritten via raw file upload; use /api/notes instead'
+    );
+  }
 
   if (existing && input.conflictPolicy !== 'new_version') {
     throw new FileUploadError(

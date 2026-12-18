@@ -22,7 +22,8 @@ export async function copyWorkspaceItems(
     items: unknown;
     targetParentId: string | null;
     conflictPolicy?: WorkspaceConflictPolicy;
-  }
+  },
+  bucket?: R2Bucket
 ): Promise<CopyWorkspaceResult> {
   const plan = await resolveCopyPlan(db, user, input);
 
@@ -43,6 +44,7 @@ export async function copyWorkspaceItems(
 
   return executeSyncCopySubtree({
     db,
+    bucket,
     user,
     dest: plan.dest,
     rootFolders: plan.rootFolders,
@@ -61,7 +63,8 @@ export async function duplicateWorkspaceItems(
   db: D1Database,
   queue: Queue,
   user: AuthUser,
-  rawItems: unknown
+  rawItems: unknown,
+  bucket?: R2Bucket
 ): Promise<CopyWorkspaceResult & { jobIds: string[] }> {
   const items = dedupeBatchItems(rawItems);
 
@@ -108,11 +111,17 @@ export async function duplicateWorkspaceItems(
   let syncSeq: number | null = null;
 
   for (const [parentId, groupItems] of groups.entries()) {
-    const res = await copyWorkspaceItems(db, queue, user, {
-      items: groupItems,
-      targetParentId: parentId,
-      conflictPolicy: 'rename',
-    });
+    const res = await copyWorkspaceItems(
+      db,
+      queue,
+      user,
+      {
+        items: groupItems,
+        targetParentId: parentId,
+        conflictPolicy: 'rename',
+      },
+      bucket
+    );
     copiedFolders.push(...res.copiedFolders);
     copiedFiles.push(...res.copiedFiles);
     for (const s of res.scopeFolderIds) scopeFolderIds.add(s);

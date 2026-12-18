@@ -327,7 +327,7 @@ export async function ingestSourceActivityEvent(
       summary: safeSummary,
       body_text: input.bodyText ?? null,
       changes_json: input.changes
-        ? (input.changes as unknown as Record<string, unknown>[])
+        ? (JSON.stringify(input.changes) as unknown as Record<string, unknown>[])
         : null,
       source_name: input.sourceName,
       source_event_id: normalizedSourceEventId,

@@ -5,7 +5,7 @@ import { ClassificationBadge } from '@/components/ClassificationBadge';
 import { WorkspaceBreadcrumbs } from '@/components/WorkspaceBreadcrumbs';
 import { WorkspaceSelectionBar } from '@/components/WorkspaceSelectionBar';
 import { WorkspaceToolbar } from '@/components/WorkspaceToolbar';
-import type { OfficeDocumentKind } from '@/lib/files-api/create-office';
+import type { CreateDocumentKind } from '@/lib/files-api/create-office';
 import {
   isWorkspaceFilterActive,
   type WorkspaceQuickFilter,
@@ -115,7 +115,7 @@ export function WorkspaceMainHeader({
   onQuickFilterChange?: (next: WorkspaceQuickFilter) => void;
   onClearQuickFilter?: () => void;
   onNewFolder: () => void;
-  onCreateOfficeDoc?: (kind: OfficeDocumentKind) => void;
+  onCreateOfficeDoc?: (kind: CreateDocumentKind) => void;
   onTogglePin: (folder: FolderSummary) => void;
   onOpenFileRequest: () => void;
   onOpenShare: () => void;

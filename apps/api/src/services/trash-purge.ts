@@ -22,6 +22,7 @@ import { buildSyncChangeStmt } from './sync-changes';
 import { extractLastSyncSeq } from './sync-notifier';
 import { buildRootFolderDeltaByFolderStmts } from './root-folder-stats';
 import { buildUserStorageDeltaStmt } from './user-storage-stats';
+import { FILES_NOTE_MIME_TYPE } from './nobita-note';
 import {
   TrashRequestError,
   type TrashItemRefInput,
@@ -95,6 +96,56 @@ interface PurgeableTopLevelItem {
   id: string;
   name: string;
   role_list: string | null;
+}
+
+async function fetchNoteFileIds(
+  db: D1Database,
+  tenantId: string,
+  fileIds: readonly string[]
+): Promise<string[]> {
+  const noteFileIds: string[] = [];
+  for (const chunk of chunkArray(fileIds, 30)) {
+    const placeholders = chunk.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT id
+           FROM files
+          WHERE tenant_id = ?
+            AND mime_type = ?
+            AND id IN (${placeholders})`
+      )
+      .bind(tenantId, FILES_NOTE_MIME_TYPE, ...chunk)
+      .all<{ id: string }>();
+    for (const row of res.results) {
+      noteFileIds.push(row.id);
+    }
+  }
+  return noteFileIds;
+}
+
+async function deleteNoteAttachmentsForFiles(
+  bucket: R2Bucket,
+  tenantId: string,
+  noteFileIds: readonly string[]
+): Promise<void> {
+  if (noteFileIds.length === 0) return;
+  const keysToDelete: string[] = [];
+  for (const fileId of noteFileIds) {
+    let cursor: string | undefined;
+    do {
+      const listed = await bucket.list({
+        prefix: `tenants/${tenantId}/note-attachments/${fileId}/`,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const obj of listed.objects) {
+        keysToDelete.push(obj.key);
+      }
+      cursor = listed.truncated ? listed.cursor : undefined;
+    } while (cursor);
+  }
+  for (const keyChunk of chunkArray(keysToDelete, 100)) {
+    await bucket.delete(keyChunk);
+  }
 }
 
 async function fetchDraftObjectsForFiles(
@@ -264,7 +315,9 @@ export async function purgeFileRows(input: {
   const fileIds = files.map((file) => file.id);
   const versions = await fetchVersionObjectsForFiles(db, fileIds);
   const drafts = await fetchDraftObjectsForFiles(db, fileIds);
+  const noteFileIds = await fetchNoteFileIds(db, tenantId, fileIds);
   await deleteR2ObjectsAndAbortMultipart(db, bucket, [...versions, ...drafts]);
+  await deleteNoteAttachmentsForFiles(bucket, tenantId, noteFileIds);
 
   const aiJobStmts = await buildOptionalAiJobDeleteStmts(db, fileIds);
   const statements: D1PreparedStatement[] = [

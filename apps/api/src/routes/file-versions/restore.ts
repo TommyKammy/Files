@@ -7,6 +7,7 @@ import {
   type FileVersionRow,
 } from '../../services/file-upload-common';
 import { buildFileVersionRestoreStatements } from '../../services/file-version-restore';
+import { FILES_NOTE_MIME_TYPE } from '../../services/nobita-note';
 import { parseExpectedVersionInput } from '../../services/sync-changes';
 import { emitTenantSyncSignal, extractLastSyncSeq } from '../../services/sync-notifier';
 import { recordItemTimelineActivity } from '../../services/timeline-projection';
@@ -111,6 +112,19 @@ export function registerFileVersionRestoreRoute(routes: Hono<OidcHonoEnv>) {
       );
     }
 
+    let currentVersionSizeBytes: number | null = null;
+    if (
+      loaded.file.mime_type === FILES_NOTE_MIME_TYPE &&
+      loaded.file.current_version_id
+    ) {
+      const currentVersionRow = await c.env.DB.prepare(
+        'SELECT size_bytes FROM file_versions WHERE tenant_id = ? AND file_id = ? AND id = ?'
+      )
+        .bind(user.tenantId, fileId, loaded.file.current_version_id)
+        .first<{ size_bytes: number }>();
+      currentVersionSizeBytes = currentVersionRow?.size_bytes ?? null;
+    }
+
     const maxVersionRow = await c.env.DB.prepare(
       'SELECT MAX(version_num) AS max_num FROM file_versions WHERE tenant_id = ? AND file_id = ?'
     )
@@ -127,6 +141,7 @@ export function registerFileVersionRestoreRoute(routes: Hono<OidcHonoEnv>) {
         user,
         file: loaded.file,
         sourceVersion,
+        currentVersionSizeBytes,
         newVersionId,
         newVersionNum,
         nowIso,

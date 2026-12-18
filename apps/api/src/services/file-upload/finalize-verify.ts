@@ -1,5 +1,6 @@
 import type { AuthUser } from '../../types/api';
 import { buildAuditLogStmt } from '../audit';
+import { FILES_NOTE_MIME_TYPE } from '../nobita-note';
 import { resolveTargetAccess } from '../authorization';
 import { can } from '../capabilities';
 import {
@@ -137,6 +138,17 @@ export async function verifyFinalizeUpload(
 
   const quota = await getTenantQuotaStatus(db, user.tenantId);
   const wasActive = file.upload_state === 'active';
+  if (
+    (wasActive && file.mime_type === FILES_NOTE_MIME_TYPE) ||
+    version.mime_type.split(';')[0]?.trim().toLowerCase() === FILES_NOTE_MIME_TYPE
+  ) {
+    await markFailedCleanup(
+      409,
+      'USE_NOTES_API',
+      'Files Notes cannot be overwritten via raw file upload; use /api/notes instead',
+      'file.upload_rejected_note_overwrite'
+    );
+  }
   const netDeltaBytes = wasActive ? headObj.size - file.size_bytes : headObj.size;
   if (netDeltaBytes > 0 && quota.usedBytes + netDeltaBytes > quota.quotaBytes) {
     await markFailedCleanup(

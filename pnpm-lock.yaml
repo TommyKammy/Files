@@ -10,6 +10,8 @@ overrides:
   '@accesskit/enforcement': file:./vendor/accesskit/accesskit-enforcement-0.0.0.tgz
   '@accesskit/protector-json': file:./vendor/accesskit/accesskit-protector-json-0.0.0.tgz
   '@accesskit/provider-casl': file:./vendor/accesskit/accesskit-provider-casl-0.0.0.tgz
+  '@nobita/core': file:./vendor/nobita/nobita-core-0.1.0.tgz
+  '@nobita/element': file:./vendor/nobita/nobita-element-0.1.0.tgz
   '@timelinekit/core': file:./vendor/timelinekit/timelinekit-core-0.4.0.tgz
 
 importers:
@@ -31,6 +33,9 @@ importers:
 
   apps/api:
     dependencies:
+      '@nobita/core':
+        specifier: file:../../vendor/nobita/nobita-core-0.1.0.tgz
+        version: file:vendor/nobita/nobita-core-0.1.0.tgz
       '@timelinekit/core':
         specifier: file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz
         version: file:vendor/timelinekit/timelinekit-core-0.4.0.tgz
@@ -77,6 +82,9 @@ importers:
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@4.13.18)
+      '@nobita/core':
+        specifier: file:../../vendor/nobita/nobita-core-0.1.0.tgz
+        version: file:vendor/nobita/nobita-core-0.1.0.tgz
       '@opentelemetry/api':
         specifier: 1.10.0
         version: 1.10.0
@@ -126,6 +134,12 @@ importers:
 
   apps/web:
     dependencies:
+      '@nobita/core':
+        specifier: file:../../vendor/nobita/nobita-core-0.1.0.tgz
+        version: file:vendor/nobita/nobita-core-0.1.0.tgz
+      '@nobita/element':
+        specifier: file:../../vendor/nobita/nobita-element-0.1.0.tgz
+        version: file:vendor/nobita/nobita-element-0.1.0.tgz
       '@timelinekit/core':
         specifier: file:../../vendor/timelinekit/timelinekit-core-0.4.0.tgz
         version: file:vendor/timelinekit/timelinekit-core-0.4.0.tgz
@@ -1021,6 +1035,14 @@ packages:
     engines: {node: '>= 10'}
     cpu: [x64]
     os: [win32]
+
+  '@nobita/core@file:vendor/nobita/nobita-core-0.1.0.tgz':
+    resolution: {integrity: sha512-XF0FUqVAfnuHOwkVKtyoWdzKUN8MH6wOZY3O1feFFo9zFZNL3ak3xZDunlVOQWhi6R2SHlkZoBAxehNZmncgyg==, tarball: file:vendor/nobita/nobita-core-0.1.0.tgz}
+    version: 0.1.0
+
+  '@nobita/element@file:vendor/nobita/nobita-element-0.1.0.tgz':
+    resolution: {integrity: sha512-EIpeDpPIzfTW47u5dGJGurSyeXMV2gJM+KfOwbSxDuVodx1/2M9dVBCht6wXY3M30yYLNICSdj7qIoz7IiM9ow==, tarball: file:vendor/nobita/nobita-element-0.1.0.tgz}
+    version: 0.1.0
 
   '@node-minify/core@10.5.0':
     resolution: {integrity: sha512-duptyliRQY+fXszqbm5CP+NauASUwkOlx/c4bwlT7tj5AQWhG9F26D3bfU/okKto9RDTGJy3cLwPvJC/j9lCkA==}
@@ -3777,6 +3799,12 @@ snapshots:
 
   '@next/swc-win32-x64-msvc@16.4.6':
     optional: true
+
+  '@nobita/core@file:vendor/nobita/nobita-core-0.1.0.tgz': {}
+
+  '@nobita/element@file:vendor/nobita/nobita-element-0.1.0.tgz':
+    dependencies:
+      '@nobita/core': file:vendor/nobita/nobita-core-0.1.0.tgz
 
   '@node-minify/core@10.5.0':
     dependencies:

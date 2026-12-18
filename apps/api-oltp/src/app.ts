@@ -17,6 +17,11 @@ import {
   type ClassificationLabel,
 } from './domain/capabilities.js';
 import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_NOTE_DOC_BYTES,
+  NoteValidationError,
+} from './domain/nobita-note.js';
+import {
   AuditCapacityExceededError,
   type OutboxCapacityPolicy,
 } from './observability/audit-types.js';
@@ -61,6 +66,17 @@ import {
   enforceTenantPolicyUpdate,
 } from './repositories/governance-repository.js';
 import {
+  createFilesNote,
+  getAuthorizedNoteAttachment,
+  getFilesNote,
+  listNoteVersions,
+  NoteVersionConflictError,
+  registerNoteAttachment,
+  restoreNoteVersion,
+  saveFilesNote,
+  softDeleteFilesNote,
+} from './repositories/note-repository.js';
+import {
   deleteTimelineComment,
   editTimelineComment,
   getTimelineSubmissionStatus,
@@ -93,6 +109,10 @@ export interface OltpAppOptions {
   telemetry?: OltpTelemetry;
   retracedPublisher?: RetracedPublisher;
   auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  noteAttachmentStore?: {
+    putObject: (objectKey: string, bytes: Uint8Array, mimeType: string) => Promise<void>;
+    getObject: (objectKey: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  };
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -234,7 +254,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   Variables: { authUser: OltpAuthUser; correlationId: string };
 }> {
   const app = new Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>();
-  const { db, boss, telemetry, retracedPublisher, auditCapacityPolicy } = options;
+  const { db, boss, telemetry, retracedPublisher, auditCapacityPolicy, noteAttachmentStore } =
+    options;
 
   app.onError((err, c) => {
     if (err instanceof AuditCapacityExceededError) {
@@ -248,6 +269,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         503
       );
     }
+    console.error('[api-oltp] unhandled error:', err);
     return c.json({ error: 'Internal Server Error', code: 'INTERNAL_ERROR' }, 500);
   });
 
@@ -1244,6 +1266,463 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         };
       });
       return c.json(diagnostics);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  const recordNoteDenialAndRespond = async (
+    c: {
+      req: { header: (name: string) => string | undefined };
+      get: (key: 'correlationId') => string;
+      json: (data: unknown, status: 403) => Response;
+    },
+    user: { tenantId: string; id: string; email: string },
+    denied: {
+      action: 'note.create.denied' | 'note.update.denied';
+      targetType: 'folder' | 'file';
+      targetId: string;
+      reason: string;
+      message: string;
+    }
+  ) => {
+    await withTenantTransaction(db, user.tenantId, (tx) =>
+      recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: crypto.randomUUID(),
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: c.req.header('x-forwarded-for') ?? undefined,
+        action: denied.action,
+        targetType: denied.targetType,
+        targetId: denied.targetId,
+        status: 'blocked',
+        correlationId: c.get('correlationId') ?? null,
+        metadata: { reason: denied.reason },
+      })
+    );
+    return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
+  };
+
+  app.post('/v1/oltp/notes', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_NOTE_DOC_BYTES + 16_384) {
+      return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
+    }
+    let body: {
+      folderId?: unknown;
+      name?: unknown;
+      doc?: unknown;
+      classification?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+    try {
+      body = JSON.parse(rawText) as {
+        folderId?: unknown;
+        name?: unknown;
+        doc?: unknown;
+        classification?: unknown;
+        idempotencyKey?: unknown;
+      } | null;
+    } catch {
+      body = null;
+    }
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body) ||
+      typeof body.folderId !== 'string' ||
+      !body.folderId.trim() ||
+      typeof body.name !== 'string'
+    ) {
+      return c.json({ error: 'folderId and name are required', code: 'INVALID_REQUEST' }, 400);
+    }
+    let classification: ClassificationLabel | undefined;
+    if (body.classification !== undefined) {
+      if (
+        typeof body.classification !== 'string' ||
+        !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+      ) {
+        return c.json({ error: 'Invalid classification', code: 'INVALID_REQUEST' }, 400);
+      }
+      classification = body.classification as ClassificationLabel;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
+        createFilesNote(
+          tx,
+          user,
+          {
+            folderId: body.folderId as string,
+            name: body.name as string,
+            doc: body.doc,
+            classification,
+            idempotencyKey,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in outcome) {
+        return recordNoteDenialAndRespond(c, user, outcome.denied);
+      }
+      return c.json(outcome, outcome.replayed ? 200 : 201);
+    } catch (err) {
+      if (err instanceof NoteValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/notes/:fileId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    try {
+      const snapshot = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getFilesNote(tx, user, fileId)
+      );
+      return c.json(snapshot);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.put('/v1/oltp/notes/:fileId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_NOTE_DOC_BYTES + 16_384) {
+      return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
+    }
+    let body: {
+      doc?: unknown;
+      expectedVersion?: unknown;
+      comment?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+    try {
+      body = JSON.parse(rawText) as {
+        doc?: unknown;
+        expectedVersion?: unknown;
+        comment?: unknown;
+        idempotencyKey?: unknown;
+      } | null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.doc === undefined) {
+      return c.json({ error: 'doc payload is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    let expectedVersion: number | undefined;
+    if (body.expectedVersion !== undefined) {
+      if (
+        typeof body.expectedVersion !== 'number' ||
+        !Number.isSafeInteger(body.expectedVersion) ||
+        body.expectedVersion < 1
+      ) {
+        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      }
+      expectedVersion = body.expectedVersion;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
+        saveFilesNote(
+          tx,
+          user,
+          {
+            fileId,
+            doc: body.doc,
+            expectedVersion,
+            comment: typeof body.comment === 'string' ? body.comment : undefined,
+            idempotencyKey,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in outcome) {
+        return recordNoteDenialAndRespond(c, user, outcome.denied);
+      }
+      return c.json(outcome);
+    } catch (err) {
+      if (err instanceof NoteVersionConflictError) {
+        return c.json(
+          { error: err.message, code: err.code, ...err.details },
+          409
+        );
+      }
+      if (err instanceof NoteValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/notes/:fileId/versions', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    try {
+      const versions = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listNoteVersions(tx, user, fileId)
+      );
+      return c.json({ versions });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/notes/:fileId/versions/:versionNum/restore', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const targetVersionNum = Number.parseInt(c.req.param('versionNum'), 10);
+    if (!Number.isSafeInteger(targetVersionNum) || targetVersionNum < 1) {
+      return c.json({ error: 'Invalid version number', code: 'INVALID_REQUEST' }, 400);
+    }
+    const rawBody = (await c.req.json().catch(() => ({}))) as {
+      expectedVersion?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+    let expectedVersion: number | undefined;
+    if (rawBody && rawBody.expectedVersion !== undefined) {
+      if (
+        typeof rawBody.expectedVersion !== 'number' ||
+        !Number.isSafeInteger(rawBody.expectedVersion) ||
+        rawBody.expectedVersion < 1
+      ) {
+        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      }
+      expectedVersion = rawBody.expectedVersion;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (rawBody && typeof rawBody.idempotencyKey === 'string'
+        ? rawBody.idempotencyKey.trim()
+        : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
+        restoreNoteVersion(
+          tx,
+          user,
+          {
+            fileId,
+            targetVersionNum,
+            expectedVersion,
+            idempotencyKey,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in outcome) {
+        return recordNoteDenialAndRespond(c, user, outcome.denied);
+      }
+      return c.json(outcome);
+    } catch (err) {
+      if (err instanceof NoteVersionConflictError) {
+        return c.json(
+          { error: err.message, code: err.code, ...err.details },
+          409
+        );
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/v1/oltp/notes/:fileId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, (tx) =>
+        softDeleteFilesNote(
+          tx,
+          user,
+          {
+            fileId,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json(res);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/notes/:fileId/attachments', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!noteAttachmentStore) {
+      return c.json(
+        {
+          error: 'Note attachment storage is not configured',
+          code: 'ATTACHMENT_STORE_UNCONFIGURED',
+        },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const contentType = c.req.header('content-type')?.toLowerCase() ?? '';
+    let declaredMimeType = '';
+    let fileName = c.req.header('x-file-name')?.trim() || 'image';
+    let bytes: Uint8Array;
+
+    if (contentType.startsWith('multipart/form-data')) {
+      const form = await c.req.formData().catch(() => null);
+      const uploaded = form?.get('file');
+      if (!uploaded || typeof uploaded === 'string') {
+        return c.json({ error: 'Multipart file field is required', code: 'INVALID_REQUEST' }, 400);
+      }
+      declaredMimeType = uploaded.type || '';
+      fileName = uploaded.name || fileName;
+      if (uploaded.size > MAX_ATTACHMENT_BYTES) {
+        return c.json(
+          { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      bytes = new Uint8Array(await uploaded.arrayBuffer());
+    } else {
+      declaredMimeType = contentType;
+      const buf = await c.req.arrayBuffer();
+      if (buf.byteLength > MAX_ATTACHMENT_BYTES) {
+        return c.json(
+          { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      bytes = new Uint8Array(buf);
+    }
+
+    try {
+      const record = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const created = await registerNoteAttachment(
+          tx,
+          user,
+          {
+            fileId,
+            fileName,
+            declaredMimeType,
+            bytes,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
+        return created;
+      });
+      return c.json(record, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 415 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/notes/:fileId/attachments/:attachmentId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!noteAttachmentStore) {
+      return c.json(
+        {
+          error: 'Note attachment storage is not configured',
+          code: 'ATTACHMENT_STORE_UNCONFIGURED',
+        },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const attachmentId = c.req.param('attachmentId');
+    try {
+      const record = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getAuthorizedNoteAttachment(tx, user, fileId, attachmentId)
+      );
+      const stored = await noteAttachmentStore.getObject(record.objectKey);
+      if (!stored) {
+        return c.json({ error: 'Attachment payload missing', code: 'NOT_FOUND' }, 404);
+      }
+      return new Response(Buffer.from(stored.bytes), {
+        status: 200,
+        headers: {
+          'Content-Type': stored.mimeType,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cache-Control': 'private, no-store',
+        },
+      });
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(

@@ -110,11 +110,17 @@ workspaceRoutes.post('/copy', async (c) => {
     body.conflictPolicy === 'fail' ? 'fail' : 'rename';
 
   try {
-    const result = await copyWorkspaceItems(c.env.DB, c.env.JOBS_QUEUE, user, {
-      items: body.items,
-      targetParentId,
-      conflictPolicy,
-    });
+    const result = await copyWorkspaceItems(
+      c.env.DB,
+      c.env.JOBS_QUEUE,
+      user,
+      {
+        items: body.items,
+        targetParentId,
+        conflictPolicy,
+      },
+      c.env.BUCKET
+    );
 
     if (!result.queued) {
       await emitTenantSyncSignal(c, {
@@ -153,7 +159,13 @@ workspaceRoutes.post('/duplicate', async (c) => {
   }
 
   try {
-    const result = await duplicateWorkspaceItems(c.env.DB, c.env.JOBS_QUEUE, user, body.items);
+    const result = await duplicateWorkspaceItems(
+      c.env.DB,
+      c.env.JOBS_QUEUE,
+      user,
+      body.items,
+      c.env.BUCKET
+    );
 
     if (!result.queued) {
       await emitTenantSyncSignal(c, {

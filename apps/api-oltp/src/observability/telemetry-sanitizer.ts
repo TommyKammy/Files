@@ -51,6 +51,12 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/audit/viewer-token',
   '/v1/oltp/audit/backlog',
   '/v1/oltp/ops/health',
+  '/v1/oltp/notes',
+  '/v1/oltp/notes/:fileId',
+  '/v1/oltp/notes/:fileId/versions',
+  '/v1/oltp/notes/:fileId/versions/:versionNum/restore',
+  '/v1/oltp/notes/:fileId/attachments',
+  '/v1/oltp/notes/:fileId/attachments/:attachmentId',
 ]);
 
 export type SanitizedTelemetryValue = string | number | boolean;
@@ -160,6 +166,22 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (pathOnly === '/v1/oltp/audit/viewer-token') return '/v1/oltp/audit/viewer-token';
   if (pathOnly === '/v1/oltp/audit/backlog') return '/v1/oltp/audit/backlog';
   if (pathOnly === '/v1/oltp/ops/health') return '/v1/oltp/ops/health';
+  if (pathOnly === '/v1/oltp/notes') return '/v1/oltp/notes';
+  if (/^\/v1\/oltp\/notes\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/notes/:fileId';
+  }
+  if (/^\/v1\/oltp\/notes\/[^/]+\/versions$/.test(pathOnly)) {
+    return '/v1/oltp/notes/:fileId/versions';
+  }
+  if (/^\/v1\/oltp\/notes\/[^/]+\/versions\/[^/]+\/restore$/.test(pathOnly)) {
+    return '/v1/oltp/notes/:fileId/versions/:versionNum/restore';
+  }
+  if (/^\/v1\/oltp\/notes\/[^/]+\/attachments$/.test(pathOnly)) {
+    return '/v1/oltp/notes/:fileId/attachments';
+  }
+  if (/^\/v1\/oltp\/notes\/[^/]+\/attachments\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/notes/:fileId/attachments/:attachmentId';
+  }
 
   return 'other';
 }

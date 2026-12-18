@@ -18,7 +18,7 @@ import {
 } from '@/components/WorkspaceSubViews';
 import type { DragWorkspaceItem } from '@/lib/drag-drop-controller';
 import type { InspectorTab } from '@/lib/files-api/comments-activity';
-import type { OfficeDocumentKind } from '@/lib/files-api/create-office';
+import type { CreateDocumentKind } from '@/lib/files-api/create-office';
 import { IntentPrefetcher } from '@/lib/intent-prefetch';
 import {
   getWorkspaceSyncStore,
@@ -176,7 +176,7 @@ export function WorkspaceFileBrowser() {
     DEFAULT_WORKSPACE_QUICK_FILTER
   );
   const [createOfficeKind, setCreateOfficeKind] =
-    useState<OfficeDocumentKind | null>(null);
+    useState<CreateDocumentKind | null>(null);
 
   useEffect(() => () => prefetcher.cancel(), [prefetcher]);
 

@@ -2,6 +2,7 @@ import { apiFetch } from './core';
 import type { FileItem } from '@/types/files';
 
 export type OfficeDocumentKind = 'docx' | 'xlsx' | 'pptx';
+export type CreateDocumentKind = 'note' | OfficeDocumentKind;
 
 /**
  * Normalizes a user-entered document name so it ends with `.{kind}` (case-insensitive).
