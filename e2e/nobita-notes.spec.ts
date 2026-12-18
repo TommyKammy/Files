@@ -154,7 +154,16 @@ test.describe('Phase 3 Issue 3.1: Nobita Files Notes integration', () => {
 
     await editor.page.getByTestId('note-save-button').click();
     await expect(editor.page.getByTestId('note-conflict-banner')).toBeVisible();
-    await editor.page.getByTestId('note-conflict-reload').click();
+    const [reloadNoteRes] = await Promise.all([
+      editor.page.waitForResponse(
+        (res) =>
+          res.request().method() === 'GET' &&
+          res.url().includes(`/api/notes/${encodeURIComponent(fileId)}`) &&
+          !res.url().includes('/attachments/')
+      ),
+      editor.page.getByTestId('note-conflict-reload').click(),
+    ]);
+    expect(reloadNoteRes.status()).toBe(200);
     await expect(editor.page.getByTestId('note-conflict-banner')).toBeHidden();
     await expect(editor.page.getByTestId('note-status-badge')).toContainText('保存済み (v3)');
 

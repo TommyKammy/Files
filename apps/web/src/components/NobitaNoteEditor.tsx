@@ -377,8 +377,8 @@ export function NobitaNoteEditor({
   const currentVersion = snapshot?.note.currentVersionNum ?? 1;
   const previewOnlyWatermark = !canAccess(
     {
-      capabilities: fileInfo.capabilities,
-      effectiveRole: fileInfo.effectiveRole,
+      capabilities: snapshot?.permissions.capabilities ?? fileInfo.capabilities,
+      effectiveRole: snapshot?.permissions.effectiveRole ?? fileInfo.effectiveRole,
     },
     'item.download'
   );
@@ -509,30 +509,9 @@ export function NobitaNoteEditor({
                 <button
                   type="button"
                   data-testid="note-conflict-reload"
-                  onClick={() => {
-                    if (snapshot && conflict.currentDoc) {
-                      const nextSnap: FilesNoteResponse = {
-                        ...snapshot,
-                        note: {
-                          ...snapshot.note,
-                          currentVersionNum: conflict.currentVersionNum,
-                          doc: conflict.currentDoc,
-                          updatedAt:
-                            conflict.currentUpdatedAt ?? snapshot.note.updatedAt,
-                        },
-                      };
-                      setSnapshot(nextSnap);
-                      setConflict(null);
-                      setSaveState('saved');
-                      applyDocToElement(
-                        conflict.currentDoc as Doc,
-                        !snapshot.permissions.canEdit
-                      );
-                    } else {
-                      void loadNote();
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-amber-900 hover:bg-amber-100"
+                  disabled={loading}
+                  onClick={() => void loadNote()}
+                  className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
                 >
                   <RefreshCw className="h-3 w-3" />
                   最新版を読み込む
@@ -548,6 +527,24 @@ export function NobitaNoteEditor({
                   この内容で上書き保存
                 </button>
               </div>
+            </div>
+          )}
+
+          {loadError && snapshot && !revokedReason && (
+            <div
+              role="alert"
+              data-testid="note-reload-error-banner"
+              className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700"
+            >
+              <span>読み込みエラー: {loadError}</span>
+              <button
+                type="button"
+                data-testid="note-reload-retry-button"
+                onClick={() => void loadNote()}
+                className="rounded-md border border-red-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-red-700 hover:bg-red-50"
+              >
+                再読み込み
+              </button>
             </div>
           )}
 

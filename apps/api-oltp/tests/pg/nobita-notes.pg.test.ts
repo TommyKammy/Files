@@ -683,6 +683,107 @@ describe.skipIf(!ADMIN_URL)(
           .execute();
         expect(rows).toHaveLength(0);
       });
+
+      // 15. Idempotency hashing preserves nested JSON-looking strings verbatim on POST and PUT
+      const jsonTextCreateKey = `json-text-create-${crypto.randomUUID()}`;
+      const jsonTextDocA = {
+        version: 1,
+        title: 'JsonTextNote',
+        blocks: [{ type: 'paragraph', text: '[1, 2]' }],
+      };
+      const jsonTextDocB = {
+        version: 1,
+        title: 'JsonTextNote',
+        blocks: [{ type: 'paragraph', text: '[1,2]' }],
+      };
+
+      const createTextA = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': jsonTextCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'JsonTextNote',
+            doc: jsonTextDocA,
+          }),
+        })
+      );
+      expect(createTextA.status).toBe(201);
+      const createdTextABody = (await createTextA.json()) as {
+        file: { id: string };
+        note: { doc: { blocks: Array<{ text?: string }> } };
+      };
+
+      const replayTextA = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': jsonTextCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'JsonTextNote',
+            doc: jsonTextDocA,
+          }),
+        })
+      );
+      expect(replayTextA.status).toBe(200);
+      expect(((await replayTextA.json()) as { replayed?: boolean }).replayed).toBe(true);
+
+      const conflictTextB = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/notes', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': jsonTextCreateKey }),
+          body: JSON.stringify({
+            folderId: childFolderId,
+            name: 'JsonTextNote',
+            doc: jsonTextDocB,
+          }),
+        })
+      );
+      expect(conflictTextB.status).toBe(409);
+      expect(((await conflictTextB.json()) as { code?: string }).code).toBe(
+        'IDEMPOTENCY_CONFLICT'
+      );
+
+      const jsonTextPutKey = `json-text-put-${crypto.randomUUID()}`;
+      const putTextA = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${createdTextABody.file.id}`, {
+          method: 'PUT',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': jsonTextPutKey }),
+          body: JSON.stringify({
+            doc: { version: 1, title: 'JsonTextNote', blocks: [{ type: 'paragraph', text: '[3, 4]' }] },
+            expectedVersion: 1,
+          }),
+        })
+      );
+      expect(putTextA.status).toBe(200);
+
+      const putReplayA = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${createdTextABody.file.id}`, {
+          method: 'PUT',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': jsonTextPutKey }),
+          body: JSON.stringify({
+            doc: { version: 1, title: 'JsonTextNote', blocks: [{ type: 'paragraph', text: '[3, 4]' }] },
+            expectedVersion: 1,
+          }),
+        })
+      );
+      expect(putReplayA.status).toBe(200);
+      expect(((await putReplayA.json()) as { replayed?: boolean }).replayed).toBe(true);
+
+      const putConflictB = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${createdTextABody.file.id}`, {
+          method: 'PUT',
+          headers: headersFor(tenantA, editorId, { 'Idempotency-Key': jsonTextPutKey }),
+          body: JSON.stringify({
+            doc: { version: 1, title: 'JsonTextNote', blocks: [{ type: 'paragraph', text: '[3,4]' }] },
+            expectedVersion: 1,
+          }),
+        })
+      );
+      expect(putConflictB.status).toBe(409);
+      expect(((await putConflictB.json()) as { code?: string }).code).toBe(
+        'IDEMPOTENCY_CONFLICT'
+      );
     });
   }
 );

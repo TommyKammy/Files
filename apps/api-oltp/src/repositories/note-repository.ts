@@ -120,18 +120,21 @@ export interface NoteAttachmentRecord {
   createdAt: string;
 }
 
-function canonicalizeForHash(value: unknown): unknown {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
+function parseTopLevelDocInput(rawDoc: unknown): unknown {
+  if (typeof rawDoc === 'string') {
+    const trimmed = rawDoc.trim();
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        return canonicalizeForHash(JSON.parse(trimmed));
+        return JSON.parse(trimmed);
       } catch {
-        return value;
+        return rawDoc;
       }
     }
-    return value;
   }
+  return rawDoc;
+}
+
+function canonicalizeForHash(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => canonicalizeForHash(item));
   }
@@ -286,7 +289,9 @@ export async function createFilesNote(
     name: normalizedName,
     classification: input.classification ?? null,
     explicitDocHash:
-      input.doc !== undefined ? hashPayload(canonicalizeForHash(input.doc)) : null,
+      input.doc !== undefined
+        ? hashPayload(canonicalizeForHash(parseTopLevelDocInput(input.doc)))
+        : null,
   });
 
   if (input.idempotencyKey) {
@@ -644,7 +649,7 @@ export async function saveFilesNote(
   const payloadHash = hashPayload({
     fileId: input.fileId,
     expectedVersion: input.expectedVersion ?? null,
-    rawDocHash: hashPayload(canonicalizeForHash(input.doc)),
+    rawDocHash: hashPayload(canonicalizeForHash(parseTopLevelDocInput(input.doc))),
     comment: input.comment ?? null,
   });
 
