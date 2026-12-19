@@ -44,6 +44,9 @@ jobs:
       - name: Verify vendored Nobita tarballs checksum
         run: (cd vendor/nobita && sha256sum -c SHA256SUMS)
 
+      - name: Verify vendored Draflow tarballs checksum
+        run: (cd vendor/draflow && sha256sum -c SHA256SUMS)
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

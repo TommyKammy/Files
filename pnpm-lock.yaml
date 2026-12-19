@@ -10,6 +10,12 @@ overrides:
   '@accesskit/enforcement': file:./vendor/accesskit/accesskit-enforcement-0.0.0.tgz
   '@accesskit/protector-json': file:./vendor/accesskit/accesskit-protector-json-0.0.0.tgz
   '@accesskit/provider-casl': file:./vendor/accesskit/accesskit-provider-casl-0.0.0.tgz
+  '@draflow/core': file:./vendor/draflow/draflow-core-0.1.0.tgz
+  '@draflow/host-command': file:./vendor/draflow/draflow-host-command-0.1.0.tgz
+  '@draflow/human-task': file:./vendor/draflow/draflow-human-task-0.1.0.tgz
+  '@draflow/nodes': file:./vendor/draflow/draflow-nodes-0.1.0.tgz
+  '@draflow/rule-node': file:./vendor/draflow/draflow-rule-node-0.1.0.tgz
+  '@draflow/rules': file:./vendor/draflow/draflow-rules-0.1.0.tgz
   '@nobita/core': file:./vendor/nobita/nobita-core-0.1.0.tgz
   '@nobita/element': file:./vendor/nobita/nobita-element-0.1.0.tgz
   '@timelinekit/core': file:./vendor/timelinekit/timelinekit-core-0.4.0.tgz
@@ -79,6 +85,24 @@ importers:
       '@accesskit/provider-casl':
         specifier: file:../../vendor/accesskit/accesskit-provider-casl-0.0.0.tgz
         version: file:vendor/accesskit/accesskit-provider-casl-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)
+      '@draflow/core':
+        specifier: file:../../vendor/draflow/draflow-core-0.1.0.tgz
+        version: file:vendor/draflow/draflow-core-0.1.0.tgz
+      '@draflow/host-command':
+        specifier: file:../../vendor/draflow/draflow-host-command-0.1.0.tgz
+        version: file:vendor/draflow/draflow-host-command-0.1.0.tgz
+      '@draflow/human-task':
+        specifier: file:../../vendor/draflow/draflow-human-task-0.1.0.tgz
+        version: file:vendor/draflow/draflow-human-task-0.1.0.tgz
+      '@draflow/nodes':
+        specifier: file:../../vendor/draflow/draflow-nodes-0.1.0.tgz
+        version: file:vendor/draflow/draflow-nodes-0.1.0.tgz
+      '@draflow/rule-node':
+        specifier: file:../../vendor/draflow/draflow-rule-node-0.1.0.tgz
+        version: file:vendor/draflow/draflow-rule-node-0.1.0.tgz
+      '@draflow/rules':
+        specifier: file:../../vendor/draflow/draflow-rules-0.1.0.tgz
+        version: file:vendor/draflow/draflow-rules-0.1.0.tgz
       '@hono/node-server':
         specifier: 2.1.13
         version: 2.1.13(hono@4.13.18)
@@ -540,6 +564,30 @@ packages:
 
   '@dotenvx/tooling@1.0.6':
     resolution: {integrity: sha512-d1AhKqlprzjR7+/7YTYbf9lTjeIUxr2WN+gYL5jf9O25wymlVWzuwOujq9IWJOt33sGWcLjr1eswSOmqm4SRMg==}
+
+  '@draflow/core@file:vendor/draflow/draflow-core-0.1.0.tgz':
+    resolution: {integrity: sha512-nCL1RcdhAfZf4LtMAt0svYci/utVPXn5ZwXyHfBoAHvY1aO51SH3U2J1jOJDf9h1wXO/8ucgdNCfB+/LIivLyg==, tarball: file:vendor/draflow/draflow-core-0.1.0.tgz}
+    version: 0.1.0
+
+  '@draflow/host-command@file:vendor/draflow/draflow-host-command-0.1.0.tgz':
+    resolution: {integrity: sha512-dFK2tzLjNk1W6DRyfvCizLpVNi+SOT62ox+pB1OLk2a42dYDIx5A96A7dLGssLbRijeNCvytKjyA/YModg6foA==, tarball: file:vendor/draflow/draflow-host-command-0.1.0.tgz}
+    version: 0.1.0
+
+  '@draflow/human-task@file:vendor/draflow/draflow-human-task-0.1.0.tgz':
+    resolution: {integrity: sha512-T+0ZIgE6UzSbCxuiM6t+Jfy8XAJQhPewymed6FtphbUA4E6jMtanQMBUhCqHG09Dz9zfoDZg0rWFnCqyVjyyLA==, tarball: file:vendor/draflow/draflow-human-task-0.1.0.tgz}
+    version: 0.1.0
+
+  '@draflow/nodes@file:vendor/draflow/draflow-nodes-0.1.0.tgz':
+    resolution: {integrity: sha512-h35ORezruvS6NlW5M1hMBf3JePomXnoN+6jNKSLmEq9tdmBHnnFTfmQsu66Ent9Cgc9Exp0cUfStWTUTcMhnbA==, tarball: file:vendor/draflow/draflow-nodes-0.1.0.tgz}
+    version: 0.1.0
+
+  '@draflow/rule-node@file:vendor/draflow/draflow-rule-node-0.1.0.tgz':
+    resolution: {integrity: sha512-1kTpmu1W7avy7FhPP40wE9g7T1nRzfMzTt0jWLSoI7Mp6VhtcEEp0fqBTvNv+oXh7IsZqISpVgPwRPHU8Zi0AQ==, tarball: file:vendor/draflow/draflow-rule-node-0.1.0.tgz}
+    version: 0.1.0
+
+  '@draflow/rules@file:vendor/draflow/draflow-rules-0.1.0.tgz':
+    resolution: {integrity: sha512-+DMLbpRFAhOpBiQ5ucH1fDkGx2+MMV+Bc87xTSrnWFbMtdJslBb6YKioipY+BdLQTAKzMn+nGYsGtsx0WhB9eQ==, tarball: file:vendor/draflow/draflow-rules-0.1.0.tgz}
+    version: 0.1.0
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
@@ -3480,6 +3528,27 @@ snapshots:
       '@dotenvx/tooling': 1.0.6
 
   '@dotenvx/tooling@1.0.6': {}
+
+  '@draflow/core@file:vendor/draflow/draflow-core-0.1.0.tgz': {}
+
+  '@draflow/host-command@file:vendor/draflow/draflow-host-command-0.1.0.tgz':
+    dependencies:
+      '@draflow/core': file:vendor/draflow/draflow-core-0.1.0.tgz
+
+  '@draflow/human-task@file:vendor/draflow/draflow-human-task-0.1.0.tgz':
+    dependencies:
+      '@draflow/core': file:vendor/draflow/draflow-core-0.1.0.tgz
+
+  '@draflow/nodes@file:vendor/draflow/draflow-nodes-0.1.0.tgz':
+    dependencies:
+      '@draflow/core': file:vendor/draflow/draflow-core-0.1.0.tgz
+
+  '@draflow/rule-node@file:vendor/draflow/draflow-rule-node-0.1.0.tgz':
+    dependencies:
+      '@draflow/core': file:vendor/draflow/draflow-core-0.1.0.tgz
+      '@draflow/rules': file:vendor/draflow/draflow-rules-0.1.0.tgz
+
+  '@draflow/rules@file:vendor/draflow/draflow-rules-0.1.0.tgz': {}
 
   '@emnapi/core@2.0.0-beta.2':
     dependencies:

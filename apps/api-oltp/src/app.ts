@@ -66,6 +66,16 @@ import {
   enforceTenantPolicyUpdate,
 } from './repositories/governance-repository.js';
 import {
+  cancelGovernanceOperation,
+  decideGovernanceApproval,
+  getGovernanceOperation,
+  listGovernanceApprovals,
+  publishGovernanceRule,
+  publishGovernanceWorkflow,
+  triggerGovernanceEvent,
+} from './repositories/draflow-governance-repository.js';
+import type { GovernanceApprovalStatus } from './db/types.js';
+import {
   createFilesNote,
   getAuthorizedNoteAttachment,
   getFilesNote,
@@ -1723,6 +1733,295 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           'Cache-Control': 'private, no-store',
         },
       });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/rules', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as { rule?: unknown } | null;
+    if (!body || body.rule === undefined) {
+      return c.json({ error: 'rule payload is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        publishGovernanceRule(
+          tx,
+          user,
+          {
+            rule: body.rule,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/workflows', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        publishGovernanceWorkflow(
+          tx,
+          user,
+          {
+            definitionId: body.definitionId,
+            revision: body.revision,
+            name: body.name,
+            triggerEvent: body.triggerEvent,
+            pinnedRuleId: body.pinnedRuleId,
+            pinnedRuleRevision: body.pinnedRuleRevision,
+            approvalPolicyId: body.approvalPolicyId,
+            approvalPolicyRevision: body.approvalPolicyRevision,
+            autoCommitWhenUnmatched: body.autoCommitWhenUnmatched,
+            workflow: body.workflow,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/events', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key') ??
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined);
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        triggerGovernanceEvent(
+          tx,
+          user,
+          {
+            idempotencyKey,
+            triggerEvent: body.triggerEvent,
+            targetFileId: body.targetFileId,
+            purpose: body.purpose,
+            actionPayload: body.actionPayload,
+            eventFacts: body.eventFacts,
+            definitionId: body.definitionId,
+            definitionRevision: body.definitionRevision,
+            approvalTtlSeconds: body.approvalTtlSeconds,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, result.replayed ? 200 : 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/operations/:operationId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const operationId = c.req.param('operationId');
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getGovernanceOperation(tx, user, operationId)
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/operations/:operationId/cancel', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const operationId = c.req.param('operationId');
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        cancelGovernanceOperation(
+          tx,
+          user,
+          {
+            operationId,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/approvals', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const rawStatus = c.req.query('status');
+    const validStatuses = new Set<GovernanceApprovalStatus>([
+      'pending',
+      'approved',
+      'rejected',
+      'expired',
+      'canceled',
+    ]);
+    let status: GovernanceApprovalStatus | undefined;
+    if (rawStatus !== undefined && rawStatus !== '') {
+      if (!validStatuses.has(rawStatus as GovernanceApprovalStatus)) {
+        return c.json({ error: 'Invalid status filter', code: 'INVALID_REQUEST' }, 400);
+      }
+      status = rawStatus as GovernanceApprovalStatus;
+    }
+    const rawLimit = c.req.query('limit');
+    const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listGovernanceApprovals(tx, user, {
+          status,
+          limit: limit && Number.isFinite(limit) ? limit : undefined,
+        })
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/approvals/:requestId/decide', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const requestId = c.req.param('requestId');
+    const body = (await c.req.json().catch(() => null)) as {
+      decision?: unknown;
+      reason?: unknown;
+    } | null;
+    if (!body || (body.decision !== 'approved' && body.decision !== 'rejected')) {
+      return c.json(
+        { error: 'decision must be "approved" or "rejected"', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const decision = body.decision;
+    if (body.reason !== undefined && body.reason !== null && body.reason !== 'returned') {
+      return c.json(
+        { error: 'reason may only be "returned" when rejecting', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const reason = body.reason === 'returned' ? 'returned' : undefined;
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        decideGovernanceApproval(
+          tx,
+          user,
+          {
+            requestId,
+            decision,
+            reason,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      if (result.expired) {
+        return c.json(
+          {
+            error: 'Approval request expired before decision',
+            code: 'APPROVAL_EXPIRED',
+            ...result,
+          },
+          409
+        );
+      }
+      return c.json(result, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(

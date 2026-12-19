@@ -1,0 +1,741 @@
+import crypto from 'node:crypto';
+import {
+  assertValidWorkflow,
+  ExecutionEngine,
+  NodeRegistry,
+  type Checkpoint,
+  type ExecutionPersistence,
+  type JsonObject,
+  type RunResult,
+  type SuspensionRequest,
+  type WaitResult,
+  type Workflow,
+} from '@draflow/core';
+import {
+  HOST_COMMAND_NODE_TYPE,
+  HOST_COMMAND_WAIT_KIND,
+  hostCommandNode,
+  parseHostCommandWaitRequest,
+  type HostCommandOutcome,
+  type HostCommandWaitRequest,
+} from '@draflow/host-command';
+import {
+  APPROVAL_NODE_TYPE,
+  APPROVAL_WAIT_KIND,
+  approvalNode,
+  parseApprovalWaitRequest,
+  type ApprovalDecision,
+  type ApprovalWaitRequest,
+} from '@draflow/human-task';
+import { manualTriggerNode, noOpNode } from '@draflow/nodes';
+import {
+  RULE_EVALUATE_NODE_TYPE,
+  createRuleEvaluateNode,
+  type RuleReference,
+  type RuleResolver,
+} from '@draflow/rule-node';
+import {
+  validateRuleDefinition,
+  type ResolvedRuleDefinition,
+  type RuleDefinition,
+} from '@draflow/rules';
+import type {
+  FileShareScope,
+  GovernanceApprovalStatus,
+  GovernancePurpose,
+  GovernanceTriggerEvent,
+} from '../db/types.js';
+import { OltpDomainError } from '../repositories/folder-repository.js';
+
+export const GOVERNANCE_APPROVAL_STEP_ID = 'governance_approval';
+export const GOVERNANCE_COMMIT_COMMAND_TYPE = 'files.governance.commit';
+export const GOVERNANCE_COMMIT_STEP_ID = 'commit_business_action';
+
+export const GOVERNANCE_ALLOWED_NODE_TYPES = new Set([
+  manualTriggerNode.type,
+  noOpNode.type,
+  RULE_EVALUATE_NODE_TYPE,
+  APPROVAL_NODE_TYPE,
+  HOST_COMMAND_NODE_TYPE,
+]);
+
+const TRIGGER_EVENTS = new Set<GovernanceTriggerEvent>([
+  'file.uploaded',
+  'dlp.scan_completed',
+  'file.classification_changed',
+  'file.share_requested',
+]);
+
+const PURPOSES = new Set<GovernancePurpose>(['move', 'tag', 'share_allow', 'quarantine']);
+const SHARE_SCOPES = new Set<FileShareScope>([
+  'internal_link',
+  'external_partner',
+  'company_read',
+]);
+
+const TAG_RE = /^[a-zA-Z0-9_.:-]{1,48}$/;
+const ID_RE = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+export type GovernanceActionPayload =
+  | { targetFolderId: string }
+  | { tags: string[] }
+  | { scope: FileShareScope; expiresInHours?: number }
+  | { targetFolderId?: string; reasonCode?: string };
+
+export type GovernanceEventFacts = Record<string, string | number | boolean | null>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Deterministic JSON serialization that sorts object keys recursively without
+ * altering or re-parsing nested string values.
+ */
+export function canonicalJsonStringify(value: unknown): string {
+  const normalize = (v: unknown): unknown => {
+    if (Array.isArray(v)) {
+      return v.map((item) => normalize(item));
+    }
+    if (isPlainObject(v)) {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(v).sort()) {
+        const entry = v[key];
+        if (entry !== undefined) {
+          sorted[key] = normalize(entry);
+        }
+      }
+      return sorted;
+    }
+    return v;
+  };
+  return JSON.stringify(normalize(value));
+}
+
+export function computeCanonicalDigest(value: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(canonicalJsonStringify(value))
+    .digest('hex');
+}
+
+export interface ApprovalReceiptBindingInput {
+  tenantId: string;
+  operationId: string;
+  approvalStepId: string;
+  occurrence: number;
+  definitionId: string;
+  definitionRevision: number;
+  targetType: 'file';
+  targetId: string;
+  targetVersion: string;
+  purpose: GovernancePurpose;
+  decidedBy: string;
+  status: GovernanceApprovalStatus;
+  decisionReason?: string | null;
+}
+
+export function computeApprovalReceiptDigest(input: ApprovalReceiptBindingInput): string {
+  return computeCanonicalDigest({
+    schema: 'files.governance.approval_receipt/v1',
+    tenantId: input.tenantId,
+    operationId: input.operationId,
+    approvalStepId: input.approvalStepId,
+    occurrence: input.occurrence,
+    definitionId: input.definitionId,
+    definitionRevision: input.definitionRevision,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    targetVersion: String(input.targetVersion),
+    purpose: input.purpose,
+    decidedBy: input.decidedBy,
+    status: input.status,
+    decisionReason: input.decisionReason ?? null,
+  });
+}
+
+export function assertGovernanceTriggerEvent(raw: unknown): GovernanceTriggerEvent {
+  if (typeof raw !== 'string' || !TRIGGER_EVENTS.has(raw as GovernanceTriggerEvent)) {
+    throw new OltpDomainError(
+      'INVALID_TRIGGER_EVENT',
+      400,
+      `triggerEvent must be one of: ${[...TRIGGER_EVENTS].join(', ')}`
+    );
+  }
+  return raw as GovernanceTriggerEvent;
+}
+
+export function assertGovernancePurpose(raw: unknown): GovernancePurpose {
+  if (typeof raw !== 'string' || !PURPOSES.has(raw as GovernancePurpose)) {
+    throw new OltpDomainError(
+      'INVALID_PURPOSE',
+      400,
+      `purpose must be one of: ${[...PURPOSES].join(', ')}`
+    );
+  }
+  return raw as GovernancePurpose;
+}
+
+export function assertGovernanceId(raw: unknown, fieldName: string): string {
+  if (typeof raw !== 'string' || !ID_RE.test(raw.trim())) {
+    throw new OltpDomainError(
+      'INVALID_REQUEST',
+      400,
+      `${fieldName} must match ${ID_RE.source}`
+    );
+  }
+  return raw.trim();
+}
+
+export function validateGovernanceActionPayload(
+  purpose: GovernancePurpose,
+  raw: unknown
+): GovernanceActionPayload {
+  if (!isPlainObject(raw)) {
+    throw new OltpDomainError('INVALID_ACTION_PAYLOAD', 400, 'actionPayload must be an object');
+  }
+  const keys = Object.keys(raw);
+  switch (purpose) {
+    case 'move': {
+      if (keys.length !== 1 || keys[0] !== 'targetFolderId') {
+        throw new OltpDomainError(
+          'INVALID_ACTION_PAYLOAD',
+          400,
+          'move actionPayload must contain only targetFolderId'
+        );
+      }
+      const targetFolderId = raw.targetFolderId;
+      if (typeof targetFolderId !== 'string' || targetFolderId.trim().length === 0) {
+        throw new OltpDomainError(
+          'INVALID_ACTION_PAYLOAD',
+          400,
+          'targetFolderId must be a non-empty string'
+        );
+      }
+      return { targetFolderId: targetFolderId.trim() };
+    }
+    case 'tag': {
+      if (keys.length !== 1 || keys[0] !== 'tags' || !Array.isArray(raw.tags)) {
+        throw new OltpDomainError(
+          'INVALID_ACTION_PAYLOAD',
+          400,
+          'tag actionPayload must contain only tags array'
+        );
+      }
+      if (raw.tags.length < 1 || raw.tags.length > 10) {
+        throw new OltpDomainError(
+          'INVALID_ACTION_PAYLOAD',
+          400,
+          'tags must contain between 1 and 10 entries'
+        );
+      }
+      const dedup = new Set<string>();
+      for (const entry of raw.tags) {
+        if (typeof entry !== 'string' || !TAG_RE.test(entry.trim())) {
+          throw new OltpDomainError(
+            'INVALID_ACTION_PAYLOAD',
+            400,
+            'Each tag must match ^[a-zA-Z0-9_.:-]{1,48}$'
+          );
+        }
+        dedup.add(entry.trim());
+      }
+      return { tags: [...dedup] };
+    }
+    case 'share_allow': {
+      for (const k of keys) {
+        if (k !== 'scope' && k !== 'expiresInHours') {
+          throw new OltpDomainError(
+            'INVALID_ACTION_PAYLOAD',
+            400,
+            `Unexpected field in share_allow actionPayload: ${k}`
+          );
+        }
+      }
+      if (typeof raw.scope !== 'string' || !SHARE_SCOPES.has(raw.scope as FileShareScope)) {
+        throw new OltpDomainError(
+          'INVALID_ACTION_PAYLOAD',
+          400,
+          `scope must be one of: ${[...SHARE_SCOPES].join(', ')}`
+        );
+      }
+      const out: { scope: FileShareScope; expiresInHours?: number } = {
+        scope: raw.scope as FileShareScope,
+      };
+      if (raw.expiresInHours !== undefined) {
+        if (
+          typeof raw.expiresInHours !== 'number' ||
+          !Number.isSafeInteger(raw.expiresInHours) ||
+          raw.expiresInHours < 1 ||
+          raw.expiresInHours > 8760
+        ) {
+          throw new OltpDomainError(
+            'INVALID_ACTION_PAYLOAD',
+            400,
+            'expiresInHours must be an integer between 1 and 8760'
+          );
+        }
+        out.expiresInHours = raw.expiresInHours;
+      }
+      return out;
+    }
+    case 'quarantine': {
+      for (const k of keys) {
+        if (k !== 'targetFolderId' && k !== 'reasonCode') {
+          throw new OltpDomainError(
+            'INVALID_ACTION_PAYLOAD',
+            400,
+            `Unexpected field in quarantine actionPayload: ${k}`
+          );
+        }
+      }
+      const out: { targetFolderId?: string; reasonCode?: string } = {};
+      if (raw.targetFolderId !== undefined) {
+        if (typeof raw.targetFolderId !== 'string' || raw.targetFolderId.trim().length === 0) {
+          throw new OltpDomainError(
+            'INVALID_ACTION_PAYLOAD',
+            400,
+            'targetFolderId must be a non-empty string'
+          );
+        }
+        out.targetFolderId = raw.targetFolderId.trim();
+      }
+      if (raw.reasonCode !== undefined) {
+        if (typeof raw.reasonCode !== 'string' || !ID_RE.test(raw.reasonCode.trim())) {
+          throw new OltpDomainError(
+            'INVALID_ACTION_PAYLOAD',
+            400,
+            'reasonCode must be a bounded identifier string'
+          );
+        }
+        out.reasonCode = raw.reasonCode.trim();
+      }
+      return out;
+    }
+  }
+}
+
+export function validateGovernanceEventFacts(raw: unknown): GovernanceEventFacts {
+  if (raw === undefined || raw === null) {
+    return {};
+  }
+  if (!isPlainObject(raw)) {
+    throw new OltpDomainError('INVALID_EVENT_FACTS', 400, 'eventFacts must be a plain object');
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > 32) {
+    throw new OltpDomainError('INVALID_EVENT_FACTS', 400, 'eventFacts supports at most 32 keys');
+  }
+  const out: GovernanceEventFacts = {};
+  for (const [key, value] of entries) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new OltpDomainError('INVALID_EVENT_FACTS', 400, 'Disallowed eventFacts key');
+    }
+    if (value === null || typeof value === 'boolean') {
+      out[key] = value;
+    } else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) {
+        throw new OltpDomainError('INVALID_EVENT_FACTS', 400, `Non-finite number for ${key}`);
+      }
+      out[key] = value;
+    } else if (typeof value === 'string') {
+      if (value.length > 256) {
+        throw new OltpDomainError('INVALID_EVENT_FACTS', 400, `eventFacts.${key} exceeds 256 chars`);
+      }
+      out[key] = value;
+    } else {
+      throw new OltpDomainError(
+        'INVALID_EVENT_FACTS',
+        400,
+        `eventFacts.${key} must be a scalar value`
+      );
+    }
+  }
+  return out;
+}
+
+export function validateAndFreezeRuleDefinition(rawRule: unknown): {
+  definition: RuleDefinition;
+  contentDigest: string;
+} {
+  if (!isPlainObject(rawRule)) {
+    throw new OltpDomainError(
+      'INVALID_RULE_DEFINITION',
+      422,
+      'Rule definition must be a plain JSON object'
+    );
+  }
+  const candidate = rawRule as unknown as RuleDefinition;
+  const contentDigest = computeCanonicalDigest(candidate);
+  const checked = validateRuleDefinition(toResolvedRuleDefinition(candidate, contentDigest));
+  if (!checked.ok) {
+    const summary = checked.issues
+      .slice(0, 5)
+      .map((i) => `${i.code}@${i.path}: ${i.reason}`)
+      .join('; ');
+    throw new OltpDomainError(
+      'INVALID_RULE_DEFINITION',
+      422,
+      `Invalid Draflow rule definition: ${summary}`
+    );
+  }
+  return { definition: candidate, contentDigest };
+}
+
+export function toResolvedRuleDefinition(
+  definition: RuleDefinition,
+  contentDigest: string
+): ResolvedRuleDefinition {
+  return {
+    definition,
+    contentDigest,
+    dependencies: [],
+  };
+}
+
+export function createGovernanceNodeRegistry(ruleResolver: RuleResolver): NodeRegistry {
+  const registry = new NodeRegistry();
+  registry.register(manualTriggerNode);
+  registry.register(noOpNode);
+  registry.register(createRuleEvaluateNode({ resolve: ruleResolver }));
+  registry.register(approvalNode);
+  registry.register(hostCommandNode);
+  return registry;
+}
+
+export function assertGovernanceWorkflowAllowed(
+  workflow: Workflow,
+  registry: NodeRegistry
+): void {
+  if (workflow.pinData && Object.keys(workflow.pinData).length > 0) {
+    throw new OltpDomainError(
+      'PIN_DATA_FORBIDDEN',
+      422,
+      'pinData is strictly forbidden in governance workflows'
+    );
+  }
+  for (const node of workflow.nodes) {
+    if (!GOVERNANCE_ALLOWED_NODE_TYPES.has(node.type)) {
+      throw new OltpDomainError(
+        'DISALLOWED_WORKFLOW_NODE',
+        422,
+        `Node type "${node.type}" is not permitted in governance workflows`
+      );
+    }
+  }
+  assertValidWorkflow(workflow, registry);
+}
+
+export interface BuildGovernanceWorkflowInput {
+  definitionId: string;
+  revision: number;
+  name: string;
+  pinnedRuleId: string;
+  pinnedRuleRevision: number;
+  pinnedRuleContentDigest: string;
+  approvalPolicyId: string;
+  approvalPolicyRevision: number;
+  autoCommitWhenUnmatched: boolean;
+}
+
+export function buildGovernanceWorkflowDefinition(
+  input: BuildGovernanceWorkflowInput
+): { workflow: Workflow; contentDigest: string } {
+  const connections: Workflow['connections'] = [
+    {
+      id: 'c_trigger_rule',
+      from: { node: 'trigger', port: 'main', index: 0 },
+      to: { node: 'rule_eval', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_rule_matched_approval',
+      from: { node: 'rule_eval', port: 'main', index: 0 },
+      to: { node: 'approval', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_rule_unmatched',
+      from: { node: 'rule_eval', port: 'main', index: 1 },
+      to: {
+        node: input.autoCommitWhenUnmatched ? 'commit_cmd' : 'done',
+        port: 'main',
+        index: 0,
+      },
+    },
+    {
+      id: 'c_approval_approved_commit',
+      from: { node: 'approval', port: 'main', index: 0 },
+      to: { node: 'commit_cmd', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_approval_rejected_done',
+      from: { node: 'approval', port: 'main', index: 1 },
+      to: { node: 'done', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_approval_expired_done',
+      from: { node: 'approval', port: 'main', index: 2 },
+      to: { node: 'done', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_approval_canceled_done',
+      from: { node: 'approval', port: 'main', index: 3 },
+      to: { node: 'done', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_commit_succeeded_done',
+      from: { node: 'commit_cmd', port: 'main', index: 0 },
+      to: { node: 'done', port: 'main', index: 0 },
+    },
+    {
+      id: 'c_commit_refused_done',
+      from: { node: 'commit_cmd', port: 'main', index: 1 },
+      to: { node: 'done', port: 'main', index: 0 },
+    },
+  ];
+
+  const workflow: Workflow = {
+    schema: 'draflow/v1',
+    id: `${input.definitionId}@r${input.revision}`,
+    name: input.name,
+    settings: {
+      joinOrder: 'id-v1',
+      saveExecutionData: 'all',
+    },
+    nodes: [
+      {
+        id: 'trigger',
+        type: manualTriggerNode.type,
+        typeVersion: manualTriggerNode.version,
+        name: 'Governance Trigger',
+        position: { x: 0, y: 0 },
+        parameters: {},
+      },
+      {
+        id: 'rule_eval',
+        type: RULE_EVALUATE_NODE_TYPE,
+        typeVersion: 1,
+        name: 'Evaluate Governance Rule',
+        position: { x: 240, y: 0 },
+        parameters: {
+          ruleId: input.pinnedRuleId,
+          revision: input.pinnedRuleRevision,
+          contentDigest: input.pinnedRuleContentDigest,
+          inputs: {},
+          trace: 'conditions',
+          resultField: 'rule',
+        },
+      },
+      {
+        id: 'approval',
+        type: APPROVAL_NODE_TYPE,
+        typeVersion: 1,
+        name: 'Human Approval',
+        position: { x: 480, y: -80 },
+        parameters: {
+          operationId: '={{ $json.operationId }}',
+          approvalStepId: GOVERNANCE_APPROVAL_STEP_ID,
+          policyId: input.approvalPolicyId,
+          policyRevision: input.approvalPolicyRevision,
+          occurrence: 1,
+        },
+      },
+      {
+        id: 'commit_cmd',
+        type: HOST_COMMAND_NODE_TYPE,
+        typeVersion: 1,
+        name: 'Host Business Commit',
+        position: { x: 740, y: -80 },
+        parameters: {
+          commandType: GOVERNANCE_COMMIT_COMMAND_TYPE,
+          step: GOVERNANCE_COMMIT_STEP_ID,
+          operationId: '={{ $json.operationId }}',
+          input: {},
+        },
+      },
+      {
+        id: 'done',
+        type: noOpNode.type,
+        typeVersion: noOpNode.version,
+        name: 'Done',
+        position: { x: 980, y: 0 },
+        parameters: {},
+      },
+    ],
+    connections,
+  };
+
+  const registry = createGovernanceNodeRegistry(() => undefined);
+  assertGovernanceWorkflowAllowed(workflow, registry);
+  const contentDigest = computeCanonicalDigest(workflow);
+  return { workflow, contentDigest };
+}
+
+export interface DraflowStepResult {
+  runResult: RunResult;
+  checkpoint: Checkpoint | null;
+  waitKind: 'approval' | 'command' | null;
+  approvalWait: ApprovalWaitRequest | null;
+  commandWait: HostCommandWaitRequest | null;
+  ruleEvidence: Record<string, unknown> | null;
+}
+
+function extractSafeRuleEvidence(runResult: RunResult): Record<string, unknown> | null {
+  const tasks = runResult.runData?.rule_eval;
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    return null;
+  }
+  const last = tasks[tasks.length - 1];
+  const main = last?.output?.main;
+  if (!Array.isArray(main)) {
+    return null;
+  }
+  const matchedItems = main[0];
+  const unmatchedItems = main[1];
+  const matched = Array.isArray(matchedItems) && matchedItems.length > 0;
+  const sampleItem = matched ? matchedItems[0] : unmatchedItems?.[0];
+  const ruleOut =
+    sampleItem?.json && isPlainObject(sampleItem.json.rule)
+      ? (sampleItem.json.rule as Record<string, unknown>)
+      : null;
+  return {
+    matched,
+    status: ruleOut?.status ?? (matched ? 'matched' : 'notMatched'),
+    ruleId:
+      ruleOut?.rule && isPlainObject(ruleOut.rule) ? ruleOut.rule.id ?? null : null,
+    revision:
+      ruleOut?.rule && isPlainObject(ruleOut.rule)
+        ? ruleOut.rule.revision ?? null
+        : null,
+    contentDigest:
+      ruleOut?.rule && isPlainObject(ruleOut.rule)
+        ? ruleOut.rule.contentDigest ?? null
+        : null,
+  };
+}
+
+export async function runDraflowStep(options: {
+  runId: string;
+  workflow: Workflow;
+  resolveRule: (ref: RuleReference) => ResolvedRuleDefinition | undefined | Promise<ResolvedRuleDefinition | undefined>;
+  triggerPayload?: JsonObject;
+  checkpoint?: Checkpoint;
+  resume?: WaitResult;
+  pinData?: Workflow['pinData'];
+}): Promise<DraflowStepResult> {
+  const registry = createGovernanceNodeRegistry(async (ref) => options.resolveRule(ref));
+  assertGovernanceWorkflowAllowed(options.workflow, registry);
+
+  let suspendedCheckpoint: Checkpoint | null = null;
+  let suspensionRequest: SuspensionRequest | null = null;
+
+  const persistence: ExecutionPersistence = {
+    checkpoint: options.checkpoint,
+    resume: options.resume,
+    suspend(state, request) {
+      suspendedCheckpoint = structuredClone(state);
+      suspensionRequest = structuredClone(request);
+    },
+  };
+
+  const engine = new ExecutionEngine({
+    registry,
+    persistence,
+  });
+
+  const handle = engine.run(options.workflow, {
+    runId: options.runId,
+    mode: 'trigger',
+    pinData: options.pinData,
+    triggerData:
+      options.checkpoint || !options.triggerPayload
+        ? undefined
+        : { main: [[{ json: options.triggerPayload }]] },
+  });
+
+  const runResult = await handle.done;
+
+  let waitKind: 'approval' | 'command' | null = null;
+  let approvalWait: ApprovalWaitRequest | null = null;
+  let commandWait: HostCommandWaitRequest | null = null;
+
+  const req = suspensionRequest as SuspensionRequest | null;
+  if (req && req.mode === 'host') {
+    if (req.kind === APPROVAL_WAIT_KIND) {
+      const parsed = parseApprovalWaitRequest(req.request);
+      if (!parsed.ok) {
+        throw new OltpDomainError(
+          'INVALID_WORKFLOW_STATE',
+          500,
+          `Invalid approval wait request: ${parsed.reason}`
+        );
+      }
+      waitKind = 'approval';
+      approvalWait = parsed.request;
+    } else if (req.kind === HOST_COMMAND_WAIT_KIND) {
+      const parsed = parseHostCommandWaitRequest(req.request);
+      if (!parsed.ok) {
+        throw new OltpDomainError(
+          'INVALID_WORKFLOW_STATE',
+          500,
+          `Invalid host command wait request: ${parsed.reason}`
+        );
+      }
+      waitKind = 'command';
+      commandWait = parsed.request;
+    } else {
+      throw new OltpDomainError(
+        'UNSUPPORTED_WAIT_KIND',
+        500,
+        `Unsupported Draflow host wait kind: ${req.kind}`
+      );
+    }
+  }
+
+  return {
+    runResult,
+    checkpoint: suspendedCheckpoint,
+    waitKind,
+    approvalWait,
+    commandWait,
+    ruleEvidence: extractSafeRuleEvidence(runResult),
+  };
+}
+
+export function buildApprovalResumeData(decision: ApprovalDecision): JsonObject {
+  return {
+    requestId: decision.requestId,
+    operationId: decision.operationId,
+    approvalStepId: decision.approvalStepId,
+    occurrence: decision.occurrence,
+    result: decision.result,
+    decidedAt: decision.decidedAt,
+    recordRef: decision.recordRef,
+    ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+  };
+}
+
+export function buildHostCommandResumeData(params: {
+  commandId: string;
+  type: string;
+  step: string;
+  operationId: string;
+  outcome: Exclude<HostCommandOutcome, { status: 'retryable' }>;
+}): JsonObject {
+  return {
+    commandId: params.commandId,
+    type: params.type,
+    step: params.step,
+    operationId: params.operationId,
+    outcome:
+      params.outcome.status === 'succeeded'
+        ? {
+            status: 'succeeded',
+            data: params.outcome.data,
+            replayed: params.outcome.replayed,
+          }
+        : {
+            status: 'refused',
+            reason: params.outcome.reason,
+          },
+  };
+}

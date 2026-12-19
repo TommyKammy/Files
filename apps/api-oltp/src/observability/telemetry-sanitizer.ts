@@ -47,6 +47,13 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/timeline/submissions/:submissionId',
   '/v1/oltp/governance/tenant-policy',
   '/v1/oltp/governance/dlp-rules/:ruleId',
+  '/v1/oltp/governance/rules',
+  '/v1/oltp/governance/workflows',
+  '/v1/oltp/governance/events',
+  '/v1/oltp/governance/operations/:operationId',
+  '/v1/oltp/governance/operations/:operationId/cancel',
+  '/v1/oltp/governance/approvals',
+  '/v1/oltp/governance/approvals/:requestId/decide',
   '/v1/oltp/audit/events',
   '/v1/oltp/audit/viewer-token',
   '/v1/oltp/audit/backlog',
@@ -161,6 +168,27 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/v1\/oltp\/governance\/dlp-rules\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/governance/dlp-rules/:ruleId';
+  }
+  if (pathOnly === '/v1/oltp/governance/rules') {
+    return '/v1/oltp/governance/rules';
+  }
+  if (pathOnly === '/v1/oltp/governance/workflows') {
+    return '/v1/oltp/governance/workflows';
+  }
+  if (pathOnly === '/v1/oltp/governance/events') {
+    return '/v1/oltp/governance/events';
+  }
+  if (/^\/v1\/oltp\/governance\/operations\/[^/]+\/cancel$/.test(pathOnly)) {
+    return '/v1/oltp/governance/operations/:operationId/cancel';
+  }
+  if (/^\/v1\/oltp\/governance\/operations\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/governance/operations/:operationId';
+  }
+  if (pathOnly === '/v1/oltp/governance/approvals') {
+    return '/v1/oltp/governance/approvals';
+  }
+  if (/^\/v1\/oltp\/governance\/approvals\/[^/]+\/decide$/.test(pathOnly)) {
+    return '/v1/oltp/governance/approvals/:requestId/decide';
   }
   if (pathOnly === '/v1/oltp/audit/events') return '/v1/oltp/audit/events';
   if (pathOnly === '/v1/oltp/audit/viewer-token') return '/v1/oltp/audit/viewer-token';
