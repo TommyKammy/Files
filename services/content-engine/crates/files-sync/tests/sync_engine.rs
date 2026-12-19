@@ -59,6 +59,7 @@ struct MockState {
     force_403: bool,
     force_403_unverified: bool,
     force_download_403_and_remove: Option<String>,
+    force_download_403_keep_visible: Option<String>,
     force_commit_conflict: bool,
     tenant_id: Option<String>,
     principal_id: Option<String>,
@@ -549,6 +550,19 @@ async fn handle_download_chunk(
             Json(serde_json::json!({ "code": "FILE_QUARANTINED", "error": "file revoked" })),
         )
             .into_response();
+    }
+    if s.force_download_403_keep_visible.is_some() {
+        let target_rel = s.force_download_403_keep_visible.clone().unwrap();
+        if let Some(rf) = s.files.get(&target_rel) {
+            if rf.file_id == file_id {
+                s.force_download_403_keep_visible = None;
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "code": "DLP_BLOCKED", "error": "temporarily blocked" })),
+                )
+                    .into_response();
+            }
+        }
     }
     let f = match s.files.values().find(|x| x.file_id == file_id) {
         Some(x) => x,
@@ -1182,4 +1196,89 @@ async fn file_level_403_refreshes_visibility_and_purges_only_revoked_file() {
     assert_eq!(s2.deleted_local, 1);
     assert!(!dir.path().join("drop.txt").exists());
     assert!(dir.path().join("stay.txt").exists());
+}
+
+#[tokio::test]
+async fn directory_target_collision_preserves_directory_and_continues_sync() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("ok.txt", b"good".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("reports", b"remote-regular-file".to_vec());
+    let (url, _srv) = spawn_mock_server(state).await;
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("reports")).unwrap();
+    fs::write(dir.path().join("reports/notes.txt"), b"keep-local-dir").unwrap();
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let s = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s.conflicts, 1);
+    assert_eq!(s.downloaded, 1);
+    assert_eq!(fs::read(dir.path().join("ok.txt")).unwrap(), b"good");
+    assert_eq!(
+        fs::read(dir.path().join("reports/notes.txt")).unwrap(),
+        b"keep-local-dir"
+    );
+}
+
+#[tokio::test]
+async fn denied_visible_download_is_retried_and_persists_earlier_downloads_on_error() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("a.txt", b"alpha".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("dlp.txt", b"initial".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Update dlp.txt remotely; first download attempt returns 403 while still visible.
+    {
+        let mut s = state.lock().unwrap();
+        s.put_file("dlp.txt", b"after-rule-disabled".to_vec());
+        s.force_download_403_keep_visible = Some("dlp.txt".to_string());
+    }
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.skipped, 2); // 1 unchanged (a.txt) + 1 deferred DLP denial (dlp.txt)
+    assert_eq!(fs::read(dir.path().join("dlp.txt")).unwrap(), b"initial");
+
+    // On the next cycle (with NO new delta or epoch bump), pending retry downloads dlp.txt!
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.downloaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("dlp.txt")).unwrap(),
+        b"after-rule-disabled"
+    );
+
+    // Also verify incremental persistence: if initial bootstrap fails on second file
+    // (e.g. corrupt chunk), first file is already tracked in manifest so root 403 can purge it.
+    let dir2 = TempDir::new().unwrap();
+    let (client2, cfg2) = make_config(&url, "folder-root", &dir2);
+    // Simulate a failed upload cycle (>64 MiB sparse file) after bootstrap downloads succeed.
+    let big_path = dir2.path().join("too-big.bin");
+    {
+        let f = fs::File::create(&big_path).unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+    }
+    let err = run_sync_once(&client2, &cfg2).await.unwrap_err();
+    assert!(err.to_string().contains("exceeds max sync size"));
+    assert!(dir2.path().join("a.txt").exists());
+    assert!(dir2.path().join(RESERVED_MANIFEST_NAME).exists());
+    // Now revoke root -> a.txt is purged because ownership was persisted incrementally!
+    state.lock().unwrap().force_403 = true;
+    let err2 = run_sync_once(&client2, &cfg2).await.unwrap_err();
+    assert!(err2.is_auth_revoked());
+    assert!(!dir2.path().join("a.txt").exists());
 }

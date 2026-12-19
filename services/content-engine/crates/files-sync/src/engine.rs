@@ -4,7 +4,7 @@ use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
 use crate::config::{AuthConfig, SyncConfig};
 use crate::manifest::{
     file_mtime_ms, load_manifest, remove_empty_parent_dirs, save_manifest, ManifestEntry,
-    SyncManifest,
+    PendingDownload, SyncManifest,
 };
 use crate::paths::{
     ensure_root_dir_real, is_conflict_copy_name, is_reserved_name, preserve_local_conflict_copy,
@@ -255,6 +255,7 @@ fn purge_all_tracked_on_root_revocation(
         let _ = remove_local_tracked_file(root_real, &rel)?;
     }
     manifest.files.clear();
+    manifest.pending_downloads.clear();
     manifest.cursor_seq = 0;
     manifest.authz_epoch = None;
     let manifest_path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
@@ -341,6 +342,16 @@ async fn apply_remote_upsert(
     let prev_entry = manifest.files.get(&safe_rel).cloned();
     let mut pre_download_sha: Option<String> = None;
     if local_abs.exists() {
+        // Explicit file/directory collision: preserve the local directory tree and let the
+        // rest of the root continue syncing instead of failing with EISDIR.
+        if local_abs.is_dir() {
+            tracing::warn!(
+                relative_path = %safe_rel,
+                "file/directory collision; preserving local directory contents as conflict"
+            );
+            summary.conflicts += 1;
+            return Ok(());
+        }
         let local_abs_clone = local_abs.clone();
         let (local_sha, _) = tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
             .await
@@ -430,10 +441,24 @@ async fn apply_remote_upsert(
                 } else if remove_local_tracked_file(root_real, &safe_rel)? {
                     summary.deleted_local += 1;
                 }
+                manifest.pending_downloads.remove(file_id);
+                save_manifest(root_real, manifest)?;
                 return Ok(());
             }
-            // Still visible in root (e.g. DLP policy blocked download): skip without killing watch.
-            tracing::warn!(file_id = %file_id, "file download denied (403); skipping file after visibility refresh");
+            // Still visible in root (e.g. DLP policy blocked download): retain in persistent
+            // retry set so the download is retried once the blocking rule is updated/disabled.
+            tracing::warn!(file_id = %file_id, "file download denied (403); queuing for retry after visibility refresh");
+            manifest.pending_downloads.insert(
+                file_id.to_string(),
+                PendingDownload {
+                    file_id: file_id.to_string(),
+                    relative_path: safe_rel,
+                    version: version.to_string(),
+                    sha256: sha256.to_ascii_lowercase(),
+                    size_bytes,
+                },
+            );
+            save_manifest(root_real, manifest)?;
             summary.skipped += 1;
             return Ok(());
         }
@@ -454,6 +479,9 @@ async fn apply_remote_upsert(
             mtime_ms: file_mtime_ms(&local_abs),
         },
     );
+    manifest.pending_downloads.remove(file_id);
+    // Persist verified identity + tracked ownership incrementally before a later error can abort the cycle.
+    save_manifest(root_real, manifest)?;
     summary.downloaded += 1;
     Ok(())
 }
@@ -486,6 +514,8 @@ pub async fn run_sync_once(
         elapsed_ms: 0,
     };
 
+    let initial_pending: Vec<PendingDownload> =
+        manifest.pending_downloads.values().cloned().collect();
     let mut need_bootstrap = manifest.cursor_seq == 0
         || manifest.authz_epoch.is_none()
         || manifest.principal_id.is_none();
@@ -563,6 +593,7 @@ pub async fn run_sync_once(
                         .await?;
                     }
                     DeltaChange::Delete { file_id, .. } => {
+                        manifest.pending_downloads.remove(&file_id);
                         if let Some(old_rel) = find_manifest_key_by_file_id(&manifest, &file_id) {
                             if remove_local_tracked_file(&root_real, &old_rel)? {
                                 summary.deleted_local += 1;
@@ -586,7 +617,15 @@ pub async fn run_sync_once(
     if need_bootstrap {
         summary.mode = "bootstrap".to_string();
         let boot = fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest).await?;
+        // Bind verified identity before starting individual downloads so mid-cycle failures
+        // still retain ownership metadata for future revocation cleanup.
+        manifest.server_origin = Some(origin_key.clone());
+        manifest.tenant_id = boot.tenant_id.clone().or(manifest.tenant_id);
+        manifest.principal_id = boot.principal_id.clone().or(manifest.principal_id);
         let remote_ids: BTreeSet<String> = boot.entries.iter().map(|e| e.file_id.clone()).collect();
+        manifest
+            .pending_downloads
+            .retain(|fid, _| remote_ids.contains(fid));
 
         // Purge any previously tracked files that are no longer visible (revoked / deleted).
         let to_purge: Vec<String> = manifest
@@ -625,6 +664,32 @@ pub async fn run_sync_once(
         manifest.server_origin = Some(origin_key);
         manifest.tenant_id = boot.tenant_id.or(manifest.tenant_id);
         manifest.principal_id = boot.principal_id.or(manifest.principal_id);
+    }
+
+    // Retry downloads that were already deferred before this cycle started (avoid
+    // immediately hammering files that just returned 403 in this same cycle).
+    if !initial_pending.is_empty() {
+        for pending in initial_pending {
+            if !manifest.pending_downloads.contains_key(&pending.file_id) {
+                continue;
+            }
+            remote_known_paths.insert(pending.relative_path.clone());
+            apply_remote_upsert(
+                client,
+                config,
+                &root_real,
+                &mut manifest,
+                RemoteUpsert {
+                    file_id: &pending.file_id,
+                    relative_path: &pending.relative_path,
+                    version: &pending.version,
+                    sha256: &pending.sha256,
+                    size_bytes: pending.size_bytes,
+                },
+                &mut summary,
+            )
+            .await?;
+        }
     }
 
     // Scan local files and upload new/modified files.
@@ -790,8 +855,19 @@ pub async fn run_sync_once(
                             } else {
                                 tracing::warn!(
                                     file_id = %remote.file_id,
-                                    "conflict recovery download denied (403); skipping file after visibility refresh"
+                                    "conflict recovery download denied (403); queuing for retry after visibility refresh"
                                 );
+                                manifest.pending_downloads.insert(
+                                    remote.file_id.clone(),
+                                    PendingDownload {
+                                        file_id: remote.file_id.clone(),
+                                        relative_path: remote.relative_path.clone(),
+                                        version: remote.version.clone(),
+                                        sha256: remote.sha256.to_ascii_lowercase(),
+                                        size_bytes: remote.size_bytes,
+                                    },
+                                );
+                                save_manifest(&root_real, &manifest)?;
                                 summary.skipped += 1;
                             }
                         }

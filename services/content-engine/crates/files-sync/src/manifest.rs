@@ -26,6 +26,16 @@ pub struct ManifestEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PendingDownload {
+    pub file_id: String,
+    pub relative_path: String,
+    pub version: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncManifest {
     pub schema_version: u32,
     pub folder_id: String,
@@ -39,6 +49,8 @@ pub struct SyncManifest {
     pub cursor_seq: u64,
     #[serde(default)]
     pub files: BTreeMap<String, ManifestEntry>,
+    #[serde(default)]
+    pub pending_downloads: BTreeMap<String, PendingDownload>,
 }
 
 impl SyncManifest {
@@ -52,6 +64,7 @@ impl SyncManifest {
             authz_epoch: None,
             cursor_seq: 0,
             files: BTreeMap::new(),
+            pending_downloads: BTreeMap::new(),
         }
     }
 }

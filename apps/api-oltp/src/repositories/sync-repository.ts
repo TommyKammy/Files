@@ -15,7 +15,11 @@ import {
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
-import { createFolder, OltpDomainError } from './folder-repository.js';
+import {
+  createFolder,
+  lockTenantFolderHierarchy,
+  OltpDomainError,
+} from './folder-repository.js';
 import type { SyncObjectStore } from './sync-object-store.js';
 
 export const MAX_SYNC_FILE_BYTES = 64 * 1024 * 1024;
@@ -912,6 +916,10 @@ export async function uploadSyncChunk(
     throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
   }
 
+  // Serialize upload epoch validation and destination classification read with concurrent
+  // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
+  await lockTenantFolderHierarchy(tx, user.tenantId);
+
   const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   if (liveEpoch !== session.authz_epoch) {
     throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
@@ -1052,6 +1060,10 @@ export async function commitSyncUpload(
   if (session.expires_at.getTime() <= Date.now()) {
     throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
   }
+
+  // Serialize upload epoch validation and destination classification read with concurrent
+  // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
+  await lockTenantFolderHierarchy(tx, user.tenantId);
 
   const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   if (liveEpoch !== session.authz_epoch) {
