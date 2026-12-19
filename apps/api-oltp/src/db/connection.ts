@@ -56,13 +56,19 @@ export function createOltpDb(
 export async function withTenantTransaction<T>(
   db: Kysely<OltpDatabase>,
   tenantId: string,
-  fn: (tx: Transaction<OltpDatabase>) => Promise<T>
+  fn: (tx: Transaction<OltpDatabase>) => Promise<T>,
+  options?: {
+    isolationLevel?: 'read committed' | 'repeatable read' | 'serializable';
+  }
 ): Promise<T> {
   if (typeof tenantId !== 'string' || tenantId.trim().length === 0) {
     throw new MissingTenantContextError();
   }
   const normalizedTenantId = tenantId.trim();
-  return db.transaction().execute(async (tx) => {
+  const builder = options?.isolationLevel
+    ? db.transaction().setIsolationLevel(options.isolationLevel)
+    : db.transaction();
+  return builder.execute(async (tx) => {
     await tx.executeQuery(
       CompiledQuery.raw("SELECT set_config('app.tenant_id', $1, true)", [
         normalizedTenantId,

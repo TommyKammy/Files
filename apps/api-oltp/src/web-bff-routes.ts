@@ -77,6 +77,12 @@ const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
   'internal',
   'public',
 ]);
+const CLASSIFICATION_RANK: Record<ClassificationLabel, number> = {
+  unset: 0,
+  public: 1,
+  internal: 2,
+  confidential: 3,
+};
 
 const SYS_ADMIN_CAPABILITIES = [
   'admin.insights.read',
@@ -943,8 +949,11 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, displayName, sessionId, ipAddress } = auth.session;
 
-    const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
-      const policyRow = await tx
+    const payload = await withTenantTransaction(
+      db,
+      user.tenantId,
+      async (tx) => {
+        const policyRow = await tx
         .selectFrom('tenant_policies')
         .select([
           'tenant_id',
@@ -1027,6 +1036,7 @@ export function registerWebBffRoutes(
         .select('purged_before_seq')
         .where('tenant_id', '=', user.tenantId)
         .executeTakeFirst();
+      const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
 
       return {
         user: toWebAuthUser(user, { displayName, sessionId, ipAddress }),
@@ -1038,9 +1048,12 @@ export function registerWebBffRoutes(
         pinnedFolders,
         currentSeq: Number(seqRow.rows[0]?.max_seq ?? '0'),
         purgedBeforeSeq: Number(horizonRow?.purged_before_seq ?? '0'),
+        authzEpoch,
         tosStatus: null,
       };
-    });
+    },
+    { isolationLevel: 'repeatable read' }
+    );
 
     return c.json(payload, 200);
   });
@@ -1057,32 +1070,41 @@ export function registerWebBffRoutes(
     }
     const limitRaw = c.req.query('limit') ?? '200';
     const limit = Math.min(Math.max(Number.parseInt(limitRaw, 10) || 200, 1), 200);
+    const clientAuthzEpoch = c.req.query('authzEpoch')?.trim() || undefined;
 
-    const delta = await withTenantTransaction(db, user.tenantId, async (tx) => {
-      const seqRow = await sql<{ max_seq: string }>`
-        SELECT COALESCE(MAX(seq), 0)::text AS max_seq
-          FROM sync_changes
-         WHERE tenant_id = ${user.tenantId}
-      `.execute(tx);
-      const currentSeq = Number(seqRow.rows[0]?.max_seq ?? '0');
+    const delta = await withTenantTransaction(
+      db,
+      user.tenantId,
+      async (tx) => {
+        const seqRow = await sql<{ max_seq: string }>`
+          SELECT COALESCE(MAX(seq), 0)::text AS max_seq
+            FROM sync_changes
+           WHERE tenant_id = ${user.tenantId}
+        `.execute(tx);
+        const currentSeq = Number(seqRow.rows[0]?.max_seq ?? '0');
 
-      const horizonRow = await tx
-        .selectFrom('tenant_sync_horizons')
-        .select('purged_before_seq')
-        .where('tenant_id', '=', user.tenantId)
-        .executeTakeFirst();
-      const purgedBeforeSeq = Number(horizonRow?.purged_before_seq ?? '0');
+        const horizonRow = await tx
+          .selectFrom('tenant_sync_horizons')
+          .select('purged_before_seq')
+          .where('tenant_id', '=', user.tenantId)
+          .executeTakeFirst();
+        const purgedBeforeSeq = Number(horizonRow?.purged_before_seq ?? '0');
+        const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
 
-      if (sinceSeq > 0 && sinceSeq < purgedBeforeSeq) {
-        return {
-          resetRequired: true,
-          currentSeq,
-          purgedBeforeSeq,
-          nextSeq: currentSeq,
-          hasMore: false,
-          changes: [],
-        };
-      }
+        if (
+          (clientAuthzEpoch !== undefined && clientAuthzEpoch !== currentAuthzEpoch) ||
+          (sinceSeq > 0 && sinceSeq < purgedBeforeSeq)
+        ) {
+          return {
+            resetRequired: true,
+            currentSeq,
+            purgedBeforeSeq,
+            nextSeq: currentSeq,
+            hasMore: false,
+            changes: [],
+            authzEpoch: currentAuthzEpoch,
+          };
+        }
 
       const rawRows = await tx
         .selectFrom('sync_changes')
@@ -1219,8 +1241,11 @@ export function registerWebBffRoutes(
         nextSeq,
         hasMore,
         changes,
+        authzEpoch: currentAuthzEpoch,
       };
-    });
+    },
+    { isolationLevel: 'repeatable read' }
+    );
 
     return c.json(delta, 200);
   });
@@ -1615,7 +1640,7 @@ export function registerWebBffRoutes(
         await lockTenantFolderHierarchy(tx, user.tenantId);
         const existing = await tx
           .selectFrom('folders')
-          .select(['id', 'parent_id', 'version', 'deleted_at'])
+          .select(['id', 'parent_id', 'classification', 'version', 'deleted_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', folderId)
           .forUpdate()
@@ -1648,6 +1673,7 @@ export function registerWebBffRoutes(
           }
           patchValues.name = nextName;
         }
+        let nextClassification: ClassificationLabel | undefined;
         if (body.classification !== undefined) {
           if (
             access.accessMode !== 'full' ||
@@ -1665,7 +1691,35 @@ export function registerWebBffRoutes(
           ) {
             throw new OltpDomainError('INVALID_REQUEST', 400, 'Invalid classification');
           }
-          patchValues.classification = body.classification;
+          nextClassification = body.classification as ClassificationLabel;
+          if (existing.parent_id !== null) {
+            const ancestorRows = await tx
+              .selectFrom('folder_closures as fc')
+              .innerJoin('folders as anc', (join) =>
+                join
+                  .onRef('anc.tenant_id', '=', 'fc.tenant_id')
+                  .onRef('anc.id', '=', 'fc.ancestor_id')
+              )
+              .select(['anc.classification'])
+              .where('fc.tenant_id', '=', user.tenantId)
+              .where('fc.descendant_id', '=', existing.parent_id)
+              .where('anc.deleted_at', 'is', null)
+              .execute();
+            let ancestorFloor: ClassificationLabel = 'unset';
+            for (const anc of ancestorRows) {
+              if (CLASSIFICATION_RANK[anc.classification] > CLASSIFICATION_RANK[ancestorFloor]) {
+                ancestorFloor = anc.classification;
+              }
+            }
+            if (CLASSIFICATION_RANK[nextClassification] < CLASSIFICATION_RANK[ancestorFloor]) {
+              throw new OltpDomainError(
+                'CLASSIFICATION_FLOOR_VIOLATION',
+                409,
+                `Cannot lower folder classification below ancestor floor "${ancestorFloor}"`
+              );
+            }
+          }
+          patchValues.classification = nextClassification;
         }
         if (typeof body.isPinned === 'boolean') {
           if (access.accessMode !== 'full' || !can(access.capabilities, 'folder.rename')) {
@@ -1709,6 +1763,87 @@ export function registerWebBffRoutes(
             );
           }
           throw err;
+        }
+
+        if (
+          nextClassification !== undefined &&
+          CLASSIFICATION_RANK[nextClassification] > CLASSIFICATION_RANK[existing.classification]
+        ) {
+          const nextRank = CLASSIFICATION_RANK[nextClassification];
+          const raisedFolders = await sql<{ id: string }>`
+            UPDATE folders f
+               SET classification = ${nextClassification},
+                   version = f.version + 1,
+                   updated_at = now()
+             WHERE f.tenant_id = ${user.tenantId}
+               AND f.deleted_at IS NULL
+               AND f.id IN (
+                 SELECT fc.descendant_id
+                   FROM folder_closures fc
+                  WHERE fc.tenant_id = ${user.tenantId}
+                    AND fc.ancestor_id = ${folderId}
+                    AND fc.descendant_id <> ${folderId}
+               )
+               AND (
+                 CASE f.classification
+                   WHEN 'confidential' THEN 3
+                   WHEN 'internal' THEN 2
+                   WHEN 'public' THEN 1
+                   ELSE 0
+                 END
+               ) < ${nextRank}
+            RETURNING f.id
+          `.execute(tx);
+
+          const raisedFiles = await sql<{
+            id: string;
+            prev_version: string;
+            next_version: string;
+          }>`
+            UPDATE files fl
+               SET classification = ${nextClassification},
+                   version = fl.version + 1,
+                   updated_at = now()
+             WHERE fl.tenant_id = ${user.tenantId}
+               AND fl.deleted_at IS NULL
+               AND fl.folder_id IN (
+                 SELECT fc.descendant_id
+                   FROM folder_closures fc
+                  WHERE fc.tenant_id = ${user.tenantId}
+                    AND fc.ancestor_id = ${folderId}
+               )
+               AND (
+                 CASE fl.classification
+                   WHEN 'confidential' THEN 3
+                   WHEN 'internal' THEN 2
+                   WHEN 'public' THEN 1
+                   ELSE 0
+                 END
+               ) < ${nextRank}
+            RETURNING fl.id, (fl.version - 1)::text AS prev_version, fl.version::text AS next_version
+          `.execute(tx);
+
+          for (const rf of raisedFiles.rows) {
+            await carryForwardFileObjectMappingInTx(
+              tx,
+              user.tenantId,
+              rf.id,
+              rf.prev_version,
+              rf.next_version,
+              user.id
+            );
+          }
+
+          if (raisedFolders.rows.length > 0 || raisedFiles.rows.length > 0) {
+            await tx
+              .updateTable('tenants')
+              .set({
+                authz_epoch: sql<string>`authz_epoch + 1`,
+                updated_at: new Date(),
+              })
+              .where('id', '=', user.tenantId)
+              .execute();
+          }
         }
 
         await lockTenantSyncFeed(tx, user.tenantId);
@@ -1826,6 +1961,21 @@ export function registerWebBffRoutes(
             !can(dstAccess.capabilities, 'folder.create')
           ) {
             throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: destination folder.create required');
+          }
+        } else if (fromParentId !== null) {
+          if (!isTenantAdmin(user)) {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Forbidden: promoting a folder to workspace root requires sys_admin or sec_admin'
+            );
+          }
+          if (srcAccess.effectiveRole !== 'owner') {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Forbidden: promoting a folder to workspace root requires effective owner role'
+            );
           }
         }
         const res = await moveFolderSubtree(
@@ -2153,9 +2303,101 @@ export function registerWebBffRoutes(
       );
     }
     const sessionId = c.req.param('sessionId');
-    const bytes = new Uint8Array(await c.req.arrayBuffer());
-    if (bytes.byteLength > MAX_SINGLE_UPLOAD_BYTES) {
-      return c.json({ error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' }, 413);
+    const contentLengthRaw = c.req.header('content-length');
+    let parsedContentLength: number | undefined;
+    if (contentLengthRaw !== undefined) {
+      const n = Number.parseInt(contentLengthRaw, 10);
+      if (Number.isFinite(n) && n >= 0) {
+        parsedContentLength = n;
+        if (n > MAX_SINGLE_UPLOAD_BYTES) {
+          return c.json({ error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' }, 413);
+        }
+      }
+    }
+
+    let expectedSize: number;
+    try {
+      expectedSize = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const session = await tx
+          .selectFrom('sync_upload_sessions')
+          .select(['id', 'actor_id', 'status', 'expires_at', 'total_size_bytes'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', sessionId)
+          .executeTakeFirst();
+        if (!session) {
+          throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Upload session not found');
+        }
+        if (session.actor_id !== user.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+        }
+        if (session.status !== 'open') {
+          throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
+        }
+        if (session.expires_at.getTime() <= Date.now()) {
+          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
+        }
+        const totalSize = Number(session.total_size_bytes);
+        if (totalSize > MAX_SINGLE_UPLOAD_BYTES) {
+          throw new OltpDomainError('PAYLOAD_TOO_LARGE', 413, 'Payload too large');
+        }
+        if (parsedContentLength !== undefined && parsedContentLength > totalSize) {
+          throw new OltpDomainError(
+            'SIZE_MISMATCH',
+            422,
+            `Expected ${totalSize} bytes, got ${parsedContentLength}`
+          );
+        }
+        return totalSize;
+      });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 422
+        );
+      }
+      throw err;
+    }
+
+    let bytes: Uint8Array;
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) {
+      bytes = new Uint8Array(0);
+    } else {
+      const parts: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > MAX_SINGLE_UPLOAD_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return c.json({ error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' }, 413);
+          }
+          if (total > expectedSize) {
+            await reader.cancel().catch(() => undefined);
+            return c.json(
+              {
+                error: `Expected ${expectedSize} bytes, received more than ${expectedSize}`,
+                code: 'SIZE_MISMATCH',
+              },
+              422
+            );
+          }
+          parts.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        merged.set(part, offset);
+        offset += part.byteLength;
+      }
+      bytes = merged;
     }
 
     try {

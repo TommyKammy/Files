@@ -257,6 +257,12 @@ export function buildDirectorySyncContext(
     set purgedBeforeSeq(value) {
       host.state.purgedBeforeSeq = value;
     },
+    get authzEpoch() {
+      return host.state.authzEpoch;
+    },
+    set authzEpoch(value) {
+      host.state.authzEpoch = value;
+    },
     get bootstrapDone() {
       return host.state.bootstrapDone;
     },
@@ -605,6 +611,12 @@ export function buildPersistenceContext(
     },
     set purgedBeforeSeq(value) {
       host.state.purgedBeforeSeq = value;
+    },
+    get authzEpoch() {
+      return host.state.authzEpoch;
+    },
+    set authzEpoch(value) {
+      host.state.authzEpoch = value;
     },
     get rootFolderIds() {
       return host.state.rootFolderIds;

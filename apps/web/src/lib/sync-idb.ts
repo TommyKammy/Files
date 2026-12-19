@@ -35,6 +35,7 @@ export interface PersistedMetaRecord {
   policy: TenantPolicyRow | null;
   syncSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch?: string | null;
   rootFolderIds: string[];
   rootNextCursor: string | null;
   pinnedFolderIds: string[];

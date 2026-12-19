@@ -117,6 +117,7 @@ export async function hydrateScopeFromHint(
     ctx.state.policy = snapshot.meta.policy;
     ctx.state.syncSeq = snapshot.meta.syncSeq;
     ctx.state.purgedBeforeSeq = snapshot.meta.purgedBeforeSeq;
+    ctx.state.authzEpoch = snapshot.meta.authzEpoch ?? null;
     ctx.state.rootFolderIds = snapshot.meta.rootFolderIds;
     ctx.state.rootNextCursor = snapshot.meta.rootNextCursor;
     ctx.state.pinnedFolderIds = snapshot.meta.pinnedFolderIds;

@@ -246,6 +246,7 @@ export class WorkspaceSyncStore {
       tosStatus: s.tosStatus,
       syncSeq: s.syncSeq,
       purgedBeforeSeq: s.purgedBeforeSeq,
+      authzEpoch: s.authzEpoch,
       bootstrapDone: s.bootstrapDone,
       revalidating: s.revalidatingCount > 0,
       realtimeState: s.realtimeState,

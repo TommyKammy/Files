@@ -26,6 +26,7 @@ export interface PersistenceContext {
   policy: TenantPolicyRow | null;
   syncSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch: string | null;
   rootFolderIds: string[];
   rootNextCursor: string | null;
   pinnedFolderIds: string[];
@@ -52,6 +53,7 @@ export function resetMemoryOnly(ctx: PersistenceContext): void {
   ctx.policy = null;
   ctx.syncSeq = 0;
   ctx.purgedBeforeSeq = 0;
+  ctx.authzEpoch = null;
   ctx.rootFolderIds = [];
   ctx.rootNextCursor = null;
   ctx.pinnedFolderIds = [];
@@ -114,6 +116,7 @@ async function persistNow(ctx: PersistenceContext): Promise<void> {
     policy: ctx.policy,
     syncSeq: ctx.syncSeq,
     purgedBeforeSeq: ctx.purgedBeforeSeq,
+    authzEpoch: ctx.authzEpoch,
     rootFolderIds: ctx.rootFolderIds,
     rootNextCursor: ctx.rootNextCursor,
     pinnedFolderIds: ctx.pinnedFolderIds,

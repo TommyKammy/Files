@@ -23,7 +23,12 @@ export interface DirectorySyncContext {
   persistence: SyncPersistenceAdapter;
   outbox: MutationOutbox;
   fetchBootstrapFn: (signal?: AbortSignal) => Promise<BootstrapResponse>;
-  fetchDeltaFn: (sinceSeq: number, limit?: number, signal?: AbortSignal) => Promise<import('@/types/files').SyncDeltaResponse>;
+  fetchDeltaFn: (
+    sinceSeq: number,
+    limit?: number,
+    signal?: AbortSignal,
+    authzEpoch?: string | null
+  ) => Promise<import('@/types/files').SyncDeltaResponse>;
   fetchRootFoldersFn: (
     cursor?: string | null,
     signal?: AbortSignal,
@@ -53,6 +58,7 @@ export interface DirectorySyncContext {
   policy: TenantPolicyRow | null;
   tosStatus: import('@/types/files').TosStatus | null;
   purgedBeforeSeq: number;
+  authzEpoch: string | null;
   bootstrapDone: boolean;
   syncSeq: number;
   rootFolderIds: string[];
@@ -117,7 +123,7 @@ function isUnauthorizedError(err: unknown): boolean {
 
   export async function bootstrap(
   ctx: DirectorySyncContext,
-  options?: { force?: boolean }
+  options?: { force?: boolean; skipDelta?: boolean }
 ): Promise<BootstrapResponse | null> {
     if (ctx.bootstrapPromise && !options?.force) {
       return ctx.bootstrapPromise;
@@ -149,6 +155,7 @@ function isUnauthorizedError(err: unknown): boolean {
         }
 
         const previousSeq = ctx.syncSeq;
+        const previousAuthzEpoch = ctx.authzEpoch;
         ctx.user = res.user;
         ctx.authStatus = 'authenticated';
         ctx.hydratedScopeKey = `${res.user.tenantId}:${res.user.id}`;
@@ -156,10 +163,23 @@ function isUnauthorizedError(err: unknown): boolean {
         ctx.policy = res.policy;
         ctx.tosStatus = res.tosStatus ?? null;
         ctx.purgedBeforeSeq = res.purgedBeforeSeq;
+        ctx.authzEpoch = res.authzEpoch ?? null;
         ctx.bootstrapDone = true;
 
-        // If client sync cursor predates Cron purge horizon, drop cached child directories
-        if (previousSeq > 0 && previousSeq < res.purgedBeforeSeq) {
+        const authzEpochChanged = Boolean(
+          previousAuthzEpoch &&
+            res.authzEpoch &&
+            previousAuthzEpoch !== res.authzEpoch
+        );
+
+        // If authz generation changed or client sync cursor predates Cron purge horizon,
+        // drop cached directories/items immediately.
+        if (authzEpochChanged) {
+          ctx.directoriesByKey.clear();
+          ctx.foldersById.clear();
+          ctx.filesById.clear();
+          ctx.syncSeq = res.currentSeq;
+        } else if (previousSeq > 0 && previousSeq < res.purgedBeforeSeq) {
           ctx.invalidateAllCachedDirectories();
           ctx.syncSeq = res.currentSeq;
         } else if (ctx.syncSeq === 0) {
@@ -197,6 +217,8 @@ function isUnauthorizedError(err: unknown): boolean {
 
         // Reconcile any incremental changes between previous cached seq and server head
         if (
+          !options?.skipDelta &&
+          !authzEpochChanged &&
           previousSeq > 0 &&
           previousSeq >= res.purgedBeforeSeq &&
           previousSeq < res.currentSeq
@@ -244,11 +266,35 @@ function isUnauthorizedError(err: unknown): boolean {
     const promise = (async () => {
       let rounds = 0;
       let shouldReloadActive = false;
+      let shouldRebootstrap = false;
 
       while (rounds < MAX_DELTA_PAGES_PER_SYNC) {
         rounds += 1;
-        const delta = await ctx.fetchDeltaFn(ctx.syncSeq, 200);
+        const delta = await ctx.fetchDeltaFn(ctx.syncSeq, 200, undefined, ctx.authzEpoch);
         ctx.purgedBeforeSeq = delta.purgedBeforeSeq;
+        const epochChanged = Boolean(
+          delta.authzEpoch && ctx.authzEpoch && delta.authzEpoch !== ctx.authzEpoch
+        );
+        if (delta.authzEpoch) {
+          ctx.authzEpoch = delta.authzEpoch;
+        }
+
+        if (epochChanged) {
+          ctx.emitSecurityRevocation({
+            kind: 'permission.revoke',
+            scopeFolderIds: [],
+            seq: delta.currentSeq,
+          });
+          ctx.directoriesByKey.clear();
+          ctx.foldersById.clear();
+          ctx.filesById.clear();
+          ctx.rootFolderIds = [];
+          ctx.pinnedFolderIds = [];
+          ctx.syncSeq = delta.currentSeq;
+          shouldRebootstrap = true;
+          shouldReloadActive = true;
+          break;
+        }
 
         if (delta.resetRequired) {
           ctx.invalidateAllCachedDirectories();
@@ -302,7 +348,12 @@ function isUnauthorizedError(err: unknown): boolean {
       ctx.pruneAndSchedulePersist();
       ctx.emit();
 
-      if (shouldReloadActive) {
+      if (shouldRebootstrap) {
+        await bootstrap(ctx, { force: true, skipDelta: true });
+        if (ctx.activeDirKey !== ROOT_DIR_KEY) {
+          await ctx.ensureDirectoryLoaded(ctx.activeDirKey, { force: true });
+        }
+      } else if (shouldReloadActive) {
         const folderId = ctx.activeDirKey === ROOT_DIR_KEY ? null : ctx.activeDirKey;
         await ctx.ensureDirectoryLoaded(folderId, { force: true });
       }

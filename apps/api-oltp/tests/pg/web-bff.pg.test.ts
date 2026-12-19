@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { sql } from 'kysely';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOltpApp } from '../../src/app.js';
@@ -1141,5 +1142,401 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(fSearchP2Body.folders).toHaveLength(4);
     expect(fSearchP2Body.hasMore).toBe(false);
     expect(fSearchP2Body.nextOffset).toBeNull();
+  });
+
+  it('Round 4 regressions: ancestor classification floor & escalation, root promotion guard, authzEpoch delta reset, and bounded upload streaming', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginAs = async (userId: string): Promise<string> => {
+      const res = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(res.status).toBe(200);
+      const token = extractCookie(res, 'files_session_local');
+      expect(token).toBeTruthy();
+      return `files_session_local=${encodeURIComponent(token!)}`;
+    };
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+
+    // [4990346511] Ancestor classification floor rejects downgrades and raising escalates subtree + preserves file_objects
+    const downgradeRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(childFolderId)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ classification: 'public' }),
+      }
+    );
+    expect(downgradeRes.status).toBe(409);
+    expect(((await downgradeRes.json()) as { code?: string }).code).toBe(
+      'CLASSIFICATION_FLOOR_VIOLATION'
+    );
+
+    const escRootRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parentId: null,
+        name: `EscRoot-${suffix}`,
+        classification: 'internal',
+      }),
+    });
+    expect(escRootRes.status).toBe(201);
+    const escRootId = ((await escRootRes.json()) as { folder: { id: string } }).folder.id;
+
+    const escChildRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parentId: escRootId,
+        name: `EscChild-${suffix}`,
+        classification: 'internal',
+      }),
+    });
+    expect(escChildRes.status).toBe(201);
+    const escChildId = ((await escChildRes.json()) as { folder: { id: string } }).folder.id;
+
+    // Upload a file inside escChild while internal
+    const payloadBytes = Buffer.from('hello', 'utf8');
+    const initEscRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folderId: escChildId,
+        fileName: `esc-doc-${suffix}.txt`,
+        sizeBytes: payloadBytes.byteLength,
+        mimeType: 'text/plain',
+      }),
+    });
+    expect(initEscRes.status).toBe(200);
+    const initEsc = (await initEscRes.json()) as {
+      fileId: string;
+      versionId: string;
+      uploadUrl: string;
+    };
+    const putEscRes = await app.request(`${API_ORIGIN}${initEsc.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: payloadBytes,
+    });
+    expect(putEscRes.status).toBe(200);
+    const finEscRes = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId: initEsc.fileId, versionId: initEsc.versionId }),
+    });
+    expect(finEscRes.status).toBe(201);
+    const escFileId = ((await finEscRes.json()) as { file: { id: string } }).file.id;
+
+    const epochBeforeEsc = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.selectFrom('tenants').select('authz_epoch').where('id', '=', tenantId).executeTakeFirstOrThrow()
+    );
+    const raiseRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(escRootId)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ classification: 'confidential' }),
+      }
+    );
+    expect(raiseRes.status).toBe(200);
+
+    const afterEsc = await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      const childRow = await tx
+        .selectFrom('folders')
+        .select('classification')
+        .where('tenant_id', '=', tenantId)
+        .where('id', '=', escChildId)
+        .executeTakeFirstOrThrow();
+      const fileRow = await tx
+        .selectFrom('files')
+        .select(['classification', 'version'])
+        .where('tenant_id', '=', tenantId)
+        .where('id', '=', escFileId)
+        .executeTakeFirstOrThrow();
+      const objRow = await tx
+        .selectFrom('file_objects')
+        .select(['object_key'])
+        .where('tenant_id', '=', tenantId)
+        .where('file_id', '=', escFileId)
+        .where('file_version', '=', fileRow.version)
+        .executeTakeFirst();
+      const tenantRow = await tx
+        .selectFrom('tenants')
+        .select('authz_epoch')
+        .where('id', '=', tenantId)
+        .executeTakeFirstOrThrow();
+      return { childRow, fileRow, objRow, tenantRow };
+    });
+    expect(afterEsc.childRow.classification).toBe('confidential');
+    expect(afterEsc.fileRow.classification).toBe('confidential');
+    expect(Number(afterEsc.fileRow.version)).toBe(2);
+    expect(afterEsc.objRow?.object_key).toBeTruthy();
+    expect(BigInt(afterEsc.tenantRow.authz_epoch)).toBeGreaterThan(
+      BigInt(epochBeforeEsc.authz_epoch)
+    );
+
+    // [4990346523] Root promotion requires BOTH tenant admin AND effective owner role
+    const promoteRootId = `bff-prom-root-${suffix}`;
+    const promoteChildId = `bff-prom-child-${suffix}`;
+    const secondAdminId = `bff-admin2-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: secondAdminId,
+          tenant_id: tenantId,
+          email: 'admin2@bff.test',
+          display_name: 'Second Admin',
+          role: 'sys_admin',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      await tx
+        .insertInto('folders')
+        .values([
+          {
+            id: promoteRootId,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: `PromRoot-${suffix}`,
+            depth: 0,
+            classification: 'internal',
+            created_by: adminId,
+          },
+          {
+            id: promoteChildId,
+            tenant_id: tenantId,
+            parent_id: promoteRootId,
+            name: `PromChild-${suffix}`,
+            depth: 1,
+            classification: 'internal',
+            created_by: adminId,
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values([
+          { tenant_id: tenantId, ancestor_id: promoteRootId, descendant_id: promoteRootId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: promoteChildId, descendant_id: promoteChildId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: promoteRootId, descendant_id: promoteChildId, depth: 1 },
+        ])
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: `perm-prom-adm-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: promoteRootId,
+            grantee_type: 'user',
+            grantee_id: adminId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+          {
+            id: `perm-prom-mem-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: promoteChildId,
+            grantee_type: 'user',
+            grantee_id: memberId,
+            role: 'editor',
+            granted_by: adminId,
+          },
+          {
+            id: `perm-prom-adm2-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: promoteChildId,
+            grantee_type: 'user',
+            grantee_id: secondAdminId,
+            role: 'editor',
+            granted_by: adminId,
+          },
+        ])
+        .execute();
+    });
+
+    const memberPromoteRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(promoteChildId)}/move`,
+      {
+        method: 'POST',
+        headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetParentId: null }),
+      }
+    );
+    expect(memberPromoteRes.status).toBe(403);
+
+    const memberPermAfter = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('permissions')
+        .select('role')
+        .where('tenant_id', '=', tenantId)
+        .where('target_id', '=', promoteChildId)
+        .where('grantee_id', '=', memberId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(memberPermAfter.role).toBe('editor');
+
+    const secondAdminCookie = await loginAs(secondAdminId);
+    const adminNonOwnerPromote = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(promoteChildId)}/move`,
+      {
+        method: 'POST',
+        headers: { Cookie: secondAdminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetParentId: null }),
+      }
+    );
+    expect(adminNonOwnerPromote.status).toBe(403);
+
+    // [4990346515] Bootstrap returns authzEpoch; delta returns resetRequired when authzEpoch mismatches
+    const bootEpochRes = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(bootEpochRes.status).toBe(200);
+    const bootEpochBody = (await bootEpochRes.json()) as {
+      currentSeq: number;
+      authzEpoch: string;
+    };
+    expect(typeof bootEpochBody.authzEpoch).toBe('string');
+    expect(bootEpochBody.authzEpoch.length).toBeGreaterThan(0);
+
+    // Mirror SCIM group membership removal epoch bump
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .updateTable('users')
+        .set({ permission_epoch: sql<string>`permission_epoch + 1`, updated_at: new Date() })
+        .where('tenant_id', '=', tenantId)
+        .where('id', '=', memberId)
+        .execute();
+      await tx
+        .updateTable('tenants')
+        .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: new Date() })
+        .where('id', '=', tenantId)
+        .execute();
+    });
+
+    const staleDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${bootEpochBody.currentSeq}&authzEpoch=${encodeURIComponent(bootEpochBody.authzEpoch)}`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(staleDeltaRes.status).toBe(200);
+    const staleDeltaBody = (await staleDeltaRes.json()) as {
+      resetRequired: boolean;
+      authzEpoch: string;
+    };
+    expect(staleDeltaBody.resetRequired).toBe(true);
+    expect(staleDeltaBody.authzEpoch).not.toBe(bootEpochBody.authzEpoch);
+
+    const freshDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${bootEpochBody.currentSeq}&authzEpoch=${encodeURIComponent(staleDeltaBody.authzEpoch)}`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(freshDeltaRes.status).toBe(200);
+    const freshDeltaBody = (await freshDeltaRes.json()) as {
+      resetRequired: boolean;
+      authzEpoch: string;
+    };
+    expect(freshDeltaBody.resetRequired).toBe(false);
+    expect(freshDeltaBody.authzEpoch).toBe(staleDeltaBody.authzEpoch);
+
+    // [4990346528] PUT /api/files/upload-put/:sessionId enforces Content-Length, validates session pre-read, and bounds streamed body
+    const oversizedHeaderRes = await app.request(`${API_ORIGIN}/api/files/upload-put/nonexistent`, {
+      method: 'PUT',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Length': String(101 * 1024 * 1024),
+      },
+      body: new Uint8Array(0),
+    });
+    expect(oversizedHeaderRes.status).toBe(413);
+
+    let unknownBodyPulled = false;
+    const unknownStream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          unknownBodyPulled = true;
+          controller.enqueue(new Uint8Array(10));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    const unknownSessionReq = new Request(
+      `${API_ORIGIN}/api/files/upload-put/does-not-exist-${suffix}`,
+      {
+        method: 'PUT',
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: unknownStream,
+        duplex: 'half',
+      }
+    );
+    const unknownSessionRes = await app.request(unknownSessionReq);
+    expect(unknownSessionRes.status).toBe(404);
+    expect(unknownSessionReq.bodyUsed).toBe(false);
+    expect(unknownBodyPulled).toBe(false);
+
+    const smallInitRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folderId: uploaderFolderId,
+        fileName: `bounded-${suffix}.txt`,
+        sizeBytes: 5,
+        mimeType: 'text/plain',
+      }),
+    });
+    expect(smallInitRes.status).toBe(200);
+    const smallInit = (await smallInitRes.json()) as { uploadUrl: string };
+    let streamCancelled = false;
+    let chunkCalls = 0;
+    const overflowingStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunkCalls += 1;
+        controller.enqueue(new Uint8Array(4));
+        if (chunkCalls >= 5) controller.close();
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    const overflowReq = new Request(`${API_ORIGIN}${smallInit.uploadUrl}`, {
+      method: 'PUT',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/octet-stream',
+      },
+      body: overflowingStream,
+      duplex: 'half',
+    });
+    const overflowRes = await app.request(overflowReq);
+    expect(overflowRes.status).toBe(422);
+    expect(((await overflowRes.json()) as { code?: string }).code).toBe('SIZE_MISMATCH');
+    expect(streamCancelled).toBe(true);
+    expect(chunkCalls).toBeLessThan(5);
   });
 });

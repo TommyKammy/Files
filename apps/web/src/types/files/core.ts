@@ -373,6 +373,7 @@ export interface BootstrapResponse {
   pinnedFolders: FolderSummary[];
   currentSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch?: string | null;
   tosStatus?: TosStatus | null;
 }
 
@@ -402,6 +403,7 @@ export interface SyncDeltaResponse {
   nextSeq: number;
   hasMore: boolean;
   changes: SyncDeltaItem[];
+  authzEpoch?: string | null;
 }
 
 export interface BreadcrumbItem {

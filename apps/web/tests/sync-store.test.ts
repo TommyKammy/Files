@@ -1019,3 +1019,85 @@ test('syncStore propagates sortBy/sortDir to root and child fetches and refetche
     ['f-big', 'f-small']
   );
 });
+
+test('WorkspaceSyncStore forwards authzEpoch and resets/re-bootstraps cache when delta reports a new authzEpoch', async () => {
+  const userA = makeUser();
+  const rootOld = makeFolder('root-old');
+  const rootNew = makeFolder('root-new');
+  const childRevoked = makeFolder('child-revoked', { parent_id: 'root-old' });
+  const receivedEpochs: Array<string | null | undefined> = [];
+  const revocationKinds: string[] = [];
+  let bootstrapCalls = 0;
+
+  const store = new WorkspaceSyncStore({
+    persistence: new MemorySyncPersistence(),
+    fetchBootstrap: async (): Promise<BootstrapResponse> => {
+      bootstrapCalls += 1;
+      if (bootstrapCalls === 1) {
+        return {
+          user: userA,
+          policy: makePolicy(),
+          rootFolders: [rootOld],
+          pinnedFolders: [],
+          currentSeq: 10,
+          purgedBeforeSeq: 0,
+          authzEpoch: '1:1',
+        };
+      }
+      return {
+        user: userA,
+        policy: makePolicy(),
+        rootFolders: [rootNew],
+        pinnedFolders: [],
+        currentSeq: 12,
+        purgedBeforeSeq: 0,
+        authzEpoch: '2:2',
+      };
+    },
+    fetchDelta: async (_sinceSeq, _limit, _signal, authzEpoch): Promise<SyncDeltaResponse> => {
+      receivedEpochs.push(authzEpoch);
+      return {
+        resetRequired: true,
+        currentSeq: 12,
+        purgedBeforeSeq: 0,
+        nextSeq: 12,
+        hasMore: false,
+        changes: [],
+        authzEpoch: '2:2',
+      };
+    },
+    fetchFolderChildren: async (): Promise<FolderChildrenResponse> => ({
+      folder: rootOld,
+      effectiveRole: 'viewer',
+      accessMode: 'full',
+      folders: [childRevoked],
+      files: [],
+      breadcrumbs: [],
+      nextCursor: null,
+    }),
+    fetchRootFolders: async () => ({ folders: [rootNew], nextCursor: null }),
+    enableRealtime: false,
+  });
+
+  store.subscribeSecurityRevocations((ev) => {
+    revocationKinds.push(ev.kind);
+  });
+
+  await store.bootstrap();
+  assert.equal(store.getSnapshot().authzEpoch, '1:1');
+  await store.ensureDirectoryLoaded('root-old');
+  assert.equal(store.hasCachedDirectory('root-old'), true);
+
+  await store.syncDelta();
+
+  assert.deepEqual(receivedEpochs, ['1:1']);
+  assert.deepEqual(revocationKinds, ['permission.revoke']);
+  assert.equal(bootstrapCalls, 2);
+  assert.equal(store.getSnapshot().authzEpoch, '2:2');
+  assert.equal(store.getSnapshot().syncSeq, 12);
+  assert.equal(store.hasCachedDirectory('root-old'), false);
+  assert.deepEqual(
+    store.getDirectoryView(null).folders.map((f) => f.id),
+    ['root-new']
+  );
+});
