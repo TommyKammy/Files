@@ -54,6 +54,17 @@ pub struct ParsedBaseUrl {
     pub base_path: String,
 }
 
+impl ParsedBaseUrl {
+    pub fn origin_key(&self) -> String {
+        format!(
+            "{}:{}{}",
+            self.host.to_ascii_lowercase(),
+            self.port,
+            self.base_path
+        )
+    }
+}
+
 pub fn parse_base_url(raw_url: &str, allow_non_loopback: bool) -> Result<ParsedBaseUrl, SyncError> {
     let trimmed = raw_url.trim().trim_end_matches('/');
     let rest = trimmed

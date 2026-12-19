@@ -28,6 +28,10 @@ pub struct BootstrapEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapResponse {
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub principal_id: Option<String>,
     pub root_folder_id: String,
     pub authz_epoch: String,
     pub current_seq: u64,
@@ -60,6 +64,10 @@ pub enum DeltaChange {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeltaResponse {
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub principal_id: Option<String>,
     pub reset_required: bool,
     pub authz_epoch: String,
     pub current_seq: u64,
@@ -289,6 +297,8 @@ impl SyncClient {
         folder_id: &str,
         since_seq: u64,
         authz_epoch: Option<&str>,
+        tenant_id: Option<&str>,
+        principal_id: Option<&str>,
         limit: u32,
     ) -> Result<DeltaResponse, SyncError> {
         let mut qs = format!(
@@ -298,6 +308,14 @@ impl SyncClient {
         if let Some(ep) = authz_epoch {
             qs.push_str("&authzEpoch=");
             qs.push_str(&percent_encode_query(ep));
+        }
+        if let Some(tid) = tenant_id {
+            qs.push_str("&tenantId=");
+            qs.push_str(&percent_encode_query(tid));
+        }
+        if let Some(pid) = principal_id {
+            qs.push_str("&principalId=");
+            qs.push_str(&percent_encode_query(pid));
         }
         let pq = self.full_path(&format!("/v1/oltp/sync/delta?{qs}"));
         let resp = self

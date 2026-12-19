@@ -78,6 +78,30 @@ pub fn is_conflict_copy_name(name: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn sanitize_truncated_stem(raw: &str, max_bytes: usize) -> String {
+    let trimmed = truncate_utf8_bytes(raw, max_bytes).trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "f".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn conflict_copy_relative_path(
     relative_path: &str,
     sha256_hex: &str,
@@ -93,22 +117,47 @@ pub fn conflict_copy_relative_path(
             "invalid sha256 prefix for conflict copy".to_string(),
         ));
     }
+    let tag = format!(".conflict-{short8}"); // 18 bytes
     let (dir_prefix, file_name) = match safe.rsplit_once('/') {
         Some((d, f)) => (Some(d), f),
         None => (None, safe.as_str()),
     };
-    let conflict_name = if let Some((stem, ext)) = file_name.rsplit_once('.') {
-        if stem.is_empty() {
-            format!("{file_name}.conflict-{short8}")
+    let dir_bytes = dir_prefix.map(|d| d.len() + 1).unwrap_or(0);
+    let max_name_bytes = MAX_SEGMENT_LEN.min(MAX_SYNC_PATH_LEN.saturating_sub(dir_bytes));
+
+    let out = if max_name_bytes > tag.len() {
+        let (stem_raw, ext_opt) = match file_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+            _ => (file_name, None),
+        };
+        let conflict_name = if let Some(ext_raw) = ext_opt {
+            // Reserve at least 1 byte for stem, 18 for tag, 1 for '.', and up to ext_raw.len() for ext.
+            let max_ext_bytes = max_name_bytes.saturating_sub(tag.len() + 2);
+            let ext_kept = truncate_utf8_bytes(ext_raw, max_ext_bytes).trim_end();
+            if ext_kept.is_empty() {
+                let stem_budget = max_name_bytes.saturating_sub(tag.len());
+                let stem_kept = sanitize_truncated_stem(stem_raw, stem_budget);
+                format!("{stem_kept}{tag}")
+            } else {
+                let stem_budget = max_name_bytes.saturating_sub(tag.len() + 1 + ext_kept.len());
+                let stem_kept = sanitize_truncated_stem(stem_raw, stem_budget);
+                format!("{stem_kept}{tag}.{ext_kept}")
+            }
         } else {
-            format!("{stem}.conflict-{short8}.{ext}")
+            let stem_budget = max_name_bytes.saturating_sub(tag.len());
+            let stem_kept = sanitize_truncated_stem(stem_raw, stem_budget);
+            format!("{stem_kept}{tag}")
+        };
+        match dir_prefix {
+            Some(d) => format!("{d}/{conflict_name}"),
+            None => conflict_name,
         }
     } else {
-        format!("{file_name}.conflict-{short8}")
-    };
-    let out = match dir_prefix {
-        Some(d) => format!("{d}/{conflict_name}"),
-        None => conflict_name,
+        // Directory prefix leaves fewer than 19 bytes; store bounded conflict copy at sync root.
+        let path_hash8 = &sha256_bytes_hex(safe.as_bytes())[..8];
+        let stem_budget = 64usize.saturating_sub(1 + path_hash8.len() + tag.len());
+        let stem_kept = sanitize_truncated_stem(file_name, stem_budget);
+        format!("{stem_kept}-{path_hash8}{tag}")
     };
     validate_relative_path(&out)
 }

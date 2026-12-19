@@ -57,6 +57,9 @@ struct MockState {
     corrupt_download_chunk: bool,
     force_401: bool,
     force_commit_conflict: bool,
+    tenant_id: Option<String>,
+    principal_id: Option<String>,
+    mid_download_edit: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
 impl MockState {
@@ -136,9 +139,12 @@ fn unauthorized_resp() -> Response {
 }
 
 async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Response {
-    let s = state.lock().unwrap();
+    let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if let Some((path, bytes)) = s.mid_download_edit.take() {
+        fs::write(&path, &bytes).unwrap();
     }
     let entries = s
         .files
@@ -161,6 +167,14 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
         })
         .collect();
     Json(BootstrapResponse {
+        tenant_id: s
+            .tenant_id
+            .clone()
+            .or_else(|| Some("tenant-test".to_string())),
+        principal_id: s
+            .principal_id
+            .clone()
+            .or_else(|| Some("user-test".to_string())),
         root_folder_id: s.folder_id.clone(),
         authz_epoch: s.authz_epoch.clone(),
         current_seq: s.seq,
@@ -177,12 +191,23 @@ async fn handle_delta(State(state): State<SharedState>, uri: Uri) -> Response {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
     let authz_epoch = q.get("authzEpoch").map(|s| s.as_str());
-    let s = state.lock().unwrap();
+    let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
     }
+    if let Some((path, bytes)) = s.mid_download_edit.take() {
+        fs::write(&path, &bytes).unwrap();
+    }
     if authz_epoch != Some(s.authz_epoch.as_str()) {
         return Json(DeltaResponse {
+            tenant_id: s
+                .tenant_id
+                .clone()
+                .or_else(|| Some("tenant-test".to_string())),
+            principal_id: s
+                .principal_id
+                .clone()
+                .or_else(|| Some("user-test".to_string())),
             reset_required: true,
             authz_epoch: s.authz_epoch.clone(),
             current_seq: s.seq,
@@ -200,6 +225,14 @@ async fn handle_delta(State(state): State<SharedState>, uri: Uri) -> Response {
         .map(|(_, c)| c.clone())
         .collect();
     Json(DeltaResponse {
+        tenant_id: s
+            .tenant_id
+            .clone()
+            .or_else(|| Some("tenant-test".to_string())),
+        principal_id: s
+            .principal_id
+            .clone()
+            .or_else(|| Some("user-test".to_string())),
         reset_required: false,
         authz_epoch: s.authz_epoch.clone(),
         current_seq: s.seq,
@@ -365,9 +398,12 @@ async fn handle_download_chunk(
         .get("length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let s = state.lock().unwrap();
+    let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if let Some((path, bytes)) = s.mid_download_edit.take() {
+        fs::write(&path, &bytes).unwrap();
     }
     let f = match s.files.values().find(|x| x.file_id == file_id) {
         Some(x) => x,
@@ -745,4 +781,115 @@ async fn preserves_local_edits_on_remote_move_and_forced_bootstrap() {
     );
     assert_eq!(s2.uploaded, 1);
     assert_eq!(s2.conflicts, 1);
+}
+
+#[test]
+fn bounds_conflict_copy_names_for_long_utf8_and_deep_paths() {
+    let sha = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    // 255-byte ASCII filename
+    let long_ascii = format!("{}.txt", "a".repeat(251));
+    assert_eq!(long_ascii.len(), 255);
+    let c1 = conflict_copy_relative_path(&long_ascii, sha).unwrap();
+    assert!(c1.len() <= 255, "len={}", c1.len());
+    assert!(is_conflict_copy_name(&c1));
+    assert!(c1.ends_with(".conflict-abcdef01.txt"));
+
+    // 255-byte multibyte UTF-8 filename (Japanese 3-byte chars)
+    let long_utf8 = format!("{}.pdf", "あ".repeat(83));
+    assert!(long_utf8.len() <= 255);
+    let c2 = conflict_copy_relative_path(&long_utf8, sha).unwrap();
+    assert!(c2.len() <= 255, "len={}", c2.len());
+    assert!(is_conflict_copy_name(&c2));
+    assert!(c2.ends_with(".conflict-abcdef01.pdf"));
+
+    // Deep path leaving 20 bytes in parent directory (fits in place by dropping extension)
+    let deep_dir = format!(
+        "{}/{}/{}/{}",
+        "d".repeat(250),
+        "e".repeat(250),
+        "f".repeat(250),
+        "g".repeat(250)
+    );
+    let deep_path = format!("{deep_dir}/x.txt");
+    assert!(deep_path.len() <= 1024);
+    let c3 = conflict_copy_relative_path(&deep_path, sha).unwrap();
+    assert!(c3.len() <= 1024, "len={}", c3.len());
+    assert!(is_conflict_copy_name(c3.rsplit('/').next().unwrap()));
+
+    // Deeper path leaving < 19 bytes in parent directory (falls back to bounded root name)
+    let deeper_dir = format!(
+        "{}/{}/{}/{}",
+        "d".repeat(255),
+        "e".repeat(255),
+        "f".repeat(255),
+        "g".repeat(240)
+    );
+    let deeper_path = format!("{deeper_dir}/x.txt");
+    assert!(deeper_path.len() <= 1024);
+    let c4 = conflict_copy_relative_path(&deeper_path, sha).unwrap();
+    assert!(!c4.contains('/'), "expected root fallback: {c4}");
+    assert!(c4.len() <= 64);
+    assert!(is_conflict_copy_name(&c4));
+}
+
+#[tokio::test]
+async fn rejects_manifest_reuse_by_different_principal() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        tenant_id: Some("tenant-a".to_string()),
+        principal_id: Some("user-1".to_string()),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("a.txt", b"secret-a".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Switch authenticated principal on the same local directory with identical authz_epoch.
+    state.lock().unwrap().principal_id = Some("user-2".to_string());
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("different authenticated principal"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn preserves_edits_written_while_download_is_in_progress() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("live.txt", b"v1".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Remote updates live.txt -> v2; during the chunk download request, simulate user saving local edit.
+    state
+        .lock()
+        .unwrap()
+        .put_file("live.txt", b"remote-v2".to_vec());
+    let mid_edit = b"edited-during-download".to_vec();
+    let short8 = &sha256_bytes_hex(&mid_edit)[..8];
+    state.lock().unwrap().mid_download_edit = Some((dir.path().join("live.txt"), mid_edit.clone()));
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+    assert_eq!(fs::read(dir.path().join("live.txt")).unwrap(), b"remote-v2");
+    assert_eq!(
+        fs::read(dir.path().join(format!("live.conflict-{short8}.txt"))).unwrap(),
+        mid_edit
+    );
 }

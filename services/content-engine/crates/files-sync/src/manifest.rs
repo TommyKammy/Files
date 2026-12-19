@@ -1,5 +1,6 @@
 //! Atomic local sync manifest (`.files-sync-state.json`).
 
+use crate::config::AuthConfig;
 use crate::paths::{RESERVED_MANIFEST_NAME, RESERVED_TMP_PREFIX};
 use crate::SyncError;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,12 @@ pub struct ManifestEntry {
 pub struct SyncManifest {
     pub schema_version: u32,
     pub folder_id: String,
+    #[serde(default)]
+    pub server_origin: Option<String>,
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    #[serde(default)]
+    pub principal_id: Option<String>,
     pub authz_epoch: Option<String>,
     pub cursor_seq: u64,
     #[serde(default)]
@@ -39,6 +46,9 @@ impl SyncManifest {
         Self {
             schema_version: 1,
             folder_id,
+            server_origin: None,
+            tenant_id: None,
+            principal_id: None,
             authz_epoch: None,
             cursor_seq: 0,
             files: BTreeMap::new(),
@@ -72,6 +82,8 @@ pub fn next_tmp_name(prefix: &str) -> String {
 pub fn load_manifest(
     root_real: &Path,
     expected_folder_id: &str,
+    expected_server_origin: Option<&str>,
+    expected_auth: Option<&AuthConfig>,
 ) -> Result<SyncManifest, SyncError> {
     let manifest_path = root_real.join(RESERVED_MANIFEST_NAME);
     match fs::symlink_metadata(&manifest_path) {
@@ -105,6 +117,31 @@ pub fn load_manifest(
             "sync root already bound to folder_id '{}', refusing '{}'",
             manifest.folder_id, expected_folder_id
         )));
+    }
+    if let (Some(bound), Some(expected)) =
+        (manifest.server_origin.as_deref(), expected_server_origin)
+    {
+        if bound != expected {
+            return Err(SyncError::InvalidInput(format!(
+                "sync root already bound to server '{bound}', refusing '{expected}'"
+            )));
+        }
+    }
+    if let Some(AuthConfig::TestHeaders { tenant_id, user_id }) = expected_auth {
+        if let Some(bound_t) = manifest.tenant_id.as_deref() {
+            if bound_t != tenant_id {
+                return Err(SyncError::InvalidInput(format!(
+                    "sync root already bound to tenant '{bound_t}', refusing '{tenant_id}'"
+                )));
+            }
+        }
+        if let Some(bound_p) = manifest.principal_id.as_deref() {
+            if bound_p != user_id {
+                return Err(SyncError::InvalidInput(format!(
+                    "sync root already bound to principal '{bound_p}', refusing '{user_id}'"
+                )));
+            }
+        }
     }
     Ok(manifest)
 }

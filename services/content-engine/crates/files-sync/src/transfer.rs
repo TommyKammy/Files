@@ -4,8 +4,8 @@ use crate::client::{CommitUploadResponse, InitUploadRequest, InitUploadResponse,
 use crate::config::MAX_SYNC_FILE_BYTES;
 use crate::manifest::{create_private_file, next_tmp_name};
 use crate::paths::{
-    ensure_parent_dirs_no_symlink, infer_mime_type, resolve_safe_local_path, sha256_bytes_hex,
-    sha256_eq_ct, sha256_file_hex,
+    conflict_copy_relative_path, ensure_parent_dirs_no_symlink, infer_mime_type,
+    resolve_safe_local_path, sha256_bytes_hex, sha256_eq_ct, sha256_file_hex,
 };
 use crate::SyncError;
 use std::fs::{self, File};
@@ -193,12 +193,17 @@ pub async fn upload_file_parallel(
     }
 }
 
+pub struct DownloadOutcome {
+    pub preserved_conflict: bool,
+}
+
 pub struct DownloadParams<'a> {
     pub root_real: &'a Path,
     pub file_id: &'a str,
     pub relative_path: &'a str,
     pub expected_version: &'a str,
     pub expected_sha256: &'a str,
+    pub expected_pre_download_sha256: Option<&'a str>,
     pub total_size_bytes: u64,
     pub chunk_size_bytes: usize,
     pub concurrency: usize,
@@ -207,7 +212,7 @@ pub struct DownloadParams<'a> {
 pub async fn download_file_parallel(
     client: &SyncClient,
     params: DownloadParams<'_>,
-) -> Result<(), SyncError> {
+) -> Result<DownloadOutcome, SyncError> {
     if params.total_size_bytes > MAX_SYNC_FILE_BYTES {
         return Err(SyncError::Integrity(format!(
             "remote file '{}' exceeds max sync size {MAX_SYNC_FILE_BYTES}",
@@ -267,13 +272,65 @@ pub async fn download_file_parallel(
         return Err(err);
     }
 
+    // Re-check target immediately before replacement so edits written while chunks were
+    // downloading are preserved as a conflict copy instead of being silently overwritten.
+    let mut preserved_conflict = false;
+    if target_path.exists() {
+        let target_check = target_path.clone();
+        let cur_sha_res = tokio::task::spawn_blocking(move || sha256_file_hex(&target_check)).await;
+        let (cur_sha, _) = match cur_sha_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(SyncError::Protocol(format!(
+                    "pre-rename hash panicked: {e}"
+                )));
+            }
+        };
+        let modified_during_download = match params.expected_pre_download_sha256 {
+            Some(pre_sha) => {
+                !sha256_eq_ct(&cur_sha, pre_sha) && !sha256_eq_ct(&cur_sha, params.expected_sha256)
+            }
+            None => !sha256_eq_ct(&cur_sha, params.expected_sha256),
+        };
+        if modified_during_download {
+            let conflict_rel = match conflict_copy_relative_path(&rel_path, &cur_sha) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+            let conflict_abs = match resolve_safe_local_path(&root_real, &conflict_rel) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
+            };
+            if !conflict_abs.exists() {
+                if let Err(e) = fs::rename(&target_path, &conflict_abs) {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(SyncError::Io(format!(
+                        "failed to preserve mid-download conflict copy: {e}"
+                    )));
+                }
+            }
+            preserved_conflict = true;
+        }
+    }
+
     if let Err(e) = fs::rename(&tmp_path, &target_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(SyncError::Io(format!(
             "failed to atomically move downloaded file into place: {e}"
         )));
     }
-    Ok(())
+    Ok(DownloadOutcome { preserved_conflict })
 }
 
 async fn download_into_temp(

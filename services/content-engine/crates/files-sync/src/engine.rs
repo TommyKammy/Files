@@ -40,6 +40,9 @@ pub struct SyncSummary {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusReport {
     pub folder_id: String,
+    pub server_origin: Option<String>,
+    pub tenant_id: Option<String>,
+    pub principal_id: Option<String>,
     pub authz_epoch: Option<String>,
     pub cursor_seq: u64,
     pub tracked_files: usize,
@@ -190,6 +193,7 @@ async fn apply_remote_upsert(
     }
 
     let prev_entry = manifest.files.get(&safe_rel).cloned();
+    let mut pre_download_sha: Option<String> = None;
     if local_abs.exists() {
         let local_abs_clone = local_abs.clone();
         let (local_sha, _) = tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
@@ -244,10 +248,12 @@ async fn apply_remote_upsert(
             let _conflict_rel =
                 preserve_conflict_copy(root_real, &safe_rel, &local_abs, &local_sha)?;
             summary.conflicts += 1;
+        } else {
+            pre_download_sha = Some(local_sha);
         }
     }
 
-    download_file_parallel(
+    let dl_outcome = download_file_parallel(
         client,
         DownloadParams {
             root_real,
@@ -255,12 +261,16 @@ async fn apply_remote_upsert(
             relative_path: &safe_rel,
             expected_version: version,
             expected_sha256: sha256,
+            expected_pre_download_sha256: pre_download_sha.as_deref(),
             total_size_bytes: size_bytes,
             chunk_size_bytes: config.chunk_size_bytes,
             concurrency: config.concurrency,
         },
     )
     .await?;
+    if dl_outcome.preserved_conflict {
+        summary.conflicts += 1;
+    }
 
     manifest.files.insert(
         safe_rel.clone(),
@@ -284,7 +294,13 @@ pub async fn run_sync_once(
     config.validate()?;
     let started = Instant::now();
     let root_real = ensure_root_dir_real(&config.local_dir)?;
-    let mut manifest = load_manifest(&root_real, &config.folder_id)?;
+    let origin_key = config.base_url.origin_key();
+    let mut manifest = load_manifest(
+        &root_real,
+        &config.folder_id,
+        Some(&origin_key),
+        Some(&config.auth),
+    )?;
 
     let mut summary = SyncSummary {
         mode: "bootstrap".to_string(),
@@ -299,7 +315,9 @@ pub async fn run_sync_once(
         elapsed_ms: 0,
     };
 
-    let mut need_bootstrap = manifest.cursor_seq == 0 || manifest.authz_epoch.is_none();
+    let mut need_bootstrap = manifest.cursor_seq == 0
+        || manifest.authz_epoch.is_none()
+        || manifest.principal_id.is_none();
     let mut remote_known_paths: BTreeSet<String> = BTreeSet::new();
 
     if !need_bootstrap {
@@ -310,9 +328,30 @@ pub async fn run_sync_once(
                     &config.folder_id,
                     manifest.cursor_seq,
                     manifest.authz_epoch.as_deref(),
+                    manifest.tenant_id.as_deref(),
+                    manifest.principal_id.as_deref(),
                     200,
                 )
                 .await?;
+            if let (Some(bound_t), Some(resp_t)) =
+                (manifest.tenant_id.as_deref(), delta.tenant_id.as_deref())
+            {
+                if bound_t != resp_t {
+                    return Err(SyncError::InvalidInput(
+                        "sync root is bound to a different tenant".to_string(),
+                    ));
+                }
+            }
+            if let (Some(bound_p), Some(resp_p)) = (
+                manifest.principal_id.as_deref(),
+                delta.principal_id.as_deref(),
+            ) {
+                if bound_p != resp_p {
+                    return Err(SyncError::InvalidInput(
+                        "sync root is bound to a different authenticated principal".to_string(),
+                    ));
+                }
+            }
             if delta.reset_required {
                 need_bootstrap = true;
                 summary.reset_required = true;
@@ -357,6 +396,9 @@ pub async fn run_sync_once(
             }
             manifest.cursor_seq = delta.next_seq;
             manifest.authz_epoch = Some(delta.authz_epoch);
+            manifest.server_origin = Some(origin_key.clone());
+            manifest.tenant_id = delta.tenant_id.or(manifest.tenant_id);
+            manifest.principal_id = delta.principal_id.or(manifest.principal_id);
             if !delta.has_more {
                 break;
             }
@@ -366,6 +408,25 @@ pub async fn run_sync_once(
     if need_bootstrap {
         summary.mode = "bootstrap".to_string();
         let boot = client.bootstrap(&config.folder_id).await?;
+        if let (Some(bound_t), Some(resp_t)) =
+            (manifest.tenant_id.as_deref(), boot.tenant_id.as_deref())
+        {
+            if bound_t != resp_t {
+                return Err(SyncError::InvalidInput(
+                    "sync root is bound to a different tenant".to_string(),
+                ));
+            }
+        }
+        if let (Some(bound_p), Some(resp_p)) = (
+            manifest.principal_id.as_deref(),
+            boot.principal_id.as_deref(),
+        ) {
+            if bound_p != resp_p {
+                return Err(SyncError::InvalidInput(
+                    "sync root is bound to a different authenticated principal".to_string(),
+                ));
+            }
+        }
         let remote_ids: BTreeSet<String> = boot.entries.iter().map(|e| e.file_id.clone()).collect();
 
         // Purge any previously tracked files that are no longer visible (revoked / deleted).
@@ -402,6 +463,9 @@ pub async fn run_sync_once(
         }
         manifest.cursor_seq = boot.current_seq;
         manifest.authz_epoch = Some(boot.authz_epoch);
+        manifest.server_origin = Some(origin_key);
+        manifest.tenant_id = boot.tenant_id.or(manifest.tenant_id);
+        manifest.principal_id = boot.principal_id.or(manifest.principal_id);
     }
 
     // Scan local files and upload new/modified files.
@@ -495,7 +559,7 @@ pub async fn run_sync_once(
                     .map(|e| (e.relative_path.clone(), e))
                     .collect();
                 if let Some(remote) = remote_by_path.get(&scanned.relative_path) {
-                    download_file_parallel(
+                    let dl_outcome = download_file_parallel(
                         client,
                         DownloadParams {
                             root_real: &root_real,
@@ -503,12 +567,16 @@ pub async fn run_sync_once(
                             relative_path: &remote.relative_path,
                             expected_version: &remote.version,
                             expected_sha256: &remote.sha256,
+                            expected_pre_download_sha256: None,
                             total_size_bytes: remote.size_bytes,
                             chunk_size_bytes: config.chunk_size_bytes,
                             concurrency: config.concurrency,
                         },
                     )
                     .await?;
+                    if dl_outcome.preserved_conflict {
+                        summary.conflicts += 1;
+                    }
                     manifest.files.insert(
                         remote.relative_path.clone(),
                         ManifestEntry {
@@ -597,15 +665,21 @@ pub fn read_status(
                 .map_err(|e| SyncError::Integrity(format!("corrupt sync manifest: {e}")))?;
             return Ok(SyncStatusReport {
                 folder_id: m.folder_id,
+                server_origin: m.server_origin,
+                tenant_id: m.tenant_id,
+                principal_id: m.principal_id,
                 authz_epoch: m.authz_epoch,
                 cursor_seq: m.cursor_seq,
                 tracked_files: m.files.len(),
             });
         }
     };
-    let m = load_manifest(&root_real, &expected)?;
+    let m = load_manifest(&root_real, &expected, None, None)?;
     Ok(SyncStatusReport {
         folder_id: m.folder_id,
+        server_origin: m.server_origin,
+        tenant_id: m.tenant_id,
+        principal_id: m.principal_id,
         authz_epoch: m.authz_epoch,
         cursor_seq: m.cursor_seq,
         tracked_files: m.files.len(),

@@ -151,7 +151,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     await adminPool.query(
       `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
        VALUES ($1, $2, $3, 'seed.bin', 'bin', 'application/octet-stream', $4, 'active', 'internal', 1, $5, $5),
-              ($6, $2, $3, 'revoke-me.txt', 'txt', 'text/plain', $7, 'active', 'confidential', 1, $5, $5)`,
+              ($6, $2, $3, 'revoke-me.txt', 'txt', 'text/plain', $7, 'active', 'internal', 1, $5, $5)`,
       [seedFileId, tenantA, rootFolderA, seedBytes.length, userA, secretFileId, secretBytes.length]
     );
     await adminPool.query(
@@ -486,6 +486,168 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         `UPDATE users SET status = 'active' WHERE tenant_id = $1 AND id = $2`,
         [tenantA, userA]
       );
+    }
+  });
+
+  it('fails closed on confidential files without inspector, enforces inspector verdict, and reclaims expired upload chunks', async () => {
+    const confFileId = crypto.randomUUID();
+    const confBytes = Buffer.from('confidential-sync-inspection-bytes', 'utf8');
+    const confKey = `${tenantA}/${confFileId}/v1.bin`;
+    const store = createFsSyncObjectStore(storeDir);
+    await store.putObject(confKey, confBytes);
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'conf.txt', 'txt', 'text/plain', $4, 'active', 'confidential', 1, $5, $5)`,
+      [confFileId, tenantA, rootFolderA, confBytes.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, 1, $3, $4, $5, $6)`,
+      [tenantA, confFileId, confKey, sha256Hex(confBytes), confBytes.length, userA]
+    );
+
+    const authHeaders = {
+      'X-Oltp-Tenant-Id': tenantA,
+      'X-Oltp-User-Id': userA,
+      'Content-Type': 'application/json',
+    };
+
+    // 1. Without syncContentInspector configured, confidential file MUST fail closed with 503.
+    const noInsp = await fetch(
+      `${serverUrl}/v1/oltp/sync/files/${confFileId}/chunks?offset=0&length=${confBytes.length}`,
+      { headers: authHeaders }
+    );
+    expect(noInsp.status).toBe(503);
+    expect(((await noInsp.json()) as { code?: string }).code).toBe(
+      'CONTENT_INSPECTION_UNAVAILABLE'
+    );
+
+    // 2. With syncContentInspector rejecting -> 403 DLP_BLOCKED; allowing -> 200 inspected bytes.
+    const appBlock = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: store,
+      syncContentInspector: {
+        async inspect() {
+          return { allowed: false, code: 'DLP_BLOCKED', message: 'blocked by policy' };
+        },
+      },
+    });
+    const blockedRes = await appBlock.fetch(
+      new Request(
+        `http://127.0.0.1/v1/oltp/sync/files/${confFileId}/chunks?offset=0&length=${confBytes.length}`,
+        { headers: authHeaders }
+      )
+    );
+    expect(blockedRes.status).toBe(403);
+    expect(((await blockedRes.json()) as { code?: string }).code).toBe('DLP_BLOCKED');
+
+    const appAllow = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: store,
+      syncContentInspector: {
+        async inspect() {
+          return { allowed: true };
+        },
+      },
+    });
+    const allowRes = await appAllow.fetch(
+      new Request(
+        `http://127.0.0.1/v1/oltp/sync/files/${confFileId}/chunks?offset=0&length=${confBytes.length}`,
+        { headers: authHeaders }
+      )
+    );
+    expect(allowRes.status).toBe(200);
+    expect(Buffer.from(await allowRes.arrayBuffer())).toEqual(confBytes);
+
+    // 3. Abandoned/expired upload session chunks are reclaimed on the next upload init.
+    const abandonedBytes = Buffer.from('abandoned-chunk-bytes', 'utf8');
+    const initOld = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'abandoned.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(abandonedBytes),
+        totalSizeBytes: abandonedBytes.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(initOld.status).toBe(201);
+    const { sessionId: oldSid } = (await initOld.json()) as { sessionId: string };
+    const putOld = await fetch(`${serverUrl}/v1/oltp/sync/uploads/${oldSid}/chunks/0`, {
+      method: 'PUT',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': userA,
+        'Content-Type': 'application/octet-stream',
+        'X-Chunk-Sha256': sha256Hex(abandonedBytes),
+      },
+      body: abandonedBytes,
+    });
+    expect(putOld.status).toBe(200);
+    const chunkPath = path.join(storeDir, '_chunks', tenantA, oldSid, '0.part');
+    expect(fs.existsSync(chunkPath)).toBe(true);
+
+    // Backdate expiration and trigger next init.
+    await adminPool.query(
+      `UPDATE sync_upload_sessions SET expires_at = now() - interval '5 minutes' WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, oldSid]
+    );
+    const initNew = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'fresh.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(abandonedBytes),
+        totalSizeBytes: abandonedBytes.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(initNew.status).toBe(201);
+
+    const statusCheck = await adminPool.query(
+      `SELECT status FROM sync_upload_sessions WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, oldSid]
+    );
+    expect(statusCheck.rows[0]?.status).toBe('aborted');
+    expect(fs.existsSync(chunkPath)).toBe(false);
+
+    // 4. Reusing syncDirA with a different principal must fail closed.
+    if (HAS_SYNC_BIN) {
+      const otherUser = crypto.randomUUID();
+      await adminPool.query(
+        `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+         VALUES ($1, $2, 'sync-other@example.test', 'Sync Other', 'sys_admin', 'member', 'active')`,
+        [otherUser, tenantA]
+      );
+      await expect(
+        execFileAsync(SYNC_BIN, [
+          'sync',
+          '--dir',
+          syncDirA,
+          '--server',
+          serverUrl,
+          '--folder-id',
+          rootFolderA,
+          '--tenant-id',
+          tenantA,
+          '--user-id',
+          otherUser,
+          '--chunk-size',
+          '4096',
+          '--concurrency',
+          '4',
+        ])
+      ).rejects.toThrow();
     }
   });
 });

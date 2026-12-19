@@ -105,6 +105,7 @@ import {
 } from './repositories/timeline-repository.js';
 import type { SyncObjectStore } from './repositories/sync-object-store.js';
 import {
+  cleanupExpiredSyncUploadSessions,
   commitSyncUpload,
   downloadSyncChunk,
   getSyncBootstrap,
@@ -112,6 +113,7 @@ import {
   initSyncUpload,
   MAX_SYNC_CHUNK_BYTES,
   uploadSyncChunk,
+  type SyncContentInspector,
 } from './repositories/sync-repository.js';
 
 const TRASH_CAPABILITIES = new Set(['trash.restore', 'trash.purge']);
@@ -149,6 +151,7 @@ export interface OltpAppOptions {
     ticketTtlSeconds?: number;
   };
   syncObjectStore?: SyncObjectStore;
+  syncContentInspector?: SyncContentInspector;
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -299,6 +302,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     noteAttachmentStore,
     dataPlane,
     syncObjectStore,
+    syncContentInspector,
   } = options;
 
   app.onError((err, c) => {
@@ -2320,6 +2324,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const sinceSeqRaw = c.req.query('sinceSeq')?.trim() ?? '0';
     const limitRaw = c.req.query('limit')?.trim();
     const clientAuthzEpoch = c.req.query('authzEpoch')?.trim() || undefined;
+    const clientTenantId = c.req.query('tenantId')?.trim() || undefined;
+    const clientPrincipalId = c.req.query('principalId')?.trim() || undefined;
     if (!folderId) {
       return c.json({ error: 'folderId query parameter is required', code: 'INVALID_REQUEST' }, 400);
     }
@@ -2339,7 +2345,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     try {
       const result = await withTenantTransaction(db, user.tenantId, (tx) =>
-        getSyncDelta(tx, user, { folderId, sinceSeq, clientAuthzEpoch, limit })
+        getSyncDelta(tx, user, {
+          folderId,
+          sinceSeq,
+          clientAuthzEpoch,
+          clientTenantId,
+          clientPrincipalId,
+          limit,
+        })
       );
       return c.json(result, 200);
     } catch (err) {
@@ -2394,25 +2407,34 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'expectedVersion must be a string or null', code: 'INVALID_REQUEST' }, 400);
     }
     try {
-      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
-        initSyncUpload(
-          tx,
-          user,
-          {
-            folderId: body.folderId as string,
-            relativePath: body.relativePath as string,
-            mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
-            expectedVersion,
-            expectedSha256: body.expectedSha256 as string,
-            totalSizeBytes: body.totalSizeBytes as number,
-            chunkSizeBytes: body.chunkSizeBytes as number,
-            chunkCount: body.chunkCount as number,
-            correlationId: c.get('correlationId'),
-            actorIp: c.req.header('x-forwarded-for') ?? undefined,
-          },
-          boss
-        )
+      const { outcome, expiredSessionKeys } = await withTenantTransaction(
+        db,
+        user.tenantId,
+        async (tx) => {
+          const expired = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+          const initOutcome = await initSyncUpload(
+            tx,
+            user,
+            {
+              folderId: body.folderId as string,
+              relativePath: body.relativePath as string,
+              mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+              expectedVersion,
+              expectedSha256: body.expectedSha256 as string,
+              totalSizeBytes: body.totalSizeBytes as number,
+              chunkSizeBytes: body.chunkSizeBytes as number,
+              chunkCount: body.chunkCount as number,
+              correlationId: c.get('correlationId'),
+              actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            },
+            boss
+          );
+          return { outcome: initOutcome, expiredSessionKeys: expired };
+        }
       );
+      for (const expiredKey of expiredSessionKeys) {
+        await syncObjectStore.deleteSessionChunks(expiredKey).catch(() => undefined);
+      }
       if (outcome.status === 'conflict') {
         return c.json(outcome, 409);
       }
@@ -2510,9 +2532,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(result, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
+        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
+          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
+            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
+          ).catch(() => [] as string[]);
+          for (const key of reclaimed) {
+            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
+          }
+        }
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -2547,9 +2577,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(result, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
+        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
+          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
+            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
+          ).catch(() => [] as string[]);
+          for (const key of reclaimed) {
+            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
+          }
+        }
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -2588,6 +2626,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           expectedVersion,
           offset,
           length,
+          contentInspector: syncContentInspector,
         })
       );
       return new Response(Buffer.from(chunk.bytes), {
@@ -2606,7 +2645,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;

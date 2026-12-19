@@ -225,7 +225,71 @@ export interface SyncBootstrapEntry {
   updatedAt: string;
 }
 
+export interface SyncContentInspector {
+  inspect(input: {
+    tenantId: string;
+    fileId: string;
+    fileVersion: string;
+    fileName: string;
+    mimeType: string;
+    classification: ClassificationLabel;
+    bytes: Uint8Array;
+    dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>;
+  }): Promise<{ allowed: boolean; code?: string; message?: string }>;
+}
+
+/**
+ * Serializes `sync_changes` sequence allocation per tenant through transaction commit
+ * so concurrent commits cannot expose `BIGSERIAL` sequence values out of commit order.
+ */
+export async function lockTenantSyncFeed(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  const key = `sync_feed:${tenantId}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(tx);
+}
+
+/**
+ * Marks up to `limit` expired open upload sessions for a tenant as aborted using
+ * `FOR UPDATE SKIP LOCKED` and returns their object-store session keys for chunk reclamation.
+ */
+export async function cleanupExpiredSyncUploadSessions(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  limit = 32
+): Promise<string[]> {
+  const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 128);
+  const expiredRows = await tx
+    .selectFrom('sync_upload_sessions')
+    .select('id')
+    .where('tenant_id', '=', tenantId)
+    .where('status', '=', 'open')
+    .where('expires_at', '<=', new Date())
+    .orderBy('expires_at', 'asc')
+    .limit(safeLimit)
+    .forUpdate()
+    .skipLocked()
+    .execute();
+
+  if (expiredRows.length === 0) {
+    return [];
+  }
+
+  const ids = expiredRows.map((r) => r.id);
+  await tx
+    .updateTable('sync_upload_sessions')
+    .set({ status: 'aborted', updated_at: new Date() })
+    .where('tenant_id', '=', tenantId)
+    .where('id', 'in', ids)
+    .execute();
+
+  return ids.map((id) => `${tenantId}/${id}`);
+}
+
 export interface SyncBootstrapResult {
+  tenantId: string;
+  principalId: string;
   rootFolderId: string;
   authzEpoch: string;
   currentSeq: number;
@@ -312,6 +376,8 @@ export async function getSyncBootstrap(
   }
 
   return {
+    tenantId: user.tenantId,
+    principalId: user.id,
     rootFolderId: input.folderId,
     authzEpoch,
     currentSeq,
@@ -340,6 +406,8 @@ export type SyncDeltaChange =
     };
 
 export interface SyncDeltaResult {
+  tenantId: string;
+  principalId: string;
   resetRequired: boolean;
   authzEpoch: string;
   currentSeq: number;
@@ -352,7 +420,14 @@ export interface SyncDeltaResult {
 export async function getSyncDelta(
   tx: Transaction<OltpDatabase>,
   caller: OltpAuthUser,
-  input: { folderId: string; sinceSeq: number; clientAuthzEpoch?: string; limit?: number }
+  input: {
+    folderId: string;
+    sinceSeq: number;
+    clientAuthzEpoch?: string;
+    clientTenantId?: string;
+    clientPrincipalId?: string;
+    limit?: number;
+  }
 ): Promise<SyncDeltaResult> {
   const user = await ensureActiveUser(tx, caller);
   const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
@@ -371,9 +446,13 @@ export async function getSyncDelta(
   if (
     sinceSeq < purgedBeforeSeq ||
     sinceSeq > currentSeq ||
-    (input.clientAuthzEpoch !== undefined && input.clientAuthzEpoch !== authzEpoch)
+    (input.clientAuthzEpoch !== undefined && input.clientAuthzEpoch !== authzEpoch) ||
+    (input.clientTenantId !== undefined && input.clientTenantId !== user.tenantId) ||
+    (input.clientPrincipalId !== undefined && input.clientPrincipalId !== user.id)
   ) {
     return {
+      tenantId: user.tenantId,
+      principalId: user.id,
       resetRequired: true,
       authzEpoch,
       currentSeq,
@@ -386,6 +465,8 @@ export async function getSyncDelta(
 
   if (sinceSeq === currentSeq) {
     return {
+      tenantId: user.tenantId,
+      principalId: user.id,
       resetRequired: false,
       authzEpoch,
       currentSeq,
@@ -486,6 +567,8 @@ export async function getSyncDelta(
   }
 
   return {
+    tenantId: user.tenantId,
+    principalId: user.id,
     resetRequired: false,
     authzEpoch,
     currentSeq,
@@ -1119,6 +1202,8 @@ export async function commitSyncUpload(
     })
     .execute();
 
+  await lockTenantSyncFeed(tx, user.tenantId);
+
   const changeRow = await tx
     .insertInto('sync_changes')
     .values({
@@ -1213,6 +1298,7 @@ export async function downloadSyncChunk(
     expectedVersion?: string;
     offset: number;
     length: number;
+    contentInspector?: SyncContentInspector;
   }
 ): Promise<{
   bytes: Uint8Array;
@@ -1225,7 +1311,7 @@ export async function downloadSyncChunk(
   const user = await ensureActiveUser(tx, caller);
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'version', 'mime_type', 'deleted_at', 'upload_state'])
+    .select(['id', 'name', 'version', 'mime_type', 'classification', 'deleted_at', 'upload_state'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', input.fileId)
     .executeTakeFirst();
@@ -1285,9 +1371,79 @@ export async function downloadSyncChunk(
     );
   }
 
-  const bytes = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
-  if (!bytes) {
-    throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored object missing from sync store');
+  // Derive required content inspection policy identically to `delivery-repository.ts` (`SEC-10`/`SEC-12`).
+  const activeDlpRows = await tx
+    .selectFrom('dlp_rules')
+    .select(['id', 'name', 'pattern', 'action'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('enabled', '=', true)
+    .where('deleted_at', 'is', null)
+    .execute();
+  const hasBlockingCustomRule = activeDlpRows.some(
+    (r) => r.action === 'block' || r.action === 'quarantine'
+  );
+  const requiresInspection = fileRow.classification === 'confidential' || hasBlockingCustomRule;
+
+  let bytes: Uint8Array;
+  if (requiresInspection) {
+    for (const rule of activeDlpRows) {
+      const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
+      if (isBlocking && (rule.pattern.trim().length === 0 || rule.pattern.length > 120)) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_DLP_RULE',
+          422,
+          'Active blocking DLP rule cannot be enforced during sync'
+        );
+      }
+    }
+    if (!input.contentInspector) {
+      throw new OltpDomainError(
+        'CONTENT_INSPECTION_UNAVAILABLE',
+        503,
+        'Required content inspection is not configured; sync delivery refused fail-closed'
+      );
+    }
+    const fullBytes = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
+    if (!fullBytes || fullBytes.byteLength !== totalSizeBytes) {
+      throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored object missing or truncated in sync store');
+    }
+    if (!sha256EqualsConstantTime(sha256Hex(fullBytes), objRow.content_sha256)) {
+      throw new OltpDomainError('OBJECT_INTEGRITY_ERROR', 500, 'Stored object failed SHA-256 verification');
+    }
+    let verdict: { allowed: boolean; code?: string; message?: string };
+    try {
+      verdict = await input.contentInspector.inspect({
+        tenantId: user.tenantId,
+        fileId: fileRow.id,
+        fileVersion: String(fileRow.version),
+        fileName: fileRow.name,
+        mimeType: fileRow.mime_type,
+        classification: fileRow.classification,
+        bytes: fullBytes,
+        dlpRules: activeDlpRows,
+      });
+    } catch {
+      throw new OltpDomainError(
+        'CONTENT_INSPECTION_UNAVAILABLE',
+        503,
+        'Required content inspection failed; sync delivery refused fail-closed'
+      );
+    }
+    if (!verdict.allowed) {
+      throw new OltpDomainError(
+        verdict.code ?? 'DLP_BLOCKED',
+        403,
+        verdict.message ?? 'File blocked by required content inspection policy'
+      );
+    }
+    const end = Math.min(totalSizeBytes, input.offset + input.length);
+    bytes = fullBytes.subarray(input.offset, end);
+  } else {
+    const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
+    if (!slice) {
+      throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored object missing from sync store');
+    }
+    bytes = slice;
   }
 
   return {
