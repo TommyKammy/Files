@@ -614,6 +614,63 @@ describe.skipIf(!ADMIN_URL)(
         expect(carried.object_key).toBe(`${tenantA}/movespec.docx`);
         expect(carried.content_sha256).toBe(moveSha);
         expect(String(carried.size_bytes)).toBe('1234');
+        const moveSyncEv = await tx
+          .selectFrom('sync_changes')
+          .select(['action', 'entity_id', 'folder_id'])
+          .where('tenant_id', '=', tenantA)
+          .where('entity_id', '=', fileMoveId)
+          .where('action', '=', 'file.updated')
+          .executeTakeFirst();
+        expect(moveSyncEv).toEqual({
+          action: 'file.updated',
+          entity_id: fileMoveId,
+          folder_id: destFolderId,
+        });
+      });
+
+      // Same-folder governance move also publishes a `file.updated` sync event so sync
+      // clients learn of the incremented version without an authz_epoch reset.
+      const trigSameFolderMove = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenantA, editorA, { 'Idempotency-Key': 'move-same-folder-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: fileMoveId,
+            purpose: 'move',
+            actionPayload: { targetFolderId: destFolderId },
+            eventFacts: { classification: 'confidential' },
+          }),
+        })
+      );
+      expect(trigSameFolderMove.status).toBe(201);
+      const sameMoveBundle = (await trigSameFolderMove.json()) as { approval: { id: string } };
+      const approveSameMove = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${sameMoveBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenantA, secAdminA),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(approveSameMove.status).toBe(200);
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const syncRows = await tx
+          .selectFrom('sync_changes')
+          .select(['action', 'payload_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('entity_id', '=', fileMoveId)
+          .where('action', '=', 'file.updated')
+          .orderBy('seq', 'asc')
+          .execute();
+        expect(syncRows.length).toBeGreaterThanOrEqual(2);
+        const latestPayload = syncRows[syncRows.length - 1]?.payload_json as
+          | { version?: string; reason?: string }
+          | undefined;
+        expect(latestPayload?.version).toBe('3');
+        expect(latestPayload?.reason).toBe('move');
       });
 
       // Tag with unmatched rule -> autoCommitWhenUnmatched commits immediately

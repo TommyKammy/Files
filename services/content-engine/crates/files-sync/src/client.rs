@@ -262,7 +262,7 @@ impl SyncClient {
                 .map_err(|e| SyncError::Protocol(format!("flush failed: {e}")))?;
 
             let mut buf = Vec::with_capacity(8192);
-            let mut tmp = [0u8; 32 * 1024];
+            let mut tmp = vec![0u8; 32 * 1024];
             let hard_cap = max_body_bytes.saturating_add(128 * 1024);
             let mut header_end: Option<usize> = None;
             let mut expected_total: Option<usize> = None;

@@ -1201,6 +1201,22 @@ async function executeHostBusinessCommitInTx(
       if (fileRow.folder_id !== targetFolderId) {
         await bumpTenantAuthzEpochInTx(tx, tenantId);
       }
+      await lockTenantSyncFeed(tx, tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: operation.target_id,
+          folder_id: targetFolderId,
+          action: 'file.updated',
+          payload_json: {
+            version: nextVersion.toString(),
+            reason: 'move',
+            previousFolderId: fileRow.folder_id,
+          },
+        })
+        .execute();
       resultData = {
         action: 'move',
         fileId: operation.target_id,

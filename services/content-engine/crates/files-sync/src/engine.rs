@@ -163,6 +163,95 @@ fn handle_root_403(
     err
 }
 
+fn check_shutdown(shutdown_rx: &Option<watch::Receiver<bool>>) -> Result<(), SyncError> {
+    if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+        return Err(SyncError::Cancelled);
+    }
+    Ok(())
+}
+
+async fn run_cancellable<F, T>(
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
+    fut: F,
+) -> Result<T, SyncError>
+where
+    F: std::future::Future<Output = Result<T, SyncError>>,
+{
+    let Some(rx) = shutdown_rx.as_mut() else {
+        return fut.await;
+    };
+    if *rx.borrow() {
+        return Err(SyncError::Cancelled);
+    }
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow() {
+                    return Err(SyncError::Cancelled);
+                }
+            }
+            out = &mut fut => return out,
+        }
+    }
+}
+
+fn is_same_physical_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+            return false;
+        };
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) else {
+            return false;
+        };
+        ca == cb
+    }
+}
+
+fn is_case_insensitive_dir(root_real: &Path) -> bool {
+    let manifest_path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
+    if !manifest_path.exists() {
+        return false;
+    }
+    let manifest_upper = root_real.join(crate::paths::RESERVED_MANIFEST_NAME.to_ascii_uppercase());
+    is_same_physical_file(&manifest_path, &manifest_upper)
+}
+
+fn find_aliased_tracked_path(
+    root_real: &Path,
+    manifest: &SyncManifest,
+    file_id: &str,
+    safe_rel: &str,
+    local_abs: &Path,
+) -> Option<String> {
+    let lower_target = safe_rel.to_lowercase();
+    let mut root_ci: Option<bool> = None;
+    for (tracked_rel, entry) in &manifest.files {
+        if entry.file_id == file_id || tracked_rel == safe_rel {
+            continue;
+        }
+        if let Ok(tracked_abs) = resolve_safe_local_path(root_real, tracked_rel) {
+            if is_same_physical_file(local_abs, &tracked_abs) {
+                return Some(tracked_rel.clone());
+            }
+        }
+        if tracked_rel.to_lowercase() == lower_target {
+            let ci = *root_ci.get_or_insert_with(|| is_case_insensitive_dir(root_real));
+            if ci {
+                return Some(tracked_rel.clone());
+            }
+        }
+    }
+    None
+}
+
 struct FullBootstrap {
     tenant_id: Option<String>,
     principal_id: Option<String>,
@@ -177,6 +266,7 @@ async fn fetch_all_bootstrap_pages(
     config: &SyncConfig,
     root_real: &Path,
     manifest: &mut SyncManifest,
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
 ) -> Result<FullBootstrap, SyncError> {
     let mut after_id: Option<String> = None;
     let mut all_entries: Vec<BootstrapEntry> = Vec::new();
@@ -187,9 +277,12 @@ async fn fetch_all_bootstrap_pages(
     let mut current_seq: Option<u64> = None;
 
     loop {
-        let page = match client
-            .bootstrap(&config.folder_id, after_id.as_deref(), 500)
-            .await
+        check_shutdown(shutdown_rx)?;
+        let page = match run_cancellable(
+            shutdown_rx,
+            client.bootstrap(&config.folder_id, after_id.as_deref(), 500),
+        )
+        .await
         {
             Ok(p) => p,
             Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
@@ -395,7 +488,9 @@ async fn apply_remote_upsert(
     manifest: &mut SyncManifest,
     upsert: RemoteUpsert<'_>,
     summary: &mut SyncSummary,
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
 ) -> Result<(), SyncError> {
+    check_shutdown(shutdown_rx)?;
     let RemoteUpsert {
         file_id,
         relative_path,
@@ -501,6 +596,30 @@ async fn apply_remote_upsert(
         }
     }
 
+    if let Some(aliased_rel) =
+        find_aliased_tracked_path(root_real, manifest, file_id, &safe_rel, &local_abs)
+    {
+        tracing::warn!(
+            file_id = %file_id,
+            relative_path = %safe_rel,
+            aliased_path = %aliased_rel,
+            "remote path aliases an already-tracked local file on this filesystem; preserving existing tracked file as recoverable conflict"
+        );
+        manifest.pending_downloads.insert(
+            file_id.to_string(),
+            PendingDownload {
+                file_id: file_id.to_string(),
+                relative_path: safe_rel,
+                version: version.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                size_bytes,
+            },
+        );
+        save_manifest(root_real, manifest)?;
+        summary.conflicts += 1;
+        return Ok(());
+    }
+
     let prev_entry = manifest.files.get(&safe_rel).cloned();
     let mut pre_download_sha: Option<String> = None;
     if local_abs.exists() {
@@ -601,6 +720,7 @@ async fn apply_remote_upsert(
             total_size_bytes: size_bytes,
             chunk_size_bytes: config.chunk_size_bytes,
             concurrency: config.concurrency,
+            shutdown_rx: shutdown_rx.clone(),
         },
     )
     .await;
@@ -609,7 +729,8 @@ async fn apply_remote_upsert(
         Err(SyncError::Unauthorized { status: 403, .. }) => {
             // File-level 403 (quarantine / DLP block / revoked file ACL): refresh root
             // visibility instead of permanently terminating watch mode or purging the root.
-            let boot = fetch_all_bootstrap_pages(client, config, root_real, manifest).await?;
+            let boot =
+                fetch_all_bootstrap_pages(client, config, root_real, manifest, shutdown_rx).await?;
             let still_visible = boot.entries.iter().any(|e| e.file_id == file_id)
                 || boot.unsupported_file_ids.iter().any(|id| id == file_id);
             if !still_visible {
@@ -697,7 +818,16 @@ pub async fn run_sync_once(
     client: &SyncClient,
     config: &SyncConfig,
 ) -> Result<SyncSummary, SyncError> {
+    run_sync_once_with_shutdown(client, config, None).await
+}
+
+pub async fn run_sync_once_with_shutdown(
+    client: &SyncClient,
+    config: &SyncConfig,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+) -> Result<SyncSummary, SyncError> {
     config.validate()?;
+    check_shutdown(&shutdown_rx)?;
     let started = Instant::now();
     let root_real = ensure_root_dir_real(&config.local_dir)?;
     let origin_key = config.base_url.origin_key();
@@ -732,16 +862,19 @@ pub async fn run_sync_once(
     if !need_bootstrap {
         summary.mode = "delta".to_string();
         loop {
-            let delta = match client
-                .delta(
+            check_shutdown(&shutdown_rx)?;
+            let delta = match run_cancellable(
+                &mut shutdown_rx,
+                client.delta(
                     &config.folder_id,
                     manifest.cursor_seq,
                     manifest.authz_epoch.as_deref(),
                     manifest.tenant_id.as_deref(),
                     manifest.principal_id.as_deref(),
                     200,
-                )
-                .await
+                ),
+            )
+            .await
             {
                 Ok(d) => d,
                 Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
@@ -775,6 +908,7 @@ pub async fn run_sync_once(
             }
             let mut had_delta_purge_failure = false;
             for change in delta.changes {
+                check_shutdown(&shutdown_rx)?;
                 match change {
                     DeltaChange::Upsert {
                         file_id,
@@ -800,6 +934,7 @@ pub async fn run_sync_once(
                                 size_bytes,
                             },
                             &mut summary,
+                            &mut shutdown_rx,
                         )
                         .await?;
                     }
@@ -844,8 +979,11 @@ pub async fn run_sync_once(
     }
 
     if need_bootstrap {
+        check_shutdown(&shutdown_rx)?;
         summary.mode = "bootstrap".to_string();
-        let boot = fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest).await?;
+        let boot =
+            fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest, &mut shutdown_rx)
+                .await?;
         // Bind verified identity before starting individual downloads so mid-cycle failures
         // still retain ownership metadata for future revocation cleanup.
         manifest.server_origin = Some(origin_key.clone());
@@ -895,6 +1033,7 @@ pub async fn run_sync_once(
         }
 
         for entry in boot.entries {
+            check_shutdown(&shutdown_rx)?;
             remote_known_paths.insert(entry.relative_path.clone());
             handled_in_cycle.insert(entry.file_id.clone());
             apply_remote_upsert(
@@ -910,6 +1049,7 @@ pub async fn run_sync_once(
                     size_bytes: entry.size_bytes,
                 },
                 &mut summary,
+                &mut shutdown_rx,
             )
             .await?;
         }
@@ -926,6 +1066,7 @@ pub async fn run_sync_once(
     // immediately hammering files that just returned 403 in this same cycle).
     if !initial_pending.is_empty() {
         for pending in initial_pending {
+            check_shutdown(&shutdown_rx)?;
             if handled_in_cycle.contains(&pending.file_id)
                 || manifest.pending_downloads.get(&pending.file_id) != Some(&pending)
             {
@@ -945,11 +1086,13 @@ pub async fn run_sync_once(
                     size_bytes: pending.size_bytes,
                 },
                 &mut summary,
+                &mut shutdown_rx,
             )
             .await?;
         }
     }
 
+    check_shutdown(&shutdown_rx)?;
     // Scan local files and upload new/modified files.
     let root_for_scan = root_real.clone();
     let local_files =
@@ -958,6 +1101,7 @@ pub async fn run_sync_once(
             .map_err(|e| SyncError::Protocol(format!("scan task panicked: {e}")))??;
 
     for scanned in local_files {
+        check_shutdown(&shutdown_rx)?;
         if has_pending_path_shape_collision(&manifest, &scanned.relative_path) {
             tracing::warn!(
                 relative_path = %scanned.relative_path,
@@ -991,7 +1135,7 @@ pub async fn run_sync_once(
             }
         }
 
-        let outcome = upload_file_parallel(
+        let outcome = match upload_file_parallel(
             client,
             UploadParams {
                 folder_id: &config.folder_id,
@@ -1002,9 +1146,60 @@ pub async fn run_sync_once(
                 total_size_bytes: local_size,
                 chunk_size_bytes: config.chunk_size_bytes,
                 concurrency: config.concurrency,
+                shutdown_rx: shutdown_rx.clone(),
             },
         )
-        .await?;
+        .await
+        {
+            Ok(o) => o,
+            Err(SyncError::Unauthorized {
+                status: 403,
+                message,
+                ..
+            }) => {
+                // Distinguish upload-capability denials (e.g. editor downgraded to viewer)
+                // from root-access revocation by verifying root listing via bootstrap.
+                let refreshed = fetch_all_bootstrap_pages(
+                    client,
+                    config,
+                    &root_real,
+                    &mut manifest,
+                    &mut shutdown_rx,
+                )
+                .await?;
+                if let Some(entry) = &tracked {
+                    let still_visible =
+                        refreshed.entries.iter().any(|e| e.file_id == entry.file_id)
+                            || refreshed
+                                .unsupported_file_ids
+                                .iter()
+                                .any(|id| id == &entry.file_id);
+                    if !still_visible {
+                        let (purged_count, purge_err) = purge_tracked_paths(
+                            &root_real,
+                            &mut manifest,
+                            vec![scanned.relative_path.clone()],
+                        );
+                        summary.deleted_local += purged_count;
+                        if purge_err.is_some() {
+                            manifest.cursor_seq = 0;
+                            manifest.authz_epoch = None;
+                        }
+                        manifest.pending_downloads.remove(&entry.file_id);
+                        save_manifest(&root_real, &manifest)?;
+                        continue;
+                    }
+                }
+                tracing::warn!(
+                    relative_path = %scanned.relative_path,
+                    detail = %message,
+                    "upload denied (403) while root sync remains authorized; retaining local edit and continuing sync"
+                );
+                summary.skipped += 1;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
 
         match outcome {
             UploadOutcome::Committed(committed) => {
@@ -1064,8 +1259,14 @@ pub async fn run_sync_once(
                 }
                 summary.conflicts += 1;
                 // Fetch canonical server state and download the latest version.
-                let boot =
-                    fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest).await?;
+                let boot = fetch_all_bootstrap_pages(
+                    client,
+                    config,
+                    &root_real,
+                    &mut manifest,
+                    &mut shutdown_rx,
+                )
+                .await?;
                 manifest.server_origin = Some(origin_key.clone());
                 manifest.tenant_id = boot.tenant_id.clone().or(manifest.tenant_id);
                 manifest.principal_id = boot.principal_id.clone().or(manifest.principal_id);
@@ -1087,6 +1288,7 @@ pub async fn run_sync_once(
                             total_size_bytes: remote.size_bytes,
                             chunk_size_bytes: config.chunk_size_bytes,
                             concurrency: config.concurrency,
+                            shutdown_rx: shutdown_rx.clone(),
                         },
                     )
                     .await;
@@ -1118,6 +1320,7 @@ pub async fn run_sync_once(
                                 config,
                                 &root_real,
                                 &mut manifest,
+                                &mut shutdown_rx,
                             )
                             .await?;
                             let still_visible = refreshed
@@ -1200,7 +1403,11 @@ pub async fn run_watch(
 ) -> Result<(), SyncError> {
     config.validate()?;
     loop {
-        match run_sync_once(client, config).await {
+        if *shutdown_rx.borrow() {
+            tracing::info!("shutdown signal received; exiting watch loop cleanly");
+            return Ok(());
+        }
+        match run_sync_once_with_shutdown(client, config, Some(shutdown_rx.clone())).await {
             Ok(summary) => {
                 tracing::info!(
                     mode = %summary.mode,
@@ -1214,6 +1421,12 @@ pub async fn run_watch(
                     "sync cycle completed"
                 );
             }
+            Err(SyncError::Cancelled) => {
+                tracing::info!(
+                    "shutdown signal received during sync cycle; exiting watch loop cleanly"
+                );
+                return Ok(());
+            }
             Err(err) if err.is_auth_revoked() => {
                 tracing::error!(error = %err, "authorization revoked; stopping watch loop");
                 return Err(err);
@@ -1221,6 +1434,11 @@ pub async fn run_watch(
             Err(err) => {
                 tracing::warn!(error = %err, "sync cycle failed; retrying after poll interval");
             }
+        }
+
+        if *shutdown_rx.borrow() {
+            tracing::info!("shutdown signal received; exiting watch loop cleanly");
+            return Ok(());
         }
 
         tokio::select! {

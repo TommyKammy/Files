@@ -16,6 +16,7 @@ import {
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
+import { createSyncContentInspectorFromEnv } from '../../src/repositories/sync-content-inspector.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 
 const execFileAsync = promisify(execFile);
@@ -1081,7 +1082,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     // Adding an active blocking DLP rule invalidates the policy hash immediately.
     const ruleId = crypto.randomUUID();
     await adminPool.query(
-      `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, created_by)
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
        VALUES ($1, $2, 'Test Block Rule', 'NEVER_MATCH_TOKEN_XYZ', 'block', 'high', true, $3)`,
       [ruleId, tenantA, userA]
     );
@@ -1097,5 +1098,55 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect(afterRuleChange.status).toBe(200);
     expect(inspectCalls).toBe(2);
     await adminPool.query(`DELETE FROM dlp_rules WHERE id = $1`, [ruleId]);
+
+    // 13. Startup Content Engine sync inspector adapter validates env config and enforces
+    //     fail-closed /v1/dlp/scan verdicts end-to-end.
+    expect(createSyncContentInspectorFromEnv({})).toBeUndefined();
+    expect(() =>
+      createSyncContentInspectorFromEnv({ CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790' })
+    ).toThrow(/Partial content engine configuration/);
+    const envInspector = createSyncContentInspectorFromEnv(
+      {
+        CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790',
+        CONTENT_ENGINE_INTERNAL_TOKEN: '0123456789abcdef0123456789abcdef',
+      },
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId: string;
+          text: string;
+        };
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: body.operationId,
+            profile: 'required',
+            outcome: body.text.includes('moved-and-escalated') ? 'blocked' : 'allow',
+            inputSha256: sha256Hex(Buffer.from(body.text, 'utf8')),
+            matched: body.text.includes('moved-and-escalated'),
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    );
+    expect(envInspector).toBeDefined();
+    const envInspectorApp = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: createFsSyncObjectStore(storeDir),
+      syncContentInspector: envInspector,
+    });
+    const blockedByEnvInspector = await envInspectorApp.request(
+      `/v1/oltp/sync/files/${escalatedFileId}/chunks?offset=0&length=4`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(blockedByEnvInspector.status).toBe(403);
+    const blockedEnvBody = (await blockedByEnvInspector.json()) as { code?: string };
+    expect(blockedEnvBody.code).toBe('DLP_BLOCKED');
   });
 });

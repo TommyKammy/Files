@@ -65,6 +65,8 @@ struct MockState {
     fail_download_chunk_500: bool,
     upload_chunk_requests: usize,
     fail_upload_chunk_500: bool,
+    force_upload_init_403: bool,
+    download_chunk_delay_ms: u64,
     unsupported_file_ids: Vec<String>,
     inject_remote_on_first_init: Option<(String, Vec<u8>)>,
     tenant_id: Option<String>,
@@ -312,6 +314,16 @@ async fn handle_init(
     if s.force_401 {
         return unauthorized_resp();
     }
+    if s.force_upload_init_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "Forbidden: item.upload_version capability required"
+            })),
+        )
+            .into_response();
+    }
     if s.force_403 {
         if s.force_403_unverified {
             return (
@@ -532,8 +544,15 @@ async fn handle_download_chunk(
         .get("length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
+    let delay_ms = {
+        let mut s = state.lock().unwrap();
+        s.download_chunk_requests += 1;
+        s.download_chunk_delay_ms
+    };
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
     let mut s = state.lock().unwrap();
-    s.download_chunk_requests += 1;
     if s.fail_download_chunk_500 {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1719,4 +1738,174 @@ async fn conflict_recovery_download_persists_ownership_before_later_upload_failu
     let err2 = run_sync_once(&client, &cfg).await.unwrap_err();
     assert!(err2.is_auth_revoked());
     assert!(!dir.path().join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn filesystem_alias_conflict_preserves_existing_tracked_file_and_recovers() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("report.txt", b"shared-bytes".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert!(dir.path().join("report.txt").exists());
+
+    // Simulate a physical filesystem alias for another remote file ID (automatic on
+    // case-insensitive macOS/Windows volumes, or via hard link on case-sensitive Linux).
+    let alias_name = if dir.path().join("REPORT.txt").exists() {
+        "REPORT.txt"
+    } else {
+        fs::hard_link(dir.path().join("report.txt"), dir.path().join("REPORT.txt")).unwrap();
+        "REPORT.txt"
+    };
+    state
+        .lock()
+        .unwrap()
+        .put_file(alias_name, b"shared-bytes".to_vec());
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+    let manifest_bytes = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    let files = manifest_json["files"].as_object().unwrap();
+    assert!(files.contains_key("report.txt"));
+    assert!(
+        !files.contains_key(alias_name),
+        "aliased remote spelling must not register duplicate manifest ownership"
+    );
+    assert!(manifest_json["pendingDownloads"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v["relativePath"] == alias_name));
+
+    // User edits report.txt locally and remote quarantines/deletes REPORT.txt -> report.txt edits survive!
+    fs::write(dir.path().join("report.txt"), b"local-unsynced-edit").unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        s.delete_file(alias_name);
+        s.authz_epoch = "epoch-2".to_string();
+    }
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.deleted_local, 0);
+    assert_eq!(
+        fs::read(dir.path().join("report.txt")).unwrap(),
+        b"local-unsynced-edit"
+    );
+}
+
+#[tokio::test]
+async fn upload_403_keeps_watch_running_and_preserves_local_edit() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, mut cfg) = make_config(&url, "folder-root", &dir);
+    cfg.poll_interval = Duration::from_millis(60);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Downgrade editor -> viewer (uploads return 403 while root bootstrap/delta remain 200).
+    fs::write(dir.path().join("doc.txt"), b"pending-local-edit").unwrap();
+    state.lock().unwrap().force_upload_init_403 = true;
+
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn({
+        let c = client.clone();
+        let g = cfg.clone();
+        async move { run_watch(&c, &g, rx).await }
+    });
+
+    // Wait for watch to encounter the upload 403, then publish a new remote file and verify
+    // watch is STILL alive and downloads it without exiting.
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    state
+        .lock()
+        .unwrap()
+        .put_file("remote-update.txt", b"still-watching".to_vec());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if dir.path().join("remote-update.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        fs::read(dir.path().join("remote-update.txt")).unwrap(),
+        b"still-watching"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("doc.txt")).unwrap(),
+        b"pending-local-edit"
+    );
+
+    let _ = tx.send(true);
+    let res = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("watch should exit cleanly on shutdown")
+        .unwrap();
+    assert!(res.is_ok());
+}
+
+#[tokio::test]
+async fn watch_cancels_active_transfer_promptly_on_shutdown_and_cleans_temp_file() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        download_chunk_delay_ms: 5_000,
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("slow.bin", vec![0x55u8; 4096 * 4]);
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, mut cfg) = make_config(&url, "folder-root", &dir);
+    cfg.chunk_size_bytes = 4096;
+    cfg.concurrency = 2;
+
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn(async move { run_watch(&client, &cfg, rx).await });
+
+    // Wait until at least one slow chunk download is actively in flight, then signal shutdown.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if state.lock().unwrap().download_chunk_requests >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let started = std::time::Instant::now();
+    let _ = tx.send(true);
+    let res = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("watch should cancel in-flight transfer promptly instead of waiting 5s")
+        .unwrap();
+    assert!(res.is_ok());
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "cancellation took too long: {:?}",
+        started.elapsed()
+    );
+    // Temp download file must be cleaned up on cancellation.
+    let left_tmps: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(RESERVED_TMP_PREFIX))
+        .collect();
+    assert!(left_tmps.is_empty(), "leftover temp files: {left_tmps:?}");
 }

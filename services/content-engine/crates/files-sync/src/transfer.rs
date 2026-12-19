@@ -11,7 +11,95 @@ use crate::SyncError;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
+
+fn is_shutdown(shutdown_rx: &Option<watch::Receiver<bool>>) -> bool {
+    shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn run_cancellable<F, T>(
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
+    fut: F,
+) -> Result<T, SyncError>
+where
+    F: std::future::Future<Output = Result<T, SyncError>>,
+{
+    let Some(rx) = shutdown_rx.as_mut() else {
+        return fut.await;
+    };
+    if *rx.borrow() {
+        return Err(SyncError::Cancelled);
+    }
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow() {
+                    return Err(SyncError::Cancelled);
+                }
+            }
+            out = &mut fut => return out,
+        }
+    }
+}
+
+async fn join_next_cancellable(
+    set: &mut JoinSet<Result<(), SyncError>>,
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
+    worker_label: &str,
+) -> Result<(), SyncError> {
+    let Some(rx) = shutdown_rx.as_mut() else {
+        if let Some(res) = set.join_next().await {
+            return match res {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => {
+                    set.abort_all();
+                    Err(err)
+                }
+                Err(join_err) => {
+                    set.abort_all();
+                    Err(SyncError::Protocol(format!(
+                        "{worker_label} failed: {join_err}"
+                    )))
+                }
+            };
+        }
+        return Ok(());
+    };
+    if *rx.borrow() {
+        set.abort_all();
+        return Err(SyncError::Cancelled);
+    }
+    loop {
+        tokio::select! {
+            biased;
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow() {
+                    set.abort_all();
+                    return Err(SyncError::Cancelled);
+                }
+            }
+            maybe_res = set.join_next() => {
+                if let Some(res) = maybe_res {
+                    return match res {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(err)) => {
+                            set.abort_all();
+                            Err(err)
+                        }
+                        Err(join_err) => {
+                            set.abort_all();
+                            Err(SyncError::Protocol(format!("{worker_label} failed: {join_err}")))
+                        }
+                    };
+                }
+                return Ok(());
+            }
+        }
+    }
+}
 
 pub enum UploadOutcome {
     Committed(CommitUploadResponse),
@@ -36,12 +124,17 @@ pub struct UploadParams<'a> {
     pub total_size_bytes: u64,
     pub chunk_size_bytes: usize,
     pub concurrency: usize,
+    pub shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 pub async fn upload_file_parallel(
     client: &SyncClient,
     params: UploadParams<'_>,
 ) -> Result<UploadOutcome, SyncError> {
+    let mut shutdown_rx = params.shutdown_rx;
+    if is_shutdown(&shutdown_rx) {
+        return Err(SyncError::Cancelled);
+    }
     if params.total_size_bytes > MAX_SYNC_FILE_BYTES {
         return Err(SyncError::InvalidInput(format!(
             "file '{}' exceeds max sync size {MAX_SYNC_FILE_BYTES}",
@@ -55,8 +148,9 @@ pub async fn upload_file_parallel(
         params.total_size_bytes.div_ceil(chunk_size as u64) as usize
     };
 
-    let init = client
-        .init_upload(&InitUploadRequest {
+    let init = run_cancellable(
+        &mut shutdown_rx,
+        client.init_upload(&InitUploadRequest {
             folder_id: params.folder_id.to_string(),
             relative_path: params.relative_path.to_string(),
             mime_type: infer_mime_type(params.relative_path).to_string(),
@@ -65,8 +159,9 @@ pub async fn upload_file_parallel(
             total_size_bytes: params.total_size_bytes,
             chunk_size_bytes: chunk_size,
             chunk_count,
-        })
-        .await?;
+        }),
+    )
+    .await?;
 
     let (session_id, server_chunk_size, server_chunk_count) = match init {
         InitUploadResponse::AlreadySynced {
@@ -105,7 +200,15 @@ pub async fn upload_file_parallel(
     let mut next_idx = 0usize;
 
     while next_idx < server_chunk_count || !set.is_empty() {
+        if is_shutdown(&shutdown_rx) {
+            set.abort_all();
+            return Err(SyncError::Cancelled);
+        }
         while next_idx < server_chunk_count && set.len() < max_in_flight {
+            if is_shutdown(&shutdown_rx) {
+                set.abort_all();
+                return Err(SyncError::Cancelled);
+            }
             let idx = next_idx;
             next_idx += 1;
             let client_clone = client.clone();
@@ -150,24 +253,12 @@ pub async fn upload_file_parallel(
             });
         }
 
-        if let Some(res) = set.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    set.abort_all();
-                    return Err(err);
-                }
-                Err(join_err) => {
-                    set.abort_all();
-                    return Err(SyncError::Protocol(format!(
-                        "upload worker failed: {join_err}"
-                    )));
-                }
-            }
+        if !set.is_empty() {
+            join_next_cancellable(&mut set, &mut shutdown_rx, "upload worker").await?;
         }
     }
 
-    match client.commit_upload(&session_id).await {
+    match run_cancellable(&mut shutdown_rx, client.commit_upload(&session_id)).await {
         Ok(committed) => Ok(UploadOutcome::Committed(committed)),
         Err(SyncError::Conflict {
             file_id,
@@ -209,12 +300,16 @@ pub struct DownloadParams<'a> {
     pub total_size_bytes: u64,
     pub chunk_size_bytes: usize,
     pub concurrency: usize,
+    pub shutdown_rx: Option<watch::Receiver<bool>>,
 }
 
 pub async fn download_file_parallel(
     client: &SyncClient,
     params: DownloadParams<'_>,
 ) -> Result<DownloadOutcome, SyncError> {
+    if is_shutdown(&params.shutdown_rx) {
+        return Err(SyncError::Cancelled);
+    }
     if params.total_size_bytes > MAX_SYNC_FILE_BYTES {
         return Err(SyncError::Integrity(format!(
             "remote file '{}' exceeds max sync size {MAX_SYNC_FILE_BYTES}",
@@ -332,12 +427,21 @@ async fn download_into_temp(
         total_size.div_ceil(chunk_size as u64) as usize
     };
 
+    let mut shutdown_rx = params.shutdown_rx.clone();
     let max_in_flight = params.concurrency.max(1);
     let mut set = JoinSet::new();
     let mut next_idx = 0usize;
 
     while next_idx < chunk_count || !set.is_empty() {
+        if is_shutdown(&shutdown_rx) {
+            set.abort_all();
+            return Err(SyncError::Cancelled);
+        }
         while next_idx < chunk_count && set.len() < max_in_flight {
+            if is_shutdown(&shutdown_rx) {
+                set.abort_all();
+                return Err(SyncError::Cancelled);
+            }
             let idx = next_idx;
             next_idx += 1;
             let client_clone = client.clone();
@@ -410,20 +514,8 @@ async fn download_into_temp(
             });
         }
 
-        if let Some(res) = set.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    set.abort_all();
-                    return Err(err);
-                }
-                Err(join_err) => {
-                    set.abort_all();
-                    return Err(SyncError::Protocol(format!(
-                        "download worker failed: {join_err}"
-                    )));
-                }
-            }
+        if !set.is_empty() {
+            join_next_cancellable(&mut set, &mut shutdown_rx, "download worker").await?;
         }
     }
     Ok(())

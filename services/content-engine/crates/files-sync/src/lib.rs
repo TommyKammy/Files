@@ -39,10 +39,16 @@ pub enum SyncError {
     Io(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("sync cancelled by shutdown")]
+    Cancelled,
 }
 
 impl SyncError {
     pub fn is_auth_revoked(&self) -> bool {
         matches!(self, SyncError::Unauthorized { .. })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, SyncError::Cancelled)
     }
 }
