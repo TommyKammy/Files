@@ -663,7 +663,9 @@ export async function scimUpdateUser(
       .where('tenant_id', '=', scim.tenantId)
       .where('id', '=', userId)
       .where('user_type', '=', 'member')
-      .forUpdate()
+      // Non-key columns only: FOR NO KEY UPDATE avoids deadlocks with FK KEY SHARE locks
+      // acquired by concurrent group_members / sessions inserts.
+      .forNoKeyUpdate()
       .executeTakeFirst();
     if (!existing) return null;
     return applyScimUserUpdateInTx(tx, scim, existing, updates, 'scim.user_updated', meta, deps);
@@ -684,7 +686,9 @@ export async function scimDeleteUser(
       .where('tenant_id', '=', scim.tenantId)
       .where('id', '=', userId)
       .where('user_type', '=', 'member')
-      .forUpdate()
+      // Non-key columns only: FOR NO KEY UPDATE avoids deadlocks with FK KEY SHARE locks
+      // acquired by concurrent group_members / sessions inserts.
+      .forNoKeyUpdate()
       .executeTakeFirst();
     if (!existing) return false;
     await applyScimUserUpdateInTx(
@@ -725,6 +729,25 @@ async function loadGroupMembersInTx(
   return rows;
 }
 
+async function lockUsersForNoKeyUpdateInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userIds: string[]
+): Promise<void> {
+  const uniqueSorted = [...new Set(userIds)].sort();
+  if (uniqueSorted.length === 0) return;
+  await tx
+    .selectFrom('users')
+    .select('id')
+    .where('tenant_id', '=', tenantId)
+    .where('id', 'in', uniqueSorted)
+    .orderBy('id', 'asc')
+    // Non-key columns only: FOR NO KEY UPDATE is compatible with FK KEY SHARE locks
+    // held by group_members / sessions inserts, preventing lock-upgrade deadlocks.
+    .forNoKeyUpdate()
+    .execute();
+}
+
 async function validateMemberIdsInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
@@ -749,18 +772,12 @@ async function bumpEpochsForGroupMembershipChangeInTx(
   affectedUserIds: string[],
   now: Date
 ): Promise<void> {
-  // Always lock/update `users` (sorted by id) BEFORE `tenants` to match
-  // `revokeAllUserSessionsInTx` and avoid deadlocks under concurrent suspend/membership edits.
+  // Always lock/update `users` (sorted by id, FOR NO KEY UPDATE) BEFORE `tenants`
+  // to stay compatible with FK KEY SHARE locks from group_members inserts and match
+  // the user -> tenant lock ordering used by revokeAllUserSessionsInTx.
   const uniqueSorted = [...new Set(affectedUserIds)].sort();
   if (uniqueSorted.length > 0) {
-    await tx
-      .selectFrom('users')
-      .select('id')
-      .where('tenant_id', '=', tenantId)
-      .where('id', 'in', uniqueSorted)
-      .orderBy('id', 'asc')
-      .forUpdate()
-      .execute();
+    await lockUsersForNoKeyUpdateInTx(tx, tenantId, uniqueSorted);
     await tx
       .updateTable('users')
       .set({ permission_epoch: sql<string>`permission_epoch + 1`, updated_at: now })
@@ -852,6 +869,9 @@ export async function scimCreateGroup(
   deps: AuthRepositoryDeps = {}
 ): Promise<{ row: ScimGroupDbRow; members: ScimGroupMemberRef[] }> {
   return withTenantTransaction(db, scim.tenantId, async (tx) => {
+    // Lock candidate users in sorted id order (FOR NO KEY UPDATE) before inserting
+    // into group_members so concurrent membership writes never deadlock on FK locks.
+    await lockUsersForNoKeyUpdateInTx(tx, scim.tenantId, input.memberIds);
     const invalidIds = await validateMemberIdsInTx(tx, scim.tenantId, input.memberIds);
     if (invalidIds.length > 0) {
       throw new OltpDomainError(
@@ -941,10 +961,26 @@ export async function scimPatchGroup(
       .executeTakeFirst();
     if (!existing) return null;
 
+    const currentRows =
+      patch.replaceMembers !== undefined
+        ? await tx
+            .selectFrom('group_members')
+            .select('user_id')
+            .where('tenant_id', '=', scim.tenantId)
+            .where('group_id', '=', groupId)
+            .execute()
+        : [];
     const idsToValidate = [
       ...(patch.replaceMembers ?? []),
       ...patch.addMemberIds,
     ];
+    // Lock all users that may be validated, removed, or have epochs bumped in one
+    // sorted FOR NO KEY UPDATE pass before mutating group_members.
+    await lockUsersForNoKeyUpdateInTx(tx, scim.tenantId, [
+      ...idsToValidate,
+      ...patch.removeMemberIds,
+      ...currentRows.map((r) => r.user_id),
+    ]);
     const invalidIds = await validateMemberIdsInTx(tx, scim.tenantId, idsToValidate);
     if (invalidIds.length > 0) {
       throw new OltpDomainError(
@@ -987,12 +1023,6 @@ export async function scimPatchGroup(
     let membershipChanged = false;
 
     if (patch.replaceMembers !== undefined) {
-      const currentRows = await tx
-        .selectFrom('group_members')
-        .select('user_id')
-        .where('tenant_id', '=', scim.tenantId)
-        .where('group_id', '=', groupId)
-        .execute();
       const currentSet = new Set(currentRows.map((r) => r.user_id));
       const nextSet = new Set(patch.replaceMembers);
 
@@ -1116,6 +1146,14 @@ export async function scimDeleteGroup(
       .where('tenant_id', '=', scim.tenantId)
       .where('group_id', '=', groupId)
       .execute();
+
+    // Lock affected users in sorted id order (FOR NO KEY UPDATE) before deleting
+    // the group / cascading group_members.
+    await lockUsersForNoKeyUpdateInTx(
+      tx,
+      scim.tenantId,
+      currentMembers.map((m) => m.user_id)
+    );
 
     // Remove group-granted permissions before dropping the group so ACLs never linger.
     await tx

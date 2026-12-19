@@ -658,6 +658,102 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
     });
     expect(grpDel.status).toBe(204);
 
+    // 3b. Concurrent SCIM membership edits on the same user across different groups must not deadlock
+    const [concCreateA, concCreateB] = await Promise.all([
+      app.request(`${APP_ORIGIN}/scim/v2/Groups`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${scimToken}`,
+          'Content-Type': 'application/scim+json',
+        },
+        body: JSON.stringify({
+          externalId: 'grp-conc-a',
+          displayName: 'Concurrent Alpha',
+          members: [{ value: memberA }],
+        }),
+      }),
+      app.request(`${APP_ORIGIN}/scim/v2/Groups`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${scimToken}`,
+          'Content-Type': 'application/scim+json',
+        },
+        body: JSON.stringify({
+          externalId: 'grp-conc-b',
+          displayName: 'Concurrent Beta',
+          members: [{ value: memberA }],
+        }),
+      }),
+    ]);
+    expect(concCreateA.status).toBe(201);
+    expect(concCreateB.status).toBe(201);
+    const grpA = (await concCreateA.json()) as { id: string };
+    const grpB = (await concCreateB.json()) as { id: string };
+
+    // Repeated concurrent remove/add cycles across both groups + concurrent user patch
+    for (let i = 0; i < 5; i += 1) {
+      const [rmA, rmB] = await Promise.all([
+        app.request(`${APP_ORIGIN}/scim/v2/Groups/${grpA.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${scimToken}`,
+            'Content-Type': 'application/scim+json',
+          },
+          body: JSON.stringify({
+            Operations: [{ op: 'Remove', path: `members[value eq "${memberA}"]` }],
+          }),
+        }),
+        app.request(`${APP_ORIGIN}/scim/v2/Groups/${grpB.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${scimToken}`,
+            'Content-Type': 'application/scim+json',
+          },
+          body: JSON.stringify({
+            Operations: [{ op: 'Remove', path: `members[value eq "${memberA}"]` }],
+          }),
+        }),
+      ]);
+      expect(rmA.status).toBe(200);
+      expect(rmB.status).toBe(200);
+
+      const [addA, addB, userPatch] = await Promise.all([
+        app.request(`${APP_ORIGIN}/scim/v2/Groups/${grpA.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${scimToken}`,
+            'Content-Type': 'application/scim+json',
+          },
+          body: JSON.stringify({
+            Operations: [{ op: 'Add', path: 'members', value: [{ value: memberA }] }],
+          }),
+        }),
+        app.request(`${APP_ORIGIN}/scim/v2/Groups/${grpB.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${scimToken}`,
+            'Content-Type': 'application/scim+json',
+          },
+          body: JSON.stringify({
+            Operations: [{ op: 'Add', path: 'members', value: [{ value: memberA }] }],
+          }),
+        }),
+        app.request(`${APP_ORIGIN}/scim/v2/Users/${memberA}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${scimToken}`,
+            'Content-Type': 'application/scim+json',
+          },
+          body: JSON.stringify({
+            Operations: [{ op: 'Replace', path: 'displayName', value: `Member A ${i}` }],
+          }),
+        }),
+      ]);
+      expect(addA.status).toBe(200);
+      expect(addB.status).toBe(200);
+      expect(userPatch.status).toBe(200);
+    }
+
     // 4. FORCE RLS isolates tenantB from tenantA sessions and scim_tokens
     const crossSessions = await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
       tx.selectFrom('sessions').select('id').execute()
