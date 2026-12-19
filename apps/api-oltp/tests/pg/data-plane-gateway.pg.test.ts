@@ -454,6 +454,7 @@ describe.skipIf(!ADMIN_URL)(
               }),
             });
 
+          const beforeIssuePdfSecs = Math.floor(Date.now() / 1000);
           const tPdf = await issueTicket(viewerA, cleanPdfId, 'preview', { ttlSeconds: 300 });
           const tPdfDecoded = (await (async () => {
             const p = tPdf.ticket.split('.')[1]!;
@@ -463,12 +464,13 @@ describe.skipIf(!ADMIN_URL)(
               fileVersion: string;
               authzEpoch: string;
               intent: 'preview' | 'download';
-              iat: number;
               exp: number;
             };
           })());
           // M-1: caller ttlSeconds (300) must be clamped to configured ticketTtlSeconds (60).
-          expect(tPdfDecoded.exp - tPdfDecoded.iat).toBeLessThanOrEqual(60);
+          const tPdfTtlRemaining = tPdfDecoded.exp - beforeIssuePdfSecs;
+          expect(tPdfTtlRemaining).toBeGreaterThan(0);
+          expect(tPdfTtlRemaining).toBeLessThanOrEqual(60);
           const allowPdf = await callReauthz(tPdfDecoded);
           expect(allowPdf.status).toBe(200);
           const allowPdfBody = (await allowPdf.json()) as {
@@ -580,12 +582,15 @@ describe.skipIf(!ADMIN_URL)(
         await waitForHealth(`${gwBaseUrl}/health`);
 
         // 1. AC-19: Confidential PDF preview -> 200 watermarked + CSP + nosniff + exact delivered SHA-256
+        const beforeCleanPdfIssueSecs = Math.floor(Date.now() / 1000);
         const tCleanPdf = await issueTicket(viewerA, cleanPdfId, 'preview', { ttlSeconds: 300 });
         const tCleanPdfPayload = JSON.parse(
           Buffer.from(tCleanPdf.ticket.split('.')[1]!, 'base64url').toString('utf8')
-        ) as { iat: number; exp: number };
+        ) as { exp: number };
         // M-1: caller ttlSeconds (300) must be clamped to configured ticketTtlSeconds (60).
-        expect(tCleanPdfPayload.exp - tCleanPdfPayload.iat).toBeLessThanOrEqual(60);
+        const tCleanPdfTtlRemaining = tCleanPdfPayload.exp - beforeCleanPdfIssueSecs;
+        expect(tCleanPdfTtlRemaining).toBeGreaterThan(0);
+        expect(tCleanPdfTtlRemaining).toBeLessThanOrEqual(60);
         const pdfResp = await fetch(tCleanPdf.gatewayUrl, {
           headers: { Authorization: `Bearer ${tCleanPdf.ticket}` },
         });

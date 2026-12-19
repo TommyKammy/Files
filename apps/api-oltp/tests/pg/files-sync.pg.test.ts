@@ -1532,8 +1532,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       'X-Oltp-User-Id': userA,
     };
 
-    // C-2: previewer (no item.download) calling /bootstrap?limit=1 gets zero entries/cursor leak
-    // and calling /delta gets zero delete tombstones.
+    // C-2: previewer (no item.download) calling /bootstrap or /delta gets 403 (zero entry/cursor/tombstone leak).
     const previewer = crypto.randomUUID();
     await adminPool.query(
       `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
@@ -1549,16 +1548,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=1`,
       { headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': previewer } }
     );
-    expect(prevBootRes.status).toBe(200);
-    const prevBoot = (await prevBootRes.json()) as {
-      entries: unknown[];
-      hasMore: boolean;
-      nextCursor: string | null;
-      authzEpoch: string;
-    };
-    expect(prevBoot.entries).toEqual([]);
-    expect(prevBoot.hasMore).toBe(false);
-    expect(prevBoot.nextCursor).toBeNull();
+    expect(prevBootRes.status).toBe(403);
 
     const deletedProbeId = crypto.randomUUID();
     await adminPool.query(
@@ -1567,12 +1557,10 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       [tenantA, deletedProbeId, rootFolderA]
     );
     const prevDeltaRes = await fetch(
-      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=0&authzEpoch=${encodeURIComponent(prevBoot.authzEpoch)}`,
+      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=0`,
       { headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': previewer } }
     );
-    expect(prevDeltaRes.status).toBe(200);
-    const prevDelta = (await prevDeltaRes.json()) as { changes: Array<{ action: string }> };
-    expect(prevDelta.changes.filter((c) => c.action === 'delete')).toEqual([]);
+    expect(prevDeltaRes.status).toBe(403);
 
     // H-5a: zero-permission user calling initSyncUpload with deep path gets 403 (never 400 MAX_DEPTH_EXCEEDED).
     const noPermUser = crypto.randomUUID();
@@ -1709,7 +1697,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       const validUpdateRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: authHeaders,
-        body: JSON.stringify({ name: 'Updated Rule' }),
+        body: JSON.stringify({ name: 'Updated Rule', pattern: '(?i)secret' }),
       });
       expect(validUpdateRes.status).toBe(200);
       const epochAfter = Number(
@@ -1784,5 +1772,74 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       expect.objectContaining({ allowed: false, code: 'DLP_UNSUPPORTED_FORMAT' })
     );
     expect(extractCalls).toBe(1);
+
+    // Rust inline-flag regex syntax (?i)secret must be forwarded to /v1/dlp/scan (never rejected by JS RegExp),
+    // and HTTP 400 from /v1/dlp/scan maps to DLP_UNSUPPORTED_RULE.
+    const seenPatterns: string[] = [];
+    const rustRegexInspector = createSyncContentInspectorFromEnv(
+      {
+        CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790',
+        CONTENT_ENGINE_INTERNAL_TOKEN: '0123456789abcdef0123456789abcdef',
+      },
+      async (url, init) => {
+        if (String(url).endsWith('/v1/dlp/scan')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            operationId: string;
+            text: string;
+            rules: Array<{ patternType: string; customPattern?: string }>;
+          };
+          for (const r of body.rules) {
+            if (r.patternType === 'custom_regex' && r.customPattern) {
+              seenPatterns.push(r.customPattern);
+            }
+          }
+          if (seenPatterns.includes('[unclosed')) {
+            return new Response(JSON.stringify({ code: 'INVALID_RULE_PATTERN' }), {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: body.operationId,
+              profile: 'required',
+              outcome: 'allow',
+              inputSha256: sha256Hex(Buffer.from(body.text, 'utf8')),
+              matched: false,
+              findings: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response('unexpected', { status: 500 });
+      }
+    )!;
+    const inlineFlagVerdict = await rustRegexInspector.inspect({
+      tenantId: tenantA,
+      fileId: crypto.randomUUID(),
+      fileVersion: '1',
+      fileName: 'note.txt',
+      mimeType: 'text/plain',
+      classification: 'confidential',
+      bytes: Buffer.from('clean text', 'utf8'),
+      dlpRules: [{ id: 'r-inline', name: 'Inline Flag', pattern: '(?i)secret', action: 'block' }],
+    });
+    expect(inlineFlagVerdict).toEqual({ allowed: true });
+    expect(seenPatterns).toEqual(['(?i)secret']);
+
+    const badRustRegexVerdict = await rustRegexInspector.inspect({
+      tenantId: tenantA,
+      fileId: crypto.randomUUID(),
+      fileVersion: '1',
+      fileName: 'note.txt',
+      mimeType: 'text/plain',
+      classification: 'confidential',
+      bytes: Buffer.from('clean text', 'utf8'),
+      dlpRules: [{ id: 'r-bad', name: 'Bad Regex', pattern: '[unclosed', action: 'block' }],
+    });
+    expect(badRustRegexVerdict).toEqual(
+      expect.objectContaining({ allowed: false, code: 'DLP_UNSUPPORTED_RULE' })
+    );
   });
 });

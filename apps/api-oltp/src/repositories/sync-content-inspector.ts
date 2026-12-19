@@ -312,17 +312,13 @@ export function createContentEngineSyncInspector(
 
       for (const rule of input.dlpRules) {
         const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
-        let validRegex =
+        // Validate against the Rust `regex` dialect safety guard only; do NOT reject valid
+        // Rust syntax (such as inline flags `(?i)secret`) via JavaScript's `new RegExp`.
+        // Full dialect validation happens authoritatively in Rust `/v1/dlp/scan`.
+        const validRegex =
           rule.pattern.trim().length > 0 &&
           rule.pattern.length <= 120 &&
           !UNSUPPORTED_RUST_REGEX_RE.test(rule.pattern);
-        if (validRegex) {
-          try {
-            new RegExp(rule.pattern);
-          } catch {
-            validRegex = false;
-          }
-        }
         if (!validRegex) {
           if (isBlocking) {
             return {
@@ -372,6 +368,13 @@ export function createContentEngineSyncInspector(
               allowed: false,
               code: 'DLP_INSPECTION_LIMIT_EXCEEDED',
               message: 'File text exceeds required DLP scan limit; sync delivery refused',
+            };
+          }
+          if (err instanceof ContentEngineHttpError && err.status === 400) {
+            return {
+              allowed: false,
+              code: 'DLP_UNSUPPORTED_RULE',
+              message: 'Custom DLP rule rejected by content engine regex validator',
             };
           }
           throw err;

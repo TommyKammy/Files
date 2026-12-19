@@ -81,6 +81,7 @@ struct MockState {
     tenant_id: Option<String>,
     principal_id: Option<String>,
     mid_download_edit: Option<(std::path::PathBuf, Vec<u8>)>,
+    mid_upload_edit: Option<(std::path::PathBuf, Vec<u8>)>,
 }
 
 impl MockState {
@@ -584,6 +585,13 @@ async fn handle_commit(
     assert_eq!(assembled.len(), sess.total_size);
     let _ = (sess.folder_id, sess.expected_version, sess.chunk_size);
     let rec = s.put_file(&sess.relative_path, assembled);
+    if let Some((path, bytes)) = s.mid_upload_edit.take() {
+        fs::write(&path, &bytes).unwrap();
+        if let Ok(f) = fs::OpenOptions::new().write(true).open(&path) {
+            let bumped = std::time::SystemTime::now() + Duration::from_secs(2);
+            let _ = f.set_modified(bumped);
+        }
+    }
     Json(CommitUploadResponse {
         status: "committed".to_string(),
         file_id: rec.file_id,
@@ -2775,5 +2783,38 @@ async fn multiple_file_403_download_refusals_coalesce_to_single_bootstrap_refres
     assert_eq!(
         boot_count, 2,
         "expected exactly 1 coalesced refresh bootstrap, got {boot_count} total bootstraps"
+    );
+}
+
+#[tokio::test]
+async fn mid_upload_same_size_edit_invalidates_cached_mtime_and_reuploads() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let local_path = dir.path().join("edit.txt");
+    fs::write(&local_path, b"AAAA-1111").unwrap();
+    // Simulate a same-size edit happening after the upload hash read and before commit completes.
+    state.lock().unwrap().mid_upload_edit = Some((local_path.clone(), b"BBBB-2222".to_vec()));
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let s1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s1.uploaded, 1);
+
+    let m1: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    // Fast-skip mtime must be invalidated (0) because the file changed during upload.
+    assert_eq!(m1["files"]["edit.txt"]["mtimeMs"].as_i64(), Some(0));
+
+    // Next sync cycle MUST detect the same-size edit and upload BBBB-2222.
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.uploaded, 1);
+    assert_eq!(
+        state.lock().unwrap().files.get("edit.txt").unwrap().bytes,
+        b"BBBB-2222"
     );
 }

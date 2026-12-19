@@ -1841,11 +1841,31 @@ pub async fn run_sync_once_with_shutdown(
                 }
             }
         }
+        // Capture (size, mtime_ms) around the actual content hash read so fast-skip
+        // metadata is strictly bound to the bytes uploaded (invalidated to 0 if the
+        // file changes during read/upload).
+        let pre_hash_size = fs::symlink_metadata(&scanned.abs_path)
+            .ok()
+            .map(|m| m.len());
+        let pre_hash_mtime = file_mtime_ms(&scanned.abs_path);
         let abs_clone = scanned.abs_path.clone();
         let (local_sha, local_size) =
             tokio::task::spawn_blocking(move || sha256_file_hex(&abs_clone))
                 .await
                 .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        let post_hash_size = fs::symlink_metadata(&scanned.abs_path)
+            .ok()
+            .map(|m| m.len());
+        let post_hash_mtime = file_mtime_ms(&scanned.abs_path);
+        let read_bound_mtime_ms = if pre_hash_mtime > 0
+            && pre_hash_mtime == post_hash_mtime
+            && pre_hash_size == Some(local_size)
+            && post_hash_size == Some(local_size)
+        {
+            pre_hash_mtime
+        } else {
+            0
+        };
         if local_size > MAX_SYNC_FILE_BYTES {
             tracing::warn!(
                 relative_path = %scanned.relative_path,
@@ -1984,13 +2004,25 @@ pub async fn run_sync_once_with_shutdown(
                     .pending_downloads
                     .remove(&committed.file_id)
                     .is_some();
+                let cur_size = fs::symlink_metadata(&scanned.abs_path)
+                    .ok()
+                    .map(|m| m.len());
+                let cur_mtime = file_mtime_ms(&scanned.abs_path);
+                let bound_mtime_ms = if read_bound_mtime_ms > 0
+                    && cur_size == Some(local_size)
+                    && cur_mtime == read_bound_mtime_ms
+                {
+                    read_bound_mtime_ms
+                } else {
+                    0
+                };
                 let entry = ManifestEntry {
                     file_id: committed.file_id.clone(),
                     relative_path: committed.relative_path.clone(),
                     version: committed.version,
                     sha256: committed.sha256.to_ascii_lowercase(),
                     size_bytes: committed.size_bytes,
-                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                    mtime_ms: bound_mtime_ms,
                 };
                 manifest
                     .files
@@ -2018,13 +2050,25 @@ pub async fn run_sync_once_with_shutdown(
                 sha256,
             } => {
                 let removed_pending = manifest.pending_downloads.remove(&file_id).is_some();
+                let cur_size = fs::symlink_metadata(&scanned.abs_path)
+                    .ok()
+                    .map(|m| m.len());
+                let cur_mtime = file_mtime_ms(&scanned.abs_path);
+                let bound_mtime_ms = if read_bound_mtime_ms > 0
+                    && cur_size == Some(local_size)
+                    && cur_mtime == read_bound_mtime_ms
+                {
+                    read_bound_mtime_ms
+                } else {
+                    0
+                };
                 let entry = ManifestEntry {
                     file_id: file_id.clone(),
                     relative_path: scanned.relative_path.clone(),
                     version,
                     sha256: sha256.to_ascii_lowercase(),
                     size_bytes: local_size,
-                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                    mtime_ms: bound_mtime_ms,
                 };
                 manifest
                     .files
