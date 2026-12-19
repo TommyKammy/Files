@@ -1,7 +1,7 @@
 //! Sync engine orchestration: bootstrap, delta, 3-way conflict handling, revocation purge, and watch loop.
 
 use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
-use crate::config::{AuthConfig, SyncConfig};
+use crate::config::{AuthConfig, SyncConfig, MAX_SYNC_FILE_BYTES};
 use crate::manifest::{
     acquire_root_lock, clear_manifest_and_journal, file_mtime_ms, load_manifest, load_manifest_raw,
     remove_empty_parent_dirs, save_manifest, ManifestEntry, ManifestJournalOp,
@@ -1704,11 +1704,33 @@ pub async fn run_sync_once_with_shutdown(
             summary.skipped += 1;
             continue;
         }
+        if fs::symlink_metadata(&scanned.abs_path)
+            .map(|m| m.len() > MAX_SYNC_FILE_BYTES)
+            .unwrap_or(false)
+        {
+            tracing::warn!(
+                relative_path = %scanned.relative_path,
+                max_bytes = MAX_SYNC_FILE_BYTES,
+                "skipping oversized local file exceeding max sync upload size; continuing remaining uploads"
+            );
+            summary.skipped += 1;
+            continue;
+        }
         let abs_clone = scanned.abs_path.clone();
         let (local_sha, local_size) =
             tokio::task::spawn_blocking(move || sha256_file_hex(&abs_clone))
                 .await
                 .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        if local_size > MAX_SYNC_FILE_BYTES {
+            tracing::warn!(
+                relative_path = %scanned.relative_path,
+                size_bytes = local_size,
+                max_bytes = MAX_SYNC_FILE_BYTES,
+                "skipping oversized local file exceeding max sync upload size; continuing remaining uploads"
+            );
+            summary.skipped += 1;
+            continue;
+        }
         if let Some(entry) = &tracked {
             if manifest.unsupported_file_ids.contains(&entry.file_id) {
                 tracing::warn!(

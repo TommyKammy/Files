@@ -1357,22 +1357,22 @@ async fn denied_visible_download_is_retried_and_persists_earlier_downloads_on_er
         b"after-rule-disabled"
     );
 
-    // Also verify incremental persistence: if initial bootstrap fails on second file
-    // (e.g. corrupt chunk), first file is already tracked in manifest so root 403 can purge it.
+    // Also verify incremental persistence: if initial bootstrap downloads succeed and a subsequent
+    // upload fails (500), downloaded files are already tracked in manifest/journal so root 403 purges them.
     let dir2 = TempDir::new().unwrap();
     let (client2, cfg2) = make_config(&url, "folder-root", &dir2);
-    // Simulate a failed upload cycle (>64 MiB sparse file) after bootstrap downloads succeed.
-    let big_path = dir2.path().join("too-big.bin");
-    {
-        let f = fs::File::create(&big_path).unwrap();
-        f.set_len(65 * 1024 * 1024).unwrap();
-    }
+    fs::write(dir2.path().join("later-fail.txt"), b"triggers-500").unwrap();
+    state.lock().unwrap().fail_upload_chunk_500 = true;
     let err = run_sync_once(&client2, &cfg2).await.unwrap_err();
-    assert!(err.to_string().contains("exceeds max sync size"));
+    assert!(err.to_string().contains("500"));
     assert!(dir2.path().join("a.txt").exists());
     assert!(dir2.path().join(RESERVED_MANIFEST_NAME).exists());
     // Now revoke root -> a.txt is purged because ownership was persisted incrementally!
-    state.lock().unwrap().force_403 = true;
+    {
+        let mut s = state.lock().unwrap();
+        s.fail_upload_chunk_500 = false;
+        s.force_403 = true;
+    }
     let err2 = run_sync_once(&client2, &cfg2).await.unwrap_err();
     assert!(err2.is_auth_revoked());
     assert!(!dir2.path().join("a.txt").exists());
@@ -1749,22 +1749,20 @@ async fn conflict_recovery_download_persists_ownership_before_later_upload_failu
     let state = Arc::new(Mutex::new(MockState {
         folder_id: "folder-root".to_string(),
         authz_epoch: "epoch-1".to_string(),
-        // Inject remote a.txt right after empty initial bootstrap so local a.txt hits conflict recovery.
+        // Inject remote a.txt right after empty initial bootstrap so local a.txt hits conflict recovery,
+        // and fail chunk upload on the subsequent file so the cycle aborts mid-upload.
         inject_remote_on_first_init: Some(("a.txt".to_string(), b"canonical-remote-a".to_vec())),
+        fail_upload_chunk_500: true,
         ..Default::default()
     }));
     let (url, _srv) = spawn_mock_server(state.clone()).await;
     let dir = TempDir::new().unwrap();
     fs::write(dir.path().join("a.txt"), b"local-racing-a").unwrap();
-    let big_path = dir.path().join("z-too-big.bin");
-    {
-        let f = fs::File::create(&big_path).unwrap();
-        f.set_len(65 * 1024 * 1024).unwrap();
-    }
+    fs::write(dir.path().join("z-later-fail.txt"), b"triggers-500").unwrap();
 
     let (client, cfg) = make_config(&url, "folder-root", &dir);
     let err = run_sync_once(&client, &cfg).await.unwrap_err();
-    assert!(err.to_string().contains("exceeds max sync size"));
+    assert!(err.to_string().contains("500"));
     assert_eq!(
         fs::read(dir.path().join("a.txt")).unwrap(),
         b"canonical-remote-a"
@@ -2564,4 +2562,34 @@ async fn cyclic_remote_relocations_swap_cleanly_while_preserving_local_edits() {
     assert_eq!(m3["files"]["a/report.txt"]["fileId"], f1.file_id);
     assert_eq!(m3["files"]["b/report.txt"]["fileId"], f2.file_id);
     assert!(m3["pendingDownloads"].as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oversized_local_file_is_skipped_without_blocking_other_uploads() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    // Place the oversized file alphabetically BEFORE z-ok.txt to prove it does not abort the cycle.
+    let big_path = dir.path().join("a-too-big.bin");
+    {
+        let f = fs::File::create(&big_path).unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+    }
+    fs::write(dir.path().join("z-ok.txt"), b"normal-upload").unwrap();
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let summary = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(summary.uploaded, 1);
+    assert!(summary.skipped >= 1);
+    assert!(big_path.exists());
+    let s = state.lock().unwrap();
+    assert!(!s.files.contains_key("a-too-big.bin"));
+    assert_eq!(
+        s.files.get("z-ok.txt").map(|f| f.bytes.as_slice()),
+        Some(&b"normal-upload"[..])
+    );
 }

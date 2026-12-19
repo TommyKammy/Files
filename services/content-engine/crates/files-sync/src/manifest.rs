@@ -182,12 +182,13 @@ impl ManifestJournalTracker {
 }
 
 /// Exclusive per-root lock serializing concurrent `sync` / `watch` invocations
-/// both within the same process and across OS processes via `flock(2)`.
+/// both within the same process and across OS processes (Unix `flock(2)` / Windows
+/// exclusive share-mode handle lock).
 pub struct RootSyncLock {
     _in_process: OwnedMutexGuard<()>,
     #[cfg(unix)]
     file: File,
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     _file: File,
 }
 
@@ -244,7 +245,32 @@ fn in_process_root_mutex(root_real: &Path) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 
-fn open_lock_file(lock_path: &Path) -> Result<File, SyncError> {
+#[cfg(any(unix, windows))]
+async fn wait_for_lock_retry(
+    shutdown_rx: &mut Option<watch::Receiver<bool>>,
+) -> Result<(), SyncError> {
+    match shutdown_rx.as_mut() {
+        Some(rx) => {
+            if *rx.borrow() {
+                return Err(SyncError::Cancelled);
+            }
+            tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
+                        return Err(SyncError::Cancelled);
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+        None => tokio::time::sleep(Duration::from_millis(25)).await,
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_lock_file_unix(lock_path: &Path) -> Result<File, SyncError> {
     if let Ok(meta) = fs::symlink_metadata(lock_path) {
         if meta.file_type().is_symlink() {
             return Err(SyncError::InvalidInput(
@@ -252,27 +278,49 @@ fn open_lock_file(lock_path: &Path) -> Result<File, SyncError> {
             ));
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(lock_path)
-            .map_err(|e| SyncError::Io(format!("failed to open sync lock file: {e}")))
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(|e| SyncError::Io(format!("failed to open sync lock file: {e}")))
+}
+
+#[cfg(windows)]
+fn try_open_exclusive_lock_file_windows(lock_path: &Path) -> Result<Option<File>, SyncError> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(SyncError::InvalidInput(
+                "sync lock file cannot be a symlink".to_string(),
+            ));
+        }
     }
-    #[cfg(not(unix))]
+    use std::os::windows::fs::OpenOptionsExt;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(lock_path)
     {
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(|e| SyncError::Io(format!("failed to open sync lock file: {e}")))
+        Ok(file) => Ok(Some(file)),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(SyncError::Io(format!(
+            "failed to acquire Windows sync root lock: {e}"
+        ))),
     }
 }
 
@@ -304,10 +352,10 @@ pub async fn acquire_root_lock(
     };
 
     let lock_path = root_real.join(RESERVED_LOCK_NAME);
-    let file = open_lock_file(&lock_path)?;
 
     #[cfg(unix)]
     {
+        let file = open_lock_file_unix(&lock_path)?;
         loop {
             if unix_flock::try_lock_exclusive(&file)
                 .map_err(|e| SyncError::Io(format!("failed to acquire sync root lock: {e}")))?
@@ -317,32 +365,29 @@ pub async fn acquire_root_lock(
                     file,
                 });
             }
-            match shutdown_rx.as_mut() {
-                Some(rx) => {
-                    if *rx.borrow() {
-                        return Err(SyncError::Cancelled);
-                    }
-                    tokio::select! {
-                        biased;
-                        changed = rx.changed() => {
-                            if changed.is_err() || *rx.borrow() {
-                                return Err(SyncError::Cancelled);
-                            }
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                    }
-                }
-                None => tokio::time::sleep(Duration::from_millis(25)).await,
-            }
+            wait_for_lock_retry(shutdown_rx).await?;
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Ok(RootSyncLock {
-            _in_process: in_process,
-            _file: file,
-        })
+        loop {
+            if let Some(file) = try_open_exclusive_lock_file_windows(&lock_path)? {
+                return Ok(RootSyncLock {
+                    _in_process: in_process,
+                    _file: file,
+                });
+            }
+            wait_for_lock_retry(shutdown_rx).await?;
+        }
+    }
+
+    #[cfg(all(not(unix), not(windows)))]
+    {
+        let _ = (in_process, lock_path);
+        Err(SyncError::Io(
+            "cross-process sync root locking is unsupported on this platform".to_string(),
+        ))
     }
 }
 
