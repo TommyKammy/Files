@@ -1003,7 +1003,7 @@ async function bumpTenantAuthzEpochInTx(
   `.execute(tx);
 }
 
-async function carryForwardFileObjectMappingInTx(
+export async function carryForwardFileObjectMappingInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   fileId: string,

@@ -29,6 +29,13 @@ export interface TenantPoliciesTable {
   trash_retention_days: Generated<number>;
   version: Generated<string>;
   siem_hmac_key_encrypted: string | null;
+  ai_classification_mode: Generated<'disabled' | 'metadata_only' | 'content_excerpt'>;
+  ai_allow_internal_external_cloud: Generated<boolean>;
+  ai_allow_public_external_cloud: Generated<boolean>;
+  ai_auto_apply_threshold: Generated<number | null>;
+  ai_approved_external_regions: Generated<string[]>;
+  ai_max_concurrent_requests: Generated<number>;
+  ai_daily_request_budget: Generated<number>;
   updated_by: string | null;
   updated_at: Generated<Date>;
 }
@@ -504,6 +511,47 @@ export interface SyncUploadSessionsTable {
   updated_at: Generated<Date>;
 }
 
+export interface AiClassificationSuggestionsTable {
+  id: string;
+  tenant_id: string;
+  operation_id: string;
+  file_id: string;
+  file_version: string;
+  suggested_label: 'confidential' | 'internal' | 'public';
+  confidence: number;
+  reason: string;
+  data_scope:
+    | 'approved_public'
+    | 'internal_cloud_allowed'
+    | 'confidential_local_only'
+    | 'prohibited_unknown';
+  destination_zone: 'local_closed' | 'external_cloud';
+  route_id: string;
+  model_name: string;
+  status: 'pending_review' | 'auto_applied' | 'accepted' | 'rejected';
+  requested_by: string;
+  decided_by: string | null;
+  decided_at: Date | null;
+  created_at: Generated<Date>;
+}
+
+export interface AiUsageLedgerTable {
+  id: string;
+  tenant_id: string;
+  operation_id: string;
+  actor_id: string;
+  file_id: string;
+  data_scope:
+    | 'approved_public'
+    | 'internal_cloud_allowed'
+    | 'confidential_local_only'
+    | 'prohibited_unknown';
+  destination_zone: 'local_closed' | 'external_cloud' | null;
+  route_id: string | null;
+  outcome: 'pending' | 'allowed' | 'blocked_egress' | 'failed' | 'stale_discarded';
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -537,6 +585,8 @@ export interface OltpDatabase {
   sync_changes: SyncChangesTable;
   tenant_sync_horizons: TenantSyncHorizonsTable;
   sync_upload_sessions: SyncUploadSessionsTable;
+  ai_classification_suggestions: AiClassificationSuggestionsTable;
+  ai_usage_ledger: AiUsageLedgerTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;

@@ -15,6 +15,7 @@ import * as migration0005 from './migrations/0005_files_notes.js';
 import * as migration0006 from './migrations/0006_draflow_governance_workflows.js';
 import * as migration0007 from './migrations/0007_data_plane_delivery.js';
 import * as migration0008 from './migrations/0008_sync_engine.js';
+import * as migration0009 from './migrations/0009_ai_governance.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -29,6 +30,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0006_draflow_governance_workflows': migration0006,
       '0007_data_plane_delivery': migration0007,
       '0008_sync_engine': migration0008,
+      '0009_ai_governance': migration0009,
     };
   }
 }
