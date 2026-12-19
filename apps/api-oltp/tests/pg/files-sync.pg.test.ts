@@ -1704,6 +1704,20 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       });
       expect(lookaroundRes.status).toBe(409);
 
+      const lookbehindRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
+        method: 'PATCH',
+        headers: secAdminHeaders,
+        body: JSON.stringify({ pattern: '(?<=abc)def' }),
+      });
+      expect(lookbehindRes.status).toBe(409);
+
+      const namedCaptureRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
+        method: 'PATCH',
+        headers: secAdminHeaders,
+        body: JSON.stringify({ pattern: '(?<s>secret)' }),
+      });
+      expect(namedCaptureRes.status).toBe(200);
+
       const validUpdateRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: secAdminHeaders,
@@ -1715,7 +1729,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
           await adminPool.query(`SELECT authz_epoch FROM tenants WHERE id = $1`, [tenantA])
         ).rows[0]?.authz_epoch
       );
-      expect(epochAfter).toBe(epochBefore + 1);
+      expect(epochAfter).toBe(epochBefore + 2);
     } finally {
       await adminPool.query(`DELETE FROM dlp_rules WHERE id = $1`, [ruleId]);
     }
@@ -1833,10 +1847,13 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       mimeType: 'text/plain',
       classification: 'confidential',
       bytes: Buffer.from('clean text', 'utf8'),
-      dlpRules: [{ id: 'r-inline', name: 'Inline Flag', pattern: '(?i)secret', action: 'block' }],
+      dlpRules: [
+        { id: 'r-inline', name: 'Inline Flag', pattern: '(?i)secret', action: 'block' },
+        { id: 'r-named', name: 'Named Capture', pattern: '(?<s>secret)', action: 'block' },
+      ],
     });
     expect(inlineFlagVerdict).toEqual({ allowed: true });
-    expect(seenPatterns).toEqual(['(?i)secret']);
+    expect(seenPatterns).toEqual(['(?i)secret', '(?<s>secret)']);
 
     const badRustRegexVerdict = await rustRegexInspector.inspect({
       tenantId: tenantA,

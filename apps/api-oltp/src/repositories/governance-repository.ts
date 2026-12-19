@@ -865,7 +865,7 @@ export async function enforceDlpRuleUpdate(
             typeof changes.pattern !== 'string' ||
             changes.pattern.trim().length === 0 ||
             changes.pattern.length > 120 ||
-            /\(\?[=!<]|\\[1-9]/.test(changes.pattern)
+            /\(\?(?:[=!]|<[=!])|\\[1-9]/.test(changes.pattern)
           ) {
             return { status: 'rejected' } as const;
           }

@@ -72,7 +72,9 @@ function validateInternalToken(token: string): string {
 }
 
 const DOCUMENT_EXTENSIONS = ['.pdf', '.docx', '.xlsx', '.pptx'];
-const UNSUPPORTED_RUST_REGEX_RE = /\(\?[=!<]|\\[1-9]/;
+// Reject lookaheads (`(?=`, `(?!`), lookbehinds (`(?<=`, `(?<!`), and backreferences (`\1`–`\9`)
+// while permitting Rust-supported named capture groups (`(?<name>...)`) and inline flags (`(?i)`).
+const UNSUPPORTED_RUST_REGEX_RE = /\(\?(?:[=!]|<[=!])|\\[1-9]/;
 
 function hasBinaryOrDocumentMagicOrExt(bytes: Uint8Array, fileName: string): boolean {
   const lowerName = fileName.trim().toLowerCase();
