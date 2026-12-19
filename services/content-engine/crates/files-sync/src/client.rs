@@ -262,20 +262,66 @@ impl SyncClient {
             let mut buf = Vec::with_capacity(8192);
             let mut tmp = [0u8; 32 * 1024];
             let hard_cap = max_body_bytes.saturating_add(128 * 1024);
+            let mut header_end: Option<usize> = None;
+            let mut expected_total: Option<usize> = None;
+            let mut is_chunked = false;
             loop {
-                let n = stream
-                    .read(&mut tmp)
-                    .await
-                    .map_err(|e| SyncError::Protocol(format!("read failed: {e}")))?;
-                if n == 0 {
-                    break;
-                }
+                let n = match stream.read(&mut tmp).await {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                        let complete_content_length =
+                            expected_total.is_some_and(|exp| buf.len() >= exp);
+                        let complete_chunked = is_chunked
+                            && header_end.is_some_and(|sep| {
+                                decode_chunked_body(&buf[sep + 4..], max_body_bytes).is_ok()
+                            });
+                        if complete_content_length || complete_chunked {
+                            break;
+                        }
+                        return Err(SyncError::Protocol(format!("read failed: {e}")));
+                    }
+                    Err(e) => return Err(SyncError::Protocol(format!("read failed: {e}"))),
+                };
                 if buf.len().saturating_add(n) > hard_cap {
                     return Err(SyncError::Protocol(
                         "response exceeded byte cap".to_string(),
                     ));
                 }
                 buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(sep);
+                        if let Ok(head_str) = std::str::from_utf8(&buf[..sep]) {
+                            let mut parsed_cl: Option<usize> = None;
+                            for line in head_str.split("\r\n").skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    let key = k.trim();
+                                    let val = v.trim();
+                                    if key.eq_ignore_ascii_case("transfer-encoding")
+                                        && val.to_ascii_lowercase().contains("chunked")
+                                    {
+                                        is_chunked = true;
+                                    } else if key.eq_ignore_ascii_case("content-length") {
+                                        if let Ok(cl) = val.parse::<usize>() {
+                                            parsed_cl = Some(cl);
+                                        }
+                                    }
+                                }
+                            }
+                            if !is_chunked {
+                                if let Some(cl) = parsed_cl {
+                                    if cl <= max_body_bytes {
+                                        expected_total = Some(sep + 4 + cl);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if expected_total.is_some_and(|exp| buf.len() >= exp) {
+                    break;
+                }
             }
             Ok::<Vec<u8>, SyncError>(buf)
         })

@@ -11,8 +11,6 @@ use crate::SyncError;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 pub enum UploadOutcome {
@@ -101,66 +99,70 @@ pub async fn upload_file_parallel(
         } => (session_id, chunk_size_bytes, chunk_count),
     };
 
-    let sem = Arc::new(Semaphore::new(params.concurrency.max(1)));
+    let max_in_flight = params.concurrency.max(1);
     let mut set = JoinSet::new();
     let local_path = params.local_path.to_path_buf();
+    let mut next_idx = 0usize;
 
-    for idx in 0..server_chunk_count {
-        let permit = Arc::clone(&sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| SyncError::Protocol("upload semaphore closed".to_string()))?;
-        let client_clone = client.clone();
-        let session_id_clone = session_id.clone();
-        let path_clone = local_path.clone();
-        let total_size = params.total_size_bytes;
+    while next_idx < server_chunk_count || !set.is_empty() {
+        while next_idx < server_chunk_count && set.len() < max_in_flight {
+            let idx = next_idx;
+            next_idx += 1;
+            let client_clone = client.clone();
+            let session_id_clone = session_id.clone();
+            let path_clone = local_path.clone();
+            let total_size = params.total_size_bytes;
 
-        set.spawn(async move {
-            let _permit = permit;
-            let offset = (idx as u64) * (server_chunk_size as u64);
-            let len = if total_size == 0 {
-                0usize
-            } else {
-                total_size
-                    .saturating_sub(offset)
-                    .min(server_chunk_size as u64) as usize
-            };
+            set.spawn(async move {
+                let offset = (idx as u64) * (server_chunk_size as u64);
+                let len = if total_size == 0 {
+                    0usize
+                } else {
+                    total_size
+                        .saturating_sub(offset)
+                        .min(server_chunk_size as u64) as usize
+                };
 
-            let chunk_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, SyncError> {
-                if len == 0 {
-                    return Ok(Vec::new());
+                let chunk_bytes =
+                    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, SyncError> {
+                        if len == 0 {
+                            return Ok(Vec::new());
+                        }
+                        let mut f = File::open(&path_clone).map_err(|e| {
+                            SyncError::Io(format!("failed to open upload file: {e}"))
+                        })?;
+                        f.seek(SeekFrom::Start(offset)).map_err(|e| {
+                            SyncError::Io(format!("failed to seek upload file: {e}"))
+                        })?;
+                        let mut buf = vec![0u8; len];
+                        f.read_exact(&mut buf).map_err(|e| {
+                            SyncError::Io(format!("failed to read upload chunk: {e}"))
+                        })?;
+                        Ok(buf)
+                    })
+                    .await
+                    .map_err(|e| SyncError::Protocol(format!("chunk read task panicked: {e}")))??;
+
+                let chunk_sha = sha256_bytes_hex(&chunk_bytes);
+                client_clone
+                    .upload_chunk(&session_id_clone, idx, &chunk_bytes, &chunk_sha)
+                    .await
+            });
+        }
+
+        if let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    set.abort_all();
+                    return Err(err);
                 }
-                let mut f = File::open(&path_clone)
-                    .map_err(|e| SyncError::Io(format!("failed to open upload file: {e}")))?;
-                f.seek(SeekFrom::Start(offset))
-                    .map_err(|e| SyncError::Io(format!("failed to seek upload file: {e}")))?;
-                let mut buf = vec![0u8; len];
-                f.read_exact(&mut buf)
-                    .map_err(|e| SyncError::Io(format!("failed to read upload chunk: {e}")))?;
-                Ok(buf)
-            })
-            .await
-            .map_err(|e| SyncError::Protocol(format!("chunk read task panicked: {e}")))??;
-
-            let chunk_sha = sha256_bytes_hex(&chunk_bytes);
-            client_clone
-                .upload_chunk(&session_id_clone, idx, &chunk_bytes, &chunk_sha)
-                .await
-        });
-    }
-
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                set.abort_all();
-                return Err(err);
-            }
-            Err(join_err) => {
-                set.abort_all();
-                return Err(SyncError::Protocol(format!(
-                    "upload worker failed: {join_err}"
-                )));
+                Err(join_err) => {
+                    set.abort_all();
+                    return Err(SyncError::Protocol(format!(
+                        "upload worker failed: {join_err}"
+                    )));
+                }
             }
         }
     }
@@ -330,96 +332,97 @@ async fn download_into_temp(
         total_size.div_ceil(chunk_size as u64) as usize
     };
 
-    let sem = Arc::new(Semaphore::new(params.concurrency.max(1)));
+    let max_in_flight = params.concurrency.max(1);
     let mut set = JoinSet::new();
+    let mut next_idx = 0usize;
 
-    for idx in 0..chunk_count {
-        let permit = Arc::clone(&sem)
-            .acquire_owned()
-            .await
-            .map_err(|_| SyncError::Protocol("download semaphore closed".to_string()))?;
-        let client_clone = client.clone();
-        let file_id = params.file_id.to_string();
-        let expected_version = params.expected_version.to_string();
-        let expected_file_sha = params.expected_sha256.to_string();
-        let tmp_clone = tmp_path.to_path_buf();
+    while next_idx < chunk_count || !set.is_empty() {
+        while next_idx < chunk_count && set.len() < max_in_flight {
+            let idx = next_idx;
+            next_idx += 1;
+            let client_clone = client.clone();
+            let file_id = params.file_id.to_string();
+            let expected_version = params.expected_version.to_string();
+            let expected_file_sha = params.expected_sha256.to_string();
+            let tmp_clone = tmp_path.to_path_buf();
 
-        set.spawn(async move {
-            let _permit = permit;
-            let offset = (idx as u64) * (chunk_size as u64);
-            let len = if total_size == 0 {
-                0usize
-            } else {
-                total_size.saturating_sub(offset).min(chunk_size as u64) as usize
-            };
+            set.spawn(async move {
+                let offset = (idx as u64) * (chunk_size as u64);
+                let len = if total_size == 0 {
+                    0usize
+                } else {
+                    total_size.saturating_sub(offset).min(chunk_size as u64) as usize
+                };
 
-            let dl = client_clone
-                .download_chunk(&file_id, Some(&expected_version), offset, len)
-                .await?;
-            if dl.total_size_bytes != total_size {
-                return Err(SyncError::Integrity(
-                    "remote total size changed during download".to_string(),
-                ));
-            }
-            if dl.file_version != expected_version {
-                return Err(SyncError::Conflict {
-                    status: 409,
-                    message: "remote file version changed during download".to_string(),
-                    file_id: Some(file_id),
-                    current_version: Some(dl.file_version),
-                    current_sha256: Some(dl.file_sha256),
-                });
-            }
-            if !sha256_eq_ct(&dl.file_sha256, &expected_file_sha) {
-                return Err(SyncError::Integrity(
-                    "remote file SHA-256 header mismatch".to_string(),
-                ));
-            }
-            if dl.bytes.len() != len {
-                return Err(SyncError::Integrity(format!(
-                    "chunk {idx} length mismatch: expected {len}, got {}",
-                    dl.bytes.len()
-                )));
-            }
-            let actual_chunk_sha = sha256_bytes_hex(&dl.bytes);
-            if !sha256_eq_ct(&actual_chunk_sha, &dl.chunk_sha256) {
-                return Err(SyncError::Integrity(format!(
-                    "chunk {idx} SHA-256 verification failed"
-                )));
-            }
+                let dl = client_clone
+                    .download_chunk(&file_id, Some(&expected_version), offset, len)
+                    .await?;
+                if dl.total_size_bytes != total_size {
+                    return Err(SyncError::Integrity(
+                        "remote total size changed during download".to_string(),
+                    ));
+                }
+                if dl.file_version != expected_version {
+                    return Err(SyncError::Conflict {
+                        status: 409,
+                        message: "remote file version changed during download".to_string(),
+                        file_id: Some(file_id),
+                        current_version: Some(dl.file_version),
+                        current_sha256: Some(dl.file_sha256),
+                    });
+                }
+                if !sha256_eq_ct(&dl.file_sha256, &expected_file_sha) {
+                    return Err(SyncError::Integrity(
+                        "remote file SHA-256 header mismatch".to_string(),
+                    ));
+                }
+                if dl.bytes.len() != len {
+                    return Err(SyncError::Integrity(format!(
+                        "chunk {idx} length mismatch: expected {len}, got {}",
+                        dl.bytes.len()
+                    )));
+                }
+                let actual_chunk_sha = sha256_bytes_hex(&dl.bytes);
+                if !sha256_eq_ct(&actual_chunk_sha, &dl.chunk_sha256) {
+                    return Err(SyncError::Integrity(format!(
+                        "chunk {idx} SHA-256 verification failed"
+                    )));
+                }
 
-            if len > 0 {
-                let bytes = dl.bytes;
-                tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-                    let mut f = fs::OpenOptions::new()
-                        .write(true)
-                        .open(&tmp_clone)
-                        .map_err(|e| SyncError::Io(format!("failed to open temp file: {e}")))?;
-                    f.seek(SeekFrom::Start(offset))
-                        .map_err(|e| SyncError::Io(format!("failed to seek temp file: {e}")))?;
-                    f.write_all(&bytes)
-                        .map_err(|e| SyncError::Io(format!("failed to write temp chunk: {e}")))?;
-                    Ok(())
-                })
-                .await
-                .map_err(|e| SyncError::Protocol(format!("chunk write panicked: {e}")))??;
-            }
-            Ok(())
-        });
-    }
+                if len > 0 {
+                    let bytes = dl.bytes;
+                    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+                        let mut f = fs::OpenOptions::new()
+                            .write(true)
+                            .open(&tmp_clone)
+                            .map_err(|e| SyncError::Io(format!("failed to open temp file: {e}")))?;
+                        f.seek(SeekFrom::Start(offset))
+                            .map_err(|e| SyncError::Io(format!("failed to seek temp file: {e}")))?;
+                        f.write_all(&bytes).map_err(|e| {
+                            SyncError::Io(format!("failed to write temp chunk: {e}"))
+                        })?;
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| SyncError::Protocol(format!("chunk write panicked: {e}")))??;
+                }
+                Ok(())
+            });
+        }
 
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                set.abort_all();
-                return Err(err);
-            }
-            Err(join_err) => {
-                set.abort_all();
-                return Err(SyncError::Protocol(format!(
-                    "download worker failed: {join_err}"
-                )));
+        if let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    set.abort_all();
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    set.abort_all();
+                    return Err(SyncError::Protocol(format!(
+                        "download worker failed: {join_err}"
+                    )));
+                }
             }
         }
     }

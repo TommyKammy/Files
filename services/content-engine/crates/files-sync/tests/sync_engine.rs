@@ -61,6 +61,10 @@ struct MockState {
     force_download_403_and_remove: Option<String>,
     force_download_403_keep_visible: Option<String>,
     force_commit_conflict: bool,
+    download_chunk_requests: usize,
+    fail_download_chunk_500: bool,
+    upload_chunk_requests: usize,
+    fail_upload_chunk_500: bool,
     tenant_id: Option<String>,
     principal_id: Option<String>,
     mid_download_edit: Option<(std::path::PathBuf, Vec<u8>)>,
@@ -388,6 +392,14 @@ async fn handle_upload_chunk(
     body: Bytes,
 ) -> Response {
     let mut s = state.lock().unwrap();
+    s.upload_chunk_requests += 1;
+    if s.fail_upload_chunk_500 {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "code": "CHUNK_FAILED", "error": "injected upload failure" })),
+        )
+            .into_response();
+    }
     if s.force_401 {
         return unauthorized_resp();
     }
@@ -515,6 +527,16 @@ async fn handle_download_chunk(
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
     let mut s = state.lock().unwrap();
+    s.download_chunk_requests += 1;
+    if s.fail_download_chunk_500 {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(
+                serde_json::json!({ "code": "CHUNK_FAILED", "error": "injected download failure" }),
+            ),
+        )
+            .into_response();
+    }
     if s.force_401 {
         return unauthorized_resp();
     }
@@ -1425,4 +1447,105 @@ async fn pending_download_cleared_when_remote_reverts_to_local_sha() {
         state.lock().unwrap().files.get("doc.txt").unwrap().bytes,
         b"v4-local-edit"
     );
+}
+
+#[tokio::test]
+async fn bootstrap_revocation_continues_past_obstructed_directory_and_retries() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("a.txt", b"obstructed-before-bootstrap".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("b.txt", b"must-be-purged-in-bootstrap".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("stay.txt", b"still-visible".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Replace tracked file a.txt with a directory, then revoke a.txt and b.txt while bumping epoch.
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    fs::create_dir_all(dir.path().join("a.txt")).unwrap();
+    fs::write(dir.path().join("a.txt/keep.txt"), b"preserve-local-dir").unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        s.authz_epoch = "epoch-2".to_string();
+        s.delete_file("a.txt");
+        s.delete_file("b.txt");
+    }
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert!(s2.reset_required);
+    // Unrelated revoked file b.txt MUST be purged even though a.txt failed cleanup.
+    assert!(!dir.path().join("b.txt").exists());
+    assert!(dir.path().join("stay.txt").exists());
+    assert_eq!(
+        fs::read(dir.path().join("a.txt/keep.txt")).unwrap(),
+        b"preserve-local-dir"
+    );
+    // Failed entry a.txt remains tracked and authz_epoch stays unset so bootstrap retries cleanup.
+    let manifest_bytes = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert!(manifest_json["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("a.txt"));
+    assert!(manifest_json["authzEpoch"].is_null());
+
+    // After removing the obstructing directory, the next sync re-runs bootstrap and clears a.txt.
+    fs::remove_dir_all(dir.path().join("a.txt")).unwrap();
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.mode, "bootstrap");
+    let manifest_bytes2 = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json2: serde_json::Value = serde_json::from_slice(&manifest_bytes2).unwrap();
+    assert!(!manifest_json2["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("a.txt"));
+    assert!(manifest_json2["authzEpoch"].is_string());
+}
+
+#[tokio::test]
+async fn chunk_transfers_stop_scheduling_after_first_worker_error() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    // 10 chunks of 4096 bytes each.
+    state
+        .lock()
+        .unwrap()
+        .put_file("big.bin", vec![0x42u8; 4096 * 10]);
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, mut cfg) = make_config(&url, "folder-root", &dir);
+    cfg.chunk_size_bytes = 4096;
+    cfg.concurrency = 1;
+
+    // 1. Download fails on chunk 0 -> remaining 9 chunks MUST NOT be scheduled.
+    state.lock().unwrap().fail_download_chunk_500 = true;
+    let dl_err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(!dl_err.to_string().is_empty());
+    assert_eq!(state.lock().unwrap().download_chunk_requests, 1);
+
+    // 2. Upload fails on chunk 0 -> remaining 9 chunks MUST NOT be scheduled.
+    state.lock().unwrap().fail_download_chunk_500 = false;
+    state.lock().unwrap().files.clear();
+    fs::write(dir.path().join("up.bin"), vec![0x24u8; 4096 * 10]).unwrap();
+    state.lock().unwrap().fail_upload_chunk_500 = true;
+    let up_err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(!up_err.to_string().is_empty());
+    assert_eq!(state.lock().unwrap().upload_chunk_requests, 1);
 }

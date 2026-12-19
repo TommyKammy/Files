@@ -33,6 +33,35 @@ const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const RESERVED_MANIFEST_NAME = '.files-sync-state.json';
 const RESERVED_TMP_PREFIX = '.files-sync-tmp.';
+const FILES_NOTE_MIME_TYPE = 'application/vnd.files.nobita+json';
+
+async function assertNotNativeNoteTargetInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string,
+  fileMimeType?: string
+): Promise<void> {
+  if (fileMimeType === FILES_NOTE_MIME_TYPE) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note documents cannot be overwritten by binary sync uploads'
+    );
+  }
+  const noteRow = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .executeTakeFirst();
+  if (noteRow) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note documents cannot be overwritten by binary sync uploads'
+    );
+  }
+}
 
 function sha256Hex(bytes: Uint8Array): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
@@ -775,7 +804,7 @@ export async function initSyncUpload(
 
   const existingFile = await tx
     .selectFrom('files')
-    .select(['id', 'version', 'classification'])
+    .select(['id', 'version', 'classification', 'mime_type'])
     .where('tenant_id', '=', user.tenantId)
     .where('folder_id', '=', targetFolderId)
     .where('name', '=', parsedPath.fileName)
@@ -804,6 +833,7 @@ export async function initSyncUpload(
     if (await isFileQuarantinedInTx(tx, user.tenantId, existingFile.id)) {
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined and cannot be modified');
     }
+    await assertNotNativeNoteTargetInTx(tx, user.tenantId, existingFile.id, existingFile.mime_type);
     const fileAccess = await resolveTargetAccess(tx, user, 'file', existingFile.id);
     if (
       !fileAccess ||
@@ -850,6 +880,13 @@ export async function initSyncUpload(
     input.mimeType && input.mimeType.trim().length > 0 && input.mimeType.length <= 128
       ? input.mimeType.trim()
       : 'application/octet-stream';
+  if (mimeType === FILES_NOTE_MIME_TYPE) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note MIME type cannot be uploaded via binary sync'
+    );
+  }
 
   await tx
     .insertInto('sync_upload_sessions')
@@ -1165,14 +1202,14 @@ export async function commitSyncUpload(
   const currentFile = session.file_id
     ? await tx
         .selectFrom('files')
-        .select(['id', 'version', 'classification', 'deleted_at', 'upload_state'])
+        .select(['id', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', session.file_id)
         .forUpdate()
         .executeTakeFirst()
     : await tx
         .selectFrom('files')
-        .select(['id', 'version', 'classification', 'deleted_at', 'upload_state'])
+        .select(['id', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
         .where('tenant_id', '=', user.tenantId)
         .where('folder_id', '=', session.folder_id)
         .where('name', '=', session.file_name)
@@ -1185,10 +1222,19 @@ export async function commitSyncUpload(
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file is no longer active');
   }
 
+  if (session.mime_type === FILES_NOTE_MIME_TYPE) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note MIME type cannot be committed via binary sync'
+    );
+  }
+
   if (currentFile) {
     if (await isFileQuarantinedInTx(tx, user.tenantId, currentFile.id)) {
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
     }
+    await assertNotNativeNoteTargetInTx(tx, user.tenantId, currentFile.id, currentFile.mime_type);
     const fileAccess = await resolveTargetAccess(tx, user, 'file', currentFile.id);
     if (
       !fileAccess ||

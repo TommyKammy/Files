@@ -875,5 +875,49 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       changes: Array<{ action: string; fileId: string }>;
     };
     expect(deleteDelta.changes.some((c) => c.action === 'delete')).toBe(true);
+
+    // 9. Native Nobita note targets (.nobita.json) and MIME type MUST be rejected from binary sync uploads.
+    const noteFileId = crypto.randomUUID();
+    const notePayload = Buffer.from('{"type":"doc","content":[]}', 'utf8');
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'meeting.nobita.json', 'json', 'application/vnd.files.nobita+json', $4, 'active', 'internal', 1, $5, $5)`,
+      [noteFileId, tenantA, rootFolderA, notePayload.length, userA]
+    );
+    const noteOverwriteRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'meeting.nobita.json',
+        mimeType: 'application/octet-stream',
+        expectedVersion: '1',
+        expectedSha256: sha256Hex(notePayload),
+        totalSizeBytes: notePayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(noteOverwriteRes.status).toBe(409);
+    const noteOverwriteBody = (await noteOverwriteRes.json()) as { code?: string };
+    expect(noteOverwriteBody.code).toBe('NOTE_BINARY_SYNC_UNSUPPORTED');
+
+    const noteMimeNewRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'spoofed.nobita.json',
+        mimeType: 'application/vnd.files.nobita+json',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(notePayload),
+        totalSizeBytes: notePayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(noteMimeNewRes.status).toBe(409);
+    const noteMimeNewBody = (await noteMimeNewRes.json()) as { code?: string };
+    expect(noteMimeNewBody.code).toBe('NOTE_BINARY_SYNC_UNSUPPORTED');
   });
 });

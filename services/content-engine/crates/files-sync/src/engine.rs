@@ -247,11 +247,12 @@ async fn fetch_all_bootstrap_pages(
     })
 }
 
-fn purge_all_tracked_on_root_revocation(
+fn purge_tracked_paths(
     root_real: &Path,
     manifest: &mut SyncManifest,
-) -> Result<(), SyncError> {
-    let paths: Vec<String> = manifest.files.keys().cloned().collect();
+    paths: Vec<String>,
+) -> (usize, Option<SyncError>) {
+    let mut deleted = 0usize;
     let mut first_err: Option<SyncError> = None;
 
     for rel in paths {
@@ -301,6 +302,7 @@ fn purge_all_tracked_on_root_revocation(
                 Ok(()) => {
                     remove_empty_parent_dirs(root_real, &abs);
                     manifest.files.remove(&rel);
+                    deleted += 1;
                 }
                 Err(e) => {
                     let err = SyncError::Io(format!("failed to purge local file '{rel}': {e}"));
@@ -327,6 +329,16 @@ fn purge_all_tracked_on_root_revocation(
             }
         }
     }
+
+    (deleted, first_err)
+}
+
+fn purge_all_tracked_on_root_revocation(
+    root_real: &Path,
+    manifest: &mut SyncManifest,
+) -> Result<(), SyncError> {
+    let paths: Vec<String> = manifest.files.keys().cloned().collect();
+    let (_deleted, first_err) = purge_tracked_paths(root_real, manifest, paths);
 
     manifest.pending_downloads.clear();
     manifest.cursor_seq = 0;
@@ -696,6 +708,7 @@ pub async fn run_sync_once(
                 summary.reset_required = true;
                 break;
             }
+            let mut had_delta_purge_failure = false;
             for change in delta.changes {
                 match change {
                     DeltaChange::Upsert {
@@ -727,13 +740,30 @@ pub async fn run_sync_once(
                     DeltaChange::Delete { file_id, .. } => {
                         manifest.pending_downloads.remove(&file_id);
                         if let Some(old_rel) = find_manifest_key_by_file_id(&manifest, &file_id) {
-                            if remove_local_tracked_file(&root_real, &old_rel)? {
-                                summary.deleted_local += 1;
+                            let (purged_count, purge_err) =
+                                purge_tracked_paths(&root_real, &mut manifest, vec![old_rel]);
+                            summary.deleted_local += purged_count;
+                            if let Some(err) = purge_err {
+                                tracing::warn!(
+                                    file_id = %file_id,
+                                    error = %err,
+                                    "failed to purge deleted file during delta; retaining entry and scheduling bootstrap retry"
+                                );
+                                had_delta_purge_failure = true;
+                                save_manifest(&root_real, &manifest)?;
                             }
-                            manifest.files.remove(&old_rel);
                         }
                     }
                 }
+            }
+            if had_delta_purge_failure {
+                manifest.cursor_seq = 0;
+                manifest.authz_epoch = None;
+                manifest.server_origin = Some(origin_key.clone());
+                manifest.tenant_id = delta.tenant_id.or(manifest.tenant_id);
+                manifest.principal_id = delta.principal_id.or(manifest.principal_id);
+                save_manifest(&root_real, &manifest)?;
+                break;
             }
             manifest.cursor_seq = delta.next_seq;
             manifest.authz_epoch = Some(delta.authz_epoch);
@@ -766,11 +796,17 @@ pub async fn run_sync_once(
             .filter(|(_, entry)| !remote_ids.contains(&entry.file_id))
             .map(|(k, _)| k.clone())
             .collect();
-        for rel in to_purge {
-            if remove_local_tracked_file(&root_real, &rel)? {
-                summary.deleted_local += 1;
-            }
-            manifest.files.remove(&rel);
+        let (purged_count, purge_err) = purge_tracked_paths(&root_real, &mut manifest, to_purge);
+        summary.deleted_local += purged_count;
+        let had_purge_failure = purge_err.is_some();
+        if let Some(err) = purge_err {
+            tracing::warn!(
+                error = %err,
+                "one or more revoked files could not be purged during bootstrap; retaining failed entries and re-running bootstrap on next cycle"
+            );
+            manifest.cursor_seq = 0;
+            manifest.authz_epoch = None;
+            save_manifest(&root_real, &manifest)?;
         }
 
         for entry in boot.entries {
@@ -792,8 +828,10 @@ pub async fn run_sync_once(
             )
             .await?;
         }
-        manifest.cursor_seq = boot.current_seq;
-        manifest.authz_epoch = Some(boot.authz_epoch);
+        if !had_purge_failure {
+            manifest.cursor_seq = boot.current_seq;
+            manifest.authz_epoch = Some(boot.authz_epoch);
+        }
         manifest.server_origin = Some(origin_key);
         manifest.tenant_id = boot.tenant_id.or(manifest.tenant_id);
         manifest.principal_id = boot.principal_id.or(manifest.principal_id);
