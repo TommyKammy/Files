@@ -174,6 +174,55 @@ fn dict_has_hex_escaped_name(bytes: &[u8]) -> bool {
     false
 }
 
+fn parse_indirect_ref_array_ids(inner: &[u8]) -> Result<Vec<u32>, WatermarkError> {
+    let mut ids = Vec::new();
+    let mut p = 0usize;
+    while p < inner.len() {
+        while p < inner.len() && inner[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if p >= inner.len() {
+            break;
+        }
+        if inner[p] == b'%' {
+            while p < inner.len() && inner[p] != b'\n' && inner[p] != b'\r' {
+                p += 1;
+            }
+            continue;
+        }
+        let n_start = p;
+        while p < inner.len() && inner[p].is_ascii_digit() {
+            p += 1;
+        }
+        let n = &inner[n_start..p];
+        while p < inner.len() && inner[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        let g_start = p;
+        while p < inner.len() && inner[p].is_ascii_digit() {
+            p += 1;
+        }
+        let g = &inner[g_start..p];
+        while p < inner.len() && inner[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if n.is_empty()
+            || g.is_empty()
+            || inner.get(p) != Some(&b'R')
+            || !inner.get(p + 1).is_none_or(|&ch| is_pdf_delimiter(ch))
+        {
+            return Err(WatermarkError::UnsupportedPdfStructure);
+        }
+        let obj_num = std::str::from_utf8(n)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+        ids.push(obj_num);
+        p += 1;
+    }
+    Ok(ids)
+}
+
 fn collect_referenced_page_ids(
     dicts: &std::collections::BTreeMap<u32, ParsedPage>,
     node_id: u32,
@@ -197,28 +246,28 @@ fn collect_referenced_page_ids(
         return Err(WatermarkError::UnsupportedPdfStructure);
     }
     let kids_pos =
-        find_bytes_from(dict, b"/Kids", 0).ok_or(WatermarkError::UnsupportedPdfStructure)?;
+        find_top_level_key(dict, b"/Kids").ok_or(WatermarkError::UnsupportedPdfStructure)?;
     let mut j = kids_pos + 5;
-    while j < dict.len() && dict[j].is_ascii_whitespace() {
-        j += 1;
+    while j < dict.len() {
+        if dict[j].is_ascii_whitespace() {
+            j += 1;
+            continue;
+        }
+        if dict[j] == b'%' {
+            while j < dict.len() && dict[j] != b'\n' && dict[j] != b'\r' {
+                j += 1;
+            }
+            continue;
+        }
+        break;
     }
     if dict.get(j) != Some(&b'[') {
         return Err(WatermarkError::UnsupportedPdfStructure);
     }
     let close_pos =
         find_matching_array_end(dict, j).ok_or(WatermarkError::UnsupportedPdfStructure)?;
-    let kids_bytes = trim_ascii_bytes(&dict[j + 1..close_pos]);
-    let mut tokens = kids_bytes
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|s| !s.is_empty());
-    while let Some(n_tok) = tokens.next() {
-        let (Some(_g_tok), Some(b"R")) = (tokens.next(), tokens.next()) else {
-            return Err(WatermarkError::UnsupportedPdfStructure);
-        };
-        let child_id = std::str::from_utf8(n_tok)
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let kids_ids = parse_indirect_ref_array_ids(&dict[j + 1..close_pos])?;
+    for child_id in kids_ids {
         collect_referenced_page_ids(dicts, child_id, depth + 1, visited_nodes, leaf_pages)?;
     }
     Ok(())
@@ -302,52 +351,7 @@ fn parse_page_contents_obj_ids(dict_inner: &[u8]) -> Result<Vec<u32>, WatermarkE
             if dict_inner.get(j) == Some(&b'[') {
                 let close_pos = find_matching_array_end(dict_inner, j)
                     .ok_or(WatermarkError::UnsupportedPdfStructure)?;
-                let inner = &dict_inner[j + 1..close_pos];
-                let mut ids = Vec::new();
-                let mut p = 0usize;
-                while p < inner.len() {
-                    while p < inner.len() && inner[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if p >= inner.len() {
-                        break;
-                    }
-                    if inner[p] == b'%' {
-                        while p < inner.len() && inner[p] != b'\n' && inner[p] != b'\r' {
-                            p += 1;
-                        }
-                        continue;
-                    }
-                    let n_start = p;
-                    while p < inner.len() && inner[p].is_ascii_digit() {
-                        p += 1;
-                    }
-                    let n = &inner[n_start..p];
-                    while p < inner.len() && inner[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    let g_start = p;
-                    while p < inner.len() && inner[p].is_ascii_digit() {
-                        p += 1;
-                    }
-                    let g = &inner[g_start..p];
-                    while p < inner.len() && inner[p].is_ascii_whitespace() {
-                        p += 1;
-                    }
-                    if n.is_empty()
-                        || g.is_empty()
-                        || inner.get(p) != Some(&b'R')
-                        || !inner.get(p + 1).is_none_or(|&ch| is_pdf_delimiter(ch))
-                    {
-                        return Err(WatermarkError::UnsupportedPdfStructure);
-                    }
-                    let obj_num = std::str::from_utf8(n)
-                        .ok()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .ok_or(WatermarkError::UnsupportedPdfStructure)?;
-                    ids.push(obj_num);
-                    p += 1;
-                }
+                let ids = parse_indirect_ref_array_ids(&dict_inner[j + 1..close_pos])?;
                 found = Some(ids);
                 i = close_pos + 1;
                 continue;
@@ -398,10 +402,24 @@ fn parse_page_contents_obj_ids(dict_inner: &[u8]) -> Result<Vec<u32>, WatermarkE
 
 fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), WatermarkError> {
     let mut depth: i64 = 0;
+    let mut in_inline_image_dict = false;
+    let mut in_inline_image_data = false;
     for &stream_bytes in streams {
         let mut i = 0usize;
         let mut paren_depth = 0usize;
         while i < stream_bytes.len() {
+            if in_inline_image_data {
+                if stream_bytes[i..].starts_with(b"EI")
+                    && (i == 0 || stream_bytes[i - 1].is_ascii_whitespace())
+                    && stream_bytes.get(i + 2).is_none_or(|&n| is_pdf_delimiter(n))
+                {
+                    in_inline_image_data = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             let b = stream_bytes[i];
             if paren_depth > 0 {
                 if b == b'\\' {
@@ -447,7 +465,35 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
                 }
                 continue;
             }
-            if (b == b'q' || b == b'Q')
+            // Track inline image boundaries (`BI ... ID <data> EI`) so pixel bytes
+            // inside inline images are excluded from graphics-state operator counting.
+            if !in_inline_image_dict
+                && stream_bytes[i..].starts_with(b"BI")
+                && (i == 0 || is_pdf_delimiter(stream_bytes[i - 1]))
+                && stream_bytes.get(i + 2).is_none_or(|&n| is_pdf_delimiter(n))
+            {
+                in_inline_image_dict = true;
+                i += 2;
+                continue;
+            }
+            if in_inline_image_dict
+                && stream_bytes[i..].starts_with(b"ID")
+                && (i == 0 || is_pdf_delimiter(stream_bytes[i - 1]))
+                && stream_bytes.get(i + 2).is_none_or(|&n| is_pdf_delimiter(n))
+            {
+                in_inline_image_dict = false;
+                in_inline_image_data = true;
+                i += 2;
+                // Skip the single spec-mandated whitespace byte (or CRLF) after `ID`.
+                if stream_bytes.get(i) == Some(&b'\r') && stream_bytes.get(i + 1) == Some(&b'\n') {
+                    i += 2;
+                } else if stream_bytes.get(i).is_some_and(|w| w.is_ascii_whitespace()) {
+                    i += 1;
+                }
+                continue;
+            }
+            if !in_inline_image_dict
+                && (b == b'q' || b == b'Q')
                 && (i == 0 || is_pdf_delimiter(stream_bytes[i - 1]))
                 && stream_bytes.get(i + 1).is_none_or(|&n| is_pdf_delimiter(n))
             {
@@ -463,7 +509,7 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
             i += 1;
         }
     }
-    if depth != 0 {
+    if depth != 0 || in_inline_image_dict || in_inline_image_data {
         return Err(WatermarkError::UnsupportedPdfStructure);
     }
     Ok(())
@@ -2326,5 +2372,37 @@ mod tests {
         let named_q_wm = apply_dynamic_watermark(&named_q_pdf, "application/pdf", "fontq@test")
             .expect("font resource named /Q must not trigger q/Q imbalance");
         assert!(String::from_utf8_lossy(&named_q_wm).contains("fontq@test"));
+
+        // PDF comments inside `/Kids [...]` must be skipped when resolving page-tree children.
+        let kids_comment_stream = b"BT /F1 12 Tf (ok) Tj ET\n";
+        let kids_comment_pdf = build_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R % sole page comment\n] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!("4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", kids_comment_stream.len(), String::from_utf8_lossy(kids_comment_stream)),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ]);
+        let kids_comment_wm =
+            apply_dynamic_watermark(&kids_comment_pdf, "application/pdf", "kidscomment@test")
+                .expect("comment inside /Kids array must be ignored");
+        assert!(String::from_utf8_lossy(&kids_comment_wm).contains("kidscomment@test"));
+
+        // Inline image data (`BI ... ID  Q  EI`) containing ` Q ` pixel bytes must be ignored.
+        let inline_img_stream = b"q BI /W 1 /H 1 /CS /RGB /BPC 8 ID  Q  EI Q\n";
+        let inline_img_pdf = build_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                inline_img_stream.len(),
+                String::from_utf8_lossy(inline_img_stream)
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ]);
+        let inline_img_wm =
+            apply_dynamic_watermark(&inline_img_pdf, "application/pdf", "inlineimg@test")
+                .expect("inline image pixel bytes ` Q ` must not trigger q/Q imbalance");
+        assert!(String::from_utf8_lossy(&inline_img_wm).contains("inlineimg@test"));
     }
 }
