@@ -403,9 +403,16 @@ export function createGovernanceNodeRegistry(ruleResolver: RuleResolver): NodeRe
   return registry;
 }
 
+export interface ExpectedGovernanceRulePin {
+  ruleId: string;
+  revision: number;
+  contentDigest?: string;
+}
+
 export function assertGovernanceWorkflowAllowed(
   workflow: Workflow,
-  registry: NodeRegistry
+  registry: NodeRegistry,
+  expectedPin?: ExpectedGovernanceRulePin
 ): void {
   if (workflow.pinData && Object.keys(workflow.pinData).length > 0) {
     throw new OltpDomainError(
@@ -424,6 +431,238 @@ export function assertGovernanceWorkflowAllowed(
     }
   }
   assertValidWorkflow(workflow, registry);
+
+  const nodeById = new Map<string, Workflow['nodes'][number]>();
+  const triggerNodes: Workflow['nodes'] = [];
+  const ruleNodes: Workflow['nodes'] = [];
+  const approvalNodes: Workflow['nodes'] = [];
+  const commandNodes: Workflow['nodes'] = [];
+
+  for (const node of workflow.nodes) {
+    nodeById.set(node.id, node);
+    if (node.type === manualTriggerNode.type) triggerNodes.push(node);
+    else if (node.type === RULE_EVALUATE_NODE_TYPE) ruleNodes.push(node);
+    else if (node.type === APPROVAL_NODE_TYPE) approvalNodes.push(node);
+    else if (node.type === HOST_COMMAND_NODE_TYPE) commandNodes.push(node);
+  }
+
+  if (triggerNodes.length !== 1) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+      422,
+      'Governance workflow must contain exactly one manualTrigger node'
+    );
+  }
+  if (approvalNodes.length > 1) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+      422,
+      'Governance workflow supports at most one approval node'
+    );
+  }
+  if (commandNodes.length > 1) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+      422,
+      'Governance workflow supports at most one hostCommand node'
+    );
+  }
+
+  for (const cmdNode of commandNodes) {
+    const params = isPlainObject(cmdNode.parameters) ? cmdNode.parameters : {};
+    if (
+      params.commandType !== GOVERNANCE_COMMIT_COMMAND_TYPE ||
+      params.step !== GOVERNANCE_COMMIT_STEP_ID
+    ) {
+      throw new OltpDomainError(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+        422,
+        `hostCommand node "${cmdNode.id}" must use commandType="${GOVERNANCE_COMMIT_COMMAND_TYPE}" and step="${GOVERNANCE_COMMIT_STEP_ID}"`
+      );
+    }
+  }
+
+  if (expectedPin) {
+    for (const ruleNode of ruleNodes) {
+      const params = isPlainObject(ruleNode.parameters) ? ruleNode.parameters : {};
+      if (
+        params.ruleId !== expectedPin.ruleId ||
+        params.revision !== expectedPin.revision
+      ) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          `ruleEvaluate node "${ruleNode.id}" must reference pinned rule "${expectedPin.ruleId}" revision ${expectedPin.revision}`
+        );
+      }
+      if (
+        expectedPin.contentDigest !== undefined &&
+        params.contentDigest !== undefined &&
+        params.contentDigest !== expectedPin.contentDigest
+      ) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          `ruleEvaluate node "${ruleNode.id}" contentDigest does not match pinned rule digest`
+        );
+      }
+    }
+  }
+
+  const outgoingByNode = new Map<string, Workflow['connections']>();
+  for (const conn of workflow.connections) {
+    const list = outgoingByNode.get(conn.from.node) ?? [];
+    list.push(conn);
+    outgoingByNode.set(conn.from.node, list);
+  }
+
+  const assertOnlyNoOpReachable = (startNodeIds: string[], context: string): void => {
+    const visited = new Set<string>();
+    const stack = [...startNodeIds];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (visited.has(id)) continue;
+      visited.add(id);
+      const node = nodeById.get(id);
+      if (!node || node.type !== noOpNode.type) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          `${context} may only reach noOp terminal nodes (found "${id}" of type "${node?.type ?? 'unknown'}")`
+        );
+      }
+      for (const conn of outgoingByNode.get(id) ?? []) {
+        stack.push(conn.to.node);
+      }
+    }
+  };
+
+  const approvalNode = approvalNodes[0];
+  const cmdNode = commandNodes[0];
+
+  if (approvalNode) {
+    if (!cmdNode) {
+      throw new OltpDomainError(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+        422,
+        'Governance workflow with an approval node must include a hostCommand commit node'
+      );
+    }
+
+    const approvalEdges = outgoingByNode.get(approvalNode.id) ?? [];
+    const approvedTargets: string[] = [];
+    const nonApprovedTargets: string[] = [];
+
+    for (const edge of approvalEdges) {
+      if (
+        edge.from.port !== 'main' ||
+        (edge.from.index !== 0 &&
+          edge.from.index !== 1 &&
+          edge.from.index !== 2 &&
+          edge.from.index !== 3)
+      ) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          `Unsupported approval output port/index (${edge.from.port}[${edge.from.index}])`
+        );
+      }
+      if (edge.from.index === 0) approvedTargets.push(edge.to.node);
+      else nonApprovedTargets.push(edge.to.node);
+    }
+
+    if (approvedTargets.length !== 1) {
+      throw new OltpDomainError(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+        422,
+        'Approval Approved branch (output 0) must have exactly one outgoing edge to the hostCommand node'
+      );
+    }
+
+    // Trace Approved branch through zero or more single-outgoing noOp nodes directly to cmdNode.
+    const seen = new Set<string>();
+    let currId = approvedTargets[0]!;
+    while (currId !== cmdNode.id) {
+      if (seen.has(currId)) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          'Approval Approved branch contains a cycle before reaching hostCommand'
+        );
+      }
+      seen.add(currId);
+      const currNode = nodeById.get(currId);
+      if (!currNode || currNode.type !== noOpNode.type) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          `Approval Approved branch must reach hostCommand "${cmdNode.id}" directly or via noOp nodes`
+        );
+      }
+      const nextEdges = outgoingByNode.get(currId) ?? [];
+      if (nextEdges.length !== 1) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+          422,
+          `Approval Approved branch node "${currId}" must have exactly one outgoing edge to hostCommand`
+        );
+      }
+      currId = nextEdges[0]!.to.node;
+    }
+
+    assertOnlyNoOpReachable(nonApprovedTargets, 'Approval non-approved branch');
+  }
+
+  if (cmdNode) {
+    const cmdTargets = (outgoingByNode.get(cmdNode.id) ?? []).map((e) => e.to.node);
+    assertOnlyNoOpReachable(cmdTargets, 'hostCommand outgoing branch');
+  }
+
+  // Ensure no single branch output of trigger/ruleEvaluate fans out to both approval and hostCommand in parallel.
+  if (approvalNode && cmdNode) {
+    for (const srcNode of [...triggerNodes, ...ruleNodes]) {
+      const grouped = new Map<string, string[]>();
+      for (const edge of outgoingByNode.get(srcNode.id) ?? []) {
+        const key = `${edge.from.port}:${edge.from.index}`;
+        const targets = grouped.get(key) ?? [];
+        targets.push(edge.to.node);
+        grouped.set(key, targets);
+      }
+      for (const [key, startTargets] of grouped) {
+        const visited = new Set<string>();
+        const stack = [...startTargets];
+        let reachesApproval = false;
+        let reachesCmd = false;
+        while (stack.length > 0) {
+          const id = stack.pop()!;
+          if (visited.has(id)) continue;
+          visited.add(id);
+          if (id === approvalNode.id) {
+            reachesApproval = true;
+            continue;
+          }
+          if (id === cmdNode.id) {
+            reachesCmd = true;
+            continue;
+          }
+          // Do not cross downstream ruleEvaluate branches; mutually exclusive outputs (e.g., matched -> approval, unmatched -> commit_cmd) are valid.
+          if (nodeById.get(id)?.type === RULE_EVALUATE_NODE_TYPE) {
+            continue;
+          }
+          for (const edge of outgoingByNode.get(id) ?? []) {
+            stack.push(edge.to.node);
+          }
+        }
+        if (reachesApproval && reachesCmd) {
+          throw new OltpDomainError(
+            'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+            422,
+            `Branch "${srcNode.id}" (${key}) cannot fan out to both approval and hostCommand in parallel`
+          );
+        }
+      }
+    }
+  }
 }
 
 export interface BuildGovernanceWorkflowInput {

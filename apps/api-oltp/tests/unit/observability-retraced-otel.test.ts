@@ -582,4 +582,36 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
       bypassRls: false,
     });
   });
+
+  it('maps all Draflow governance outbox event types in resolveRetracedCrud and buildRetracedEventPayload', () => {
+    const expected: Array<[string, 'c' | 'r' | 'u' | 'd', boolean]> = [
+      ['governance.rule.published', 'c', false],
+      ['governance.workflow.published', 'c', false],
+      ['governance.approval.requested', 'c', false],
+      ['governance.approval.expired', 'u', false],
+      ['governance.approval.rejected', 'u', false],
+      ['governance.operation.committed', 'u', false],
+      ['governance.operation.refused', 'u', true],
+      ['governance.operation.canceled', 'd', false],
+    ];
+
+    for (const [eventType, crud, expectFailure] of expected) {
+      expect(resolveRetracedCrud(eventType), eventType).toBe(crud);
+      const row = makeOutboxRow({
+        id: `evt-${eventType}`,
+        event_type: eventType,
+        payload_json: {
+          operationId: 'op-gov-1',
+          actorId: 'u-secadmin',
+          ...(eventType === 'governance.operation.refused' ? { status: 'refused' } : {}),
+        },
+      });
+      const built = buildRetracedEventPayload(row);
+      expect(built.ok, eventType).toBe(true);
+      if (built.ok) {
+        expect(built.payload.crud).toBe(crud);
+        expect(built.payload.is_failure).toBe(expectFailure);
+      }
+    }
+  });
 });

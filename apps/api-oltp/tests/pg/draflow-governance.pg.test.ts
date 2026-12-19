@@ -10,6 +10,9 @@ import {
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
+import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
+import { buildGovernanceWorkflowDefinition } from '../../src/domain/draflow-governance.js';
+import { APPROVAL_NODE_TYPE } from '@draflow/human-task';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
 const APP_ROLE = 'files_app_draflow';
@@ -901,6 +904,494 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(revokedGet.status).toBe(403);
+    });
+
+    it('enforces move authz_epoch bump & classification floor, rejects unsupported custom topologies, validates Retraced outbox events, and avoids trigger/approve deadlocks', async () => {
+      const tenant = `tenant-df-r1-${crypto.randomUUID().slice(0, 8)}`;
+      const secAdmin = 'u-dfr1-secadmin';
+      const editor = 'u-dfr1-editor';
+
+      let srcFolderId = '';
+      let confParentId = '';
+      let destChildId = '';
+      let quarantineFolderId = '';
+      const internalFileId = crypto.randomUUID();
+      const extraFileId = crypto.randomUUID();
+      const quarantineFileId = crypto.randomUUID();
+      const deadlockFileId = crypto.randomUUID();
+
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenant, name: 'Draflow R1 Org', slug: tenant })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: secAdmin,
+              tenant_id: tenant,
+              email: 'secadmin@dfr1.test',
+              display_name: 'Sec Admin',
+              role: 'sec_admin',
+              user_type: 'member',
+            },
+            {
+              id: editor,
+              tenant_id: tenant,
+              email: 'editor@dfr1.test',
+              display_name: 'Editor',
+              role: 'member',
+              user_type: 'member',
+            },
+          ])
+          .execute();
+
+        const src = await createFolder(tx, {
+          tenantId: tenant,
+          actorId: editor,
+          actorEmail: 'editor@dfr1.test',
+          parentId: null,
+          name: 'SrcInternal',
+          classification: 'internal',
+        });
+        srcFolderId = src.folderId;
+
+        const confParent = await createFolder(tx, {
+          tenantId: tenant,
+          actorId: editor,
+          actorEmail: 'editor@dfr1.test',
+          parentId: null,
+          name: 'ConfParent',
+          classification: 'confidential',
+        });
+        confParentId = confParent.folderId;
+
+        const child = await createFolder(tx, {
+          tenantId: tenant,
+          actorId: editor,
+          actorEmail: 'editor@dfr1.test',
+          parentId: confParentId,
+          name: 'DestChild',
+          classification: 'internal',
+        });
+        destChildId = child.folderId;
+
+        // Force child folder row to 'internal' so the test proves ancestor floor inheritance via folder_closures
+        await tx
+          .updateTable('folders')
+          .set({ classification: 'internal' })
+          .where('tenant_id', '=', tenant)
+          .where('id', '=', destChildId)
+          .execute();
+
+        const quar = await createFolder(tx, {
+          tenantId: tenant,
+          actorId: secAdmin,
+          actorEmail: 'secadmin@dfr1.test',
+          parentId: null,
+          name: 'QuarantineR1',
+          classification: 'confidential',
+        });
+        quarantineFolderId = quar.folderId;
+
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenant,
+            target_type: 'folder',
+            target_id: srcFolderId,
+            grantee_type: 'user',
+            grantee_id: secAdmin,
+            role: 'co_owner',
+            granted_by: editor,
+          })
+          .execute();
+
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: internalFileId,
+              tenant_id: tenant,
+              folder_id: srcFolderId,
+              name: 'move-me.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '512',
+              upload_state: 'active',
+              classification: 'internal',
+              current_version_id: null,
+              version: '1',
+              created_by: editor,
+              updated_by: editor,
+              deleted_at: null,
+            },
+            {
+              id: extraFileId,
+              tenant_id: tenant,
+              folder_id: srcFolderId,
+              name: 'extra.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '512',
+              upload_state: 'active',
+              classification: 'internal',
+              current_version_id: null,
+              version: '1',
+              created_by: editor,
+              updated_by: editor,
+              deleted_at: null,
+            },
+            {
+              id: quarantineFileId,
+              tenant_id: tenant,
+              folder_id: srcFolderId,
+              name: 'quar-me.csv',
+              extension: 'csv',
+              mime_type: 'text/csv',
+              size_bytes: '256',
+              upload_state: 'active',
+              classification: 'internal',
+              current_version_id: null,
+              version: '1',
+              created_by: editor,
+              updated_by: editor,
+              deleted_at: null,
+            },
+            {
+              id: deadlockFileId,
+              tenant_id: tenant,
+              folder_id: srcFolderId,
+              name: 'lock-order.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '128',
+              upload_state: 'active',
+              classification: 'confidential',
+              current_version_id: null,
+              version: '1',
+              created_by: editor,
+              updated_by: editor,
+              deleted_at: null,
+            },
+          ])
+          .execute();
+      });
+
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+
+      const ruleRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/rules', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin),
+          body: JSON.stringify({
+            rule: buildRule({ id: 'r1-rule', revision: 1, classificationEq: 'internal' }),
+          }),
+        })
+      );
+      expect(ruleRes.status).toBe(201);
+      const ruleBody = (await ruleRes.json()) as { contentDigest: string };
+
+      // 4984974057: Reject custom workflow with sequential approvals on publish (422)
+      const { workflow: baseWf } = buildGovernanceWorkflowDefinition({
+        definitionId: 'wf-seq-bad',
+        revision: 1,
+        name: 'Bad Sequential Approvals',
+        pinnedRuleId: 'r1-rule',
+        pinnedRuleRevision: 1,
+        pinnedRuleContentDigest: ruleBody.contentDigest,
+        approvalPolicyId: 'pol-r1',
+        approvalPolicyRevision: 1,
+        autoCommitWhenUnmatched: false,
+      });
+      const badCustomWf = {
+        ...baseWf,
+        nodes: [
+          ...baseWf.nodes,
+          {
+            id: 'approval_2',
+            type: APPROVAL_NODE_TYPE,
+            typeVersion: 1,
+            name: 'Second Approval',
+            position: { x: 620, y: -80 },
+            parameters: {
+              operationId: '={{ $json.operationId }}',
+              approvalStepId: 'second_step',
+              policyId: 'pol-r1',
+              policyRevision: 1,
+              occurrence: 1,
+            },
+          },
+        ],
+        connections: [
+          ...baseWf.connections.filter((c) => c.id !== 'c_approval_approved_commit'),
+          {
+            id: 'c_a1_a2',
+            from: { node: 'approval', port: 'main', index: 0 },
+            to: { node: 'approval_2', port: 'main', index: 0 },
+          },
+          {
+            id: 'c_a2_cmd',
+            from: { node: 'approval_2', port: 'main', index: 0 },
+            to: { node: 'commit_cmd', port: 'main', index: 0 },
+          },
+        ],
+      };
+      const badWfRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin),
+          body: JSON.stringify({
+            definitionId: 'wf-seq-bad',
+            revision: 1,
+            name: 'Bad Sequential Approvals',
+            triggerEvent: 'file.uploaded',
+            pinnedRuleId: 'r1-rule',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: 'pol-r1',
+            approvalPolicyRevision: 1,
+            workflow: badCustomWf,
+          }),
+        })
+      );
+      expect(badWfRes.status).toBe(422);
+      expect(((await badWfRes.json()) as { code?: string }).code).toBe(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY'
+      );
+
+      // Publish valid workflow for file.uploaded & dlp.scan_completed
+      expect(
+        (
+          await app.fetch(
+            new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+              method: 'POST',
+              headers: headersFor(tenant, secAdmin),
+              body: JSON.stringify({
+                definitionId: 'wf-r1-move',
+                revision: 1,
+                name: 'Move Workflow R1',
+                triggerEvent: 'file.uploaded',
+                pinnedRuleId: 'r1-rule',
+                pinnedRuleRevision: 1,
+                approvalPolicyId: 'pol-r1',
+                approvalPolicyRevision: 1,
+              }),
+            })
+          )
+        ).status
+      ).toBe(201);
+      expect(
+        (
+          await app.fetch(
+            new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+              method: 'POST',
+              headers: headersFor(tenant, secAdmin),
+              body: JSON.stringify({
+                definitionId: 'wf-r1-quar',
+                revision: 1,
+                name: 'Quarantine Workflow R1',
+                triggerEvent: 'dlp.scan_completed',
+                pinnedRuleId: 'r1-rule',
+                pinnedRuleRevision: 1,
+                approvalPolicyId: 'pol-r1',
+                approvalPolicyRevision: 1,
+              }),
+            })
+          )
+        ).status
+      ).toBe(201);
+
+      // Grab authz_epoch and a pagination cursor BEFORE moving the file
+      const epochBeforeMove = await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const t = await tx
+          .selectFrom('tenants')
+          .select('authz_epoch')
+          .where('id', '=', tenant)
+          .executeTakeFirstOrThrow();
+        return BigInt(t.authz_epoch);
+      });
+      const searchBefore = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/files/search?limit=1', {
+          headers: headersFor(tenant, editor),
+        })
+      );
+      expect(searchBefore.status).toBe(200);
+      const { nextCursor } = (await searchBefore.json()) as { nextCursor: string | null };
+      expect(nextCursor).toBeTruthy();
+
+      // 4984974047 & 4984974051: Move internal file into child under confidential parent
+      const trigMove = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'r1-move-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: internalFileId,
+            purpose: 'move',
+            actionPayload: { targetFolderId: destChildId },
+            eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+          }),
+        })
+      );
+      expect(trigMove.status).toBe(201);
+      const moveBundle = (await trigMove.json()) as { approval: { id: string } };
+      const approveMove = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${moveBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, secAdmin),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(approveMove.status).toBe(200);
+
+      // Verify authz_epoch incremented AND file classification escalated to confidential
+      const epochAfterMove = await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const t = await tx
+          .selectFrom('tenants')
+          .select('authz_epoch')
+          .where('id', '=', tenant)
+          .executeTakeFirstOrThrow();
+        const f = await tx
+          .selectFrom('files')
+          .select(['folder_id', 'classification'])
+          .where('tenant_id', '=', tenant)
+          .where('id', '=', internalFileId)
+          .executeTakeFirstOrThrow();
+        expect(f.folder_id).toBe(destChildId);
+        expect(f.classification).toBe('confidential');
+        return BigInt(t.authz_epoch);
+      });
+      expect(epochAfterMove).toBe(epochBeforeMove + 1n);
+
+      // Cursor obtained before the move must now be rejected as stale
+      const staleSearch = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/files/search?limit=1&cursor=${encodeURIComponent(nextCursor!)}`,
+          { headers: headersFor(tenant, editor) }
+        )
+      );
+      expect(staleSearch.status).toBe(409);
+
+      // Also verify quarantine with targetFolderId advances authz_epoch
+      const trigQuar = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin, { 'Idempotency-Key': 'r1-quar-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'dlp.scan_completed',
+            targetFileId: quarantineFileId,
+            purpose: 'quarantine',
+            actionPayload: { targetFolderId: quarantineFolderId, reasonCode: 'DLP_MATCH' },
+            eventFacts: { classification: 'internal', dlpMatchCount: 2 },
+          }),
+        })
+      );
+      expect(trigQuar.status).toBe(201);
+      const quarBundle = (await trigQuar.json()) as { approval: { id: string } };
+      // Add another sec_admin or use a different approver? Use editor with no self-approval?
+      // Create a second sec_admin user to avoid self-approval check
+      const secAdmin2 = 'u-dfr1-secadmin-2';
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values({
+            id: secAdmin2,
+            tenant_id: tenant,
+            email: 'secadmin2@dfr1.test',
+            display_name: 'Sec Admin 2',
+            role: 'sec_admin',
+            user_type: 'member',
+          })
+          .execute();
+      });
+      const approveQuar = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${quarBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, secAdmin2),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(approveQuar.status).toBe(200);
+      const epochAfterQuar = await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const t = await tx
+          .selectFrom('tenants')
+          .select('authz_epoch')
+          .where('id', '=', tenant)
+          .executeTakeFirstOrThrow();
+        return BigInt(t.authz_epoch);
+      });
+      expect(epochAfterQuar).toBe(epochAfterMove + 1n);
+
+      // 4984974063: Concurrent trigger + approve on the same file across iterations -> zero 40P01 deadlocks
+      for (let i = 0; i < 5; i++) {
+        const seedRes = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/governance/events', {
+            method: 'POST',
+            headers: headersFor(tenant, editor, { 'Idempotency-Key': `dl-seed-${i}` }),
+            body: JSON.stringify({
+              triggerEvent: 'file.uploaded',
+              targetFileId: deadlockFileId,
+              purpose: 'tag',
+              actionPayload: { tags: [`seed-${i}`] },
+              eventFacts: { classification: 'confidential', dlpMatchCount: 1 },
+            }),
+          })
+        );
+        expect(seedRes.status).toBe(201);
+        const seedBundle = (await seedRes.json()) as { approval: { id: string } };
+
+        const [approveRes, concurrentTrigRes] = await Promise.all([
+          app.fetch(
+            new Request(
+              `http://127.0.0.1/v1/oltp/governance/approvals/${seedBundle.approval.id}/decide`,
+              {
+                method: 'POST',
+                headers: headersFor(tenant, secAdmin),
+                body: JSON.stringify({ decision: 'approved' }),
+              }
+            )
+          ),
+          app.fetch(
+            new Request('http://127.0.0.1/v1/oltp/governance/events', {
+              method: 'POST',
+              headers: headersFor(tenant, editor, { 'Idempotency-Key': `dl-conc-${i}` }),
+              body: JSON.stringify({
+                triggerEvent: 'file.uploaded',
+                targetFileId: deadlockFileId,
+                purpose: 'tag',
+                actionPayload: { tags: [`conc-${i}`] },
+                eventFacts: { classification: 'confidential', dlpMatchCount: 1 },
+              }),
+            })
+          ),
+        ]);
+        expect(approveRes.status).toBe(200);
+        expect(concurrentTrigRes.status).toBe(201);
+      }
+
+      // 4984974060: Every governance.* Retraced outbox event written to PostgreSQL must build cleanly
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const rows = await tx
+          .selectFrom('outbox_events')
+          .selectAll()
+          .where('tenant_id', '=', tenant)
+          .where('sink', '=', 'retraced')
+          .where('event_type', 'like', 'governance.%')
+          .execute();
+        expect(rows.length).toBeGreaterThanOrEqual(5);
+        for (const row of rows) {
+          const built = buildRetracedEventPayload(row);
+          expect(built.ok, `failed for ${row.event_type}`).toBe(true);
+        }
+      });
     });
   }
 );

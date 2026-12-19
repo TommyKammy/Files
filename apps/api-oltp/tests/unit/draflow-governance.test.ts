@@ -206,4 +206,153 @@ describe('Draflow governance domain helpers & strict node policies', () => {
       '/v1/oltp/governance/approvals/:requestId/decide'
     );
   });
+
+  it('rejects unsupported custom workflow topologies that the approval handler cannot resume', () => {
+    const frozen = validateAndFreezeRuleDefinition(sampleRule());
+    const registry = createGovernanceNodeRegistry(() =>
+      toResolvedRuleDefinition(frozen.definition, frozen.contentDigest)
+    );
+    const { workflow: validWorkflow } = buildGovernanceWorkflowDefinition({
+      definitionId: 'wf-valid',
+      revision: 1,
+      name: 'Valid Workflow',
+      pinnedRuleId: frozen.definition.id,
+      pinnedRuleRevision: frozen.definition.revision,
+      pinnedRuleContentDigest: frozen.contentDigest,
+      approvalPolicyId: 'pol-1',
+      approvalPolicyRevision: 1,
+      autoCommitWhenUnmatched: false,
+    });
+
+    const expectedPin = {
+      ruleId: frozen.definition.id,
+      revision: frozen.definition.revision,
+      contentDigest: frozen.contentDigest,
+    };
+    expect(() =>
+      assertGovernanceWorkflowAllowed(validWorkflow, registry, expectedPin)
+    ).not.toThrow();
+
+    // Valid autoCommitWhenUnmatched: true (rule_eval[0] -> approval, rule_eval[1] -> commit_cmd)
+    const { workflow: autoCommitWf } = buildGovernanceWorkflowDefinition({
+      definitionId: 'wf-auto-valid',
+      revision: 1,
+      name: 'Valid Auto-Commit Workflow',
+      pinnedRuleId: frozen.definition.id,
+      pinnedRuleRevision: frozen.definition.revision,
+      pinnedRuleContentDigest: frozen.contentDigest,
+      approvalPolicyId: 'pol-1',
+      approvalPolicyRevision: 1,
+      autoCommitWhenUnmatched: true,
+    });
+    expect(() =>
+      assertGovernanceWorkflowAllowed(autoCommitWf, registry, expectedPin)
+    ).not.toThrow();
+
+    // 1. Sequential two draflow.approval nodes
+    const twoApprovals = {
+      ...validWorkflow,
+      nodes: [
+        ...validWorkflow.nodes,
+        {
+          id: 'approval_2',
+          type: APPROVAL_NODE_TYPE,
+          typeVersion: 1,
+          name: 'Second Approval',
+          position: { x: 600, y: -80 },
+          parameters: {
+            operationId: '={{ $json.operationId }}',
+            approvalStepId: 'second_approval',
+            policyId: 'pol-2',
+            policyRevision: 1,
+            occurrence: 1,
+          },
+        },
+      ],
+      connections: [
+        ...validWorkflow.connections.filter((c) => c.id !== 'c_approval_approved_commit'),
+        {
+          id: 'c_a1_a2',
+          from: { node: 'approval', port: 'main', index: 0 },
+          to: { node: 'approval_2', port: 'main', index: 0 },
+        },
+        {
+          id: 'c_a2_cmd',
+          from: { node: 'approval_2', port: 'main', index: 0 },
+          to: { node: 'commit_cmd', port: 'main', index: 0 },
+        },
+      ],
+    };
+    expect(() => assertGovernanceWorkflowAllowed(twoApprovals, registry, expectedPin)).toThrow(
+      expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 })
+    );
+
+    // 2. Approved output (index 0) wired to terminal noOp instead of hostCommand
+    const approvedToNoOp = {
+      ...validWorkflow,
+      connections: validWorkflow.connections.map((c) =>
+        c.id === 'c_approval_approved_commit'
+          ? { ...c, to: { node: 'done', port: 'main', index: 0 } }
+          : c
+      ),
+    };
+    expect(() => assertGovernanceWorkflowAllowed(approvedToNoOp, registry, expectedPin)).toThrow(
+      expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 })
+    );
+
+    // 3. Rejected output (index 1) wired to hostCommand
+    const rejectedToCommit = {
+      ...validWorkflow,
+      connections: validWorkflow.connections.map((c) =>
+        c.id === 'c_approval_rejected_done'
+          ? { ...c, to: { node: 'commit_cmd', port: 'main', index: 0 } }
+          : c
+      ),
+    };
+    expect(() => assertGovernanceWorkflowAllowed(rejectedToCommit, registry, expectedPin)).toThrow(
+      expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 })
+    );
+
+    // 4. hostCommand wired back to approval (unsupported post-commit approval)
+    const cmdToApproval = {
+      ...validWorkflow,
+      connections: validWorkflow.connections.map((c) =>
+        c.id === 'c_commit_succeeded_done'
+          ? { ...c, to: { node: 'approval', port: 'main', index: 0 } }
+          : c
+      ),
+    };
+    expect(() => assertGovernanceWorkflowAllowed(cmdToApproval, registry, expectedPin)).toThrow(
+      expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 })
+    );
+
+    // 5. ruleEvaluate referencing wrong pinned rule revision
+    expect(() =>
+      assertGovernanceWorkflowAllowed(validWorkflow, registry, {
+        ruleId: frozen.definition.id,
+        revision: 99,
+      })
+    ).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 }));
+
+    // 6. ruleEvaluate unmatched branch fanning out in parallel to both approval and hostCommand
+    const parallelFanout = {
+      ...validWorkflow,
+      connections: [
+        ...validWorkflow.connections,
+        {
+          id: 'c_rule_unmatched_parallel_cmd',
+          from: { node: 'rule_eval', port: 'main', index: 1 },
+          to: { node: 'commit_cmd', port: 'main', index: 0 },
+        },
+        {
+          id: 'c_rule_unmatched_parallel_approval',
+          from: { node: 'rule_eval', port: 'main', index: 1 },
+          to: { node: 'approval', port: 'main', index: 0 },
+        },
+      ],
+    };
+    expect(() => assertGovernanceWorkflowAllowed(parallelFanout, registry, expectedPin)).toThrow(
+      expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 })
+    );
+  });
 });

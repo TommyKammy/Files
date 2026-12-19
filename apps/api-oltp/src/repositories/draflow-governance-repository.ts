@@ -12,7 +12,7 @@ import {
 } from '@draflow/human-task';
 import type { RuleReference } from '@draflow/rule-node';
 import type { ResolvedRuleDefinition, RuleDefinition } from '@draflow/rules';
-import type { Transaction } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import type {
   FileShareScope,
@@ -23,7 +23,13 @@ import type {
   GovernanceTriggerEvent,
   OltpDatabase,
 } from '../db/types.js';
-import { can, type Capability, type UserRole } from '../domain/capabilities.js';
+import {
+  can,
+  pickStricterClassification,
+  type Capability,
+  type ClassificationLabel,
+  type UserRole,
+} from '../domain/capabilities.js';
 import {
   assertGovernanceId,
   assertGovernancePurpose,
@@ -795,7 +801,11 @@ export async function publishGovernanceWorkflow(
   if (input.workflow !== undefined) {
     const candidate = input.workflow as Workflow;
     const registry = createGovernanceNodeRegistry(makePinnedRuleResolver(tx, user.tenantId));
-    assertGovernanceWorkflowAllowed(candidate, registry);
+    assertGovernanceWorkflowAllowed(candidate, registry, {
+      ruleId: pinnedRuleId,
+      revision: input.pinnedRuleRevision,
+      contentDigest: ruleRow.content_digest,
+    });
     workflow = candidate;
     contentDigest = computeCanonicalDigest(workflow);
   } else {
@@ -911,6 +921,40 @@ export async function publishGovernanceWorkflow(
     createdBy: admin.id,
     createdAt: now.toISOString(),
   };
+}
+
+async function computeDestinationClassificationFloor(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  targetFolderId: string
+): Promise<ClassificationLabel> {
+  const rows = await sql<{ classification: ClassificationLabel }>`
+    SELECT f.classification
+      FROM folder_closures fc
+      JOIN folders f
+        ON f.tenant_id = fc.tenant_id
+       AND f.id = fc.ancestor_id
+     WHERE fc.tenant_id = ${tenantId}
+       AND fc.descendant_id = ${targetFolderId}
+       AND f.deleted_at IS NULL
+  `.execute(tx);
+  let floor: ClassificationLabel = 'unset';
+  for (const row of rows.rows) {
+    floor = pickStricterClassification(floor, row.classification);
+  }
+  return floor;
+}
+
+async function bumpTenantAuthzEpochInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  await sql`
+    UPDATE tenants
+       SET authz_epoch = authz_epoch + 1,
+           updated_at = now()
+     WHERE id = ${tenantId}
+  `.execute(tx);
 }
 
 async function executeHostBusinessCommitInTx(
@@ -1045,11 +1089,21 @@ async function executeHostBusinessCommitInTx(
           reason: `${destCheck.code}: ${destCheck.reason}`,
         };
       }
+      const destFloor = await computeDestinationClassificationFloor(
+        tx,
+        tenantId,
+        targetFolderId
+      );
+      const nextClassification = pickStricterClassification(
+        fileRow.classification,
+        destFloor
+      );
       const nextVersion = BigInt(fileRow.version) + 1n;
       await tx
         .updateTable('files')
         .set({
           folder_id: targetFolderId,
+          classification: nextClassification,
           version: nextVersion.toString(),
           updated_by: requester.id,
           updated_at: now,
@@ -1057,11 +1111,16 @@ async function executeHostBusinessCommitInTx(
         .where('tenant_id', '=', tenantId)
         .where('id', '=', operation.target_id)
         .execute();
+      if (fileRow.folder_id !== targetFolderId) {
+        await bumpTenantAuthzEpochInTx(tx, tenantId);
+      }
       resultData = {
         action: 'move',
         fileId: operation.target_id,
         previousFolderId: fileRow.folder_id,
         targetFolderId,
+        previousClassification: fileRow.classification,
+        classification: nextClassification,
         newVersion: nextVersion.toString(),
       };
       break;
@@ -1167,6 +1226,9 @@ async function executeHostBusinessCommitInTx(
         .where('tenant_id', '=', tenantId)
         .where('id', '=', operation.target_id)
         .execute();
+      if (targetFolderId && fileRow.folder_id !== targetFolderId) {
+        await bumpTenantAuthzEpochInTx(tx, tenantId);
+      }
       await tx
         .insertInto('file_tags')
         .values({
@@ -2163,6 +2225,16 @@ export async function decideGovernanceApproval(
     },
   });
 
+  // Lock target file row before acquiring timeline_scopes lock so lock ordering
+  // matches triggerGovernanceEvent (files -> timeline_scopes) and prevents deadlocks.
+  await tx
+    .selectFrom('files')
+    .select('id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', operation.target_id)
+    .forUpdate()
+    .executeTakeFirst();
+
   // Record approval decision as its own timeline activity (distinct from business commit!)
   await ingestSourceActivityEvent(tx, {
     tenantId: user.tenantId,
@@ -2614,6 +2686,16 @@ export async function cancelGovernanceOperation(
     boss,
     { capacityPolicy: input.auditCapacityPolicy }
   );
+  // Lock target file row before acquiring timeline_scopes lock so lock ordering
+  // matches triggerGovernanceEvent (files -> timeline_scopes) and prevents deadlocks.
+  await tx
+    .selectFrom('files')
+    .select('id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', operation.target_id)
+    .forUpdate()
+    .executeTakeFirst();
+
   await ingestSourceActivityEvent(tx, {
     tenantId: user.tenantId,
     itemType: 'file',
