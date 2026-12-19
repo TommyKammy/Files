@@ -200,6 +200,7 @@ dependencies = [
  "files-content-engine-dlp",
  "files-content-engine-extractor",
  "files-content-engine-zip",
+ "files-object-store",
  "http-body-util",
  "serde",
  "serde_json",
@@ -234,6 +235,7 @@ dependencies = [
  "files-content-engine-contracts",
  "files-content-engine-dlp",
  "files-content-engine-extractor",
+ "files-object-store",
  "http-body-util",
  "serde",
  "serde_json",
@@ -246,6 +248,20 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "files-object-store"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

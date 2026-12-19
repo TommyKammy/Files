@@ -30,7 +30,22 @@ export interface ContentEngineSyncInspectorConfig {
   baseUrl: string;
   internalToken: string;
   timeoutMs?: number;
+  useObjectKey?: boolean;
   fetchFn?: typeof fetch;
+}
+
+export class ContentInspectorObjectNotFoundError extends Error {
+  constructor(message = 'Stored object not found during content extraction') {
+    super(message);
+    this.name = 'ContentInspectorObjectNotFoundError';
+  }
+}
+
+export class ContentInspectorIntegrityError extends Error {
+  constructor(message = 'Extracted object SHA-256 did not match expected content digest') {
+    super(message);
+    this.name = 'ContentInspectorIntegrityError';
+  }
 }
 
 function sha256Hex(bytes: Uint8Array): string {
@@ -155,13 +170,14 @@ export function createContentEngineSyncInspector(
   const baseUrl = validateBaseUrl(config.baseUrl);
   const internalToken = validateInternalToken(config.internalToken);
   const timeoutMs = Math.max(500, Math.floor(config.timeoutMs ?? DEFAULT_CONTENT_ENGINE_TIMEOUT_MS));
+  const useObjectKey = Boolean(config.useObjectKey);
   const fetchFn = config.fetchFn ?? fetch;
 
-  const postJson = async (
+  const postJsonWithHeaders = async (
     endpointPath: string,
     payload: Record<string, unknown>,
     correlationId: string
-  ): Promise<Record<string, unknown>> => {
+  ): Promise<{ body: Record<string, unknown>; headers: Headers }> => {
     const response = await fetchFn(`${baseUrl}${endpointPath}`, {
       method: 'POST',
       headers: {
@@ -179,16 +195,27 @@ export function createContentEngineSyncInspector(
     if (!isPlainObject(parsed)) {
       throw new Error(`content engine ${endpointPath} returned non-object JSON`);
     }
-    return parsed;
+    return { body: parsed, headers: response.headers };
   };
 
+  const postJson = async (
+    endpointPath: string,
+    payload: Record<string, unknown>,
+    correlationId: string
+  ): Promise<Record<string, unknown>> => (await postJsonWithHeaders(endpointPath, payload, correlationId)).body;
+
   return {
+    prefersObjectKey: useObjectKey,
     async inspect(input) {
       const operationId = crypto.randomUUID();
       const baseMime = normalizeBaseMime(input.mimeType);
 
       let text: string;
+      let inspectedObjectEtag: string | undefined;
       if (PLAIN_TEXT_MIMES.has(baseMime) || baseMime.startsWith('text/')) {
+        if (!input.bytes) {
+          throw new Error('Raw bytes are required for plain-text DLP inspection');
+        }
         if (hasBinaryOrDocumentMagicOrExt(input.bytes, input.fileName)) {
           return {
             allowed: false,
@@ -206,34 +233,54 @@ export function createContentEngineSyncInspector(
           };
         }
       } else if (EXTRACTOR_SUPPORTED_MIMES.has(baseMime)) {
-        if (input.bytes.byteLength === 0) {
+        const useKeyFetch = useObjectKey && Boolean(input.objectKey);
+        if (!useKeyFetch && (!input.bytes || input.bytes.byteLength === 0)) {
           return {
             allowed: false,
             code: 'DLP_UNSUPPORTED_FORMAT',
             message: 'Empty document cannot complete required DLP inspection; sync delivery refused',
           };
         }
-        const expectedInputSha = sha256Hex(input.bytes);
+        const expectedInputSha = useKeyFetch
+          ? (input.expectedSha256?.toLowerCase() ??
+            (input.bytes ? sha256Hex(input.bytes) : ''))
+          : sha256Hex(input.bytes!);
+        if (!HEX_64_RE.test(expectedInputSha)) {
+          throw new ContentInspectorIntegrityError(
+            'Missing or invalid expected SHA-256 for objectKey content extraction'
+          );
+        }
         let extractBody: Record<string, unknown>;
         try {
-          extractBody = await postJson(
-            '/v1/extract',
-            {
-              schemaVersion: SCHEMA_VERSION,
-              tenantId: input.tenantId,
-              operationId,
-              mimeType: baseMime,
-              fileName: input.fileName,
-              maxOutputChars: MAX_EXTRACT_OUTPUT_CHARS,
-              payloadBase64: Buffer.from(
-                input.bytes.buffer,
-                input.bytes.byteOffset,
-                input.bytes.byteLength
-              ).toString('base64'),
-            },
-            operationId
-          );
+          const extractRequest: Record<string, unknown> = {
+            schemaVersion: SCHEMA_VERSION,
+            tenantId: input.tenantId,
+            operationId,
+            mimeType: baseMime,
+            fileName: input.fileName,
+            maxOutputChars: MAX_EXTRACT_OUTPUT_CHARS,
+          };
+          if (useKeyFetch) {
+            extractRequest.objectKey = input.objectKey;
+          } else {
+            extractRequest.payloadBase64 = Buffer.from(
+              input.bytes!.buffer,
+              input.bytes!.byteOffset,
+              input.bytes!.byteLength
+            ).toString('base64');
+          }
+          const extractRes = await postJsonWithHeaders('/v1/extract', extractRequest, operationId);
+          extractBody = extractRes.body;
+          if (useKeyFetch) {
+            const rawEtag = extractRes.headers.get('x-object-etag')?.trim();
+            if (rawEtag) {
+              inspectedObjectEtag = rawEtag;
+            }
+          }
         } catch (err) {
+          if (err instanceof ContentEngineHttpError && useKeyFetch && err.status === 404) {
+            throw new ContentInspectorObjectNotFoundError();
+          }
           if (
             err instanceof ContentEngineHttpError &&
             (err.status === 400 || err.status === 413 || err.status === 422)
@@ -257,10 +304,12 @@ export function createContentEngineSyncInspector(
           typeof extractBody.truncated !== 'boolean' ||
           typeof extractBody.inputSha256 !== 'string' ||
           !HEX_64_RE.test(extractBody.inputSha256) ||
-          extractBody.inputSha256 !== expectedInputSha ||
           typeof extractBody.excerpt !== 'string'
         ) {
           throw new Error('content engine /v1/extract response failed contract validation');
+        }
+        if (extractBody.inputSha256 !== expectedInputSha) {
+          throw new ContentInspectorIntegrityError();
         }
         if (extractBody.truncated) {
           return {
@@ -400,7 +449,10 @@ export function createContentEngineSyncInspector(
         }
       }
 
-      return { allowed: true };
+      return {
+        allowed: true,
+        ...(inspectedObjectEtag ? { inspectedObjectEtag } : {}),
+      };
     },
   };
 }
@@ -435,10 +487,13 @@ export function createSyncContentInspectorFromEnv(
     }
     timeoutMs = parsed;
   }
+  const useObjectKeyRaw = env.CONTENT_ENGINE_USE_OBJECT_KEY?.trim().toLowerCase();
+  const useObjectKey = useObjectKeyRaw === 'true' || useObjectKeyRaw === '1';
   return createContentEngineSyncInspector({
     baseUrl,
     internalToken,
     timeoutMs,
+    useObjectKey,
     fetchFn,
   });
 }

@@ -20,7 +20,21 @@ import {
   lockTenantFolderHierarchy,
   OltpDomainError,
 } from './folder-repository.js';
-import type { SyncObjectStore } from './sync-object-store.js';
+import {
+  ObjectStorePreconditionError,
+  type SyncObjectStore,
+} from './sync-object-store.js';
+import {
+  ContentInspectorIntegrityError,
+  ContentInspectorObjectNotFoundError,
+} from './sync-content-inspector.js';
+
+const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+]);
 
 export const MAX_SYNC_FILE_BYTES = 64 * 1024 * 1024;
 export const MIN_SYNC_CHUNK_BYTES = 4 * 1024;
@@ -277,6 +291,7 @@ export interface SyncBootstrapEntry {
 }
 
 export interface SyncContentInspector {
+  readonly prefersObjectKey?: boolean;
   inspect(input: {
     tenantId: string;
     fileId: string;
@@ -284,15 +299,23 @@ export interface SyncContentInspector {
     fileName: string;
     mimeType: string;
     classification: ClassificationLabel;
-    bytes: Uint8Array;
+    objectKey?: string;
+    expectedSha256?: string;
+    bytes?: Uint8Array;
     dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>;
-  }): Promise<{ allowed: boolean; code?: string; message?: string }>;
+  }): Promise<{
+    allowed: boolean;
+    code?: string;
+    message?: string;
+    inspectedObjectEtag?: string;
+  }>;
 }
 
 interface SyncInspectionVerdict {
   allowed: boolean;
   code?: string;
   message?: string;
+  inspectedObjectEtag?: string;
 }
 
 interface SyncInspectionCacheBucket {
@@ -1862,6 +1885,11 @@ export async function downloadSyncChunk(
     }
 
     const inspector = input.contentInspector;
+    const baseMime = (fileRow.mime_type.split(';')[0] ?? '').trim().toLowerCase();
+    const delegateByObjectKey =
+      Boolean(inspector.prefersObjectKey) &&
+      OBJECT_KEY_EXTRACTOR_MIMES.has(baseMime) &&
+      totalSizeBytes > 0;
     const bucket = getSyncInspectionBucket(store, inspector);
     const inspectionKey = buildSyncInspectionCacheKey({
       tenantId: user.tenantId,
@@ -1889,21 +1917,26 @@ export async function downloadSyncChunk(
         verdict = await existingInflight;
       } else {
         const runInspection = (async (): Promise<SyncInspectionVerdict> => {
-          const fullBytes = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
-          if (!fullBytes || fullBytes.byteLength !== totalSizeBytes) {
-            throw new OltpDomainError(
-              'OBJECT_NOT_FOUND',
-              404,
-              'Stored object missing or truncated in sync store'
-            );
+          let fullBytes: Uint8Array | undefined;
+          if (!delegateByObjectKey) {
+            const loaded = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
+            if (!loaded || loaded.byteLength !== totalSizeBytes) {
+              throw new OltpDomainError(
+                'OBJECT_NOT_FOUND',
+                404,
+                'Stored object missing or truncated in sync store'
+              );
+            }
+            if (!sha256EqualsConstantTime(sha256Hex(loaded), objRow.content_sha256)) {
+              throw new OltpDomainError(
+                'OBJECT_INTEGRITY_ERROR',
+                500,
+                'Stored object failed SHA-256 verification'
+              );
+            }
+            fullBytes = loaded;
           }
-          if (!sha256EqualsConstantTime(sha256Hex(fullBytes), objRow.content_sha256)) {
-            throw new OltpDomainError(
-              'OBJECT_INTEGRITY_ERROR',
-              500,
-              'Stored object failed SHA-256 verification'
-            );
-          }
+
           let result: SyncInspectionVerdict;
           try {
             result = await inspector.inspect({
@@ -1913,17 +1946,42 @@ export async function downloadSyncChunk(
               fileName: fileRow.name,
               mimeType: fileRow.mime_type,
               classification: fileRow.classification,
+              objectKey: objRow.object_key,
+              expectedSha256: objRow.content_sha256,
               bytes: fullBytes,
               dlpRules: activeDlpRows,
             });
-          } catch {
+          } catch (err) {
+            if (err instanceof ContentInspectorObjectNotFoundError) {
+              throw new OltpDomainError(
+                'OBJECT_NOT_FOUND',
+                404,
+                'Stored object missing in object store'
+              );
+            }
+            if (err instanceof ContentInspectorIntegrityError) {
+              throw new OltpDomainError(
+                'OBJECT_INTEGRITY_ERROR',
+                500,
+                'Stored object failed SHA-256 verification'
+              );
+            }
             throw new OltpDomainError(
               'CONTENT_INSPECTION_UNAVAILABLE',
               503,
               'Required content inspection failed; sync delivery refused fail-closed'
             );
           }
-          inspectedFullBytes = fullBytes;
+          if (delegateByObjectKey && result.allowed && !result.inspectedObjectEtag) {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Content inspection did not return an object ETag required for safe range delivery'
+            );
+          }
+          if (fullBytes) {
+            inspectedFullBytes = fullBytes;
+          }
           if (bucket.entries.size >= SYNC_INSPECTION_CACHE_MAX_ENTRIES) {
             const oldestKey = bucket.entries.keys().next().value;
             if (oldestKey !== undefined) {
@@ -1961,7 +2019,33 @@ export async function downloadSyncChunk(
       const full: Uint8Array = inspectedFullBytes;
       bytes = full.subarray(input.offset, input.offset + expectedSliceLen);
     } else {
-      const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
+      if (delegateByObjectKey && !verdict.inspectedObjectEtag) {
+        bucket.entries.delete(inspectionKey);
+        throw new OltpDomainError(
+          'CONTENT_INSPECTION_UNAVAILABLE',
+          503,
+          'Missing inspected object ETag binding; refusing unverified range delivery'
+        );
+      }
+      let slice: Uint8Array | null;
+      try {
+        slice = await store.getObjectSlice(
+          objRow.object_key,
+          input.offset,
+          input.length,
+          delegateByObjectKey ? { ifMatchEtag: verdict.inspectedObjectEtag } : undefined
+        );
+      } catch (err) {
+        if (err instanceof ObjectStorePreconditionError) {
+          bucket.entries.delete(inspectionKey);
+          throw new OltpDomainError(
+            'OBJECT_VERSION_CHANGED',
+            409,
+            'Stored object changed after inspection; retry sync download'
+          );
+        }
+        throw err;
+      }
       if (!slice || slice.byteLength !== expectedSliceLen) {
         throw new OltpDomainError(
           'OBJECT_NOT_FOUND',

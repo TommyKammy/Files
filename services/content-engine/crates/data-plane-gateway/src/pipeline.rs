@@ -1,6 +1,6 @@
 //! Fail-closed delivery pipeline: ticket -> reauthz -> integrity -> DLP -> watermark.
 
-use crate::object_store::{ObjectStore, ObjectStoreError};
+use crate::object_store::{validate_tenant_object_key, ObjectStore, ObjectStoreError};
 use crate::reauthz::{ReauthzClient, ReauthzError, ReauthzRequest};
 use crate::ticket::{verify_ticket, DeliveryIntent, TicketError};
 use crate::watermark::{apply_dynamic_watermark, WatermarkError};
@@ -167,7 +167,15 @@ pub async fn deliver_authorized_object(
         ));
     }
 
-    // 3. Read object bytes from store and verify authoritative size + SHA-256
+    // 3. Enforce tenant prefix binding and read object bytes from store with SHA-256 verification
+    validate_tenant_object_key(&decision.tenant_id, &decision.object_key).map_err(|_| {
+        DeliveryError::simple(
+            400,
+            "INVALID_OBJECT_KEY",
+            "object key does not belong to tenant",
+        )
+    })?;
+
     let stored = params
         .object_store
         .read_object(&decision.object_key, params.max_object_bytes)
@@ -179,10 +187,13 @@ pub async fn deliver_authorized_object(
             ObjectStoreError::TooLarge(_) => {
                 DeliveryError::simple(413, "OBJECT_TOO_LARGE", "file object exceeds gateway limit")
             }
-            ObjectStoreError::InvalidKey => {
+            ObjectStoreError::InvalidKey | ObjectStoreError::TenantMismatch => {
                 DeliveryError::simple(400, "INVALID_OBJECT_KEY", "invalid object key")
             }
-            ObjectStoreError::Io(_) => {
+            ObjectStoreError::Cancelled => {
+                DeliveryError::simple(504, "REQUEST_TIMEOUT", "object store read cancelled")
+            }
+            ObjectStoreError::AccessDenied | ObjectStoreError::Io(_) => {
                 DeliveryError::simple(502, "OBJECT_STORE_ERROR", "object store read failed")
             }
         })?;

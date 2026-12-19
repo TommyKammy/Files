@@ -2,13 +2,29 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+export class ObjectStorePreconditionError extends Error {
+  constructor(message = 'Stored object ETag did not match inspected version') {
+    super(message);
+    this.name = 'ObjectStorePreconditionError';
+  }
+}
+
+export interface ObjectSliceOptions {
+  ifMatchEtag?: string;
+}
+
 export interface SyncObjectStore {
   putChunk(sessionKey: string, chunkIndex: number, bytes: Uint8Array): Promise<string>;
   getChunk(chunkKey: string): Promise<Uint8Array | null>;
   deleteSessionChunks(sessionKey: string): Promise<void>;
   putObject(objectKey: string, bytes: Uint8Array): Promise<void>;
   deleteObject(objectKey: string): Promise<void>;
-  getObjectSlice(objectKey: string, offset: number, length: number): Promise<Uint8Array | null>;
+  getObjectSlice(
+    objectKey: string,
+    offset: number,
+    length: number,
+    options?: ObjectSliceOptions
+  ): Promise<Uint8Array | null>;
 }
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -151,7 +167,12 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
       await fs.rm(absPath, { force: true }).catch(() => undefined);
     },
 
-    async getObjectSlice(objectKey: string, offset: number, length: number): Promise<Uint8Array | null> {
+    async getObjectSlice(
+      objectKey: string,
+      offset: number,
+      length: number,
+      options?: ObjectSliceOptions
+    ): Promise<Uint8Array | null> {
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -169,6 +190,21 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
         }
         handle = await fs.open(absPath, 'r');
         const st = await handle.stat();
+        if (options?.ifMatchEtag) {
+          const hasher = crypto.createHash('sha256');
+          const probeBuf = Buffer.allocUnsafe(64 * 1024);
+          let pos = 0;
+          while (pos < st.size) {
+            const { bytesRead } = await handle.read(probeBuf, 0, Math.min(probeBuf.length, st.size - pos), pos);
+            if (bytesRead === 0) break;
+            hasher.update(probeBuf.subarray(0, bytesRead));
+            pos += bytesRead;
+          }
+          const actualEtag = `"${hasher.digest('hex')}"`;
+          if (actualEtag !== options.ifMatchEtag.trim()) {
+            throw new ObjectStorePreconditionError();
+          }
+        }
         if (offset > st.size) {
           return null;
         }

@@ -100,19 +100,19 @@ fn make_ticket(file_id: &str, intent: DeliveryIntent, exp_offset_secs: i64) -> S
 #[tokio::test]
 async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+    std::fs::create_dir_all(dir.path().join("tenant-1")).unwrap();
 
     let clean_pdf = minimal_pdf("Confidential Board Deck");
-    std::fs::write(dir.path().join("t1/clean.pdf"), &clean_pdf).unwrap();
+    std::fs::write(dir.path().join("tenant-1/clean.pdf"), &clean_pdf).unwrap();
 
     let pii_txt = b"Customer card: 4111-1111-1111-1111 confidential";
-    std::fs::write(dir.path().join("t1/pii.txt"), pii_txt).unwrap();
+    std::fs::write(dir.path().join("tenant-1/pii.txt"), pii_txt).unwrap();
 
     let opaque_bin = b"\x00\x01\x02\x03\xfe\xff";
-    std::fs::write(dir.path().join("t1/opaque.bin"), opaque_bin).unwrap();
+    std::fs::write(dir.path().join("tenant-1/opaque.bin"), opaque_bin).unwrap();
 
     let corrupt_txt = b"tampered-on-disk";
-    std::fs::write(dir.path().join("t1/corrupt.txt"), corrupt_txt).unwrap();
+    std::fs::write(dir.path().join("tenant-1/corrupt.txt"), corrupt_txt).unwrap();
 
     let mut map = HashMap::new();
     map.insert(
@@ -125,7 +125,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             file_name: "board.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Confidential,
-            object_key: "t1/clean.pdf".to_string(),
+            object_key: "tenant-1/clean.pdf".to_string(),
             expected_sha256: sha256_hex(&clean_pdf),
             expected_size_bytes: clean_pdf.len() as u64,
             inspection_profile: InspectionProfile::Required,
@@ -150,7 +150,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             file_name: "pii.txt".to_string(),
             mime_type: "text/plain".to_string(),
             classification: ClassificationLabel::Confidential,
-            object_key: "t1/pii.txt".to_string(),
+            object_key: "tenant-1/pii.txt".to_string(),
             expected_sha256: sha256_hex(pii_txt),
             expected_size_bytes: pii_txt.len() as u64,
             inspection_profile: InspectionProfile::Required,
@@ -175,7 +175,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             file_name: "secret.bin".to_string(),
             mime_type: "application/octet-stream".to_string(),
             classification: ClassificationLabel::Confidential,
-            object_key: "t1/opaque.bin".to_string(),
+            object_key: "tenant-1/opaque.bin".to_string(),
             expected_sha256: sha256_hex(opaque_bin),
             expected_size_bytes: opaque_bin.len() as u64,
             inspection_profile: InspectionProfile::Required,
@@ -194,7 +194,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             file_name: "corrupt.txt".to_string(),
             mime_type: "text/plain".to_string(),
             classification: ClassificationLabel::Internal,
-            object_key: "t1/corrupt.txt".to_string(),
+            object_key: "tenant-1/corrupt.txt".to_string(),
             expected_sha256: "0".repeat(64),
             expected_size_bytes: corrupt_txt.len() as u64,
             inspection_profile: InspectionProfile::NotRequired,
@@ -364,7 +364,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
 #[tokio::test]
 async fn rejects_truncated_pdf_extraction_under_required_inspection() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+    std::fs::create_dir_all(dir.path().join("tenant-1")).unwrap();
 
     // Exceed DlpLimits::default().max_scan_bytes (4 MiB) so extract_text sets truncated=true
     let chunk = "A".repeat(1000);
@@ -405,7 +405,7 @@ async fn rejects_truncated_pdf_extraction_under_required_inspection() {
         )
         .as_bytes(),
     );
-    std::fs::write(dir.path().join("t1/big.pdf"), &big_pdf).unwrap();
+    std::fs::write(dir.path().join("tenant-1/big.pdf"), &big_pdf).unwrap();
 
     let mut map = HashMap::new();
     map.insert(
@@ -418,7 +418,7 @@ async fn rejects_truncated_pdf_extraction_under_required_inspection() {
             file_name: "big.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Confidential,
-            object_key: "t1/big.pdf".to_string(),
+            object_key: "tenant-1/big.pdf".to_string(),
             expected_sha256: sha256_hex(&big_pdf),
             expected_size_bytes: big_pdf.len() as u64,
             inspection_profile: InspectionProfile::Required,
@@ -471,9 +471,9 @@ async fn rejects_truncated_pdf_extraction_under_required_inspection() {
 #[tokio::test]
 async fn retains_concurrency_permit_until_response_body_is_released() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+    std::fs::create_dir_all(dir.path().join("tenant-1")).unwrap();
     let payload = b"hello permit-held response";
-    std::fs::write(dir.path().join("t1/p.txt"), payload).unwrap();
+    std::fs::write(dir.path().join("tenant-1/p.txt"), payload).unwrap();
 
     let decision = ReauthzDecision {
         allowed: true,
@@ -483,7 +483,7 @@ async fn retains_concurrency_permit_until_response_body_is_released() {
         file_name: "p.txt".to_string(),
         mime_type: "text/plain".to_string(),
         classification: ClassificationLabel::Internal,
-        object_key: "t1/p.txt".to_string(),
+        object_key: "tenant-1/p.txt".to_string(),
         expected_sha256: sha256_hex(payload),
         expected_size_bytes: payload.len() as u64,
         inspection_profile: InspectionProfile::NotRequired,
@@ -560,11 +560,11 @@ async fn retains_concurrency_permit_until_response_body_is_released() {
 #[tokio::test]
 async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mime_header() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+    std::fs::create_dir_all(dir.path().join("tenant-1")).unwrap();
     let spoofed_pdf = b"%PDF-1.4\n<34313131313131313131313131313131> Tj\n%%EOF\n";
     let clean_txt = b"safe-content";
-    std::fs::write(dir.path().join("t1/spoof.pdf"), spoofed_pdf).unwrap();
-    std::fs::write(dir.path().join("t1/badmime.txt"), clean_txt).unwrap();
+    std::fs::write(dir.path().join("tenant-1/spoof.pdf"), spoofed_pdf).unwrap();
+    std::fs::write(dir.path().join("tenant-1/badmime.txt"), clean_txt).unwrap();
 
     let mut map = HashMap::new();
     map.insert(
@@ -577,7 +577,7 @@ async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mim
             file_name: "spoof.pdf".to_string(),
             mime_type: "text/plain".to_string(),
             classification: ClassificationLabel::Confidential,
-            object_key: "t1/spoof.pdf".to_string(),
+            object_key: "tenant-1/spoof.pdf".to_string(),
             expected_sha256: sha256_hex(spoofed_pdf),
             expected_size_bytes: spoofed_pdf.len() as u64,
             inspection_profile: InspectionProfile::Required,
@@ -596,7 +596,7 @@ async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mim
             file_name: "badmime.txt".to_string(),
             mime_type: "text/plain\r\nX-Injected: evil".to_string(),
             classification: ClassificationLabel::Internal,
-            object_key: "t1/badmime.txt".to_string(),
+            object_key: "tenant-1/badmime.txt".to_string(),
             expected_sha256: sha256_hex(clean_txt),
             expected_size_bytes: clean_txt.len() as u64,
             inspection_profile: InspectionProfile::NotRequired,
@@ -648,4 +648,206 @@ async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mim
         r_badmime.headers()[header::CONTENT_TYPE],
         "application/octet-stream"
     );
+}
+
+#[tokio::test]
+async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_tenant_keys() {
+    use axum::extract::{Path as AxumPath, State as AxumState};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use files_data_plane_gateway::object_store::{S3Config, S3ObjectStore};
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    let clean_pdf = minimal_pdf("S3 Confidential Report");
+    let mut objects = HashMap::new();
+    objects.insert(
+        "gw-bucket/tenants/tenant-1/files/secret.pdf".to_string(),
+        clean_pdf.clone(),
+    );
+    objects.insert(
+        "gw-bucket/tenants/tenant-2/files/other.pdf".to_string(),
+        clean_pdf.clone(),
+    );
+    objects.insert(
+        "gw-bucket/_chunks/sess-1/0.part".to_string(),
+        clean_pdf.clone(),
+    );
+    let obj_map = Arc::new(objects);
+
+    let s3_app = Router::new()
+        .route(
+            "/{bucket}/{*key}",
+            get(
+                |AxumState(map): AxumState<Arc<HashMap<String, Vec<u8>>>>,
+                 AxumPath((bucket, key)): AxumPath<(String, String)>,
+                 headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 Credential=gw-ak/") {
+                        return (StatusCode::FORBIDDEN, "Missing SigV4").into_response();
+                    }
+                    match map.get(&format!("{bucket}/{key}")).cloned() {
+                        Some(b) => (
+                            StatusCode::OK,
+                            [(header::CONTENT_LENGTH, b.len().to_string())],
+                            b,
+                        )
+                            .into_response(),
+                        None => (StatusCode::NOT_FOUND, "NoSuchKey").into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(obj_map);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, s3_app).await.unwrap();
+    });
+
+    let mut map = HashMap::new();
+    map.insert(
+        "f-s3-ok".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-s3-ok".to_string(),
+            file_version: "1".to_string(),
+            file_name: "secret.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            classification: ClassificationLabel::Confidential,
+            object_key: "tenants/tenant-1/files/secret.pdf".to_string(),
+            expected_sha256: sha256_hex(&clean_pdf),
+            expected_size_bytes: clean_pdf.len() as u64,
+            inspection_profile: InspectionProfile::Required,
+            dlp_rules: vec![],
+            watermark_required: true,
+            watermark_text: Some("CONFIDENTIAL s3@example.com".to_string()),
+        }),
+    );
+    map.insert(
+        "f-xtenant".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-xtenant".to_string(),
+            file_version: "1".to_string(),
+            file_name: "other.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            classification: ClassificationLabel::Internal,
+            object_key: "tenants/tenant-2/files/other.pdf".to_string(),
+            expected_sha256: sha256_hex(&clean_pdf),
+            expected_size_bytes: clean_pdf.len() as u64,
+            inspection_profile: InspectionProfile::NotRequired,
+            dlp_rules: vec![],
+            watermark_required: false,
+            watermark_text: None,
+        }),
+    );
+    map.insert(
+        "f-chunk".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-chunk".to_string(),
+            file_version: "1".to_string(),
+            file_name: "0.part".to_string(),
+            mime_type: "application/pdf".to_string(),
+            classification: ClassificationLabel::Internal,
+            object_key: "_chunks/sess-1/0.part".to_string(),
+            expected_sha256: sha256_hex(&clean_pdf),
+            expected_size_bytes: clean_pdf.len() as u64,
+            inspection_profile: InspectionProfile::NotRequired,
+            dlp_rules: vec![],
+            watermark_required: false,
+            watermark_text: None,
+        }),
+    );
+    map.insert(
+        "f-abbrev".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-abbrev".to_string(),
+            file_version: "1".to_string(),
+            file_name: "abbrev.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            classification: ClassificationLabel::Internal,
+            object_key: "t1/abbrev.pdf".to_string(),
+            expected_sha256: sha256_hex(&clean_pdf),
+            expected_size_bytes: clean_pdf.len() as u64,
+            inspection_profile: InspectionProfile::NotRequired,
+            dlp_rules: vec![],
+            watermark_required: false,
+            watermark_text: None,
+        }),
+    );
+
+    let s3_store = S3ObjectStore::new(S3Config {
+        endpoint: format!("http://{addr}"),
+        bucket: "gw-bucket".to_string(),
+        region: "us-east-1".to_string(),
+        access_key_id: "gw-ak".to_string(),
+        secret_access_key: "gw-sk".to_string(),
+        session_token: None,
+        force_path_style: true,
+        timeout_ms: 5_000,
+        allow_non_loopback: false,
+    })
+    .unwrap();
+
+    let app = build_gateway_router(GatewayState {
+        ticket_secret: Arc::new(TEST_SECRET.to_vec()),
+        max_object_bytes: 1024 * 1024,
+        reauthz: Arc::new(MockReauthz {
+            responses: Mutex::new(map),
+        }),
+        object_store: Arc::new(s3_store),
+        concurrency: Arc::new(Semaphore::new(4)),
+    });
+
+    // 1. Valid S3 PDF -> 200 with dynamic watermark
+    let ok_ticket = make_ticket("f-s3-ok", DeliveryIntent::Download, 60);
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ok_ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert_eq!(ok_resp.headers()["x-files-watermarked"], "true");
+    let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("CONFIDENTIAL s3@example.com"));
+
+    // 2. Cross-tenant, `_chunks/`, and mismatched abbreviated prefix all rejected with 400
+    for bad_file in ["f-xtenant", "f-chunk", "f-abbrev"] {
+        let ticket = make_ticket(bad_file, DeliveryIntent::Download, 60);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/delivery")
+                    .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_file}"
+        );
+    }
 }

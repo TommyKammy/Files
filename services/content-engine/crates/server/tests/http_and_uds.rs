@@ -20,6 +20,7 @@ fn make_config(max_body_bytes: usize, max_concurrency: usize) -> ServerConfig {
         max_body_bytes,
         request_timeout_ms: 5_000,
         max_concurrency,
+        object_store: None,
     }
 }
 
@@ -1070,4 +1071,376 @@ async fn v1_zip_accepts_nested_archive_paths_longer_than_512_chars() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn v1_zip_and_extract_stream_object_key_from_fs_store_and_enforce_tenant_prefix() {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use files_object_store::FsObjectStore;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let t1_dir = tmp.path().join("tenants/tenant-1/files");
+    let t2_dir = tmp.path().join("tenants/tenant-2/files");
+    std::fs::create_dir_all(&t1_dir).unwrap();
+    std::fs::create_dir_all(&t2_dir).unwrap();
+
+    let hello_bytes = "Streaming FS objectKey ZIP entry! ".repeat(3000); // > 64 KiB
+    std::fs::write(t1_dir.join("hello.txt"), hello_bytes.as_bytes()).unwrap();
+    std::fs::write(t2_dir.join("secret.txt"), b"other tenant secret").unwrap();
+    let pdf_bytes =
+        b"%PDF-1.4\n1 0 obj\n<< /Length 28 >>\nstream\nBT (FS Key PDF) Tj ET\nendstream\nendobj\n";
+    std::fs::write(t1_dir.join("report.pdf"), pdf_bytes).unwrap();
+
+    let store = Arc::new(FsObjectStore::new(tmp.path()).unwrap());
+    let app = build_router(AppState::with_object_store(
+        make_config(1024 * 1024, 8),
+        store,
+    ));
+
+    // 1. Mixed objectKey + payloadBase64 ZIP DEFLATE
+    let zip_payload = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-fs-stream",
+        "compression": "deflate",
+        "maxTotalBytes": 1024 * 1024,
+        "entries": [
+            {
+                "archivePath": "docs/hello.txt",
+                "sizeBytes": hello_bytes.len(),
+                "objectKey": "tenants/tenant-1/files/hello.txt"
+            },
+            {
+                "archivePath": "docs/inline.txt",
+                "sizeBytes": 5,
+                "payloadBase64": B64.encode(b"world")
+            }
+        ]
+    });
+    let zip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&zip_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    let expected_sha = zip_resp
+        .headers()
+        .get("x-content-sha256")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let archive_bytes = zip_resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(archive_bytes.starts_with(b"PK\x03\x04"));
+    assert_eq!(sha256_hex(&archive_bytes), expected_sha);
+    assert!(archive_bytes.len() < hello_bytes.len());
+
+    // 2. Cross-tenant objectKey rejected -> 400
+    let xtenant_zip = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-xtenant",
+        "compression": "store",
+        "maxTotalBytes": 1024,
+        "entries": [{
+            "archivePath": "steal.txt",
+            "sizeBytes": 19,
+            "objectKey": "tenants/tenant-2/files/secret.txt"
+        }]
+    });
+    let xtenant_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&xtenant_zip).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xtenant_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Missing objectKey -> 404
+    let missing_zip = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-missing",
+        "compression": "store",
+        "maxTotalBytes": 1024,
+        "entries": [{
+            "archivePath": "missing.txt",
+            "sizeBytes": 5,
+            "objectKey": "tenants/tenant-1/files/missing.txt"
+        }]
+    });
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&missing_zip).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. Size mismatch -> 400
+    let mismatch_zip = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-mismatch",
+        "compression": "store",
+        "maxTotalBytes": 1024,
+        "entries": [{
+            "archivePath": "docs/report.pdf",
+            "sizeBytes": pdf_bytes.len() - 5,
+            "objectKey": "tenants/tenant-1/files/report.pdf"
+        }]
+    });
+    let mismatch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&mismatch_zip).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. /v1/extract with objectKey
+    let extract_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-fs-pdf",
+        "mimeType": "application/pdf",
+        "fileName": "report.pdf",
+        "maxOutputChars": 1000,
+        "objectKey": "tenants/tenant-1/files/report.pdf"
+    });
+    let extract_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&extract_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(extract_resp.status(), StatusCode::OK);
+    assert_eq!(
+        extract_resp
+            .headers()
+            .get("x-object-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{}\"", sha256_hex(pdf_bytes)).as_str())
+    );
+    let ext: ExtractTextResponse =
+        serde_json::from_slice(&extract_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ext.extractor, "pdf");
+    assert_eq!(ext.excerpt, "FS Key PDF");
+    assert_eq!(ext.input_sha256, sha256_hex(pdf_bytes));
+
+    // 6. /v1/extract cross-tenant rejected -> 400
+    let xtenant_ext = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-xtenant",
+        "mimeType": "text/plain",
+        "fileName": "secret.txt",
+        "maxOutputChars": 1000,
+        "objectKey": "tenants/tenant-2/files/secret.txt"
+    });
+    let xtenant_ext_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&xtenant_ext).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(xtenant_ext_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn v1_zip_and_extract_stream_object_key_from_sigv4_s3_store() {
+    use axum::extract::{Path as AxumPath, State as AxumState};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use axum::Router;
+    use files_object_store::{S3Config, S3ObjectStore};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    let pdf_bytes =
+        b"%PDF-1.4\n1 0 obj\n<< /Length 28 >>\nstream\nBT (S3 Key PDF) Tj ET\nendstream\nendobj\n"
+            .to_vec();
+    let txt_bytes = "S3 direct streaming text! ".repeat(4000).into_bytes();
+
+    let mut objects = HashMap::new();
+    objects.insert(
+        "test-bucket/tenants/tenant-1/files/s3.pdf".to_string(),
+        pdf_bytes.clone(),
+    );
+    objects.insert(
+        "test-bucket/tenants/tenant-1/files/big.txt".to_string(),
+        txt_bytes.clone(),
+    );
+    let obj_map = Arc::new(objects);
+
+    let s3_router = Router::new()
+        .route(
+            "/{bucket}/{*key}",
+            get(
+                |AxumState(map): AxumState<Arc<HashMap<String, Vec<u8>>>>,
+                 AxumPath((bucket, key)): AxumPath<(String, String)>,
+                 headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if !auth.starts_with("AWS4-HMAC-SHA256 Credential=ce-ak/") {
+                        return (StatusCode::FORBIDDEN, "Missing SigV4").into_response();
+                    }
+                    match map.get(&format!("{bucket}/{key}")).cloned() {
+                        Some(b) => (
+                            StatusCode::OK,
+                            [(header::CONTENT_LENGTH, b.len().to_string())],
+                            b,
+                        )
+                            .into_response(),
+                        None => (StatusCode::NOT_FOUND, "NoSuchKey").into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(obj_map);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        axum::serve(listener, s3_router).await.unwrap();
+    });
+
+    let store = Arc::new(
+        S3ObjectStore::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            bucket: "test-bucket".to_string(),
+            region: "us-east-1".to_string(),
+            access_key_id: "ce-ak".to_string(),
+            secret_access_key: "ce-sk".to_string(),
+            session_token: None,
+            force_path_style: true,
+            timeout_ms: 5_000,
+            allow_non_loopback: false,
+        })
+        .unwrap(),
+    );
+
+    let app = build_router(AppState::with_object_store(
+        make_config(1024 * 1024, 8),
+        store,
+    ));
+
+    let zip_payload = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-zip-s3-1",
+        "compression": "deflate",
+        "maxTotalBytes": 1024 * 1024,
+        "entries": [
+            {
+                "archivePath": "docs/big.txt",
+                "sizeBytes": txt_bytes.len(),
+                "objectKey": "tenants/tenant-1/files/big.txt"
+            },
+            {
+                "archivePath": "docs/s3.pdf",
+                "sizeBytes": pdf_bytes.len(),
+                "objectKey": "tenants/tenant-1/files/s3.pdf"
+            }
+        ]
+    });
+    let zip_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/zip")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&zip_payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    let sha_hdr = zip_resp
+        .headers()
+        .get("x-content-sha256")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let archive = zip_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(sha256_hex(&archive), sha_hdr);
+
+    let ext_req = serde_json::json!({
+        "schemaVersion": 1,
+        "tenantId": "tenant-1",
+        "operationId": "op-ext-s3-pdf",
+        "mimeType": "application/pdf",
+        "fileName": "s3.pdf",
+        "maxOutputChars": 1000,
+        "objectKey": "tenants/tenant-1/files/s3.pdf"
+    });
+    let ext_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/extract")
+                .header(header::AUTHORIZATION, format!("Bearer {TEST_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&ext_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ext_resp.status(), StatusCode::OK);
+    let ext: ExtractTextResponse =
+        serde_json::from_slice(&ext_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(ext.excerpt, "S3 Key PDF");
+    assert_eq!(ext.input_sha256, sha256_hex(&pdf_bytes));
 }

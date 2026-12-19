@@ -1,6 +1,6 @@
 use files_data_plane_gateway::app::{build_gateway_router, GatewayState};
 use files_data_plane_gateway::config::GatewayConfig;
-use files_data_plane_gateway::object_store::FsObjectStore;
+use files_data_plane_gateway::object_store::build_object_store;
 use files_data_plane_gateway::reauthz::HttpReauthzClient;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,10 +46,10 @@ async fn main() {
         }
     };
 
-    let object_store = match FsObjectStore::new(&cfg.object_store_dir) {
-        Ok(s) => Arc::new(s),
+    let object_store = match build_object_store(&cfg.object_store) {
+        Ok(s) => s,
         Err(err) => {
-            eprintln!("[files-data-plane-gateway] invalid object store dir: {err}");
+            eprintln!("[files-data-plane-gateway] invalid object store config: {err}");
             std::process::exit(1);
         }
     };
