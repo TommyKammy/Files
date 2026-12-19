@@ -1282,3 +1282,30 @@ async fn denied_visible_download_is_retried_and_persists_earlier_downloads_on_er
     assert!(err2.is_auth_revoked());
     assert!(!dir2.path().join("a.txt").exists());
 }
+
+#[tokio::test]
+async fn regular_file_blocking_parent_directory_preserves_file_and_continues_sync() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("ok.txt", b"good".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("reports/notes.txt", b"remote-child".to_vec());
+    let (url, _srv) = spawn_mock_server(state).await;
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("reports"), b"blocking-local-file").unwrap();
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let s = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s.conflicts, 1);
+    assert_eq!(s.downloaded, 1);
+    assert_eq!(fs::read(dir.path().join("ok.txt")).unwrap(), b"good");
+    assert_eq!(
+        fs::read(dir.path().join("reports")).unwrap(),
+        b"blocking-local-file"
+    );
+}

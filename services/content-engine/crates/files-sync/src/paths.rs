@@ -203,9 +203,15 @@ pub fn resolve_safe_local_path(
     relative_path: &str,
 ) -> Result<PathBuf, SyncError> {
     let safe = validate_relative_path(relative_path)?;
+    let segments: Vec<&str> = safe.split('/').collect();
     let mut cur = root_real.to_path_buf();
-    for seg in safe.split('/') {
+    let mut check_fs = true;
+    for (idx, seg) in segments.iter().enumerate() {
         cur.push(seg);
+        if !check_fs {
+            continue;
+        }
+        let is_last = idx + 1 == segments.len();
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
@@ -213,8 +219,15 @@ pub fn resolve_safe_local_path(
                         "symlink disallowed in sync path: {safe}"
                     )));
                 }
+                if !is_last && !meta.is_dir() {
+                    return Err(SyncError::PathCollision(format!(
+                        "non-directory component blocks parent path: {safe}"
+                    )));
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                check_fs = false;
+            }
             Err(e) => {
                 return Err(SyncError::Io(format!(
                     "failed to stat sync path '{safe}': {e}"

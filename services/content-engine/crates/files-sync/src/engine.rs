@@ -309,7 +309,19 @@ async fn apply_remote_upsert(
         size_bytes,
     } = upsert;
     let safe_rel = validate_relative_path(relative_path)?;
-    let local_abs = resolve_safe_local_path(root_real, &safe_rel)?;
+    let local_abs = match resolve_safe_local_path(root_real, &safe_rel) {
+        Ok(p) => p,
+        Err(SyncError::PathCollision(msg)) => {
+            tracing::warn!(
+                relative_path = %safe_rel,
+                detail = %msg,
+                "local regular file blocks remote parent directory; preserving local file as conflict"
+            );
+            summary.conflicts += 1;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
 
     // If this file_id moved from an older path, preserve unsynced local edits before removing it.
     if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {

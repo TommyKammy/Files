@@ -29,6 +29,8 @@ pub enum SyncError {
     },
     #[error("not found ({status}): {message}")]
     NotFound { status: u16, message: String },
+    #[error("path collision: {0}")]
+    PathCollision(String),
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("integrity failure: {0}")]
