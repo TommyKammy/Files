@@ -281,6 +281,72 @@ export interface SyncContentInspector {
   }): Promise<{ allowed: boolean; code?: string; message?: string }>;
 }
 
+interface SyncInspectionVerdict {
+  allowed: boolean;
+  code?: string;
+  message?: string;
+}
+
+interface SyncInspectionCacheBucket {
+  entries: Map<string, { verdict: SyncInspectionVerdict; expiresAt: number }>;
+  inflight: Map<string, Promise<SyncInspectionVerdict>>;
+}
+
+const SYNC_INSPECTION_CACHE_TTL_MS = 60_000;
+const SYNC_INSPECTION_CACHE_MAX_ENTRIES = 512;
+
+const syncInspectionCaches = new WeakMap<
+  SyncObjectStore,
+  WeakMap<SyncContentInspector, SyncInspectionCacheBucket>
+>();
+
+function getSyncInspectionBucket(
+  store: SyncObjectStore,
+  inspector: SyncContentInspector
+): SyncInspectionCacheBucket {
+  let byInspector = syncInspectionCaches.get(store);
+  if (!byInspector) {
+    byInspector = new WeakMap();
+    syncInspectionCaches.set(store, byInspector);
+  }
+  let bucket = byInspector.get(inspector);
+  if (!bucket) {
+    bucket = { entries: new Map(), inflight: new Map() };
+    byInspector.set(inspector, bucket);
+  }
+  return bucket;
+}
+
+function buildSyncInspectionCacheKey(input: {
+  tenantId: string;
+  objectKey: string;
+  contentSha256: string;
+  totalSizeBytes: number;
+  fileName: string;
+  mimeType: string;
+  classification: ClassificationLabel;
+  dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>;
+}): string {
+  const canonicalRules = [...input.dlpRules]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((r) => [r.id, r.name, r.pattern, r.action]);
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.tenantId,
+        input.objectKey,
+        input.contentSha256.toLowerCase(),
+        input.totalSizeBytes,
+        input.fileName,
+        input.mimeType,
+        input.classification,
+        canonicalRules,
+      ])
+    )
+    .digest('hex');
+}
+
 /**
  * Serializes `sync_changes` sequence allocation per tenant through transaction commit
  * so concurrent commits cannot expose `BIGSERIAL` sequence values out of commit order.
@@ -340,6 +406,7 @@ export interface SyncBootstrapResult {
   hasMore: boolean;
   nextCursor: string | null;
   entries: SyncBootstrapEntry[];
+  unsupportedFileIds: string[];
 }
 
 export async function getSyncBootstrap(
@@ -363,6 +430,7 @@ export async function getSyncBootstrap(
   const limit = Math.min(Math.max(Math.floor(input.limit ?? 500), 1), 1000);
 
   const entries: SyncBootstrapEntry[] = [];
+  const unsupportedFileIds: string[] = [];
   let hasMore = false;
   let nextCursor: string | null = null;
   if (folderIds.length > 0) {
@@ -402,8 +470,6 @@ export async function getSyncBootstrap(
       if (!row.folder_id) continue;
       const folderRel = folderPaths.get(row.folder_id);
       if (folderRel === undefined) continue;
-      const relPath = folderRel ? `${folderRel}/${row.name}` : row.name;
-      if (!isValidSyncRelativePath(relPath)) continue;
       if (await isFileQuarantinedInTx(tx, user.tenantId, row.id)) continue;
       const access = await resolveTargetAccess(tx, user, 'file', row.id);
       if (
@@ -414,6 +480,13 @@ export async function getSyncBootstrap(
         access.accessMode !== 'full' ||
         !can(access.capabilities, 'item.download')
       ) {
+        continue;
+      }
+      const relPath = folderRel ? `${folderRel}/${row.name}` : row.name;
+      if (!isValidSyncRelativePath(relPath)) {
+        // Distinguish accessible files with unsupported sync paths (e.g. folder depth 17..20)
+        // from revoked/deleted files so clients do not destructively purge local copies.
+        unsupportedFileIds.push(row.id);
         continue;
       }
       entries.push({
@@ -440,6 +513,7 @@ export async function getSyncBootstrap(
     hasMore,
     nextCursor,
     entries,
+    unsupportedFileIds,
   };
 }
 
@@ -651,8 +725,7 @@ export async function getSyncDelta(
       row.action === 'file.deleted' ||
       row.action === 'file.quarantined' ||
       (previousFolderId !== null && allSubtreeFolderIds.has(previousFolderId)) ||
-      !currentInScope ||
-      (relCandidate !== null && !isValidSyncRelativePath(relCandidate))
+      !currentInScope
     ) {
       changes.push({
         seq: seqNum,
@@ -1545,32 +1618,94 @@ export async function downloadSyncChunk(
         'Required content inspection is not configured; sync delivery refused fail-closed'
       );
     }
-    const fullBytes = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
-    if (!fullBytes || fullBytes.byteLength !== totalSizeBytes) {
-      throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored object missing or truncated in sync store');
+
+    const inspector = input.contentInspector;
+    const bucket = getSyncInspectionBucket(store, inspector);
+    const inspectionKey = buildSyncInspectionCacheKey({
+      tenantId: user.tenantId,
+      objectKey: objRow.object_key,
+      contentSha256: objRow.content_sha256,
+      totalSizeBytes,
+      fileName: fileRow.name,
+      mimeType: fileRow.mime_type,
+      classification: fileRow.classification,
+      dlpRules: activeDlpRows,
+    });
+    const nowMs = Date.now();
+    const cached = bucket.entries.get(inspectionKey);
+    let verdict: SyncInspectionVerdict;
+    let inspectedFullBytes: Uint8Array | null = null;
+
+    if (cached && cached.expiresAt > nowMs) {
+      verdict = cached.verdict;
+    } else {
+      if (cached) {
+        bucket.entries.delete(inspectionKey);
+      }
+      const existingInflight = bucket.inflight.get(inspectionKey);
+      if (existingInflight) {
+        verdict = await existingInflight;
+      } else {
+        const runInspection = (async (): Promise<SyncInspectionVerdict> => {
+          const fullBytes = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
+          if (!fullBytes || fullBytes.byteLength !== totalSizeBytes) {
+            throw new OltpDomainError(
+              'OBJECT_NOT_FOUND',
+              404,
+              'Stored object missing or truncated in sync store'
+            );
+          }
+          if (!sha256EqualsConstantTime(sha256Hex(fullBytes), objRow.content_sha256)) {
+            throw new OltpDomainError(
+              'OBJECT_INTEGRITY_ERROR',
+              500,
+              'Stored object failed SHA-256 verification'
+            );
+          }
+          let result: SyncInspectionVerdict;
+          try {
+            result = await inspector.inspect({
+              tenantId: user.tenantId,
+              fileId: fileRow.id,
+              fileVersion: String(fileRow.version),
+              fileName: fileRow.name,
+              mimeType: fileRow.mime_type,
+              classification: fileRow.classification,
+              bytes: fullBytes,
+              dlpRules: activeDlpRows,
+            });
+          } catch {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Required content inspection failed; sync delivery refused fail-closed'
+            );
+          }
+          inspectedFullBytes = fullBytes;
+          if (bucket.entries.size >= SYNC_INSPECTION_CACHE_MAX_ENTRIES) {
+            const oldestKey = bucket.entries.keys().next().value;
+            if (oldestKey !== undefined) {
+              bucket.entries.delete(oldestKey);
+            }
+          }
+          bucket.entries.set(inspectionKey, {
+            verdict: result,
+            expiresAt: Date.now() + SYNC_INSPECTION_CACHE_TTL_MS,
+          });
+          return result;
+        })();
+
+        bucket.inflight.set(inspectionKey, runInspection);
+        try {
+          verdict = await runInspection;
+        } finally {
+          if (bucket.inflight.get(inspectionKey) === runInspection) {
+            bucket.inflight.delete(inspectionKey);
+          }
+        }
+      }
     }
-    if (!sha256EqualsConstantTime(sha256Hex(fullBytes), objRow.content_sha256)) {
-      throw new OltpDomainError('OBJECT_INTEGRITY_ERROR', 500, 'Stored object failed SHA-256 verification');
-    }
-    let verdict: { allowed: boolean; code?: string; message?: string };
-    try {
-      verdict = await input.contentInspector.inspect({
-        tenantId: user.tenantId,
-        fileId: fileRow.id,
-        fileVersion: String(fileRow.version),
-        fileName: fileRow.name,
-        mimeType: fileRow.mime_type,
-        classification: fileRow.classification,
-        bytes: fullBytes,
-        dlpRules: activeDlpRows,
-      });
-    } catch {
-      throw new OltpDomainError(
-        'CONTENT_INSPECTION_UNAVAILABLE',
-        503,
-        'Required content inspection failed; sync delivery refused fail-closed'
-      );
-    }
+
     if (!verdict.allowed) {
       throw new OltpDomainError(
         verdict.code ?? 'DLP_BLOCKED',
@@ -1578,8 +1713,22 @@ export async function downloadSyncChunk(
         verdict.message ?? 'File blocked by required content inspection policy'
       );
     }
-    const end = Math.min(totalSizeBytes, input.offset + input.length);
-    bytes = fullBytes.subarray(input.offset, end);
+
+    const expectedSliceLen = Math.min(input.length, totalSizeBytes - input.offset);
+    if (inspectedFullBytes !== null) {
+      const full: Uint8Array = inspectedFullBytes;
+      bytes = full.subarray(input.offset, input.offset + expectedSliceLen);
+    } else {
+      const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
+      if (!slice || slice.byteLength !== expectedSliceLen) {
+        throw new OltpDomainError(
+          'OBJECT_NOT_FOUND',
+          404,
+          'Stored object missing or truncated in sync store'
+        );
+      }
+      bytes = slice;
+    }
   } else {
     const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
     if (!slice) {

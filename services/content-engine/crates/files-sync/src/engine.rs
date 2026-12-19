@@ -169,6 +169,7 @@ struct FullBootstrap {
     authz_epoch: String,
     current_seq: u64,
     entries: Vec<BootstrapEntry>,
+    unsupported_file_ids: Vec<String>,
 }
 
 async fn fetch_all_bootstrap_pages(
@@ -179,6 +180,7 @@ async fn fetch_all_bootstrap_pages(
 ) -> Result<FullBootstrap, SyncError> {
     let mut after_id: Option<String> = None;
     let mut all_entries: Vec<BootstrapEntry> = Vec::new();
+    let mut all_unsupported: Vec<String> = Vec::new();
     let mut tenant_id: Option<String> = None;
     let mut principal_id: Option<String> = None;
     let mut authz_epoch = String::new();
@@ -229,6 +231,7 @@ async fn fetch_all_bootstrap_pages(
             current_seq = Some(page.current_seq);
         }
         all_entries.extend(page.entries);
+        all_unsupported.extend(page.unsupported_file_ids);
         if !page.has_more {
             break;
         }
@@ -244,6 +247,7 @@ async fn fetch_all_bootstrap_pages(
         authz_epoch,
         current_seq: current_seq.unwrap_or(0),
         entries: all_entries,
+        unsupported_file_ids: all_unsupported,
     })
 }
 
@@ -341,6 +345,7 @@ fn purge_all_tracked_on_root_revocation(
     let (_deleted, first_err) = purge_tracked_paths(root_real, manifest, paths);
 
     manifest.pending_downloads.clear();
+    manifest.unsupported_file_ids.clear();
     manifest.cursor_seq = 0;
     manifest.authz_epoch = None;
     let manifest_path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
@@ -605,7 +610,8 @@ async fn apply_remote_upsert(
             // File-level 403 (quarantine / DLP block / revoked file ACL): refresh root
             // visibility instead of permanently terminating watch mode or purging the root.
             let boot = fetch_all_bootstrap_pages(client, config, root_real, manifest).await?;
-            let still_visible = boot.entries.iter().any(|e| e.file_id == file_id);
+            let still_visible = boot.entries.iter().any(|e| e.file_id == file_id)
+                || boot.unsupported_file_ids.iter().any(|id| id == file_id);
             if !still_visible {
                 let mut had_purge_failure = false;
                 if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
@@ -778,6 +784,7 @@ pub async fn run_sync_once(
                         size_bytes,
                         ..
                     } => {
+                        manifest.unsupported_file_ids.remove(&file_id);
                         remote_known_paths.insert(relative_path.clone());
                         handled_in_cycle.insert(file_id.clone());
                         apply_remote_upsert(
@@ -798,6 +805,7 @@ pub async fn run_sync_once(
                     }
                     DeltaChange::Delete { file_id, .. } => {
                         manifest.pending_downloads.remove(&file_id);
+                        manifest.unsupported_file_ids.remove(&file_id);
                         if let Some(old_rel) = find_manifest_key_by_file_id(&manifest, &file_id) {
                             let (purged_count, purge_err) =
                                 purge_tracked_paths(&root_real, &mut manifest, vec![old_rel]);
@@ -844,15 +852,33 @@ pub async fn run_sync_once(
         manifest.tenant_id = boot.tenant_id.clone().or(manifest.tenant_id);
         manifest.principal_id = boot.principal_id.clone().or(manifest.principal_id);
         let remote_ids: BTreeSet<String> = boot.entries.iter().map(|e| e.file_id.clone()).collect();
+        let unsupported_ids: BTreeSet<String> = boot.unsupported_file_ids.into_iter().collect();
+        let mut visible_ids: BTreeSet<String> = remote_ids.clone();
+        visible_ids.extend(unsupported_ids.iter().cloned());
+        manifest.unsupported_file_ids = unsupported_ids
+            .into_iter()
+            .filter(|id| !remote_ids.contains(id))
+            .collect();
         manifest
             .pending_downloads
             .retain(|fid, _| remote_ids.contains(fid));
+
+        for (rel, entry) in &manifest.files {
+            if manifest.unsupported_file_ids.contains(&entry.file_id) {
+                tracing::warn!(
+                    file_id = %entry.file_id,
+                    relative_path = %rel,
+                    "remote file moved to an unsupported sync path; preserving local copy without purging"
+                );
+                summary.skipped += 1;
+            }
+        }
 
         // Purge any previously tracked files that are no longer visible (revoked / deleted).
         let to_purge: Vec<String> = manifest
             .files
             .iter()
-            .filter(|(_, entry)| !remote_ids.contains(&entry.file_id))
+            .filter(|(_, entry)| !visible_ids.contains(&entry.file_id))
             .map(|(k, _)| k.clone())
             .collect();
         let (purged_count, purge_err) = purge_tracked_paths(&root_real, &mut manifest, to_purge);
@@ -891,7 +917,7 @@ pub async fn run_sync_once(
             manifest.cursor_seq = boot.current_seq;
             manifest.authz_epoch = Some(boot.authz_epoch);
         }
-        manifest.server_origin = Some(origin_key);
+        manifest.server_origin = Some(origin_key.clone());
         manifest.tenant_id = boot.tenant_id.or(manifest.tenant_id);
         manifest.principal_id = boot.principal_id.or(manifest.principal_id);
     }
@@ -948,6 +974,15 @@ pub async fn run_sync_once(
 
         let tracked = manifest.files.get(&scanned.relative_path).cloned();
         if let Some(entry) = &tracked {
+            if manifest.unsupported_file_ids.contains(&entry.file_id) {
+                tracing::warn!(
+                    file_id = %entry.file_id,
+                    relative_path = %scanned.relative_path,
+                    "skipping upload for tracked file whose remote path is currently unsupported by sync"
+                );
+                summary.skipped += 1;
+                continue;
+            }
             if sha256_eq_ct(&local_sha, &entry.sha256) {
                 if !remote_known_paths.contains(&scanned.relative_path) {
                     summary.skipped += 1;
@@ -985,6 +1020,7 @@ pub async fn run_sync_once(
                         mtime_ms: file_mtime_ms(&scanned.abs_path),
                     },
                 );
+                save_manifest(&root_real, &manifest)?;
                 // Keep cursor_seq at the last fully consumed delta/bootstrap watermark so any
                 // intervening remote commits between the delta snapshot and this upload are
                 // still pulled on the next cycle.
@@ -1007,6 +1043,7 @@ pub async fn run_sync_once(
                         mtime_ms: file_mtime_ms(&scanned.abs_path),
                     },
                 );
+                save_manifest(&root_real, &manifest)?;
                 summary.skipped += 1;
             }
             UploadOutcome::Conflict { .. } => {
@@ -1029,6 +1066,9 @@ pub async fn run_sync_once(
                 // Fetch canonical server state and download the latest version.
                 let boot =
                     fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest).await?;
+                manifest.server_origin = Some(origin_key.clone());
+                manifest.tenant_id = boot.tenant_id.clone().or(manifest.tenant_id);
+                manifest.principal_id = boot.principal_id.clone().or(manifest.principal_id);
                 let remote_by_path: BTreeMap<String, BootstrapEntry> = boot
                     .entries
                     .into_iter()
@@ -1067,6 +1107,9 @@ pub async fn run_sync_once(
                                 },
                             );
                             manifest.pending_downloads.remove(&remote.file_id);
+                            // Persist verified identity + tracked ownership incrementally before
+                            // any subsequent upload failure can abort the cycle (without advancing watermark).
+                            save_manifest(&root_real, &manifest)?;
                             summary.downloaded += 1;
                         }
                         Err(SyncError::Unauthorized { status: 403, .. }) => {
@@ -1080,15 +1123,30 @@ pub async fn run_sync_once(
                             let still_visible = refreshed
                                 .entries
                                 .iter()
-                                .any(|e| e.file_id == remote.file_id);
+                                .any(|e| e.file_id == remote.file_id)
+                                || refreshed
+                                    .unsupported_file_ids
+                                    .iter()
+                                    .any(|id| id == &remote.file_id);
                             if !still_visible {
+                                let mut had_purge_failure = false;
                                 if let Some(old_rel) =
                                     find_manifest_key_by_file_id(&manifest, &remote.file_id)
                                 {
-                                    if remove_local_tracked_file(&root_real, &old_rel)? {
-                                        summary.deleted_local += 1;
+                                    let (purged_count, purge_err) = purge_tracked_paths(
+                                        &root_real,
+                                        &mut manifest,
+                                        vec![old_rel],
+                                    );
+                                    summary.deleted_local += purged_count;
+                                    if let Some(err) = purge_err {
+                                        tracing::warn!(
+                                            file_id = %remote.file_id,
+                                            error = %err,
+                                            "failed to purge revoked file after conflict-recovery 403; retaining entry for bootstrap retry"
+                                        );
+                                        had_purge_failure = true;
                                     }
-                                    manifest.files.remove(&old_rel);
                                 } else if remove_local_tracked_file(
                                     &root_real,
                                     &remote.relative_path,
@@ -1096,6 +1154,11 @@ pub async fn run_sync_once(
                                     summary.deleted_local += 1;
                                 }
                                 manifest.pending_downloads.remove(&remote.file_id);
+                                if had_purge_failure {
+                                    manifest.cursor_seq = 0;
+                                    manifest.authz_epoch = None;
+                                }
+                                save_manifest(&root_real, &manifest)?;
                             } else {
                                 tracing::warn!(
                                     file_id = %remote.file_id,

@@ -4,7 +4,7 @@ use crate::config::AuthConfig;
 use crate::paths::{RESERVED_MANIFEST_NAME, RESERVED_TMP_PREFIX};
 use crate::SyncError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
@@ -51,6 +51,8 @@ pub struct SyncManifest {
     pub files: BTreeMap<String, ManifestEntry>,
     #[serde(default)]
     pub pending_downloads: BTreeMap<String, PendingDownload>,
+    #[serde(default)]
+    pub unsupported_file_ids: BTreeSet<String>,
 }
 
 impl SyncManifest {
@@ -65,6 +67,7 @@ impl SyncManifest {
             cursor_seq: 0,
             files: BTreeMap::new(),
             pending_downloads: BTreeMap::new(),
+            unsupported_file_ids: BTreeSet::new(),
         }
     }
 }

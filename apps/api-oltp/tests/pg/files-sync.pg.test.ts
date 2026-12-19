@@ -998,5 +998,104 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect(movedEntry).toBeDefined();
     expect(movedEntry?.version).toBe('2');
     expect(movedEntry?.relativePath).toBe('ConfidentialParent/InternalChild/moved.txt');
+
+    // 11. Accessible files beyond MAX_SYNC_PATH_DEPTH (16 segments, e.g. depth 17 within
+    //     MAX_FOLDER_DEPTH=20) are reported in `unsupportedFileIds` instead of omitted as revoked.
+    let deepParentId = rootFolderA;
+    for (let depthIdx = 1; depthIdx <= 16; depthIdx += 1) {
+      deepParentId = (
+        await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+          createFolder(tx, {
+            tenantId: tenantA,
+            actorId: userA,
+            actorEmail: 'sync-a@example.test',
+            parentId: deepParentId,
+            name: `d${depthIdx}`,
+          })
+        )
+      ).folderId;
+    }
+    const deepFileId = crypto.randomUUID();
+    const deepBytes = Buffer.from('too-deep-for-sync-but-accessible', 'utf8');
+    const deepKey = `${tenantA}/${deepFileId}/v1.bin`;
+    await createFsSyncObjectStore(storeDir).putObject(deepKey, deepBytes);
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'deep.txt', 'txt', 'text/plain', $4, 'active', 'internal', 1, $5, $5)`,
+      [deepFileId, tenantA, deepParentId, deepBytes.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, 1, $3, $4, $5, $6)`,
+      [tenantA, deepFileId, deepKey, sha256Hex(deepBytes), deepBytes.length, userA]
+    );
+    const deepBootRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=100`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(deepBootRes.status).toBe(200);
+    const deepBoot = (await deepBootRes.json()) as {
+      entries: Array<{ fileId: string }>;
+      unsupportedFileIds: string[];
+    };
+    expect(deepBoot.entries.some((e) => e.fileId === deepFileId)).toBe(false);
+    expect(deepBoot.unsupportedFileIds).toContain(deepFileId);
+
+    // 12. Required full-file DLP inspection is coalesced & reused across chunks of the same
+    //     immutable object + policy, and invalidated immediately when DLP rules change.
+    let inspectCalls = 0;
+    const dlpApp = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: createFsSyncObjectStore(storeDir),
+      syncContentInspector: {
+        async inspect() {
+          inspectCalls += 1;
+          return { allowed: true };
+        },
+      },
+    });
+    const parallelChunks = await Promise.all(
+      [0, 4, 8, 12].map((offset) =>
+        dlpApp.request(
+          `/v1/oltp/sync/files/${escalatedFileId}/chunks?offset=${offset}&length=4`,
+          {
+            headers: {
+              'X-Oltp-Tenant-Id': tenantA,
+              'X-Oltp-User-Id': userA,
+            },
+          }
+        )
+      )
+    );
+    for (const r of parallelChunks) {
+      expect(r.status).toBe(200);
+    }
+    expect(inspectCalls).toBe(1);
+
+    // Adding an active blocking DLP rule invalidates the policy hash immediately.
+    const ruleId = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, created_by)
+       VALUES ($1, $2, 'Test Block Rule', 'NEVER_MATCH_TOKEN_XYZ', 'block', 'high', true, $3)`,
+      [ruleId, tenantA, userA]
+    );
+    const afterRuleChange = await dlpApp.request(
+      `/v1/oltp/sync/files/${escalatedFileId}/chunks?offset=0&length=4`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(afterRuleChange.status).toBe(200);
+    expect(inspectCalls).toBe(2);
+    await adminPool.query(`DELETE FROM dlp_rules WHERE id = $1`, [ruleId]);
   });
 });

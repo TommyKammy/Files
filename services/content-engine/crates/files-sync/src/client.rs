@@ -41,6 +41,8 @@ pub struct BootstrapResponse {
     #[serde(default)]
     pub next_cursor: Option<String>,
     pub entries: Vec<BootstrapEntry>,
+    #[serde(default)]
+    pub unsupported_file_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

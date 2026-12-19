@@ -65,6 +65,8 @@ struct MockState {
     fail_download_chunk_500: bool,
     upload_chunk_requests: usize,
     fail_upload_chunk_500: bool,
+    unsupported_file_ids: Vec<String>,
+    inject_remote_on_first_init: Option<(String, Vec<u8>)>,
     tenant_id: Option<String>,
     principal_id: Option<String>,
     mid_download_edit: Option<(std::path::PathBuf, Vec<u8>)>,
@@ -212,6 +214,7 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
         has_more: false,
         next_cursor: None,
         entries,
+        unsupported_file_ids: s.unsupported_file_ids.clone(),
     })
     .into_response()
 }
@@ -303,6 +306,9 @@ async fn handle_init(
     Json(req): Json<InitUploadRequest>,
 ) -> Response {
     let mut s = state.lock().unwrap();
+    if let Some((rel, bytes)) = s.inject_remote_on_first_init.take() {
+        s.put_file(&rel, bytes);
+    }
     if s.force_401 {
         return unauthorized_resp();
     }
@@ -1628,4 +1634,89 @@ async fn moved_file_with_obstructed_old_path_directory_preserves_dir_and_continu
         .as_object()
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn unsupported_remote_path_preserves_local_edits_and_still_purges_on_revocation() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let rec = state.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    fs::write(dir.path().join("doc.txt"), b"unsynced-local-edit").unwrap();
+
+    // Move doc.txt into a depth-18 folder remotely -> omitted from entries, reported in unsupportedFileIds.
+    {
+        let mut s = state.lock().unwrap();
+        s.files.remove("doc.txt");
+        s.unsupported_file_ids.push(rec.file_id.clone());
+        s.authz_epoch = "epoch-2".to_string();
+    }
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert!(s2.reset_required);
+    assert_eq!(s2.deleted_local, 0);
+    assert_eq!(s2.uploaded, 0);
+    assert_eq!(
+        fs::read(dir.path().join("doc.txt")).unwrap(),
+        b"unsynced-local-edit"
+    );
+
+    // Next delta cycle continues preserving the local copy without duplicating uploads.
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.uploaded, 0);
+    assert_eq!(s3.deleted_local, 0);
+    assert_eq!(
+        fs::read(dir.path().join("doc.txt")).unwrap(),
+        b"unsynced-local-edit"
+    );
+
+    // When access is genuinely revoked, doc.txt drops from unsupportedFileIds and is purged.
+    {
+        let mut s = state.lock().unwrap();
+        s.unsupported_file_ids.clear();
+        s.authz_epoch = "epoch-3".to_string();
+    }
+    let s4 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s4.deleted_local, 1);
+    assert!(!dir.path().join("doc.txt").exists());
+}
+
+#[tokio::test]
+async fn conflict_recovery_download_persists_ownership_before_later_upload_failure() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        // Inject remote a.txt right after empty initial bootstrap so local a.txt hits conflict recovery.
+        inject_remote_on_first_init: Some(("a.txt".to_string(), b"canonical-remote-a".to_vec())),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("a.txt"), b"local-racing-a").unwrap();
+    let big_path = dir.path().join("z-too-big.bin");
+    {
+        let f = fs::File::create(&big_path).unwrap();
+        f.set_len(65 * 1024 * 1024).unwrap();
+    }
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.to_string().contains("exceeds max sync size"));
+    assert_eq!(
+        fs::read(dir.path().join("a.txt")).unwrap(),
+        b"canonical-remote-a"
+    );
+    assert!(dir.path().join(RESERVED_MANIFEST_NAME).exists());
+
+    // Revoking root access MUST purge the conflict-recovered a.txt because ownership was persisted.
+    state.lock().unwrap().force_403 = true;
+    let err2 = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err2.is_auth_revoked());
+    assert!(!dir.path().join("a.txt").exists());
 }
