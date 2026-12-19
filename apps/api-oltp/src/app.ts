@@ -103,6 +103,18 @@ import {
   submitTimelineComment,
   type TimelineItemType,
 } from './repositories/timeline-repository.js';
+import type { SyncObjectStore } from './repositories/sync-object-store.js';
+import {
+  cleanupExpiredSyncUploadSessions,
+  commitSyncUpload,
+  downloadSyncChunk,
+  getSyncBootstrap,
+  getSyncDelta,
+  initSyncUpload,
+  MAX_SYNC_CHUNK_BYTES,
+  uploadSyncChunk,
+  type SyncContentInspector,
+} from './repositories/sync-repository.js';
 
 const TRASH_CAPABILITIES = new Set(['trash.restore', 'trash.purge']);
 const TIMELINE_COMMENT_KEYS = new Set([
@@ -138,6 +150,8 @@ export interface OltpAppOptions {
     internalToken: string;
     ticketTtlSeconds?: number;
   };
+  syncObjectStore?: SyncObjectStore;
+  syncContentInspector?: SyncContentInspector;
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -287,6 +301,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     auditCapacityPolicy,
     noteAttachmentStore,
     dataPlane,
+    syncObjectStore,
+    syncContentInspector,
   } = options;
 
   app.onError((err, c) => {
@@ -2260,6 +2276,421 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/sync/bootstrap', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNAVAILABLE' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const folderId = c.req.query('folderId')?.trim();
+    const afterId = c.req.query('afterId')?.trim() || undefined;
+    const limitRaw = c.req.query('limit')?.trim();
+    if (!folderId) {
+      return c.json({ error: 'folderId query parameter is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    let limit: number | undefined;
+    if (limitRaw !== undefined && limitRaw.length > 0) {
+      if (!/^[1-9][0-9]*$/.test(limitRaw)) {
+        return c.json({ error: 'limit must be a positive integer', code: 'INVALID_REQUEST' }, 400);
+      }
+      limit = Number.parseInt(limitRaw, 10);
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getSyncBootstrap(tx, user, { folderId, afterId, limit })
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            ...(err.status === 403 ? { tenantId: user.tenantId, principalId: user.id } : {}),
+          },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/sync/delta', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNAVAILABLE' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const folderId = c.req.query('folderId')?.trim();
+    const sinceSeqRaw = c.req.query('sinceSeq')?.trim() ?? '0';
+    const limitRaw = c.req.query('limit')?.trim();
+    const clientAuthzEpoch = c.req.query('authzEpoch')?.trim() || undefined;
+    const clientTenantId = c.req.query('tenantId')?.trim() || undefined;
+    const clientPrincipalId = c.req.query('principalId')?.trim() || undefined;
+    if (!folderId) {
+      return c.json({ error: 'folderId query parameter is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (!/^[0-9]+$/.test(sinceSeqRaw)) {
+      return c.json({ error: 'sinceSeq must be a non-negative integer', code: 'INVALID_REQUEST' }, 400);
+    }
+    const sinceSeq = Number.parseInt(sinceSeqRaw, 10);
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+      return c.json({ error: 'sinceSeq out of range', code: 'INVALID_REQUEST' }, 400);
+    }
+    let limit: number | undefined;
+    if (limitRaw !== undefined && limitRaw.length > 0) {
+      if (!/^[1-9][0-9]*$/.test(limitRaw)) {
+        return c.json({ error: 'limit must be a positive integer', code: 'INVALID_REQUEST' }, 400);
+      }
+      limit = Number.parseInt(limitRaw, 10);
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getSyncDelta(tx, user, {
+          folderId,
+          sinceSeq,
+          clientAuthzEpoch,
+          clientTenantId,
+          clientPrincipalId,
+          limit,
+        })
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            ...(err.status === 403 ? { tenantId: user.tenantId, principalId: user.id } : {}),
+          },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/sync/uploads/init', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNAVAILABLE' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as {
+      folderId?: unknown;
+      relativePath?: unknown;
+      mimeType?: unknown;
+      expectedFileId?: unknown;
+      expectedVersion?: unknown;
+      expectedSha256?: unknown;
+      totalSizeBytes?: unknown;
+      chunkSizeBytes?: unknown;
+      chunkCount?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      typeof body.folderId !== 'string' ||
+      typeof body.relativePath !== 'string' ||
+      typeof body.expectedSha256 !== 'string' ||
+      typeof body.totalSizeBytes !== 'number' ||
+      typeof body.chunkSizeBytes !== 'number' ||
+      typeof body.chunkCount !== 'number'
+    ) {
+      return c.json({ error: 'Missing or invalid required fields', code: 'INVALID_REQUEST' }, 400);
+    }
+    let expectedFileId: string | null | undefined;
+    if (body.expectedFileId === null || body.expectedFileId === undefined) {
+      expectedFileId = body.expectedFileId;
+    } else if (typeof body.expectedFileId === 'string') {
+      expectedFileId = body.expectedFileId;
+    } else {
+      return c.json({ error: 'expectedFileId must be a string or null', code: 'INVALID_REQUEST' }, 400);
+    }
+    let expectedVersion: string | null | undefined;
+    if (body.expectedVersion === null || body.expectedVersion === undefined) {
+      expectedVersion = body.expectedVersion;
+    } else if (typeof body.expectedVersion === 'string') {
+      expectedVersion = body.expectedVersion;
+    } else {
+      return c.json({ error: 'expectedVersion must be a string or null', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const { outcome, expiredSessionKeys } = await withTenantTransaction(
+        db,
+        user.tenantId,
+        async (tx) => {
+          const expired = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+          const initOutcome = await initSyncUpload(
+            tx,
+            user,
+            {
+              folderId: body.folderId as string,
+              relativePath: body.relativePath as string,
+              mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+              expectedFileId,
+              expectedVersion,
+              expectedSha256: body.expectedSha256 as string,
+              totalSizeBytes: body.totalSizeBytes as number,
+              chunkSizeBytes: body.chunkSizeBytes as number,
+              chunkCount: body.chunkCount as number,
+              correlationId: c.get('correlationId'),
+              actorIp: c.req.header('x-forwarded-for') ?? undefined,
+              auditCapacityPolicy,
+            },
+            boss
+          );
+          return { outcome: initOutcome, expiredSessionKeys: expired };
+        }
+      );
+      for (const expiredKey of expiredSessionKeys) {
+        await syncObjectStore.deleteSessionChunks(expiredKey).catch(() => undefined);
+      }
+      if (outcome.status === 'conflict') {
+        return c.json(outcome, 409);
+      }
+      if (outcome.status === 'already_synced') {
+        return c.json(outcome, 200);
+      }
+      return c.json(outcome, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.put('/v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNAVAILABLE' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const sessionId = c.req.param('sessionId');
+    const chunkIndexRaw = c.req.param('chunkIndex');
+    if (!/^[0-9]+$/.test(chunkIndexRaw)) {
+      return c.json({ error: 'chunkIndex must be a non-negative integer', code: 'INVALID_REQUEST' }, 400);
+    }
+    const chunkIndex = Number.parseInt(chunkIndexRaw, 10);
+    if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0) {
+      return c.json({ error: 'chunkIndex out of range', code: 'INVALID_REQUEST' }, 400);
+    }
+    const chunkSha256 = c.req.header('x-chunk-sha256')?.trim();
+    if (!chunkSha256) {
+      return c.json({ error: 'x-chunk-sha256 header is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const contentLengthRaw = c.req.header('content-length');
+    if (contentLengthRaw !== undefined) {
+      const contentLength = Number.parseInt(contentLengthRaw, 10);
+      if (Number.isFinite(contentLength) && contentLength > MAX_SYNC_CHUNK_BYTES) {
+        return c.json(
+          { error: `Chunk exceeds max size ${MAX_SYNC_CHUNK_BYTES}`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+    }
+
+    let bytes: Uint8Array;
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) {
+      bytes = new Uint8Array(0);
+    } else {
+      const parts: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > MAX_SYNC_CHUNK_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return c.json(
+              { error: `Chunk exceeds max size ${MAX_SYNC_CHUNK_BYTES}`, code: 'PAYLOAD_TOO_LARGE' },
+              413
+            );
+          }
+          parts.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        merged.set(part, offset);
+        offset += part.byteLength;
+      }
+      bytes = merged;
+    }
+
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        uploadSyncChunk(tx, user, syncObjectStore, {
+          sessionId,
+          chunkIndex,
+          bytes,
+          chunkSha256,
+        })
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
+          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
+            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
+          ).catch(() => [] as string[]);
+          for (const key of reclaimed) {
+            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
+          }
+        }
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/sync/uploads/:sessionId/commit', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNAVAILABLE' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const sessionId = c.req.param('sessionId');
+    let writtenObjectKey: string | undefined;
+    try {
+      const { result, cleanupSessionKey, writtenObjectKey: savedKey } =
+        await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const out = await commitSyncUpload(tx, user, syncObjectStore, boss, {
+            sessionId,
+            correlationId: c.get('correlationId'),
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            auditCapacityPolicy,
+          });
+          writtenObjectKey = out.writtenObjectKey;
+          return out;
+        });
+      void savedKey;
+      if (cleanupSessionKey) {
+        await syncObjectStore.deleteSessionChunks(cleanupSessionKey).catch(() => undefined);
+      }
+      if (result.status === 'conflict') {
+        return c.json(result, 409);
+      }
+      return c.json(result, 200);
+    } catch (err) {
+      if (writtenObjectKey) {
+        await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+      }
+      if (err instanceof OltpDomainError) {
+        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
+          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
+            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
+          ).catch(() => [] as string[]);
+          for (const key of reclaimed) {
+            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
+          }
+        }
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/sync/files/:fileId/chunks', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNAVAILABLE' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const offsetRaw = c.req.query('offset');
+    const lengthRaw = c.req.query('length');
+    const expectedVersion =
+      c.req.query('expectedVersion')?.trim() || c.req.query('version')?.trim() || undefined;
+    if (offsetRaw === undefined || !/^[0-9]+$/.test(offsetRaw)) {
+      return c.json({ error: 'offset must be a non-negative integer', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (lengthRaw === undefined || !/^[0-9]+$/.test(lengthRaw)) {
+      return c.json({ error: 'length must be a non-negative integer', code: 'INVALID_REQUEST' }, 400);
+    }
+    const offset = Number.parseInt(offsetRaw, 10);
+    const length = Number.parseInt(lengthRaw, 10);
+    if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length)) {
+      return c.json({ error: 'offset/length out of range', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const chunk = await withTenantTransaction(db, user.tenantId, (tx) =>
+        downloadSyncChunk(
+          tx,
+          user,
+          syncObjectStore,
+          {
+            fileId,
+            expectedVersion,
+            offset,
+            length,
+            contentInspector: syncContentInspector,
+            correlationId: c.get('correlationId'),
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return new Response(Buffer.from(chunk.bytes), {
+        status: 200,
+        headers: {
+          'Content-Type': chunk.mimeType || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-store',
+          'X-Files-Total-Size': String(chunk.totalSizeBytes),
+          'X-Files-Version': chunk.fileVersion,
+          'X-Files-Sha256': chunk.fileSha256,
+          'X-Chunk-Sha256': chunk.chunkSha256,
+        },
+      });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;

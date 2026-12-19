@@ -14,6 +14,7 @@ import type { RuleReference } from '@draflow/rule-node';
 import type { ResolvedRuleDefinition, RuleDefinition } from '@draflow/rules';
 import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
+import { lockTenantSyncFeed } from './sync-repository.js';
 import type {
   FileShareScope,
   GovernanceApprovalStatus,
@@ -1200,6 +1201,22 @@ async function executeHostBusinessCommitInTx(
       if (fileRow.folder_id !== targetFolderId) {
         await bumpTenantAuthzEpochInTx(tx, tenantId);
       }
+      await lockTenantSyncFeed(tx, tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: operation.target_id,
+          folder_id: targetFolderId,
+          action: 'file.updated',
+          payload_json: {
+            version: nextVersion.toString(),
+            reason: 'move',
+            previousFolderId: fileRow.folder_id,
+          },
+        })
+        .execute();
       resultData = {
         action: 'move',
         fileId: operation.target_id,
@@ -1246,6 +1263,21 @@ async function executeHostBusinessCommitInTx(
         nextVersion.toString(),
         requester.id
       );
+      await lockTenantSyncFeed(tx, tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: operation.target_id,
+          folder_id: fileRow.folder_id,
+          action: 'file.updated',
+          payload_json: {
+            version: nextVersion.toString(),
+            reason: 'tag',
+          },
+        })
+        .execute();
       resultData = {
         action: 'tag',
         fileId: operation.target_id,
@@ -1334,9 +1366,25 @@ async function executeHostBusinessCommitInTx(
         nextVersion.toString(),
         requester.id
       );
-      if (targetFolderId && fileRow.folder_id !== targetFolderId) {
-        await bumpTenantAuthzEpochInTx(tx, tenantId);
-      }
+      // Always invalidate sync clients (both authz_epoch and sync_changes feed),
+      // even when quarantining in place without changing the parent folder.
+      await bumpTenantAuthzEpochInTx(tx, tenantId);
+      await lockTenantSyncFeed(tx, tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: operation.target_id,
+          folder_id: targetFolderId ?? fileRow.folder_id,
+          action: 'file.quarantined',
+          payload_json: {
+            version: nextVersion.toString(),
+            reasonCode: reasonCode ?? null,
+            previousFolderId: fileRow.folder_id,
+          },
+        })
+        .execute();
       await tx
         .insertInto('file_tags')
         .values({

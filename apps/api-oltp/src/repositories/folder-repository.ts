@@ -624,7 +624,11 @@ export async function moveFolderSubtree(
       RETURNING f.id
     `.execute(tx);
 
-    const raisedFiles = await sql<{ id: string }>`
+    const raisedFiles = await sql<{
+      id: string;
+      prev_version: string;
+      next_version: string;
+    }>`
       UPDATE files fl
          SET classification = ${targetFloor},
              version = fl.version + 1,
@@ -644,8 +648,37 @@ export async function moveFolderSubtree(
              ELSE 0
            END
          ) < ${targetFloorRank}
-      RETURNING fl.id
+      RETURNING fl.id, (fl.version - 1)::text AS prev_version, fl.version::text AS next_version
     `.execute(tx);
+
+    // Preserve immutable object mappings across metadata-only version increments so
+    // sync bootstrap's current-version inner join continues to expose moved files.
+    for (const rf of raisedFiles.rows) {
+      const prevObj = await tx
+        .selectFrom('file_objects')
+        .select(['object_key', 'content_sha256', 'size_bytes'])
+        .where('tenant_id', '=', input.tenantId)
+        .where('file_id', '=', rf.id)
+        .where('file_version', '=', rf.prev_version)
+        .executeTakeFirst();
+      if (prevObj) {
+        await tx
+          .insertInto('file_objects')
+          .values({
+            tenant_id: input.tenantId,
+            file_id: rf.id,
+            file_version: rf.next_version,
+            object_key: prevObj.object_key,
+            content_sha256: prevObj.content_sha256,
+            size_bytes: prevObj.size_bytes,
+            created_by: input.actorId,
+          })
+          .onConflict((oc) =>
+            oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing()
+          )
+          .execute();
+      }
+    }
 
     escalateConfidential =
       raisedFolders.rows.length > 0 || raisedFiles.rows.length > 0;

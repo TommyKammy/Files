@@ -462,6 +462,48 @@ export interface FileObjectsTable {
   created_at: Generated<Date>;
 }
 
+export type SyncEntityType = 'folder' | 'file' | 'permission' | 'user';
+export type SyncUploadSessionStatus = 'open' | 'committed' | 'aborted';
+
+export interface SyncChangesTable {
+  seq: Generated<string>;
+  tenant_id: string;
+  entity_type: SyncEntityType;
+  entity_id: string;
+  folder_id: string | null;
+  action: string;
+  payload_json: Generated<Record<string, unknown>>;
+  created_at: Generated<Date>;
+}
+
+export interface TenantSyncHorizonsTable {
+  tenant_id: string;
+  purged_before_seq: Generated<string>;
+  updated_at: Generated<Date>;
+}
+
+export interface SyncUploadSessionsTable {
+  id: string;
+  tenant_id: string;
+  actor_id: string;
+  folder_id: string;
+  file_id: string | null;
+  file_name: string;
+  relative_path: string;
+  mime_type: Generated<string>;
+  expected_version: string | null;
+  expected_sha256: string;
+  total_size_bytes: string;
+  chunk_size_bytes: number;
+  chunk_count: number;
+  uploaded_chunks_json: Generated<Record<string, { chunkKey: string; sha256: string; sizeBytes: number }>>;
+  status: Generated<SyncUploadSessionStatus>;
+  authz_epoch: string;
+  expires_at: Date;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -492,6 +534,9 @@ export interface OltpDatabase {
   file_tags: FileTagsTable;
   file_share_grants: FileShareGrantsTable;
   file_objects: FileObjectsTable;
+  sync_changes: SyncChangesTable;
+  tenant_sync_horizons: TenantSyncHorizonsTable;
+  sync_upload_sessions: SyncUploadSessionsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;

@@ -1,0 +1,1920 @@
+import crypto from 'node:crypto';
+import type { PgBoss } from 'pg-boss';
+import { sql, type Transaction } from 'kysely';
+import type { OltpDatabase } from '../db/types.js';
+import { can, type ClassificationLabel } from '../domain/capabilities.js';
+import {
+  assertAuditCapacityAvailable,
+  enqueueOutboxEvent,
+  recordAuditLog,
+  type AuditScopeSnapshot,
+  type OutboxCapacityPolicy,
+} from '../outbox/outbox-service.js';
+import {
+  resolveAuthzEpoch,
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './authorization-repository.js';
+import {
+  createFolder,
+  lockTenantFolderHierarchy,
+  OltpDomainError,
+} from './folder-repository.js';
+import type { SyncObjectStore } from './sync-object-store.js';
+
+export const MAX_SYNC_FILE_BYTES = 64 * 1024 * 1024;
+export const MIN_SYNC_CHUNK_BYTES = 4 * 1024;
+export const MAX_SYNC_CHUNK_BYTES = 8 * 1024 * 1024;
+export const MAX_SYNC_CHUNKS = 4096;
+export const MAX_SYNC_PATH_DEPTH = 16;
+export const SYNC_SESSION_TTL_MS = 15 * 60 * 1000;
+
+const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const RESERVED_MANIFEST_NAME = '.files-sync-state.json';
+const RESERVED_JOURNAL_NAME = '.files-sync-state.journal.ndjson';
+const RESERVED_LOCK_NAME = '.files-sync.lock';
+const RESERVED_TMP_PREFIX = '.files-sync-tmp.';
+const FILES_NOTE_MIME_TYPE = 'application/vnd.files.nobita+json';
+
+async function assertNotNativeNoteTargetInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string,
+  fileMimeType?: string
+): Promise<void> {
+  if (fileMimeType === FILES_NOTE_MIME_TYPE) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note documents cannot be overwritten by binary sync uploads'
+    );
+  }
+  const noteRow = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .executeTakeFirst();
+  if (noteRow) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note documents cannot be overwritten by binary sync uploads'
+    );
+  }
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function sha256EqualsConstantTime(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function validateSyncRelativePath(raw: string): {
+  normalized: string;
+  segments: string[];
+  dirSegments: string[];
+  fileName: string;
+} {
+  if (!raw || Buffer.byteLength(raw, 'utf8') > 1024) {
+    throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath must be 1..1024 UTF-8 bytes');
+  }
+  if (raw.startsWith('/') || raw.endsWith('/') || raw.includes('\\') || CONTROL_CHAR_RE.test(raw)) {
+    throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains disallowed characters');
+  }
+  const segments = raw.split('/');
+  if (segments.length > MAX_SYNC_PATH_DEPTH) {
+    throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath exceeds max directory depth');
+  }
+  for (const seg of segments) {
+    if (
+      !seg ||
+      seg === '.' ||
+      seg === '..' ||
+      Buffer.byteLength(seg, 'utf8') > 255 ||
+      seg !== seg.trim()
+    ) {
+      throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains invalid segment');
+    }
+    const lowerSeg = seg.toLowerCase();
+    if (
+      lowerSeg === RESERVED_MANIFEST_NAME ||
+      lowerSeg === RESERVED_JOURNAL_NAME ||
+      lowerSeg === RESERVED_LOCK_NAME ||
+      lowerSeg.startsWith(RESERVED_TMP_PREFIX)
+    ) {
+      throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath uses reserved sync metadata name');
+    }
+  }
+  const fileName = segments[segments.length - 1]!;
+  return {
+    normalized: segments.join('/'),
+    segments,
+    dirSegments: segments.slice(0, -1),
+    fileName,
+  };
+}
+
+function isValidSyncRelativePath(raw: string): boolean {
+  try {
+    validateSyncRelativePath(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function inferExtension(fileName: string): string | null {
+  const dot = fileName.lastIndexOf('.');
+  if (dot <= 0 || dot === fileName.length - 1) return null;
+  const ext = fileName.slice(dot + 1).toLowerCase();
+  return ext.length <= 32 ? ext : null;
+}
+
+function scopeForFile(
+  tenantId: string,
+  fileId: string,
+  actorId: string,
+  classification?: ClassificationLabel
+): AuditScopeSnapshot {
+  return {
+    tenantId,
+    targetType: 'file',
+    targetId: fileId,
+    actorId,
+    ...(classification ? { classification } : {}),
+    capturedAt: new Date().toISOString(),
+  };
+}
+
+async function isFileQuarantinedInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string
+): Promise<boolean> {
+  const row = await tx
+    .selectFrom('file_tags')
+    .select('tag')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('tag', '=', 'quarantined')
+    .executeTakeFirst();
+  return Boolean(row);
+}
+
+async function ensureActiveUser(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser
+): Promise<OltpAuthUser> {
+  const row = await tx
+    .selectFrom('users')
+    .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', user.id)
+    .executeTakeFirst();
+  if (!row || row.status !== 'active') {
+    throw new OltpDomainError('USER_INACTIVE', 403, 'User is inactive or does not exist');
+  }
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    email: row.email,
+    role: row.role,
+    userType: row.user_type,
+    status: row.status,
+  };
+}
+
+async function getSyncWatermarksInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<{ currentSeq: number; purgedBeforeSeq: number }> {
+  const horizonRow = await tx
+    .selectFrom('tenant_sync_horizons')
+    .select('purged_before_seq')
+    .where('tenant_id', '=', tenantId)
+    .executeTakeFirst();
+  const maxRow = await tx
+    .selectFrom('sync_changes')
+    .select((eb) => eb.fn.max('seq').as('max_seq'))
+    .where('tenant_id', '=', tenantId)
+    .executeTakeFirst();
+  const purgedBeforeSeq = Number(horizonRow?.purged_before_seq ?? 0);
+  const maxSeq = Number(maxRow?.max_seq ?? 0);
+  return {
+    purgedBeforeSeq,
+    currentSeq: Math.max(purgedBeforeSeq, maxSeq),
+  };
+}
+
+async function buildSubtreeFolderPathMap(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  rootFolderId: string
+): Promise<{ paths: Map<string, string>; allSubtreeFolderIds: Set<string> }> {
+  const rows = await tx
+    .selectFrom('folder_closures as fc')
+    .innerJoin('folders as f', (join) =>
+      join.onRef('f.tenant_id', '=', 'fc.tenant_id').onRef('f.id', '=', 'fc.descendant_id')
+    )
+    .select(['f.id', 'f.parent_id', 'f.name', 'f.deleted_at'])
+    .where('fc.tenant_id', '=', tenantId)
+    .where('fc.ancestor_id', '=', rootFolderId)
+    .execute();
+
+  const byId = new Map<string, { id: string; parentId: string | null; name: string; deletedAt: Date | null }>();
+  for (const r of rows) {
+    byId.set(r.id, {
+      id: r.id,
+      parentId: r.parent_id,
+      name: r.name,
+      deletedAt: r.deleted_at,
+    });
+  }
+
+  const paths = new Map<string, string>();
+  const resolveFolderPath = (id: string, seen: Set<string>): string | null => {
+    const cached = paths.get(id);
+    if (cached !== undefined) return cached;
+    if (id === rootFolderId) {
+      const rootNode = byId.get(id);
+      if (!rootNode || rootNode.deletedAt !== null) return null;
+      paths.set(id, '');
+      return '';
+    }
+    if (seen.has(id)) return null;
+    seen.add(id);
+    const node = byId.get(id);
+    if (!node || node.deletedAt !== null || !node.parentId) return null;
+    const parentPath = resolveFolderPath(node.parentId, seen);
+    if (parentPath === null) return null;
+    const full = parentPath ? `${parentPath}/${node.name}` : node.name;
+    paths.set(id, full);
+    return full;
+  };
+
+  for (const id of byId.keys()) {
+    resolveFolderPath(id, new Set());
+  }
+  return { paths, allSubtreeFolderIds: new Set(byId.keys()) };
+}
+
+export interface SyncBootstrapEntry {
+  fileId: string;
+  folderId: string;
+  relativePath: string;
+  fileName: string;
+  version: string;
+  sha256: string;
+  sizeBytes: number;
+  mimeType: string;
+  updatedAt: string;
+}
+
+export interface SyncContentInspector {
+  inspect(input: {
+    tenantId: string;
+    fileId: string;
+    fileVersion: string;
+    fileName: string;
+    mimeType: string;
+    classification: ClassificationLabel;
+    bytes: Uint8Array;
+    dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>;
+  }): Promise<{ allowed: boolean; code?: string; message?: string }>;
+}
+
+interface SyncInspectionVerdict {
+  allowed: boolean;
+  code?: string;
+  message?: string;
+}
+
+interface SyncInspectionCacheBucket {
+  entries: Map<string, { verdict: SyncInspectionVerdict; expiresAt: number }>;
+  inflight: Map<string, Promise<SyncInspectionVerdict>>;
+}
+
+const SYNC_INSPECTION_CACHE_TTL_MS = 60_000;
+const SYNC_INSPECTION_CACHE_MAX_ENTRIES = 512;
+
+const syncInspectionCaches = new WeakMap<
+  SyncObjectStore,
+  WeakMap<SyncContentInspector, SyncInspectionCacheBucket>
+>();
+
+function getSyncInspectionBucket(
+  store: SyncObjectStore,
+  inspector: SyncContentInspector
+): SyncInspectionCacheBucket {
+  let byInspector = syncInspectionCaches.get(store);
+  if (!byInspector) {
+    byInspector = new WeakMap();
+    syncInspectionCaches.set(store, byInspector);
+  }
+  let bucket = byInspector.get(inspector);
+  if (!bucket) {
+    bucket = { entries: new Map(), inflight: new Map() };
+    byInspector.set(inspector, bucket);
+  }
+  return bucket;
+}
+
+function buildSyncInspectionCacheKey(input: {
+  tenantId: string;
+  objectKey: string;
+  contentSha256: string;
+  totalSizeBytes: number;
+  fileName: string;
+  mimeType: string;
+  classification: ClassificationLabel;
+  dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>;
+}): string {
+  const canonicalRules = [...input.dlpRules]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((r) => [r.id, r.name, r.pattern, r.action]);
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify([
+        input.tenantId,
+        input.objectKey,
+        input.contentSha256.toLowerCase(),
+        input.totalSizeBytes,
+        input.fileName,
+        input.mimeType,
+        input.classification,
+        canonicalRules,
+      ])
+    )
+    .digest('hex');
+}
+
+/**
+ * Serializes `sync_changes` sequence allocation per tenant through transaction commit
+ * so concurrent commits cannot expose `BIGSERIAL` sequence values out of commit order.
+ */
+export async function lockTenantSyncFeed(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  const key = `sync_feed:${tenantId}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(tx);
+}
+
+/**
+ * Marks up to `limit` expired open upload sessions for a tenant as aborted using
+ * `FOR UPDATE SKIP LOCKED` and returns their object-store session keys for chunk reclamation.
+ */
+export async function cleanupExpiredSyncUploadSessions(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  limit = 32
+): Promise<string[]> {
+  const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 128);
+  const expiredRows = await tx
+    .selectFrom('sync_upload_sessions')
+    .select('id')
+    .where('tenant_id', '=', tenantId)
+    .where('status', '=', 'open')
+    .where('expires_at', '<=', new Date())
+    .orderBy('expires_at', 'asc')
+    .limit(safeLimit)
+    .forUpdate()
+    .skipLocked()
+    .execute();
+
+  if (expiredRows.length === 0) {
+    return [];
+  }
+
+  const ids = expiredRows.map((r) => r.id);
+  await tx
+    .updateTable('sync_upload_sessions')
+    .set({ status: 'aborted', updated_at: new Date() })
+    .where('tenant_id', '=', tenantId)
+    .where('id', 'in', ids)
+    .execute();
+
+  return ids.map((id) => `${tenantId}/${id}`);
+}
+
+export interface SyncBootstrapResult {
+  tenantId: string;
+  principalId: string;
+  rootFolderId: string;
+  authzEpoch: string;
+  currentSeq: number;
+  purgedBeforeSeq: number;
+  hasMore: boolean;
+  nextCursor: string | null;
+  entries: SyncBootstrapEntry[];
+  unsupportedFileIds: string[];
+}
+
+export async function getSyncBootstrap(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: { folderId: string; afterId?: string; limit?: number }
+): Promise<SyncBootstrapResult> {
+  const user = await ensureActiveUser(tx, caller);
+  const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+  if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
+  }
+  if (rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list')) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.list capability required');
+  }
+
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const { currentSeq, purgedBeforeSeq } = await getSyncWatermarksInTx(tx, user.tenantId);
+  const { paths: folderPaths } = await buildSubtreeFolderPathMap(tx, user.tenantId, input.folderId);
+  const folderIds = [...folderPaths.keys()];
+  const limit = Math.min(Math.max(Math.floor(input.limit ?? 500), 1), 1000);
+
+  const entries: SyncBootstrapEntry[] = [];
+  const unsupportedFileIds: string[] = [];
+  let hasMore = false;
+  let nextCursor: string | null = null;
+  if (folderIds.length > 0) {
+    let query = tx
+      .selectFrom('files as f')
+      .innerJoin('file_objects as fo', (join) =>
+        join
+          .onRef('fo.tenant_id', '=', 'f.tenant_id')
+          .onRef('fo.file_id', '=', 'f.id')
+          .onRef('fo.file_version', '=', 'f.version')
+      )
+      .select([
+        'f.id',
+        'f.folder_id',
+        'f.name',
+        'f.mime_type',
+        'f.version',
+        'f.updated_at',
+        'fo.content_sha256',
+        'fo.size_bytes',
+      ])
+      .where('f.tenant_id', '=', user.tenantId)
+      .where('f.folder_id', 'in', folderIds)
+      .where('f.deleted_at', 'is', null)
+      .where('f.upload_state', '=', 'active');
+    if (input.afterId) {
+      query = query.where('f.id', '>', input.afterId);
+    }
+    const rawRows = await query.orderBy('f.id', 'asc').limit(limit + 1).execute();
+    hasMore = rawRows.length > limit;
+    const fileRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    if (hasMore && fileRows.length > 0) {
+      nextCursor = fileRows[fileRows.length - 1]!.id;
+    }
+
+    for (const row of fileRows) {
+      if (!row.folder_id) continue;
+      const folderRel = folderPaths.get(row.folder_id);
+      if (folderRel === undefined) continue;
+      if (await isFileQuarantinedInTx(tx, user.tenantId, row.id)) continue;
+      const access = await resolveTargetAccess(tx, user, 'file', row.id);
+      if (
+        !access ||
+        !access.exists ||
+        access.deletedAt !== null ||
+        access.uploadState !== 'active' ||
+        access.accessMode !== 'full' ||
+        !can(access.capabilities, 'item.download')
+      ) {
+        continue;
+      }
+      const relPath = folderRel ? `${folderRel}/${row.name}` : row.name;
+      if (!isValidSyncRelativePath(relPath)) {
+        // Distinguish accessible files with unsupported sync paths (e.g. folder depth 17..20)
+        // from revoked/deleted files so clients do not destructively purge local copies.
+        unsupportedFileIds.push(row.id);
+        continue;
+      }
+      entries.push({
+        fileId: row.id,
+        folderId: row.folder_id,
+        relativePath: relPath,
+        fileName: row.name,
+        version: String(row.version),
+        sha256: row.content_sha256.toLowerCase(),
+        sizeBytes: Number(row.size_bytes),
+        mimeType: row.mime_type,
+        updatedAt: row.updated_at.toISOString(),
+      });
+    }
+  }
+
+  return {
+    tenantId: user.tenantId,
+    principalId: user.id,
+    rootFolderId: input.folderId,
+    authzEpoch,
+    currentSeq,
+    purgedBeforeSeq,
+    hasMore,
+    nextCursor,
+    entries,
+    unsupportedFileIds,
+  };
+}
+
+export type SyncDeltaChange =
+  | {
+      seq: number;
+      action: 'upsert';
+      fileId: string;
+      relativePath: string;
+      version: string;
+      sha256: string;
+      sizeBytes: number;
+      mimeType: string;
+      updatedAt: string;
+    }
+  | {
+      seq: number;
+      action: 'delete';
+      fileId: string;
+      relativePath: null;
+    };
+
+export interface SyncDeltaResult {
+  tenantId: string;
+  principalId: string;
+  resetRequired: boolean;
+  authzEpoch: string;
+  currentSeq: number;
+  purgedBeforeSeq: number;
+  nextSeq: number;
+  hasMore: boolean;
+  changes: SyncDeltaChange[];
+}
+
+export async function getSyncDelta(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    folderId: string;
+    sinceSeq: number;
+    clientAuthzEpoch?: string;
+    clientTenantId?: string;
+    clientPrincipalId?: string;
+    limit?: number;
+  }
+): Promise<SyncDeltaResult> {
+  const user = await ensureActiveUser(tx, caller);
+  const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+  if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
+  }
+  if (rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list')) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.list capability required');
+  }
+
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const { currentSeq, purgedBeforeSeq } = await getSyncWatermarksInTx(tx, user.tenantId);
+  const sinceSeq = Math.max(0, Math.floor(input.sinceSeq));
+  const limit = Math.min(Math.max(Math.floor(input.limit ?? 200), 1), 500);
+
+  if (
+    sinceSeq < purgedBeforeSeq ||
+    sinceSeq > currentSeq ||
+    (input.clientAuthzEpoch !== undefined && input.clientAuthzEpoch !== authzEpoch) ||
+    (input.clientTenantId !== undefined && input.clientTenantId !== user.tenantId) ||
+    (input.clientPrincipalId !== undefined && input.clientPrincipalId !== user.id)
+  ) {
+    return {
+      tenantId: user.tenantId,
+      principalId: user.id,
+      resetRequired: true,
+      authzEpoch,
+      currentSeq,
+      purgedBeforeSeq,
+      nextSeq: currentSeq,
+      hasMore: false,
+      changes: [],
+    };
+  }
+
+  if (sinceSeq === currentSeq) {
+    return {
+      tenantId: user.tenantId,
+      principalId: user.id,
+      resetRequired: false,
+      authzEpoch,
+      currentSeq,
+      purgedBeforeSeq,
+      nextSeq: currentSeq,
+      hasMore: false,
+      changes: [],
+    };
+  }
+
+  const rows = await tx
+    .selectFrom('sync_changes')
+    .select(['seq', 'entity_type', 'entity_id', 'folder_id', 'action', 'payload_json'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('seq', '>', String(sinceSeq))
+    .orderBy('seq', 'asc')
+    .limit(limit + 1)
+    .execute();
+
+  const hasMore = rows.length > limit;
+  const pageRows = hasMore ? rows.slice(0, limit) : rows;
+  const { paths: folderPaths, allSubtreeFolderIds } = await buildSubtreeFolderPathMap(
+    tx,
+    user.tenantId,
+    input.folderId
+  );
+  const changes: SyncDeltaChange[] = [];
+  let nextSeq = sinceSeq;
+
+  for (const row of pageRows) {
+    const seqNum = Number(row.seq);
+    if (seqNum > nextSeq) nextSeq = seqNum;
+    if (row.entity_type !== 'file') continue;
+
+    const payload =
+      row.payload_json && typeof row.payload_json === 'object' && !Array.isArray(row.payload_json)
+        ? (row.payload_json as Record<string, unknown>)
+        : null;
+    const previousFolderId =
+      typeof payload?.previousFolderId === 'string' ? payload.previousFolderId : null;
+
+    const fileRow = await tx
+      .selectFrom('files as f')
+      .leftJoin('file_objects as fo', (join) =>
+        join
+          .onRef('fo.tenant_id', '=', 'f.tenant_id')
+          .onRef('fo.file_id', '=', 'f.id')
+          .onRef('fo.file_version', '=', 'f.version')
+      )
+      .select([
+        'f.id',
+        'f.folder_id',
+        'f.name',
+        'f.mime_type',
+        'f.version',
+        'f.deleted_at',
+        'f.upload_state',
+        'f.updated_at',
+        'fo.content_sha256',
+        'fo.size_bytes',
+      ])
+      .where('f.tenant_id', '=', user.tenantId)
+      .where('f.id', '=', row.entity_id)
+      .executeTakeFirst();
+
+    const rowInScope =
+      (row.folder_id !== null && allSubtreeFolderIds.has(row.folder_id)) ||
+      (previousFolderId !== null && allSubtreeFolderIds.has(previousFolderId));
+    const currentInScope =
+      fileRow !== undefined &&
+      fileRow.folder_id !== null &&
+      allSubtreeFolderIds.has(fileRow.folder_id);
+    if (!rowInScope && !currentInScope) {
+      continue;
+    }
+
+    const folderRel = fileRow?.folder_id ? folderPaths.get(fileRow.folder_id) : undefined;
+    const quarantined = fileRow
+      ? await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id)
+      : false;
+    const access =
+      fileRow && folderRel !== undefined && fileRow.deleted_at === null && !quarantined
+        ? await resolveTargetAccess(tx, user, 'file', fileRow.id)
+        : null;
+
+    const relCandidate =
+      fileRow && folderRel !== undefined
+        ? folderRel
+          ? `${folderRel}/${fileRow.name}`
+          : fileRow.name
+        : null;
+    if (
+      fileRow &&
+      folderRel !== undefined &&
+      relCandidate !== null &&
+      isValidSyncRelativePath(relCandidate) &&
+      fileRow.deleted_at === null &&
+      fileRow.upload_state === 'active' &&
+      !quarantined &&
+      fileRow.content_sha256 &&
+      fileRow.size_bytes !== null &&
+      access &&
+      access.exists &&
+      access.deletedAt === null &&
+      access.uploadState === 'active' &&
+      access.accessMode === 'full' &&
+      can(access.capabilities, 'item.download')
+    ) {
+      changes.push({
+        seq: seqNum,
+        action: 'upsert',
+        fileId: fileRow.id,
+        relativePath: relCandidate,
+        version: String(fileRow.version),
+        sha256: fileRow.content_sha256.toLowerCase(),
+        sizeBytes: Number(fileRow.size_bytes),
+        mimeType: fileRow.mime_type,
+        updatedAt: fileRow.updated_at.toISOString(),
+      });
+    } else if (
+      !fileRow ||
+      fileRow.deleted_at !== null ||
+      fileRow.upload_state !== 'active' ||
+      quarantined ||
+      row.action === 'file.deleted' ||
+      row.action === 'file.quarantined' ||
+      (previousFolderId !== null && allSubtreeFolderIds.has(previousFolderId)) ||
+      !currentInScope
+    ) {
+      changes.push({
+        seq: seqNum,
+        action: 'delete',
+        fileId: row.entity_id,
+        relativePath: null,
+      });
+    }
+  }
+
+  return {
+    tenantId: user.tenantId,
+    principalId: user.id,
+    resetRequired: false,
+    authzEpoch,
+    currentSeq,
+    purgedBeforeSeq,
+    nextSeq,
+    hasMore,
+    changes,
+  };
+}
+
+export interface InitSyncUploadInput {
+  folderId: string;
+  relativePath: string;
+  mimeType?: string;
+  expectedFileId?: string | null;
+  expectedVersion?: string | null;
+  expectedSha256: string;
+  totalSizeBytes: number;
+  chunkSizeBytes: number;
+  chunkCount: number;
+  correlationId?: string;
+  actorIp?: string;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+}
+
+export type InitSyncUploadResult =
+  | {
+      status: 'open';
+      sessionId: string;
+      fileId: string | null;
+      targetFolderId: string;
+      chunkSizeBytes: number;
+      chunkCount: number;
+      expiresAt: string;
+    }
+  | {
+      status: 'already_synced';
+      fileId: string;
+      version: string;
+      sha256: string;
+    }
+  | {
+      status: 'conflict';
+      fileId: string;
+      currentVersion: string;
+      currentSha256: string | null;
+    };
+
+export async function initSyncUpload(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: InitSyncUploadInput,
+  boss?: PgBoss
+): Promise<InitSyncUploadResult> {
+  const user = await ensureActiveUser(tx, caller);
+  const parsedPath = validateSyncRelativePath(input.relativePath);
+  const expectedSha256 = input.expectedSha256.trim().toLowerCase();
+  if (!SHA256_LOWER_RE.test(expectedSha256)) {
+    throw new OltpDomainError('INVALID_SHA256', 400, 'expectedSha256 must be 64 lowercase hex chars');
+  }
+  if (
+    !Number.isSafeInteger(input.totalSizeBytes) ||
+    input.totalSizeBytes < 0 ||
+    input.totalSizeBytes > MAX_SYNC_FILE_BYTES
+  ) {
+    throw new OltpDomainError(
+      'INVALID_FILE_SIZE',
+      400,
+      `totalSizeBytes must be 0..${MAX_SYNC_FILE_BYTES}`
+    );
+  }
+  if (
+    !Number.isSafeInteger(input.chunkSizeBytes) ||
+    input.chunkSizeBytes < MIN_SYNC_CHUNK_BYTES ||
+    input.chunkSizeBytes > MAX_SYNC_CHUNK_BYTES
+  ) {
+    throw new OltpDomainError(
+      'INVALID_CHUNK_SIZE',
+      400,
+      `chunkSizeBytes must be ${MIN_SYNC_CHUNK_BYTES}..${MAX_SYNC_CHUNK_BYTES}`
+    );
+  }
+  const requiredChunkCount = Math.max(1, Math.ceil(input.totalSizeBytes / input.chunkSizeBytes));
+  if (
+    !Number.isSafeInteger(input.chunkCount) ||
+    input.chunkCount !== requiredChunkCount ||
+    input.chunkCount > MAX_SYNC_CHUNKS
+  ) {
+    throw new OltpDomainError(
+      'INVALID_CHUNK_COUNT',
+      400,
+      `chunkCount must equal ${requiredChunkCount} (max ${MAX_SYNC_CHUNKS})`
+    );
+  }
+  let expectedVersion: string | null = null;
+  if (input.expectedVersion !== undefined && input.expectedVersion !== null) {
+    if (!/^[1-9][0-9]*$/.test(String(input.expectedVersion))) {
+      throw new OltpDomainError('INVALID_VERSION', 400, 'expectedVersion must be a positive integer');
+    }
+    expectedVersion = String(input.expectedVersion);
+  }
+  let expectedFileId: string | null = null;
+  if (input.expectedFileId !== undefined && input.expectedFileId !== null) {
+    const trimmed = String(input.expectedFileId).trim();
+    if (trimmed.length === 0 || trimmed.length > 128 || CONTROL_CHAR_RE.test(trimmed)) {
+      throw new OltpDomainError('INVALID_FILE_ID', 400, 'expectedFileId must be 1..128 printable chars');
+    }
+    expectedFileId = trimmed;
+  }
+  if (expectedFileId !== null && expectedVersion === null) {
+    throw new OltpDomainError(
+      'INVALID_VERSION',
+      400,
+      'expectedVersion is required when expectedFileId is specified'
+    );
+  }
+
+  const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+  if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
+  }
+
+  // Traverse or create intermediate subfolders under rootFolderId using the DB's
+  // case-folding uniqueness contract (`uq_folders_active_name` on `lower(name)`).
+  let targetFolderId = input.folderId;
+  for (const seg of parsedPath.dirSegments) {
+    const existingSub = await tx
+      .selectFrom('folders')
+      .select(['id', 'name'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('parent_id', '=', targetFolderId)
+      .where(sql<boolean>`lower(name) = lower(${seg})`)
+      .where('deleted_at', 'is', null)
+      .executeTakeFirst();
+    if (existingSub) {
+      if (existingSub.name !== seg) {
+        const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+        if (
+          !parentAccess ||
+          !parentAccess.exists ||
+          parentAccess.deletedAt !== null ||
+          parentAccess.accessMode !== 'full' ||
+          !can(parentAccess.capabilities, 'item.upload_new') ||
+          !can(parentAccess.capabilities, 'item.download')
+        ) {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Forbidden: item.upload_new and item.download capabilities required for sync'
+          );
+        }
+        throw new OltpDomainError(
+          'NAME_CONFLICT',
+          409,
+          'Folder case conflict: a folder with the same case-insensitive name already exists'
+        );
+      }
+      targetFolderId = existingSub.id;
+    } else {
+      const created = await createFolder(
+        tx,
+        {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: input.actorIp,
+          parentId: targetFolderId,
+          name: seg,
+          correlationId: input.correlationId,
+          auditCapacityPolicy: input.auditCapacityPolicy,
+        },
+        boss
+      );
+      targetFolderId = created.folderId;
+    }
+  }
+
+  const matchingFiles = await tx
+    .selectFrom('files')
+    .select(['id', 'version', 'classification', 'mime_type'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('folder_id', '=', targetFolderId)
+    .where('name', '=', parsedPath.fileName)
+    .where('deleted_at', 'is', null)
+    .where('upload_state', '=', 'active')
+    .orderBy('id', 'asc')
+    .execute();
+  const existingFile =
+    (expectedFileId !== null
+      ? matchingFiles.find((f) => f.id === expectedFileId)
+      : undefined) ?? matchingFiles[0];
+
+  const targetAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+  const requiredInitFolderCap = existingFile ? 'item.upload_version' : 'item.upload_new';
+  if (
+    !targetAccess ||
+    !targetAccess.exists ||
+    targetAccess.deletedAt !== null ||
+    targetAccess.accessMode !== 'full' ||
+    !can(targetAccess.capabilities, requiredInitFolderCap) ||
+    !can(targetAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      `Forbidden: ${requiredInitFolderCap} and item.download capabilities required for sync`
+    );
+  }
+
+  if (existingFile) {
+    if (await isFileQuarantinedInTx(tx, user.tenantId, existingFile.id)) {
+      throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined and cannot be modified');
+    }
+    await assertNotNativeNoteTargetInTx(tx, user.tenantId, existingFile.id, existingFile.mime_type);
+    const fileAccess = await resolveTargetAccess(tx, user, 'file', existingFile.id);
+    if (
+      !fileAccess ||
+      !fileAccess.exists ||
+      fileAccess.accessMode !== 'full' ||
+      !can(fileAccess.capabilities, 'item.upload_version')
+    ) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version capability required on file');
+    }
+
+    const existingObj = await tx
+      .selectFrom('file_objects')
+      .select(['content_sha256'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', existingFile.id)
+      .where('file_version', '=', String(existingFile.version))
+      .executeTakeFirst();
+
+    if (
+      expectedVersion === null ||
+      String(existingFile.version) !== expectedVersion ||
+      (expectedFileId !== null && existingFile.id !== expectedFileId)
+    ) {
+      return {
+        status: 'conflict',
+        fileId: existingFile.id,
+        currentVersion: String(existingFile.version),
+        currentSha256: existingObj?.content_sha256?.toLowerCase() ?? null,
+      };
+    }
+    if (existingObj && existingObj.content_sha256.toLowerCase() === expectedSha256) {
+      return {
+        status: 'already_synced',
+        fileId: existingFile.id,
+        version: String(existingFile.version),
+        sha256: expectedSha256,
+      };
+    }
+  } else if (expectedVersion !== null || expectedFileId !== null) {
+    // Caller expected to update an existing file/version that no longer exists at this path.
+    throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists at expected version');
+  }
+
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const sessionId = crypto.randomUUID();
+  const expiresAt = new Date(Date.now() + SYNC_SESSION_TTL_MS);
+  const mimeType =
+    input.mimeType && input.mimeType.trim().length > 0 && input.mimeType.length <= 128
+      ? input.mimeType.trim()
+      : 'application/octet-stream';
+  if (mimeType === FILES_NOTE_MIME_TYPE) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note MIME type cannot be uploaded via binary sync'
+    );
+  }
+
+  await tx
+    .insertInto('sync_upload_sessions')
+    .values({
+      id: sessionId,
+      tenant_id: user.tenantId,
+      actor_id: user.id,
+      folder_id: targetFolderId,
+      file_id: existingFile?.id ?? null,
+      file_name: parsedPath.fileName,
+      relative_path: parsedPath.normalized,
+      mime_type: mimeType,
+      expected_version: expectedVersion,
+      expected_sha256: expectedSha256,
+      total_size_bytes: String(input.totalSizeBytes),
+      chunk_size_bytes: input.chunkSizeBytes,
+      chunk_count: input.chunkCount,
+      uploaded_chunks_json: {},
+      status: 'open',
+      authz_epoch: authzEpoch,
+      expires_at: expiresAt,
+    })
+    .execute();
+
+  await recordAuditLog(tx, {
+    tenantId: user.tenantId,
+    operationId: crypto.randomUUID(),
+    actorId: user.id,
+    actorEmail: user.email,
+    actorIp: input.actorIp,
+    action: 'sync.upload.initiated',
+    targetType: existingFile ? 'file' : 'folder',
+    targetId: existingFile?.id ?? targetFolderId,
+    status: 'allowed',
+    scopeSnapshot: {
+      tenantId: user.tenantId,
+      targetType: existingFile ? 'file' : 'folder',
+      targetId: existingFile?.id ?? targetFolderId,
+      actorId: user.id,
+      capturedAt: new Date().toISOString(),
+    },
+    correlationId: input.correlationId ?? null,
+    metadata: {
+      sessionId,
+      chunkCount: input.chunkCount,
+      totalSizeBytes: input.totalSizeBytes,
+    },
+  });
+
+  return {
+    status: 'open',
+    sessionId,
+    fileId: existingFile?.id ?? null,
+    targetFolderId,
+    chunkSizeBytes: input.chunkSizeBytes,
+    chunkCount: input.chunkCount,
+    expiresAt: expiresAt.toISOString(),
+  };
+}
+
+function expectedChunkByteLength(totalSizeBytes: number, chunkSizeBytes: number, chunkIndex: number): number {
+  if (totalSizeBytes === 0) return 0;
+  const start = chunkIndex * chunkSizeBytes;
+  return Math.max(0, Math.min(chunkSizeBytes, totalSizeBytes - start));
+}
+
+export async function uploadSyncChunk(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  store: SyncObjectStore,
+  input: {
+    sessionId: string;
+    chunkIndex: number;
+    bytes: Uint8Array;
+    chunkSha256: string;
+  }
+): Promise<{ chunkIndex: number; sha256: string; sizeBytes: number }> {
+  const user = await ensureActiveUser(tx, caller);
+  const session = await tx
+    .selectFrom('sync_upload_sessions')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.sessionId)
+    .forUpdate()
+    .executeTakeFirst();
+  if (!session) {
+    throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Sync upload session not found');
+  }
+  if (session.actor_id !== user.id) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+  }
+  if (session.status !== 'open') {
+    throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is no longer open');
+  }
+  if (session.expires_at.getTime() <= Date.now()) {
+    throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
+  }
+
+  // Serialize upload epoch validation and destination classification read with concurrent
+  // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
+  await lockTenantFolderHierarchy(tx, user.tenantId);
+
+  const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  if (liveEpoch !== session.authz_epoch) {
+    throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
+  }
+
+  const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+  const requiredFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
+  if (
+    !folderAccess ||
+    !folderAccess.exists ||
+    folderAccess.deletedAt !== null ||
+    folderAccess.accessMode !== 'full' ||
+    !can(folderAccess.capabilities, requiredFolderCap) ||
+    !can(folderAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredFolderCap} and item.download capabilities revoked`);
+  }
+  if (session.file_id) {
+    if (await isFileQuarantinedInTx(tx, user.tenantId, session.file_id)) {
+      throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+    }
+    const fileAccess = await resolveTargetAccess(tx, user, 'file', session.file_id);
+    if (
+      !fileAccess ||
+      !fileAccess.exists ||
+      fileAccess.accessMode !== 'full' ||
+      !can(fileAccess.capabilities, 'item.upload_version')
+    ) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version capability revoked on file');
+    }
+  }
+
+  if (
+    !Number.isSafeInteger(input.chunkIndex) ||
+    input.chunkIndex < 0 ||
+    input.chunkIndex >= session.chunk_count
+  ) {
+    throw new OltpDomainError('INVALID_CHUNK_INDEX', 400, 'Chunk index out of bounds');
+  }
+
+  const totalSize = Number(session.total_size_bytes);
+  const expectedLen = expectedChunkByteLength(totalSize, session.chunk_size_bytes, input.chunkIndex);
+  if (input.bytes.byteLength !== expectedLen) {
+    throw new OltpDomainError(
+      'CHUNK_SIZE_MISMATCH',
+      422,
+      `Expected ${expectedLen} bytes for chunk ${input.chunkIndex}, received ${input.bytes.byteLength}`
+    );
+  }
+
+  const providedHash = input.chunkSha256.trim().toLowerCase();
+  if (!SHA256_LOWER_RE.test(providedHash)) {
+    throw new OltpDomainError('INVALID_SHA256', 400, 'chunkSha256 must be 64 lowercase hex chars');
+  }
+  const actualHash = sha256Hex(input.bytes);
+  if (!sha256EqualsConstantTime(actualHash, providedHash)) {
+    throw new OltpDomainError('CHUNK_HASH_MISMATCH', 422, 'Chunk SHA-256 verification failed');
+  }
+
+  const sessionKey = `${user.tenantId}/${session.id}`;
+  const chunkKey = await store.putChunk(sessionKey, input.chunkIndex, input.bytes);
+  const updatedChunks = {
+    ...(session.uploaded_chunks_json ?? {}),
+    [String(input.chunkIndex)]: {
+      chunkKey,
+      sha256: actualHash,
+      sizeBytes: input.bytes.byteLength,
+    },
+  };
+
+  await tx
+    .updateTable('sync_upload_sessions')
+    .set({
+      uploaded_chunks_json: updatedChunks,
+      updated_at: new Date(),
+    })
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', session.id)
+    .execute();
+
+  return {
+    chunkIndex: input.chunkIndex,
+    sha256: actualHash,
+    sizeBytes: input.bytes.byteLength,
+  };
+}
+
+export type CommitSyncUploadResult =
+  | {
+      status: 'committed';
+      fileId: string;
+      relativePath: string;
+      version: string;
+      sha256: string;
+      sizeBytes: number;
+      seq: string;
+    }
+  | {
+      status: 'conflict';
+      fileId: string;
+      currentVersion: string;
+      currentSha256: string | null;
+    };
+
+export async function commitSyncUpload(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  store: SyncObjectStore,
+  boss: PgBoss | undefined,
+  input: {
+    sessionId: string;
+    correlationId?: string;
+    actorIp?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  }
+): Promise<{
+  result: CommitSyncUploadResult;
+  cleanupSessionKey: string | null;
+  writtenObjectKey?: string;
+}> {
+  const user = await ensureActiveUser(tx, caller);
+  const session = await tx
+    .selectFrom('sync_upload_sessions')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.sessionId)
+    .forUpdate()
+    .executeTakeFirst();
+  if (!session) {
+    throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Sync upload session not found');
+  }
+  if (session.actor_id !== user.id) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+  }
+  if (session.status !== 'open') {
+    throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is no longer open');
+  }
+  if (session.expires_at.getTime() <= Date.now()) {
+    throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
+  }
+
+  // Serialize upload epoch validation and destination classification read with concurrent
+  // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
+  await lockTenantFolderHierarchy(tx, user.tenantId);
+
+  const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  if (liveEpoch !== session.authz_epoch) {
+    throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
+  }
+
+  const folderRow = await tx
+    .selectFrom('folders')
+    .select(['id', 'classification', 'deleted_at'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', session.folder_id)
+    .executeTakeFirst();
+  if (!folderRow || folderRow.deleted_at !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
+  }
+  const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+  const requiredCommitFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
+  if (
+    !folderAccess ||
+    !folderAccess.exists ||
+    folderAccess.accessMode !== 'full' ||
+    !can(folderAccess.capabilities, requiredCommitFolderCap) ||
+    !can(folderAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCommitFolderCap} and item.download capabilities revoked`);
+  }
+
+  const chunksMap = session.uploaded_chunks_json ?? {};
+  const chunkParts: Uint8Array[] = [];
+  let assembledLen = 0;
+  for (let i = 0; i < session.chunk_count; i++) {
+    const entry = chunksMap[String(i)];
+    if (!entry) {
+      throw new OltpDomainError('MISSING_CHUNK', 400, `Chunk ${i} has not been uploaded`);
+    }
+    const bytes = await store.getChunk(entry.chunkKey);
+    if (!bytes) {
+      throw new OltpDomainError('MISSING_CHUNK', 409, `Chunk ${i} storage object missing`);
+    }
+    if (!sha256EqualsConstantTime(sha256Hex(bytes), entry.sha256)) {
+      throw new OltpDomainError('CHUNK_HASH_MISMATCH', 422, `Stored chunk ${i} failed integrity check`);
+    }
+    chunkParts.push(bytes);
+    assembledLen += bytes.byteLength;
+  }
+
+  const totalSize = Number(session.total_size_bytes);
+  if (assembledLen !== totalSize) {
+    throw new OltpDomainError('FILE_SIZE_MISMATCH', 422, 'Assembled size does not match session totalSizeBytes');
+  }
+
+  const assembled = Buffer.concat(chunkParts.map((p) => Buffer.from(p.buffer, p.byteOffset, p.byteLength)), totalSize);
+  const actualSha = sha256Hex(assembled);
+  if (!sha256EqualsConstantTime(actualSha, session.expected_sha256)) {
+    throw new OltpDomainError('FILE_HASH_MISMATCH', 422, 'Assembled file SHA-256 mismatch');
+  }
+
+  const now = new Date();
+  const cleanupSessionKey = `${user.tenantId}/${session.id}`;
+
+  // Serialize concurrent commits targeting the same (tenant, folder, file_name) path so
+  // two absent-row `FOR UPDATE` lookups cannot both insert duplicate active files.
+  const pathLockKey = `${user.tenantId}:${session.folder_id}:${session.file_name}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${pathLockKey}, 0))`.execute(tx);
+
+  // Re-check target file with row lock to serialize concurrent sync commits.
+  const currentFile = session.file_id
+    ? await tx
+        .selectFrom('files')
+        .select(['id', 'folder_id', 'name', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', session.file_id)
+        .forUpdate()
+        .executeTakeFirst()
+    : await tx
+        .selectFrom('files')
+        .select(['id', 'folder_id', 'name', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('folder_id', '=', session.folder_id)
+        .where('name', '=', session.file_name)
+        .where('deleted_at', 'is', null)
+        .where('upload_state', '=', 'active')
+        .forUpdate()
+        .executeTakeFirst();
+
+  if (session.file_id && !currentFile) {
+    throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists');
+  }
+  if (currentFile && (currentFile.deleted_at !== null || currentFile.upload_state !== 'active')) {
+    throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file is no longer active');
+  }
+  if (
+    session.file_id &&
+    currentFile &&
+    (currentFile.folder_id !== session.folder_id || currentFile.name !== session.file_name)
+  ) {
+    // Target file moved/renamed away between init and commit; report conflict against any
+    // replacement occupant at the path (or the moved file itself) so caller preserves edits.
+    const occupant = await tx
+      .selectFrom('files')
+      .select(['id', 'version'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('folder_id', '=', session.folder_id)
+      .where('name', '=', session.file_name)
+      .where('deleted_at', 'is', null)
+      .where('upload_state', '=', 'active')
+      .forUpdate()
+      .executeTakeFirst();
+    const conflictTarget = occupant ?? currentFile;
+    const conflictObj = await tx
+      .selectFrom('file_objects')
+      .select('content_sha256')
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', conflictTarget.id)
+      .where('file_version', '=', String(conflictTarget.version))
+      .executeTakeFirst();
+    await tx
+      .updateTable('sync_upload_sessions')
+      .set({ status: 'aborted', updated_at: now })
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', session.id)
+      .execute();
+    return {
+      result: {
+        status: 'conflict',
+        fileId: conflictTarget.id,
+        currentVersion: String(conflictTarget.version),
+        currentSha256: conflictObj?.content_sha256?.toLowerCase() ?? null,
+      },
+      cleanupSessionKey,
+    };
+  }
+
+  if (session.mime_type === FILES_NOTE_MIME_TYPE) {
+    throw new OltpDomainError(
+      'NOTE_BINARY_SYNC_UNSUPPORTED',
+      409,
+      'Native note MIME type cannot be committed via binary sync'
+    );
+  }
+
+  if (currentFile) {
+    if (await isFileQuarantinedInTx(tx, user.tenantId, currentFile.id)) {
+      throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+    }
+    await assertNotNativeNoteTargetInTx(tx, user.tenantId, currentFile.id, currentFile.mime_type);
+    const fileAccess = await resolveTargetAccess(tx, user, 'file', currentFile.id);
+    if (
+      !fileAccess ||
+      !fileAccess.exists ||
+      fileAccess.accessMode !== 'full' ||
+      !can(fileAccess.capabilities, 'item.upload_version')
+    ) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version capability revoked on file');
+    }
+    const currentObj = await tx
+      .selectFrom('file_objects')
+      .select('content_sha256')
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', currentFile.id)
+      .where('file_version', '=', String(currentFile.version))
+      .executeTakeFirst();
+
+    if (
+      session.expected_version === null ||
+      String(currentFile.version) !== String(session.expected_version)
+    ) {
+      await tx
+        .updateTable('sync_upload_sessions')
+        .set({ status: 'aborted', updated_at: now })
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', session.id)
+        .execute();
+      return {
+        result: {
+          status: 'conflict',
+          fileId: currentFile.id,
+          currentVersion: String(currentFile.version),
+          currentSha256: currentObj?.content_sha256?.toLowerCase() ?? null,
+        },
+        cleanupSessionKey,
+      };
+    }
+  } else if (session.expected_version !== null) {
+    throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists');
+  }
+
+  // Fail closed on audit capacity BEFORE materializing the full-file object on disk.
+  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
+
+  const fileId = currentFile?.id ?? crypto.randomUUID();
+  const nextVersion = currentFile ? (BigInt(currentFile.version) + 1n).toString() : '1';
+  const classification: ClassificationLabel = currentFile?.classification ?? folderRow.classification;
+  const objectKey = `${user.tenantId}/${fileId}/v${nextVersion}/${actualSha}.bin`;
+
+  await store.putObject(objectKey, assembled);
+
+  try {
+    if (currentFile) {
+      await tx
+        .updateTable('files')
+        .set({
+          mime_type: session.mime_type,
+          size_bytes: String(totalSize),
+          version: nextVersion,
+          updated_by: user.id,
+          updated_at: now,
+        })
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', fileId)
+        .execute();
+    } else {
+      await tx
+        .insertInto('files')
+        .values({
+          id: fileId,
+          tenant_id: user.tenantId,
+          folder_id: session.folder_id,
+          name: session.file_name,
+          extension: inferExtension(session.file_name),
+          mime_type: session.mime_type,
+          size_bytes: String(totalSize),
+          upload_state: 'active',
+          classification,
+          current_version_id: null,
+          version: nextVersion,
+          created_by: user.id,
+          updated_by: user.id,
+          deleted_at: null,
+        })
+        .execute();
+    }
+
+    await tx
+      .insertInto('file_objects')
+      .values({
+        tenant_id: user.tenantId,
+        file_id: fileId,
+        file_version: nextVersion,
+        object_key: objectKey,
+        content_sha256: actualSha,
+        size_bytes: String(totalSize),
+        created_by: user.id,
+      })
+      .execute();
+
+    await lockTenantSyncFeed(tx, user.tenantId);
+
+    const changeRow = await tx
+      .insertInto('sync_changes')
+      .values({
+        tenant_id: user.tenantId,
+        entity_type: 'file',
+        entity_id: fileId,
+        folder_id: session.folder_id,
+        action: 'file.synced',
+        payload_json: {
+          version: nextVersion,
+          sha256: actualSha,
+          sizeBytes: totalSize,
+        },
+      })
+      .returning('seq')
+      .executeTakeFirstOrThrow();
+
+    await tx
+      .updateTable('sync_upload_sessions')
+      .set({
+        file_id: fileId,
+        status: 'committed',
+        updated_at: now,
+      })
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', session.id)
+      .execute();
+
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = scopeForFile(user.tenantId, fileId, user.id, classification);
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'sync.upload.committed',
+      targetType: 'file',
+      targetId: fileId,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        sessionId: session.id,
+        version: nextVersion,
+        sizeBytes: totalSize,
+        sha256: actualSha,
+        seq: String(changeRow.seq),
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'sync.file.uploaded',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          fileId,
+          version: nextVersion,
+          sizeBytes: totalSize,
+          sha256: actualSha,
+          status: 'allowed',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+
+    return {
+      result: {
+        status: 'committed',
+        fileId,
+        relativePath: session.relative_path,
+        version: nextVersion,
+        sha256: actualSha,
+        sizeBytes: totalSize,
+        seq: String(changeRow.seq),
+      },
+      cleanupSessionKey,
+      writtenObjectKey: objectKey,
+    };
+  } catch (err) {
+    await store.deleteObject(objectKey).catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function downloadSyncChunk(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  store: SyncObjectStore,
+  input: {
+    fileId: string;
+    expectedVersion?: string;
+    offset: number;
+    length: number;
+    contentInspector?: SyncContentInspector;
+    correlationId?: string;
+    actorIp?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<{
+  bytes: Uint8Array;
+  totalSizeBytes: number;
+  fileVersion: string;
+  fileSha256: string;
+  chunkSha256: string;
+  mimeType: string;
+}> {
+  const user = await ensureActiveUser(tx, caller);
+  const fileRow = await tx
+    .selectFrom('files')
+    .select(['id', 'name', 'version', 'mime_type', 'classification', 'deleted_at', 'upload_state'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .executeTakeFirst();
+  if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+    throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+  }
+
+  const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+  if (
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null ||
+    access.uploadState !== 'active' ||
+    access.accessMode !== 'full' ||
+    !can(access.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.download capability required');
+  }
+  if (await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id)) {
+    throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined and cannot be synced');
+  }
+  if (
+    input.expectedVersion !== undefined &&
+    String(fileRow.version) !== String(input.expectedVersion)
+  ) {
+    throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'File version changed');
+  }
+
+  const objRow = await tx
+    .selectFrom('file_objects')
+    .select(['object_key', 'content_sha256', 'size_bytes'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileRow.id)
+    .where('file_version', '=', String(fileRow.version))
+    .executeTakeFirst();
+  if (!objRow) {
+    throw new OltpDomainError('FILE_OBJECT_NOT_FOUND', 404, 'No stored object for file version');
+  }
+
+  const totalSizeBytes = Number(objRow.size_bytes);
+  if (
+    !Number.isSafeInteger(input.offset) ||
+    input.offset < 0 ||
+    input.offset > totalSizeBytes
+  ) {
+    throw new OltpDomainError('INVALID_RANGE', 400, 'Chunk offset out of bounds');
+  }
+  if (
+    !Number.isSafeInteger(input.length) ||
+    input.length < 0 ||
+    input.length > MAX_SYNC_CHUNK_BYTES
+  ) {
+    throw new OltpDomainError(
+      'INVALID_RANGE',
+      400,
+      `Chunk length must be 0..${MAX_SYNC_CHUNK_BYTES}`
+    );
+  }
+
+  // Derive required content inspection policy identically to `delivery-repository.ts` (`SEC-10`/`SEC-12`).
+  const activeDlpRows = await tx
+    .selectFrom('dlp_rules')
+    .select(['id', 'name', 'pattern', 'action'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('enabled', '=', true)
+    .where('deleted_at', 'is', null)
+    .execute();
+  const hasBlockingCustomRule = activeDlpRows.some(
+    (r) => r.action === 'block' || r.action === 'quarantine'
+  );
+  const requiresInspection = fileRow.classification === 'confidential' || hasBlockingCustomRule;
+
+  let bytes: Uint8Array;
+  if (requiresInspection) {
+    for (const rule of activeDlpRows) {
+      const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
+      if (isBlocking && (rule.pattern.trim().length === 0 || rule.pattern.length > 120)) {
+        throw new OltpDomainError(
+          'UNSUPPORTED_DLP_RULE',
+          422,
+          'Active blocking DLP rule cannot be enforced during sync'
+        );
+      }
+    }
+    if (!input.contentInspector) {
+      throw new OltpDomainError(
+        'CONTENT_INSPECTION_UNAVAILABLE',
+        503,
+        'Required content inspection is not configured; sync delivery refused fail-closed'
+      );
+    }
+
+    const inspector = input.contentInspector;
+    const bucket = getSyncInspectionBucket(store, inspector);
+    const inspectionKey = buildSyncInspectionCacheKey({
+      tenantId: user.tenantId,
+      objectKey: objRow.object_key,
+      contentSha256: objRow.content_sha256,
+      totalSizeBytes,
+      fileName: fileRow.name,
+      mimeType: fileRow.mime_type,
+      classification: fileRow.classification,
+      dlpRules: activeDlpRows,
+    });
+    const nowMs = Date.now();
+    const cached = bucket.entries.get(inspectionKey);
+    let verdict: SyncInspectionVerdict;
+    let inspectedFullBytes: Uint8Array | null = null;
+
+    if (cached && cached.expiresAt > nowMs) {
+      verdict = cached.verdict;
+    } else {
+      if (cached) {
+        bucket.entries.delete(inspectionKey);
+      }
+      const existingInflight = bucket.inflight.get(inspectionKey);
+      if (existingInflight) {
+        verdict = await existingInflight;
+      } else {
+        const runInspection = (async (): Promise<SyncInspectionVerdict> => {
+          const fullBytes = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
+          if (!fullBytes || fullBytes.byteLength !== totalSizeBytes) {
+            throw new OltpDomainError(
+              'OBJECT_NOT_FOUND',
+              404,
+              'Stored object missing or truncated in sync store'
+            );
+          }
+          if (!sha256EqualsConstantTime(sha256Hex(fullBytes), objRow.content_sha256)) {
+            throw new OltpDomainError(
+              'OBJECT_INTEGRITY_ERROR',
+              500,
+              'Stored object failed SHA-256 verification'
+            );
+          }
+          let result: SyncInspectionVerdict;
+          try {
+            result = await inspector.inspect({
+              tenantId: user.tenantId,
+              fileId: fileRow.id,
+              fileVersion: String(fileRow.version),
+              fileName: fileRow.name,
+              mimeType: fileRow.mime_type,
+              classification: fileRow.classification,
+              bytes: fullBytes,
+              dlpRules: activeDlpRows,
+            });
+          } catch {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Required content inspection failed; sync delivery refused fail-closed'
+            );
+          }
+          inspectedFullBytes = fullBytes;
+          if (bucket.entries.size >= SYNC_INSPECTION_CACHE_MAX_ENTRIES) {
+            const oldestKey = bucket.entries.keys().next().value;
+            if (oldestKey !== undefined) {
+              bucket.entries.delete(oldestKey);
+            }
+          }
+          bucket.entries.set(inspectionKey, {
+            verdict: result,
+            expiresAt: Date.now() + SYNC_INSPECTION_CACHE_TTL_MS,
+          });
+          return result;
+        })();
+
+        bucket.inflight.set(inspectionKey, runInspection);
+        try {
+          verdict = await runInspection;
+        } finally {
+          if (bucket.inflight.get(inspectionKey) === runInspection) {
+            bucket.inflight.delete(inspectionKey);
+          }
+        }
+      }
+    }
+
+    if (!verdict.allowed) {
+      throw new OltpDomainError(
+        verdict.code ?? 'DLP_BLOCKED',
+        403,
+        verdict.message ?? 'File blocked by required content inspection policy'
+      );
+    }
+
+    const expectedSliceLen = Math.min(input.length, totalSizeBytes - input.offset);
+    if (inspectedFullBytes !== null) {
+      const full: Uint8Array = inspectedFullBytes;
+      bytes = full.subarray(input.offset, input.offset + expectedSliceLen);
+    } else {
+      const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
+      if (!slice || slice.byteLength !== expectedSliceLen) {
+        throw new OltpDomainError(
+          'OBJECT_NOT_FOUND',
+          404,
+          'Stored object missing or truncated in sync store'
+        );
+      }
+      bytes = slice;
+    }
+  } else {
+    const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
+    if (!slice) {
+      throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored object missing from sync store');
+    }
+    bytes = slice;
+  }
+
+  // Always enforce the tenant's audit backlog capacity policy before exposing sync bytes,
+  // even when chunk-level audit emission is deduplicated within the short window below.
+  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy, 'retraced');
+
+  const fileVersion = String(fileRow.version);
+  const auditDedupKey = `sync-dl-audit:${user.tenantId}:${user.id}:${fileRow.id}:${fileVersion}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${auditDedupKey}, 0))`.execute(tx);
+  const existingAudit = await sql<{ id: string }>`
+    SELECT id
+    FROM audit_logs
+    WHERE tenant_id = ${user.tenantId}
+      AND actor_id = ${user.id}
+      AND action = 'sync.download.allowed'
+      AND target_type = 'file'
+      AND target_id = ${fileRow.id}
+      AND metadata_json->>'fileVersion' = ${fileVersion}
+      AND created_at >= now() - interval '60 seconds'
+    LIMIT 1
+  `.execute(tx);
+  if (existingAudit.rows.length === 0) {
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = scopeForFile(
+      user.tenantId,
+      fileRow.id,
+      user.id,
+      fileRow.classification
+    );
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'sync.download.allowed',
+      targetType: 'file',
+      targetId: fileRow.id,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        fileVersion,
+        totalSizeBytes,
+        offset: input.offset,
+        length: bytes.byteLength,
+        sha256: objRow.content_sha256.toLowerCase(),
+        inspectionRequired: requiresInspection,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'sync.file.downloaded',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          fileId: fileRow.id,
+          fileVersion,
+          totalSizeBytes,
+          status: 'allowed',
+          stage: 'sync_download',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+  }
+
+  return {
+    bytes,
+    totalSizeBytes,
+    fileVersion,
+    fileSha256: objRow.content_sha256.toLowerCase(),
+    chunkSha256: sha256Hex(bytes),
+    mimeType: fileRow.mime_type,
+  };
+}

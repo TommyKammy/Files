@@ -31,8 +31,8 @@ jobs:
       - name: Run tests
         run: cargo test --manifest-path services/content-engine/Cargo.toml --workspace --locked
 
-      - name: Build Rust Data Plane Gateway binary
-        run: cargo build --manifest-path services/content-engine/Cargo.toml --bin files-data-plane-gateway --locked
+      - name: Build Rust Data Plane Gateway & files-sync binaries
+        run: cargo build --manifest-path services/content-engine/Cargo.toml --bin files-data-plane-gateway --bin files-sync --locked
 
       - name: Setup Node for schema & SBOM checks
         uses: actions/setup-node@v4
