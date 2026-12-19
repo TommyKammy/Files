@@ -75,6 +75,7 @@ describe.skipIf(!ADMIN_URL)(
           '0004_audit_observability',
           '0005_files_notes',
           '0006_draflow_governance_workflows',
+          '0007_data_plane_delivery',
         ]);
       }
 
@@ -134,8 +135,8 @@ describe.skipIf(!ADMIN_URL)(
            AND c.relkind = 'r'
            AND c.relname NOT LIKE 'kysely_migration%'
       `);
-      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003) + 3 Files Notes tables (0005) + 7 Draflow governance workflow tables (0006), all FORCE RLS.
-      expect(rlsFlags.rows.length).toBe(28);
+      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003) + 3 Files Notes tables (0005) + 7 Draflow governance workflow tables (0006) + 1 data plane delivery table (0007), all FORCE RLS.
+      expect(rlsFlags.rows.length).toBe(29);
       for (const row of rlsFlags.rows) {
         expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
         expect(row.relforcerowsecurity, `${row.relname} must FORCE RLS`).toBe(true);

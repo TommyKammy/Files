@@ -1,0 +1,255 @@
+//! Axum router for `files-data-plane-gateway`.
+
+use crate::object_store::ObjectStore;
+use crate::pipeline::{deliver_authorized_object, DeliveryError, DeliveryParams};
+use crate::reauthz::ReauthzClient;
+use crate::ticket::DeliveryIntent;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use files_content_engine_contracts::{
+    sanitize_correlation_id, ApiErrorResponse, DlpOutcome, SCHEMA_VERSION,
+};
+use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+
+pub const SERVICE_NAME: &str = "files-data-plane-gateway";
+pub const CORRELATION_ID_HEADER: &str = "x-correlation-id";
+static CORR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+pub struct GatewayState {
+    pub ticket_secret: Arc<Vec<u8>>,
+    pub max_object_bytes: u64,
+    pub reauthz: Arc<dyn ReauthzClient>,
+    pub object_store: Arc<dyn ObjectStore>,
+    pub concurrency: Arc<Semaphore>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayCapabilities {
+    reauthz: bool,
+    dlp: bool,
+    watermark: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GatewayHealthResponse {
+    schema_version: u32,
+    service: &'static str,
+    status: &'static str,
+    capabilities: GatewayCapabilities,
+}
+
+fn next_correlation_id() -> String {
+    let seq = CORR_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("dp-{seq:016x}")
+}
+
+fn resolve_corr_id(headers: &HeaderMap) -> String {
+    let raw = headers
+        .get(CORRELATION_ID_HEADER)
+        .and_then(|v| v.to_str().ok());
+    sanitize_correlation_id(raw).unwrap_or_else(next_correlation_id)
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn dlp_outcome_label(outcome: DlpOutcome) -> &'static str {
+    match outcome {
+        DlpOutcome::Allow => "allow",
+        DlpOutcome::Alert => "alert",
+        DlpOutcome::Escalate => "escalate",
+        DlpOutcome::Blocked => "blocked",
+        DlpOutcome::Uninspected => "uninspected",
+    }
+}
+
+fn safe_ascii_filename(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(128)
+        .collect();
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "file.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn error_into_response(err: DeliveryError, corr_id: String) -> Response {
+    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = ApiErrorResponse::new(err.code, err.message, corr_id.clone());
+    let mut resp = (status, Json(body)).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&corr_id) {
+        headers.insert(HeaderName::from_static(CORRELATION_ID_HEADER), val);
+    }
+    if let Some(outcome) = err.dlp_outcome {
+        headers.insert(
+            HeaderName::from_static("x-files-dlp-outcome"),
+            HeaderValue::from_static(dlp_outcome_label(outcome)),
+        );
+    }
+    if let Some(count) = err.dlp_match_count {
+        if let Ok(val) = HeaderValue::from_str(&count.to_string()) {
+            headers.insert(HeaderName::from_static("x-files-dlp-match-count"), val);
+        }
+    }
+    resp
+}
+
+async fn handle_health() -> Json<GatewayHealthResponse> {
+    Json(GatewayHealthResponse {
+        schema_version: SCHEMA_VERSION,
+        service: SERVICE_NAME,
+        status: "ok",
+        capabilities: GatewayCapabilities {
+            reauthz: true,
+            dlp: true,
+            watermark: true,
+        },
+    })
+}
+
+async fn execute_delivery(state: GatewayState, headers: HeaderMap, raw_ticket: String) -> Response {
+    let corr_id = resolve_corr_id(&headers);
+    let Ok(_permit) = state.concurrency.clone().try_acquire_owned() else {
+        return error_into_response(
+            DeliveryError {
+                status: 429,
+                code: "OVERLOADED".to_string(),
+                message: "gateway concurrency limit reached".to_string(),
+                dlp_outcome: None,
+                dlp_match_count: None,
+            },
+            corr_id,
+        );
+    };
+
+    match deliver_authorized_object(DeliveryParams {
+        raw_ticket: raw_ticket.trim(),
+        ticket_secret: &state.ticket_secret,
+        now_unix_secs: unix_now_secs(),
+        correlation_id: corr_id.clone(),
+        max_object_bytes: state.max_object_bytes,
+        reauthz: state.reauthz.as_ref(),
+        object_store: state.object_store.as_ref(),
+    })
+    .await
+    {
+        Ok(delivered) => {
+            let disposition_kind = match delivered.intent {
+                DeliveryIntent::Preview => "inline",
+                DeliveryIntent::Download => "attachment",
+            };
+            let safe_name = safe_ascii_filename(&delivered.file_name);
+            let mut resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, delivered.mime_type)
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("{disposition_kind}; filename=\"{safe_name}\""),
+                )
+                .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                .header(
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox",
+                )
+                .header(header::CACHE_CONTROL, "private, no-store")
+                .header(CORRELATION_ID_HEADER, &corr_id)
+                .header("x-files-source-sha256", delivered.source_sha256)
+                .header("x-files-delivered-sha256", delivered.delivered_sha256)
+                .header(
+                    "x-files-dlp-outcome",
+                    dlp_outcome_label(delivered.dlp_outcome),
+                )
+                .header(
+                    "x-files-dlp-match-count",
+                    delivered.dlp_match_count.to_string(),
+                )
+                .header(
+                    "x-files-watermarked",
+                    if delivered.watermarked {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                )
+                .body(Body::from(delivered.bytes))
+                .expect("valid delivery response");
+            resp.headers_mut().remove(header::SERVER);
+            resp
+        }
+        Err(err) => error_into_response(err, corr_id),
+    }
+}
+
+async fn handle_delivery_bearer(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
+    let corr_id = resolve_corr_id(&headers);
+    let Some(ticket) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+    else {
+        return error_into_response(
+            DeliveryError {
+                status: 401,
+                code: "MISSING_TICKET".to_string(),
+                message: "Authorization Bearer delivery ticket is required".to_string(),
+                dlp_outcome: None,
+                dlp_match_count: None,
+            },
+            corr_id,
+        );
+    };
+
+    execute_delivery(state, headers, ticket).await
+}
+
+async fn handle_delivery_path(
+    State(state): State<GatewayState>,
+    Path(ticket): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    execute_delivery(state, headers, ticket).await
+}
+
+pub fn build_gateway_router(state: GatewayState) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/v1/delivery", get(handle_delivery_bearer))
+        .route("/v1/delivery/{ticket}", get(handle_delivery_path))
+        .with_state(state)
+}

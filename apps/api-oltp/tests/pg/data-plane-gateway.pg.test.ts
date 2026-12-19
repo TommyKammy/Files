@@ -1,0 +1,681 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { serve } from '@hono/node-server';
+import { Pool } from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createOltpApp } from '../../src/app.js';
+import {
+  createOltpDb,
+  withTenantTransaction,
+  type OltpDbHandle,
+} from '../../src/db/connection.js';
+import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
+import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
+import { createFolder } from '../../src/repositories/folder-repository.js';
+
+const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
+const APP_ROLE = 'files_app_dataplane';
+const APP_PASSWORD = `app_${crypto.randomBytes(12).toString('hex')}`;
+const TICKET_SECRET = `dp_ticket_${crypto.randomBytes(24).toString('hex')}`;
+const INTERNAL_TOKEN = `dp_internal_${crypto.randomBytes(24).toString('hex')}`;
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..');
+const DEFAULT_GW_BIN = path.join(
+  REPO_ROOT,
+  'services/content-engine/target/debug/files-data-plane-gateway'
+);
+const GW_BIN = process.env.DATA_PLANE_GATEWAY_BIN?.trim() || DEFAULT_GW_BIN;
+const HAS_GW_BIN = fs.existsSync(GW_BIN);
+
+function buildRoleUrl(adminUrl: string, roleName: string, password: string): string {
+  const url = new URL(adminUrl);
+  url.username = roleName;
+  url.password = password;
+  return url.toString();
+}
+
+function sha256Hex(buf: Buffer | Uint8Array): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function buildMinimalPdf(bodyText: string): Buffer {
+  const stream = `BT /F1 12 Tf 72 720 Td (${bodyText}) Tj ET\n`;
+  const objs = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n',
+    `4 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}endstream\nendobj\n`,
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+  ];
+  const parts: Buffer[] = [Buffer.from('%PDF-1.4\n', 'ascii')];
+  let offset = parts[0]!.length;
+  const offsets: number[] = [0];
+  for (const obj of objs) {
+    offsets.push(offset);
+    const b = Buffer.from(obj, 'ascii');
+    parts.push(b);
+    offset += b.length;
+  }
+  const xrefOffset = offset;
+  let xref = `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  xref += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  parts.push(Buffer.from(xref, 'ascii'));
+  return Buffer.concat(parts);
+}
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('failed to allocate port')));
+        return;
+      }
+      const port = addr.port;
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function waitForHealth(url: string, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url);
+      if (res.ok) return;
+    } catch {
+      // Wait and retry
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for ${url}`);
+}
+
+function headersFor(
+  tenantId: string,
+  userId: string,
+  extra?: Record<string, string>
+): Record<string, string> {
+  return {
+    'X-Oltp-Tenant-Id': tenantId,
+    'X-Oltp-User-Id': userId,
+    'Content-Type': 'application/json',
+    ...(extra ?? {}),
+  };
+}
+
+describe.skipIf(!ADMIN_URL)(
+  'Phase 4 Issue 4.2: Rust Data Plane Gateway & OLTP Re-authorization (PG + FORCE RLS)',
+  () => {
+    let adminPool: Pool;
+    let appDbHandle: OltpDbHandle;
+    let objectDir: string;
+
+    beforeAll(async () => {
+      adminPool = new Pool({ connectionString: ADMIN_URL! });
+      await runOltpMigrations(adminPool, { installPgBoss: true });
+      await provisionAppRuntimeRole(adminPool, {
+        roleName: APP_ROLE,
+        password: APP_PASSWORD,
+      });
+      appDbHandle = createOltpDb(buildRoleUrl(ADMIN_URL!, APP_ROLE, APP_PASSWORD));
+      objectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-dp-objs-'));
+    });
+
+    afterAll(async () => {
+      await appDbHandle?.close();
+      await adminPool?.end();
+      if (objectDir) {
+        fs.rmSync(objectDir, { recursive: true, force: true });
+      }
+    });
+
+    it('issues HMAC tickets, enforces FORCE RLS + live revocation + epoch invalidation, and executes live Rust Gateway <-> Node Control Plane E2E', async () => {
+      const tenantA = `tenant-dp-a-${crypto.randomUUID().slice(0, 8)}`;
+      const tenantB = `tenant-dp-b-${crypto.randomUUID().slice(0, 8)}`;
+      const ownerA = 'u-dp-owner-a';
+      const viewerA = 'u-dp-viewer-a';
+      const adminB = 'u-dp-admin-b';
+
+      let folderId = '';
+      let viewerPermId = '';
+      const cleanPdfId = crypto.randomUUID();
+      const piiTxtId = crypto.randomUUID();
+      const opaqueBinId = crypto.randomUUID();
+      const internalTxtId = crypto.randomUUID();
+      const corruptTxtId = crypto.randomUUID();
+      const encPdfId = crypto.randomUUID();
+      const shareGrantId = crypto.randomUUID();
+
+      const cleanPdfBytes = buildMinimalPdf('Board Quarterly Confidential Summary');
+      const piiTxtBytes = Buffer.from('Sensitive customer card 4111-1111-1111-1111 record', 'utf8');
+      const opaqueBinBytes = Buffer.from([0x00, 0x01, 0x02, 0xfe, 0xff, 0x10]);
+      const internalTxtBytes = Buffer.from('Normal internal memo content', 'utf8');
+      const corruptTxtBytes = Buffer.from('original-clean-bytes', 'utf8');
+      const encPdfBytes = Buffer.from('%PDF-1.4\n1 0 obj << /Encrypt 2 0 R >> endobj\n%%EOF\n', 'ascii');
+
+      const writeObj = (relKey: string, content: Buffer) => {
+        const full = path.join(objectDir, relKey);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+
+      const objKeys = {
+        cleanPdf: `${tenantA}/${cleanPdfId}/v1.pdf`,
+        piiTxt: `${tenantA}/${piiTxtId}/v1.txt`,
+        opaqueBin: `${tenantA}/${opaqueBinId}/v1.bin`,
+        internalTxt: `${tenantA}/${internalTxtId}/v1.txt`,
+        corruptTxt: `${tenantA}/${corruptTxtId}/v1.txt`,
+        encPdf: `${tenantA}/${encPdfId}/v1.pdf`,
+      };
+      writeObj(objKeys.cleanPdf, cleanPdfBytes);
+      writeObj(objKeys.piiTxt, piiTxtBytes);
+      writeObj(objKeys.opaqueBin, opaqueBinBytes);
+      writeObj(objKeys.internalTxt, internalTxtBytes);
+      // Write tampered bytes on disk while DB records original SHA-256
+      writeObj(objKeys.corruptTxt, Buffer.from('TAMPERED-DISK-BYTES', 'utf8'));
+      writeObj(objKeys.encPdf, encPdfBytes);
+
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantA, name: 'DataPlane Org A', slug: tenantA })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: ownerA,
+              tenant_id: tenantA,
+              email: 'owner@dpa.test',
+              display_name: 'Owner A',
+              role: 'sys_admin',
+              user_type: 'member',
+            },
+            {
+              id: viewerA,
+              tenant_id: tenantA,
+              email: 'viewer@dpa.test',
+              display_name: 'Viewer A',
+              role: 'member',
+              user_type: 'member',
+            },
+          ])
+          .execute();
+
+        const fld = await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: ownerA,
+          actorEmail: 'owner@dpa.test',
+          parentId: null,
+          name: 'DPDocs',
+          classification: 'internal',
+        });
+        folderId = fld.folderId;
+
+        viewerPermId = crypto.randomUUID();
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: viewerPermId,
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: folderId,
+            grantee_type: 'user',
+            grantee_id: viewerA,
+            role: 'viewer',
+            granted_by: ownerA,
+          })
+          .execute();
+
+        const seedFiles = [
+          {
+            id: cleanPdfId,
+            name: 'board.pdf',
+            ext: 'pdf',
+            mime: 'application/pdf',
+            cls: 'confidential' as const,
+            key: objKeys.cleanPdf,
+            bytes: cleanPdfBytes,
+          },
+          {
+            id: piiTxtId,
+            name: 'pii.txt',
+            ext: 'txt',
+            mime: 'text/plain',
+            cls: 'confidential' as const,
+            key: objKeys.piiTxt,
+            bytes: piiTxtBytes,
+          },
+          {
+            id: opaqueBinId,
+            name: 'blob.bin',
+            ext: 'bin',
+            mime: 'application/octet-stream',
+            cls: 'confidential' as const,
+            key: objKeys.opaqueBin,
+            bytes: opaqueBinBytes,
+          },
+          {
+            id: internalTxtId,
+            name: 'memo.txt',
+            ext: 'txt',
+            mime: 'text/plain',
+            cls: 'internal' as const,
+            key: objKeys.internalTxt,
+            bytes: internalTxtBytes,
+          },
+          {
+            id: corruptTxtId,
+            name: 'corrupt.txt',
+            ext: 'txt',
+            mime: 'text/plain',
+            cls: 'internal' as const,
+            key: objKeys.corruptTxt,
+            bytes: corruptTxtBytes,
+          },
+          {
+            id: encPdfId,
+            name: 'encrypted.pdf',
+            ext: 'pdf',
+            mime: 'application/pdf',
+            cls: 'confidential' as const,
+            key: objKeys.encPdf,
+            bytes: encPdfBytes,
+          },
+        ];
+
+        await tx
+          .insertInto('files')
+          .values(
+            seedFiles.map((f) => ({
+              id: f.id,
+              tenant_id: tenantA,
+              folder_id: folderId,
+              name: f.name,
+              extension: f.ext,
+              mime_type: f.mime,
+              size_bytes: String(f.bytes.length),
+              upload_state: 'active' as const,
+              classification: f.cls,
+              current_version_id: null,
+              version: '1',
+              created_by: ownerA,
+              updated_by: ownerA,
+              deleted_at: null,
+            }))
+          )
+          .execute();
+
+        await tx
+          .insertInto('file_objects')
+          .values(
+            seedFiles.map((f) => ({
+              tenant_id: tenantA,
+              file_id: f.id,
+              file_version: '1',
+              object_key: f.key,
+              content_sha256: sha256Hex(f.bytes),
+              size_bytes: String(f.bytes.length),
+              created_by: ownerA,
+            }))
+          )
+          .execute();
+
+        await tx
+          .insertInto('file_share_grants')
+          .values({
+            id: shareGrantId,
+            tenant_id: tenantA,
+            file_id: internalTxtId,
+            scope: 'internal_link',
+            granted_by: ownerA,
+            approved_by: ownerA,
+            operation_id: crypto.randomUUID(),
+            expires_at: null,
+            revoked_at: null,
+          })
+          .execute();
+      });
+
+      await withTenantTransaction(appDbHandle.db, tenantB, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantB, name: 'DataPlane Org B', slug: tenantB })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values({
+            id: adminB,
+            tenant_id: tenantB,
+            email: 'admin@dpb.test',
+            display_name: 'Admin B',
+            role: 'sys_admin',
+            user_type: 'member',
+          })
+          .execute();
+      });
+
+      const gwPort = await getFreePort();
+      const gwBaseUrl = `http://127.0.0.1:${gwPort}`;
+      const cpPort = await getFreePort();
+      const cpBaseUrl = `http://127.0.0.1:${cpPort}`;
+
+      const app = createOltpApp({
+        db: appDbHandle.db,
+        allowTestHeaderAuth: true,
+        dataPlane: {
+          gatewayBaseUrl: gwBaseUrl,
+          ticketSecret: TICKET_SECRET,
+          internalToken: INTERNAL_TOKEN,
+          ticketTtlSeconds: 60,
+        },
+      });
+
+      const cpServer = serve({ fetch: app.fetch, hostname: '127.0.0.1', port: cpPort });
+      let gwProc: ChildProcess | null = null;
+
+      try {
+        await waitForHealth(`${cpBaseUrl}/health`);
+
+        // Cross-tenant FORCE RLS blocks tenantB from issuing ticket for tenantA file
+        const crossRes = await fetch(`${cpBaseUrl}/v1/oltp/files/${cleanPdfId}/delivery-ticket`, {
+          method: 'POST',
+          headers: headersFor(tenantB, adminB),
+          body: JSON.stringify({ intent: 'preview' }),
+        });
+        expect(crossRes.status).toBe(404);
+
+        // Internal reauthz endpoint rejects invalid/missing bearer token (401)
+        const unauthReauthz = await fetch(`${cpBaseUrl}/v1/oltp/internal/delivery/reauthorize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        expect(unauthReauthz.status).toBe(401);
+
+        // Helper to issue tickets via Control Plane
+        const issueTicket = async (
+          userId: string,
+          fileId: string,
+          intent: 'preview' | 'download',
+          extra?: { shareGrantId?: string }
+        ) => {
+          const res = await fetch(`${cpBaseUrl}/v1/oltp/files/${fileId}/delivery-ticket`, {
+            method: 'POST',
+            headers: headersFor(tenantA, userId),
+            body: JSON.stringify({ intent, ...(extra ?? {}) }),
+          });
+          expect(res.status, `issueTicket ${userId} ${fileId} ${intent}`).toBe(201);
+          return (await res.json()) as { ticket: string; gatewayUrl: string };
+        };
+
+        if (!HAS_GW_BIN) {
+          // When Rust gateway binary is not built (e.g. Node-only oltp-ci job), verify the
+          // Control Plane reauthorize endpoint contract, live revocation, epoch check, and outbox directly.
+          const callReauthz = async (ticketPayload: {
+            jti: string;
+            fileId: string;
+            fileVersion: string;
+            authzEpoch: string;
+            intent: 'preview' | 'download';
+            shareGrantId?: string;
+          }) =>
+            fetch(`${cpBaseUrl}/v1/oltp/internal/delivery/reauthorize`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${INTERNAL_TOKEN}`,
+              },
+              body: JSON.stringify({
+                ticketJti: ticketPayload.jti,
+                tenantId: tenantA,
+                actorId: viewerA,
+                fileId: ticketPayload.fileId,
+                fileVersion: ticketPayload.fileVersion,
+                authzEpoch: ticketPayload.authzEpoch,
+                intent: ticketPayload.intent,
+                shareGrantId: ticketPayload.shareGrantId ?? null,
+              }),
+            });
+
+          const tPdf = await issueTicket(viewerA, cleanPdfId, 'preview');
+          const tPdfDecoded = (await (async () => {
+            const p = tPdf.ticket.split('.')[1]!;
+            return JSON.parse(Buffer.from(p, 'base64url').toString('utf8')) as {
+              jti: string;
+              fileId: string;
+              fileVersion: string;
+              authzEpoch: string;
+              intent: 'preview' | 'download';
+            };
+          })());
+          const allowPdf = await callReauthz(tPdfDecoded);
+          expect(allowPdf.status).toBe(200);
+          const allowPdfBody = (await allowPdf.json()) as {
+            allowed: boolean;
+            inspectionProfile: string;
+            watermarkRequired: boolean;
+          };
+          expect(allowPdfBody.allowed).toBe(true);
+          expect(allowPdfBody.inspectionProfile).toBe('required');
+          expect(allowPdfBody.watermarkRequired).toBe(true);
+
+          const tShare = await issueTicket(viewerA, internalTxtId, 'download', { shareGrantId });
+          const tShareDecoded = JSON.parse(
+            Buffer.from(tShare.ticket.split('.')[1]!, 'base64url').toString('utf8')
+          ) as {
+            jti: string;
+            fileId: string;
+            fileVersion: string;
+            authzEpoch: string;
+            intent: 'preview' | 'download';
+            shareGrantId?: string;
+          };
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            await tx
+              .updateTable('file_share_grants')
+              .set({ revoked_at: new Date() })
+              .where('tenant_id', '=', tenantA)
+              .where('id', '=', shareGrantId)
+              .execute();
+          });
+          expect((await callReauthz(tShareDecoded)).status).toBe(403);
+
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            await tx
+              .updateTable('tenants')
+              .set({ authz_epoch: '99' })
+              .where('id', '=', tenantA)
+              .execute();
+          });
+          expect((await callReauthz(tPdfDecoded)).status).toBe(409);
+
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            const rows = await tx
+              .selectFrom('outbox_events')
+              .selectAll()
+              .where('tenant_id', '=', tenantA)
+              .where('sink', '=', 'retraced')
+              .where('event_type', 'in', ['delivery.ticket.issued', 'file.download', 'file.viewed'])
+              .execute();
+            expect(rows.length).toBeGreaterThanOrEqual(2);
+            for (const row of rows) {
+              const built = buildRetracedEventPayload(row);
+              expect(built.ok, row.event_type).toBe(true);
+            }
+          });
+          return;
+        }
+
+        gwProc = spawn(GW_BIN, [], {
+          env: {
+            ...process.env,
+            DATA_PLANE_BIND_ADDR: `127.0.0.1:${gwPort}`,
+            DATA_PLANE_TICKET_SECRET: TICKET_SECRET,
+            DATA_PLANE_INTERNAL_TOKEN: INTERNAL_TOKEN,
+            DATA_PLANE_REAUTHZ_URL: `${cpBaseUrl}/v1/oltp/internal/delivery/reauthorize`,
+            DATA_PLANE_OBJECT_STORE_DIR: objectDir,
+            DATA_PLANE_REAUTHZ_TIMEOUT_MS: '3000',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        await waitForHealth(`${gwBaseUrl}/health`);
+
+        // 1. AC-19: Confidential PDF preview -> 200 watermarked + CSP + nosniff + exact delivered SHA-256
+        const tCleanPdf = await issueTicket(viewerA, cleanPdfId, 'preview');
+        const pdfResp = await fetch(tCleanPdf.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tCleanPdf.ticket}` },
+        });
+        expect(pdfResp.status).toBe(200);
+        expect(pdfResp.headers.get('x-files-watermarked')).toBe('true');
+        expect(pdfResp.headers.get('x-files-dlp-outcome')).toBe('allow');
+        expect(pdfResp.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+        expect(pdfResp.headers.get('x-content-type-options')).toBe('nosniff');
+        const pdfBuf = Buffer.from(await pdfResp.arrayBuffer());
+        expect(pdfResp.headers.get('x-files-delivered-sha256')).toBe(sha256Hex(pdfBuf));
+        expect(pdfBuf.toString('latin1')).toContain('viewer@dpa.test');
+
+        // 2. Clean internal text download -> 200 unwatermarked, attachment, exact SHA-256
+        const tInternal = await issueTicket(viewerA, internalTxtId, 'download');
+        const dlResp = await fetch(tInternal.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tInternal.ticket}` },
+        });
+        expect(dlResp.status).toBe(200);
+        expect(dlResp.headers.get('x-files-watermarked')).toBe('false');
+        expect(dlResp.headers.get('content-disposition')).toContain('attachment;');
+        const dlBuf = Buffer.from(await dlResp.arrayBuffer());
+        expect(dlBuf).toEqual(internalTxtBytes);
+        expect(dlResp.headers.get('x-files-source-sha256')).toBe(sha256Hex(internalTxtBytes));
+
+        // 3. AC-16: Confidential file with Luhn credit card -> 403 DLP_BLOCKED, 0 bytes, zero raw digits
+        const tPii = await issueTicket(viewerA, piiTxtId, 'preview');
+        const piiResp = await fetch(tPii.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tPii.ticket}` },
+        });
+        expect(piiResp.status).toBe(403);
+        expect(piiResp.headers.get('x-files-dlp-outcome')).toBe('blocked');
+        const piiBody = await piiResp.text();
+        expect(piiBody).toContain('DLP_BLOCKED');
+        expect(piiBody).not.toContain('4111');
+
+        // 4. AC-16: Confidential opaque binary under required DLP -> 422 INSPECTION_REQUIRED_FAILED
+        const tOpaque = await issueTicket(viewerA, opaqueBinId, 'preview');
+        const opaqueResp = await fetch(tOpaque.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tOpaque.ticket}` },
+        });
+        expect(opaqueResp.status).toBe(422);
+        expect(await opaqueResp.text()).toContain('INSPECTION_REQUIRED_FAILED');
+
+        // 5. AC-18: Tampered ticket -> 401; corrupted object SHA-256 -> 502; encrypted PDF watermark -> 422
+        const badTicketResp = await fetch(`${gwBaseUrl}/v1/delivery`, {
+          headers: { Authorization: `Bearer ${tInternal.ticket}tamper` },
+        });
+        expect(badTicketResp.status).toBe(401);
+
+        const tCorrupt = await issueTicket(viewerA, corruptTxtId, 'download');
+        const corruptResp = await fetch(tCorrupt.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tCorrupt.ticket}` },
+        });
+        expect(corruptResp.status).toBe(502);
+        expect(await corruptResp.text()).toContain('INTEGRITY_MISMATCH');
+
+        const tEncPdf = await issueTicket(viewerA, encPdfId, 'preview');
+        const encResp = await fetch(tEncPdf.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tEncPdf.ticket}` },
+        });
+        expect(encResp.status).toBe(422);
+
+        // 6. AC-12: Share grant revoked AFTER ticket issuance -> 403 SHARE_GRANT_REVOKED
+        const tShare = await issueTicket(viewerA, internalTxtId, 'download', { shareGrantId });
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .updateTable('file_share_grants')
+            .set({ revoked_at: new Date() })
+            .where('tenant_id', '=', tenantA)
+            .where('id', '=', shareGrantId)
+            .execute();
+        });
+        const revokedGrantResp = await fetch(tShare.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tShare.ticket}` },
+        });
+        expect(revokedGrantResp.status).toBe(403);
+        expect(await revokedGrantResp.text()).toContain('SHARE_GRANT_REVOKED');
+
+        // 7. AC-12: Tenant authz_epoch changed AFTER ticket issuance -> 409 AUTHZ_EPOCH_STALE
+        const tEpoch = await issueTicket(viewerA, internalTxtId, 'download');
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .updateTable('tenants')
+            .set({ authz_epoch: '99' })
+            .where('id', '=', tenantA)
+            .execute();
+        });
+        const staleEpochResp = await fetch(tEpoch.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tEpoch.ticket}` },
+        });
+        expect(staleEpochResp.status).toBe(409);
+        expect(await staleEpochResp.text()).toContain('AUTHZ_EPOCH_STALE');
+
+        // 8. AC-12: Permission revoked AFTER ticket issuance -> 403 FORBIDDEN
+        const tPerm = await issueTicket(viewerA, internalTxtId, 'download');
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .deleteFrom('permissions')
+            .where('tenant_id', '=', tenantA)
+            .where('id', '=', viewerPermId)
+            .execute();
+        });
+        const revokedPermResp = await fetch(tPerm.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tPerm.ticket}` },
+        });
+        expect(revokedPermResp.status).toBe(403);
+        expect(await revokedPermResp.text()).toContain('FORBIDDEN');
+
+        // Verify all delivery outbox events build cleanly in Retraced with actorId preserved
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          const rows = await tx
+            .selectFrom('outbox_events')
+            .selectAll()
+            .where('tenant_id', '=', tenantA)
+            .where('sink', '=', 'retraced')
+            .where('event_type', 'in', ['delivery.ticket.issued', 'file.download', 'file.viewed'])
+            .execute();
+          expect(rows.length).toBeGreaterThanOrEqual(3);
+          for (const row of rows) {
+            const built = buildRetracedEventPayload(row);
+            expect(built.ok, row.event_type).toBe(true);
+            if (built.ok) {
+              expect(built.payload.actor.id, row.event_type).toBe(viewerA);
+            }
+          }
+        });
+
+        // 9. AC-19: Shut down Control Plane -> Rust Gateway fails closed with 503 REAUTHZ_UNAVAILABLE
+        await new Promise<void>((resolve) => cpServer.close(() => resolve()));
+        const cpDownResp = await fetch(tPerm.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tPerm.ticket}` },
+        });
+        expect(cpDownResp.status).toBe(503);
+        expect(await cpDownResp.text()).toContain('REAUTHZ_UNAVAILABLE');
+      } finally {
+        if (gwProc && !gwProc.killed) {
+          gwProc.kill('SIGTERM');
+          await new Promise<void>((resolve) => gwProc!.once('exit', () => resolve()));
+        }
+        if (cpServer.listening) {
+          await new Promise<void>((resolve) => cpServer.close(() => resolve()));
+        }
+      }
+    });
+  }
+);

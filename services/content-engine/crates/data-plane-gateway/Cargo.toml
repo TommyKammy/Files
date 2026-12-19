@@ -1,0 +1,36 @@
+[package]
+name = "files-data-plane-gateway"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "files_data_plane_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "files-data-plane-gateway"
+path = "src/main.rs"
+
+[dependencies]
+files-content-engine-contracts = { path = "../contracts" }
+files-content-engine-extractor = { path = "../extractor" }
+files-content-engine-dlp = { path = "../dlp-engine" }
+axum.workspace = true
+base64.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
