@@ -1258,5 +1258,131 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       }),
     });
     expect(viewerCaseRes.status).toBe(403);
+
+    // 16. Unsupported formats (e.g. confidential PNG) and truncated/422 extractions return
+    //     per-file 403 refusals so clients defer the single file without stalling the whole root,
+    //     while genuine Content Engine outages still fail closed as 503.
+    const pngFileId = crypto.randomUUID();
+    const pngBytes = Buffer.from('\x89PNG\r\n\x1a\nfake-png', 'latin1');
+    const pngSha = sha256Hex(pngBytes);
+    const pngObjKey = `tenants/${tenantA}/files/${pngFileId}/v1`;
+    await createFsSyncObjectStore(storeDir).putObject(pngObjKey, pngBytes);
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'secret-diagram.png', 'png', 'image/png', $4, 'active', 'confidential', 1, $5, $5)`,
+      [pngFileId, tenantA, rootFolderA, pngBytes.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, '1', $3, $4, $5, $6)`,
+      [tenantA, pngFileId, pngObjKey, pngSha, pngBytes.length, userA]
+    );
+    const unsupportedPngRes = await envInspectorApp.request(
+      `/v1/oltp/sync/files/${pngFileId}/chunks?offset=0&length=${pngBytes.length}`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(unsupportedPngRes.status).toBe(403);
+    expect(((await unsupportedPngRes.json()) as { code?: string }).code).toBe(
+      'DLP_UNSUPPORTED_FORMAT'
+    );
+
+    const truncatedInspector = createSyncContentInspectorFromEnv(
+      {
+        CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790',
+        CONTENT_ENGINE_INTERNAL_TOKEN: '0123456789abcdef0123456789abcdef',
+      },
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId: string;
+          payloadBase64?: string;
+        };
+        const raw = Buffer.from(body.payloadBase64 ?? '', 'base64');
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: body.operationId,
+            extractor: 'pdf',
+            charCount: 1_000_000,
+            truncated: true,
+            inputSha256: sha256Hex(raw),
+            excerpt: 'partial',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    );
+    const truncVerdict = await truncatedInspector!.inspect({
+      tenantId: tenantA,
+      fileId: escalatedFileId,
+      fileVersion: '2',
+      fileName: 'huge.pdf',
+      mimeType: 'application/pdf',
+      classification: 'confidential',
+      bytes: Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8'),
+      dlpRules: [],
+    });
+    expect(truncVerdict.allowed).toBe(false);
+    expect(truncVerdict.code).toBe('DLP_INSPECTION_TRUNCATED');
+
+    const outageInspector = createSyncContentInspectorFromEnv(
+      {
+        CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790',
+        CONTENT_ENGINE_INTERNAL_TOKEN: '0123456789abcdef0123456789abcdef',
+      },
+      async () => new Response('upstream error', { status: 500 })
+    );
+    const outageApp = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: createFsSyncObjectStore(storeDir),
+      syncContentInspector: outageInspector,
+    });
+    const outageRes = await outageApp.request(
+      `/v1/oltp/sync/files/${escalatedFileId}/chunks?offset=0&length=4`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(outageRes.status).toBe(503);
+    expect(((await outageRes.json()) as { code?: string }).code).toBe(
+      'CONTENT_INSPECTION_UNAVAILABLE'
+    );
+
+    // 17. `POST /v1/oltp/sync/uploads/init` forwards configured `auditCapacityPolicy` into
+    //     intermediate `createFolder` calls so write-halt prevents creating new subfolders.
+    const haltInitPayload = Buffer.from('halted-subfolder-upload', 'utf8');
+    const haltInitRes = await haltApp.request('/v1/oltp/sync/uploads/init', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': userA,
+      },
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'HaltedIntermediateDir/file.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(haltInitPayload),
+        totalSizeBytes: haltInitPayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(haltInitRes.status).toBe(503);
+    expect(((await haltInitRes.json()) as { code?: string }).code).toBe('AUDIT_CAPACITY_HALT');
+    const haltedDirRows = await adminPool.query(
+      `SELECT id FROM folders WHERE tenant_id = $1 AND parent_id = $2 AND name = 'HaltedIntermediateDir' AND deleted_at IS NULL`,
+      [tenantA, rootFolderA]
+    );
+    expect(haltedDirRows.rows).toHaveLength(0);
   });
 });

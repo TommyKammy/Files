@@ -101,11 +101,12 @@ export function validateSyncRelativePath(raw: string): {
     ) {
       throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains invalid segment');
     }
+    const lowerSeg = seg.toLowerCase();
     if (
-      seg === RESERVED_MANIFEST_NAME ||
-      seg === RESERVED_JOURNAL_NAME ||
-      seg === RESERVED_LOCK_NAME ||
-      seg.startsWith(RESERVED_TMP_PREFIX)
+      lowerSeg === RESERVED_MANIFEST_NAME ||
+      lowerSeg === RESERVED_JOURNAL_NAME ||
+      lowerSeg === RESERVED_LOCK_NAME ||
+      lowerSeg.startsWith(RESERVED_TMP_PREFIX)
     ) {
       throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath uses reserved sync metadata name');
     }
@@ -767,6 +768,7 @@ export interface InitSyncUploadInput {
   chunkCount: number;
   correlationId?: string;
   actorIp?: string;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
 }
 
 export type InitSyncUploadResult =
@@ -898,6 +900,7 @@ export async function initSyncUpload(
           parentId: targetFolderId,
           name: seg,
           correlationId: input.correlationId,
+          auditCapacityPolicy: input.auditCapacityPolicy,
         },
         boss
       );

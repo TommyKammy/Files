@@ -2152,3 +2152,85 @@ async fn hardlink_alias_of_tracked_file_is_not_re_uploaded() {
         Some(&b"edited-once"[..])
     );
 }
+
+#[tokio::test]
+async fn reserved_metadata_case_and_hardlink_aliases_are_rejected_without_corrupting_manifest() {
+    for bad in [
+        ".FILES-SYNC-STATE.JSON",
+        ".Files-Sync-State.Journal.ndjson",
+        ".FILES-SYNC.LOCK",
+        "sub/.FILES-SYNC-TMP.1234",
+    ] {
+        assert!(
+            validate_relative_path(bad).is_err(),
+            "case-folded reserved sync metadata name '{bad}' must be rejected"
+        );
+    }
+
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("normal.txt", b"safe-payload".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    let manifest_before = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+
+    // Inject an adversarial case-variant reserved metadata entry from the server.
+    state
+        .lock()
+        .unwrap()
+        .put_file(".FILES-SYNC-STATE.JSON", b"overwrite-attempt".to_vec());
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(matches!(err, files_sync::SyncError::InvalidInput(_)));
+    assert_eq!(
+        fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap(),
+        manifest_before,
+        "manifest must remain untouched when remote sends case-variant reserved name"
+    );
+
+    // Clean up adversarial remote entry, then create a local hardlink aliasing the manifest.
+    {
+        let mut s = state.lock().unwrap();
+        s.delete_file(".FILES-SYNC-STATE.JSON");
+        s.authz_epoch = "epoch-2".to_string();
+    }
+    fs::hard_link(
+        dir.path().join(RESERVED_MANIFEST_NAME),
+        dir.path().join("alias-meta.txt"),
+    )
+    .unwrap();
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.uploaded, 0);
+    assert!(
+        !state.lock().unwrap().files.contains_key("alias-meta.txt"),
+        "local hardlink aliasing sync metadata must never be uploaded"
+    );
+
+    // Re-link against the freshly checkpointed manifest inode (atomic rename replaces the old inode)
+    // and verify a remote upsert targeting that physical alias is rejected before conflict copy/overwrite.
+    fs::remove_file(dir.path().join("alias-meta.txt")).unwrap();
+    fs::hard_link(
+        dir.path().join(RESERVED_MANIFEST_NAME),
+        dir.path().join("alias-meta.txt"),
+    )
+    .unwrap();
+    let manifest_before_hardlink = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    state
+        .lock()
+        .unwrap()
+        .put_file("alias-meta.txt", b"remote-overwrite".to_vec());
+    let err2 = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(matches!(err2, files_sync::SyncError::InvalidInput(_)));
+    assert_eq!(
+        fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap(),
+        manifest_before_hardlink
+    );
+}

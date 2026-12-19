@@ -25,7 +25,11 @@ describe('OLTP sync engine unit guards', () => {
       'reports /a.txt',
       `${'あ'.repeat(100)}.txt`,
       '.files-sync-state.json',
+      '.FILES-SYNC-STATE.JSON',
+      '.Files-Sync-State.Journal.ndjson',
+      '.FILES-SYNC.LOCK',
       'sub/.files-sync-tmp.1234',
+      'sub/.FILES-SYNC-TMP.1234',
       'bad\u0000name.txt',
       Array.from({ length: 17 }, (_, i) => `d${i}`).join('/'),
     ];

@@ -225,6 +225,20 @@ fn is_case_insensitive_dir(root_real: &Path) -> bool {
     is_same_physical_file(&manifest_path, &manifest_upper)
 }
 
+fn aliases_reserved_metadata(root_real: &Path, candidate: &Path) -> bool {
+    for reserved in [
+        crate::paths::RESERVED_MANIFEST_NAME,
+        crate::paths::RESERVED_JOURNAL_NAME,
+        crate::paths::RESERVED_LOCK_NAME,
+    ] {
+        let meta_path = root_real.join(reserved);
+        if is_same_physical_file(candidate, &meta_path) {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_aliased_tracked_path(
     root_real: &Path,
     manifest: &SyncManifest,
@@ -543,6 +557,11 @@ async fn apply_remote_upsert(
         }
         Err(err) => return Err(err),
     };
+    if aliases_reserved_metadata(root_real, &local_abs) {
+        return Err(SyncError::InvalidInput(format!(
+            "remote path '{safe_rel}' aliases reserved sync metadata"
+        )));
+    }
 
     // If this file_id moved from an older path, preserve unsynced local edits before removing it.
     if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
@@ -1239,6 +1258,14 @@ pub async fn run_sync_once_with_shutdown(
 
     for scanned in local_files {
         check_shutdown(&shutdown_rx)?;
+        if aliases_reserved_metadata(&root_real, &scanned.abs_path) {
+            tracing::warn!(
+                relative_path = %scanned.relative_path,
+                "skipping upload for local path that aliases reserved sync metadata"
+            );
+            summary.skipped += 1;
+            continue;
+        }
         if has_pending_path_shape_collision(&manifest, &scanned.relative_path) {
             tracing::warn!(
                 relative_path = %scanned.relative_path,

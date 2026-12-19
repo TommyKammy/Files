@@ -75,11 +75,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+class ContentEngineHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, endpointPath: string) {
+    super(`content engine ${endpointPath} returned HTTP ${status}`);
+    this.name = 'ContentEngineHttpError';
+    this.status = status;
+  }
+}
+
 /**
  * Production `SyncContentInspector` backed by the Rust Content Engine HTTP v1
  * `/v1/extract` and `/v1/dlp/scan` endpoints (`SEC-10` / `SEC-12`).
- * Always fails closed (throws on transport, extraction, truncation, unsupported
- * binary format, or contract validation errors so callers refuse delivery with 503).
+ * Always fails closed: infrastructure/transport/contract failures throw (503
+ * `CONTENT_INSPECTION_UNAVAILABLE`), while permanent per-file format/size/truncation
+ * refusals return `{ allowed: false, code }` (403) so uninspected bytes are never
+ * delivered and sync clients can defer the individual file without stalling the root.
  */
 export function createContentEngineSyncInspector(
   config: ContentEngineSyncInspectorConfig
@@ -105,7 +117,7 @@ export function createContentEngineSyncInspector(
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) {
-      throw new Error(`content engine ${endpointPath} returned HTTP ${response.status}`);
+      throw new ContentEngineHttpError(response.status, endpointPath);
     }
     const parsed: unknown = await response.json();
     if (!isPlainObject(parsed)) {
@@ -124,27 +136,46 @@ export function createContentEngineSyncInspector(
         try {
           text = new TextDecoder('utf-8', { fatal: true }).decode(input.bytes);
         } catch {
-          throw new Error('invalid UTF-8 bytes for required text DLP inspection');
+          return {
+            allowed: false,
+            code: 'DLP_UNSUPPORTED_FORMAT',
+            message: 'Text file contains invalid UTF-8 bytes and cannot complete required DLP inspection',
+          };
         }
       } else if (EXTRACTOR_SUPPORTED_MIMES.has(baseMime)) {
         const expectedInputSha = sha256Hex(input.bytes);
-        const extractBody = await postJson(
-          '/v1/extract',
-          {
-            schemaVersion: SCHEMA_VERSION,
-            tenantId: input.tenantId,
-            operationId,
-            mimeType: baseMime,
-            fileName: input.fileName,
-            maxOutputChars: MAX_EXTRACT_OUTPUT_CHARS,
-            payloadBase64: Buffer.from(
-              input.bytes.buffer,
-              input.bytes.byteOffset,
-              input.bytes.byteLength
-            ).toString('base64'),
-          },
-          operationId
-        );
+        let extractBody: Record<string, unknown>;
+        try {
+          extractBody = await postJson(
+            '/v1/extract',
+            {
+              schemaVersion: SCHEMA_VERSION,
+              tenantId: input.tenantId,
+              operationId,
+              mimeType: baseMime,
+              fileName: input.fileName,
+              maxOutputChars: MAX_EXTRACT_OUTPUT_CHARS,
+              payloadBase64: Buffer.from(
+                input.bytes.buffer,
+                input.bytes.byteOffset,
+                input.bytes.byteLength
+              ).toString('base64'),
+            },
+            operationId
+          );
+        } catch (err) {
+          if (err instanceof ContentEngineHttpError && (err.status === 413 || err.status === 422)) {
+            return {
+              allowed: false,
+              code: err.status === 413 ? 'DLP_INSPECTION_LIMIT_EXCEEDED' : 'DLP_UNSUPPORTED_FORMAT',
+              message:
+                err.status === 413
+                  ? 'File exceeds required content extraction size limit; sync delivery refused'
+                  : 'File could not be extracted for required DLP inspection; sync delivery refused',
+            };
+          }
+          throw err;
+        }
         if (
           extractBody.schemaVersion !== SCHEMA_VERSION ||
           extractBody.operationId !== operationId ||
@@ -157,11 +188,19 @@ export function createContentEngineSyncInspector(
           throw new Error('content engine /v1/extract response failed contract validation');
         }
         if (extractBody.truncated) {
-          throw new Error('extracted text truncated; refusing incomplete required DLP inspection');
+          return {
+            allowed: false,
+            code: 'DLP_INSPECTION_TRUNCATED',
+            message: 'Extracted text was truncated; refusing incomplete required DLP inspection',
+          };
         }
         text = extractBody.excerpt;
       } else {
-        throw new Error(`unsupported MIME type "${baseMime || 'unknown'}" for required DLP inspection`);
+        return {
+          allowed: false,
+          code: 'DLP_UNSUPPORTED_FORMAT',
+          message: `Unsupported MIME type "${baseMime || 'unknown'}" for required DLP inspection`,
+        };
       }
 
       const rules: Array<{
@@ -221,19 +260,31 @@ export function createContentEngineSyncInspector(
         const batchRules = rules.slice(offset, offset + MAX_DLP_RULES_PER_BATCH);
         const batchOpId =
           rules.length <= MAX_DLP_RULES_PER_BATCH ? operationId : `${operationId}-b${batchIdx + 1}`;
-        const scanBody = await postJson(
-          '/v1/dlp/scan',
-          {
-            schemaVersion: SCHEMA_VERSION,
-            tenantId: input.tenantId,
-            operationId: batchOpId,
-            classification: input.classification,
-            profile: 'required',
-            text,
-            rules: batchRules,
-          },
-          operationId
-        );
+        let scanBody: Record<string, unknown>;
+        try {
+          scanBody = await postJson(
+            '/v1/dlp/scan',
+            {
+              schemaVersion: SCHEMA_VERSION,
+              tenantId: input.tenantId,
+              operationId: batchOpId,
+              classification: input.classification,
+              profile: 'required',
+              text,
+              rules: batchRules,
+            },
+            operationId
+          );
+        } catch (err) {
+          if (err instanceof ContentEngineHttpError && err.status === 413) {
+            return {
+              allowed: false,
+              code: 'DLP_INSPECTION_LIMIT_EXCEEDED',
+              message: 'File text exceeds required DLP scan limit; sync delivery refused',
+            };
+          }
+          throw err;
+        }
         if (
           scanBody.schemaVersion !== SCHEMA_VERSION ||
           scanBody.operationId !== batchOpId ||
