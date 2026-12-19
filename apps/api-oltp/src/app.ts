@@ -2396,6 +2396,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       folderId?: unknown;
       relativePath?: unknown;
       mimeType?: unknown;
+      expectedFileId?: unknown;
       expectedVersion?: unknown;
       expectedSha256?: unknown;
       totalSizeBytes?: unknown;
@@ -2414,6 +2415,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       typeof body.chunkCount !== 'number'
     ) {
       return c.json({ error: 'Missing or invalid required fields', code: 'INVALID_REQUEST' }, 400);
+    }
+    let expectedFileId: string | null | undefined;
+    if (body.expectedFileId === null || body.expectedFileId === undefined) {
+      expectedFileId = body.expectedFileId;
+    } else if (typeof body.expectedFileId === 'string') {
+      expectedFileId = body.expectedFileId;
+    } else {
+      return c.json({ error: 'expectedFileId must be a string or null', code: 'INVALID_REQUEST' }, 400);
     }
     let expectedVersion: string | null | undefined;
     if (body.expectedVersion === null || body.expectedVersion === undefined) {
@@ -2436,6 +2445,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               folderId: body.folderId as string,
               relativePath: body.relativePath as string,
               mimeType: typeof body.mimeType === 'string' ? body.mimeType : undefined,
+              expectedFileId,
               expectedVersion,
               expectedSha256: body.expectedSha256 as string,
               totalSizeBytes: body.totalSizeBytes as number,

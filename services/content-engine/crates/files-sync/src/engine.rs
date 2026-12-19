@@ -618,6 +618,166 @@ struct RemoteUpsert<'a> {
     size_bytes: u64,
 }
 
+/// Phase-1 relocation reconciliation: before applying a batch of upserts (bootstrap,
+/// delta page, or pending retries), release obsolete source paths for files whose
+/// destinations are either free or owned by another relocating file in the same batch
+/// (e.g. cyclic swaps `a <-> b` or chains `a -> b -> c`). Preserves unsynced local edits
+/// as tracked conflict copies before removing each obsolete source path.
+async fn release_obsolete_relocations(
+    root_real: &Path,
+    manifest: &mut SyncManifest,
+    tracked_index: &mut TrackedPathIndex,
+    journal: &mut ManifestJournalTracker,
+    batch: &[(String, String)],
+    summary: &mut SyncSummary,
+    shutdown_rx: &Option<watch::Receiver<bool>>,
+) -> Result<(), SyncError> {
+    if batch.is_empty() || manifest.files.is_empty() {
+        return Ok(());
+    }
+
+    // Keep the final target relative path per file ID in this batch.
+    let mut target_by_id: HashMap<&str, String> = HashMap::new();
+    for (file_id, raw_rel) in batch {
+        if let Ok(safe_rel) = validate_relative_path(raw_rel) {
+            target_by_id.insert(file_id.as_str(), safe_rel);
+        }
+    }
+
+    // Count distinct incoming file IDs targeting each normalized destination so genuinely
+    // colliding duplicate targets are not released prematurely.
+    let mut dest_counts: HashMap<String, usize> = HashMap::new();
+    for target in target_by_id.values() {
+        let key = if tracked_index.case_insensitive {
+            target.to_lowercase()
+        } else {
+            target.clone()
+        };
+        *dest_counts.entry(key).or_insert(0) += 1;
+    }
+
+    struct PendingReloc {
+        file_id: String,
+        old_rel: String,
+        new_rel: String,
+        old_abs: PathBuf,
+        dest_abs: PathBuf,
+    }
+
+    let mut candidates: Vec<PendingReloc> = Vec::new();
+    for (file_id, new_rel) in &target_by_id {
+        let Some(old_rel) = tracked_index.path_for_file_id(file_id).map(str::to_string) else {
+            continue;
+        };
+        if old_rel == *new_rel {
+            continue;
+        }
+        let dest_key = if tracked_index.case_insensitive {
+            new_rel.to_lowercase()
+        } else {
+            new_rel.clone()
+        };
+        if dest_counts.get(&dest_key).copied().unwrap_or(0) > 1 {
+            continue;
+        }
+        let Ok(dest_abs) = resolve_safe_local_path(root_real, new_rel) else {
+            continue;
+        };
+        if dest_abs.is_dir() || aliases_reserved_metadata(root_real, &dest_abs) {
+            continue;
+        }
+        let Ok(old_abs) = resolve_safe_local_path(root_real, &old_rel) else {
+            continue;
+        };
+        if old_abs.is_dir() {
+            continue;
+        }
+        candidates.push(PendingReloc {
+            file_id: (*file_id).to_string(),
+            old_rel,
+            new_rel: new_rel.clone(),
+            old_abs,
+            dest_abs,
+        });
+    }
+
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Fixed-point prune: keep only relocations whose destination is not occupied by a
+    // stationary (non-releasable) different file ID. Cycles (`a <-> b`) and chains ending
+    // at free paths all survive; moves targeting stationary duplicates are left for Phase 2.
+    let mut releasable_ids: HashSet<String> =
+        candidates.iter().map(|c| c.file_id.clone()).collect();
+    loop {
+        let mut changed = false;
+        candidates.retain(|c| {
+            let blocked_by_stationary = tracked_index
+                .find_conflict(manifest, &c.file_id, &c.new_rel, &c.dest_abs)
+                .and_then(|owner_rel| manifest.files.get(&owner_rel))
+                .is_some_and(|owner| {
+                    owner.file_id != c.file_id && !releasable_ids.contains(&owner.file_id)
+                });
+            if blocked_by_stationary {
+                releasable_ids.remove(&c.file_id);
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !changed {
+            break;
+        }
+    }
+
+    candidates.sort_by(|a, b| a.old_rel.cmp(&b.old_rel));
+    for reloc in candidates {
+        check_shutdown(shutdown_rx)?;
+        let old_entry = manifest.files.get(&reloc.old_rel).cloned();
+        let mut ops = Vec::new();
+        if reloc.old_abs.exists() {
+            let old_abs_clone = reloc.old_abs.clone();
+            let (old_local_sha, _) =
+                tokio::task::spawn_blocking(move || sha256_file_hex(&old_abs_clone))
+                    .await
+                    .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+            let old_locally_modified = match &old_entry {
+                Some(entry) => !sha256_eq_ct(&old_local_sha, &entry.sha256),
+                None => true,
+            };
+            if old_locally_modified {
+                let conflict_rel = preserve_conflict_copy(
+                    root_real,
+                    &reloc.old_rel,
+                    &reloc.old_abs,
+                    &old_local_sha,
+                )?;
+                manifest
+                    .generated_conflict_copies
+                    .insert(conflict_rel.clone());
+                ops.push(ManifestJournalOp::AddConflictCopy {
+                    relative_path: conflict_rel,
+                });
+                remove_empty_parent_dirs(root_real, &reloc.old_abs);
+                summary.conflicts += 1;
+            } else if remove_local_tracked_file(root_real, &reloc.old_rel)? {
+                summary.deleted_local += 1;
+            }
+        }
+        if manifest.files.remove(&reloc.old_rel).is_some() {
+            tracked_index.remove(&reloc.old_rel);
+            ops.push(ManifestJournalOp::RemoveFile {
+                relative_path: reloc.old_rel,
+            });
+        }
+        journal.record_ops(root_real, manifest, &ops)?;
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_remote_upsert(
     client: &SyncClient,
@@ -1176,6 +1336,38 @@ pub async fn run_sync_once_with_shutdown(
                 summary.reset_required = true;
                 break;
             }
+            {
+                let mut deleted_in_page: HashSet<&str> = HashSet::new();
+                for change in &delta.changes {
+                    if let DeltaChange::Delete { file_id, .. } = change {
+                        deleted_in_page.insert(file_id.as_str());
+                    }
+                }
+                let delta_upserts: Vec<(String, String)> = delta
+                    .changes
+                    .iter()
+                    .filter_map(|change| match change {
+                        DeltaChange::Upsert {
+                            file_id,
+                            relative_path,
+                            ..
+                        } if !deleted_in_page.contains(file_id.as_str()) => {
+                            Some((file_id.clone(), relative_path.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                release_obsolete_relocations(
+                    &root_real,
+                    &mut manifest,
+                    &mut tracked_index,
+                    &mut journal,
+                    &delta_upserts,
+                    &mut summary,
+                    &shutdown_rx,
+                )
+                .await?;
+            }
             let mut had_delta_purge_failure = false;
             for change in delta.changes {
                 check_shutdown(&shutdown_rx)?;
@@ -1357,6 +1549,24 @@ pub async fn run_sync_once_with_shutdown(
             journal.record_ops(&root_real, &mut manifest, &boot_ops)?;
         }
 
+        {
+            let boot_upserts: Vec<(String, String)> = boot
+                .entries
+                .iter()
+                .map(|e| (e.file_id.clone(), e.relative_path.clone()))
+                .collect();
+            release_obsolete_relocations(
+                &root_real,
+                &mut manifest,
+                &mut tracked_index,
+                &mut journal,
+                &boot_upserts,
+                &mut summary,
+                &shutdown_rx,
+            )
+            .await?;
+        }
+
         for entry in boot.entries {
             check_shutdown(&shutdown_rx)?;
             remote_known_paths.insert(entry.relative_path.clone());
@@ -1392,6 +1602,24 @@ pub async fn run_sync_once_with_shutdown(
     // Retry downloads that were already deferred before this cycle started (avoid
     // immediately hammering files that just returned 403 in this same cycle).
     if !initial_pending.is_empty() {
+        let pending_upserts: Vec<(String, String)> = initial_pending
+            .iter()
+            .filter(|pending| {
+                !handled_in_cycle.contains(&pending.file_id)
+                    && manifest.pending_downloads.get(&pending.file_id) == Some(pending)
+            })
+            .map(|p| (p.file_id.clone(), p.relative_path.clone()))
+            .collect();
+        release_obsolete_relocations(
+            &root_real,
+            &mut manifest,
+            &mut tracked_index,
+            &mut journal,
+            &pending_upserts,
+            &mut summary,
+            &shutdown_rx,
+        )
+        .await?;
         for pending in initial_pending {
             check_shutdown(&shutdown_rx)?;
             if handled_in_cycle.contains(&pending.file_id)
@@ -1505,6 +1733,7 @@ pub async fn run_sync_once_with_shutdown(
                 folder_id: &config.folder_id,
                 relative_path: &scanned.relative_path,
                 local_path: &scanned.abs_path,
+                expected_file_id: tracked.as_ref().map(|e| e.file_id.as_str()),
                 expected_version: tracked.as_ref().map(|e| e.version.as_str()),
                 expected_sha256: &local_sha,
                 total_size_bytes: local_size,
@@ -1714,25 +1943,33 @@ pub async fn run_sync_once_with_shutdown(
                             .find(|e| e.relative_path == scanned.relative_path)
                     });
                 if let Some(remote) = remote_opt {
-                    if let Some(existing) = manifest.files.get(&remote.relative_path) {
-                        if existing.file_id != remote.file_id {
-                            let pending = PendingDownload {
-                                file_id: remote.file_id.clone(),
-                                relative_path: remote.relative_path.clone(),
-                                version: remote.version.clone(),
-                                sha256: remote.sha256.to_ascii_lowercase(),
-                                size_bytes: remote.size_bytes,
-                            };
-                            manifest
-                                .pending_downloads
-                                .insert(remote.file_id.clone(), pending.clone());
-                            journal.record_ops(
-                                &root_real,
-                                &mut manifest,
-                                &[identity_op, ManifestJournalOp::UpsertPending { pending }],
-                            )?;
-                            continue;
-                        }
+                    let existing_still_claims_path = manifest
+                        .files
+                        .get(&remote.relative_path)
+                        .is_some_and(|existing| {
+                            existing.file_id != remote.file_id
+                                && boot.entries.iter().any(|e| {
+                                    e.file_id == existing.file_id
+                                        && e.relative_path == remote.relative_path
+                                })
+                        });
+                    if existing_still_claims_path {
+                        let pending = PendingDownload {
+                            file_id: remote.file_id.clone(),
+                            relative_path: remote.relative_path.clone(),
+                            version: remote.version.clone(),
+                            sha256: remote.sha256.to_ascii_lowercase(),
+                            size_bytes: remote.size_bytes,
+                        };
+                        manifest
+                            .pending_downloads
+                            .insert(remote.file_id.clone(), pending.clone());
+                        journal.record_ops(
+                            &root_real,
+                            &mut manifest,
+                            &[identity_op, ManifestJournalOp::UpsertPending { pending }],
+                        )?;
+                        continue;
                     }
                     let dl_res = download_file_parallel(
                         client,

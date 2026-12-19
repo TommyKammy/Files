@@ -1384,5 +1384,118 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       [tenantA, rootFolderA]
     );
     expect(haltedDirRows.rows).toHaveLength(0);
+
+    // 18. Versioned uploads bind `expectedFileId` + `expectedVersion` so replacing a path with
+    //     a different file ID at the same version (v1) returns 409 conflict both at init and at commit.
+    const origId = crypto.randomUUID();
+    const origBytes = Buffer.from('original-file-A', 'utf8');
+    const origObjKey = `tenants/${tenantA}/files/${origId}/v1`;
+    await createFsSyncObjectStore(storeDir).putObject(origObjKey, origBytes);
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'replaced-id-race.txt', 'txt', 'text/plain', $4, 'active', 'internal', 1, $5, $5)`,
+      [origId, tenantA, rootFolderA, origBytes.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, '1', $3, $4, $5, $6)`,
+      [tenantA, origId, origObjKey, sha256Hex(origBytes), origBytes.length, userA]
+    );
+    // Rename origId away and insert a brand-new replacementId (also version 1!) at the same path.
+    await adminPool.query(
+      `UPDATE files SET name = 'moved-away-A.txt' WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, origId]
+    );
+    const replacementId = crypto.randomUUID();
+    const replacementBytes = Buffer.from('replacement-file-B', 'utf8');
+    const replacementObjKey = `tenants/${tenantA}/files/${replacementId}/v1`;
+    await createFsSyncObjectStore(storeDir).putObject(replacementObjKey, replacementBytes);
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'replaced-id-race.txt', 'txt', 'text/plain', $4, 'active', 'internal', 1, $5, $5)`,
+      [replacementId, tenantA, rootFolderA, replacementBytes.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, '1', $3, $4, $5, $6)`,
+      [tenantA, replacementId, replacementObjKey, sha256Hex(replacementBytes), replacementBytes.length, userA]
+    );
+    const editedPayload = Buffer.from('edits-intended-for-A', 'utf8');
+    const idMismatchInitRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'replaced-id-race.txt',
+        mimeType: 'text/plain',
+        expectedFileId: origId,
+        expectedVersion: '1',
+        expectedSha256: sha256Hex(editedPayload),
+        totalSizeBytes: editedPayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(idMismatchInitRes.status).toBe(409);
+    const idMismatchBody = (await idMismatchInitRes.json()) as {
+      status?: string;
+      fileId?: string;
+      currentVersion?: string;
+    };
+    expect(idMismatchBody.status).toBe('conflict');
+    expect(idMismatchBody.fileId).toBe(replacementId);
+    expect(idMismatchBody.currentVersion).toBe('1');
+
+    // Also verify mid-upload rename before commit returns 409 conflict rather than mutating the moved file.
+    const validInitRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'replaced-id-race.txt',
+        mimeType: 'text/plain',
+        expectedFileId: replacementId,
+        expectedVersion: '1',
+        expectedSha256: sha256Hex(editedPayload),
+        totalSizeBytes: editedPayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(validInitRes.status).toBe(201);
+    const validInit = (await validInitRes.json()) as { sessionId: string };
+    const chunkPutRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/uploads/${validInit.sessionId}/chunks/0`,
+      {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Chunk-Sha256': sha256Hex(editedPayload),
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+        body: editedPayload,
+      }
+    );
+    expect(chunkPutRes.status).toBe(200);
+    await adminPool.query(
+      `UPDATE files SET name = 'renamed-mid-upload-B.txt' WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, replacementId]
+    );
+    const commitAfterRenameRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/uploads/${validInit.sessionId}/commit`,
+      {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }
+    );
+    expect(commitAfterRenameRes.status).toBe(409);
+    const commitAfterRenameBody = (await commitAfterRenameRes.json()) as {
+      status?: string;
+      fileId?: string;
+    };
+    expect(commitAfterRenameBody.status).toBe('conflict');
+    expect(commitAfterRenameBody.fileId).toBe(replacementId);
   });
 });

@@ -74,6 +74,7 @@ struct MockState {
     unsupported_file_ids: Vec<String>,
     extra_bootstrap_entries: Vec<BootstrapEntry>,
     inject_remote_on_first_init: Option<(String, Vec<u8>)>,
+    replace_file_id_on_first_init: Option<(String, String, Vec<u8>)>,
     tenant_id: Option<String>,
     principal_id: Option<String>,
     mid_download_edit: Option<(std::path::PathBuf, Vec<u8>)>,
@@ -317,6 +318,21 @@ async fn handle_init(
     if let Some((rel, bytes)) = s.inject_remote_on_first_init.take() {
         s.put_file(&rel, bytes);
     }
+    if let Some((rel, new_file_id, bytes)) = s.replace_file_id_on_first_init.take() {
+        let sha = sha256_bytes_hex(&bytes);
+        let folder_id = s.folder_id.clone();
+        s.files.insert(
+            rel.clone(),
+            RemoteFile {
+                file_id: new_file_id,
+                folder_id,
+                relative_path: rel,
+                version: 1,
+                bytes,
+                sha256: sha,
+            },
+        );
+    }
     if s.force_401 {
         return unauthorized_resp();
     }
@@ -369,7 +385,11 @@ async fn handle_init(
             .expected_version
             .as_deref()
             .and_then(|v| v.parse::<u64>().ok());
-        if exp != Some(existing.version) {
+        let id_mismatch = req
+            .expected_file_id
+            .as_deref()
+            .is_some_and(|fid| fid != existing.file_id);
+        if exp != Some(existing.version) || id_mismatch {
             return (
                 StatusCode::CONFLICT,
                 Json(InitUploadResponse::Conflict {
@@ -2377,4 +2397,171 @@ async fn duplicate_remote_path_owned_by_distinct_file_ids_preserves_first_owner_
             .unwrap();
     assert_eq!(m2["files"]["shared.txt"]["fileId"], "file-dup-2");
     assert!(m2["pendingDownloads"].as_object().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn versioned_upload_detects_replaced_file_id_with_same_version_as_conflict() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("doc.txt", b"file-A-v1".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    fs::write(dir.path().join("doc.txt"), b"local-edit-for-file-A").unwrap();
+
+    // Right as upload init arrives (after delta fetch), another client replaces doc.txt with
+    // a different file ID that ALSO has version 1.
+    state.lock().unwrap().replace_file_id_on_first_init = Some((
+        "doc.txt".to_string(),
+        "file-replacement-B".to_string(),
+        b"file-B-v1".to_vec(),
+    ));
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+    assert_eq!(s2.uploaded, 0);
+    // Replacement file B must NOT be overwritten on the server.
+    {
+        let s = state.lock().unwrap();
+        let remote = s.files.get("doc.txt").unwrap();
+        assert_eq!(remote.file_id, "file-replacement-B");
+        assert_eq!(remote.bytes, b"file-B-v1");
+    }
+    // Local working file now has file-B-v1 and local edits for file-A are preserved in conflict copy.
+    assert_eq!(fs::read(dir.path().join("doc.txt")).unwrap(), b"file-B-v1");
+    let conflict_rel =
+        conflict_copy_relative_path("doc.txt", &sha256_bytes_hex(b"local-edit-for-file-A"))
+            .unwrap();
+    assert_eq!(
+        fs::read(dir.path().join(&conflict_rel)).unwrap(),
+        b"local-edit-for-file-A"
+    );
+}
+
+#[tokio::test]
+async fn cyclic_remote_relocations_swap_cleanly_while_preserving_local_edits() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let (f1, f2) = {
+        let mut s = state.lock().unwrap();
+        let a = s.put_file("a/report.txt", b"content-1".to_vec());
+        let b = s.put_file("b/report.txt", b"content-2".to_vec());
+        (a, b)
+    };
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    fs::write(dir.path().join("a/report.txt"), b"local-edit-on-file-1").unwrap();
+
+    // Swap paths remotely via bootstrap (file-1 -> b/report.txt, file-2 -> a/report.txt).
+    {
+        let mut s = state.lock().unwrap();
+        let mut moved1 = f1.clone();
+        moved1.relative_path = "b/report.txt".to_string();
+        let mut moved2 = f2.clone();
+        moved2.relative_path = "a/report.txt".to_string();
+        s.files.clear();
+        s.files.insert("b/report.txt".to_string(), moved1);
+        s.files.insert("a/report.txt".to_string(), moved2);
+        s.authz_epoch = "epoch-2".to_string();
+    }
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.downloaded, 2);
+    assert_eq!(s2.conflicts, 1);
+    assert_eq!(
+        fs::read(dir.path().join("b/report.txt")).unwrap(),
+        b"content-1"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("a/report.txt")).unwrap(),
+        b"content-2"
+    );
+    let conflict_rel =
+        conflict_copy_relative_path("a/report.txt", &sha256_bytes_hex(b"local-edit-on-file-1"))
+            .unwrap();
+    assert_eq!(
+        fs::read(dir.path().join(&conflict_rel)).unwrap(),
+        b"local-edit-on-file-1"
+    );
+    let m2: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(m2["files"]["b/report.txt"]["fileId"], f1.file_id);
+    assert_eq!(m2["files"]["a/report.txt"]["fileId"], f2.file_id);
+    assert!(m2["pendingDownloads"].as_object().unwrap().is_empty());
+
+    // Now swap back via delta changes (unchanged local files -> zero conflicts, one-pass convergence).
+    {
+        let mut s = state.lock().unwrap();
+        let mut back1 = f1.clone();
+        back1.relative_path = "a/report.txt".to_string();
+        let mut back2 = f2.clone();
+        back2.relative_path = "b/report.txt".to_string();
+        s.files.clear();
+        s.files.insert("a/report.txt".to_string(), back1.clone());
+        s.files.insert("b/report.txt".to_string(), back2.clone());
+        s.seq += 1;
+        let seq1 = s.seq;
+        s.changes.push((
+            seq1,
+            DeltaChange::Upsert {
+                seq: seq1,
+                file_id: back1.file_id.clone(),
+                relative_path: back1.relative_path.clone(),
+                version: back1.version.to_string(),
+                sha256: back1.sha256.clone(),
+                size_bytes: back1.bytes.len() as u64,
+                mime_type: "application/octet-stream".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        ));
+        s.seq += 1;
+        let seq2 = s.seq;
+        s.changes.push((
+            seq2,
+            DeltaChange::Upsert {
+                seq: seq2,
+                file_id: back2.file_id.clone(),
+                relative_path: back2.relative_path.clone(),
+                version: back2.version.to_string(),
+                sha256: back2.sha256.clone(),
+                size_bytes: back2.bytes.len() as u64,
+                mime_type: "application/octet-stream".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        ));
+    }
+
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.mode, "delta");
+    assert_eq!(s3.conflicts, 0);
+    assert_eq!(s3.downloaded, 2);
+    assert_eq!(
+        fs::read(dir.path().join("a/report.txt")).unwrap(),
+        b"content-1"
+    );
+    assert_eq!(
+        fs::read(dir.path().join("b/report.txt")).unwrap(),
+        b"content-2"
+    );
+    let m3: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(m3["files"]["a/report.txt"]["fileId"], f1.file_id);
+    assert_eq!(m3["files"]["b/report.txt"]["fileId"], f2.file_id);
+    assert!(m3["pendingDownloads"].as_object().unwrap().is_empty());
 }

@@ -89,6 +89,8 @@ pub struct InitUploadRequest {
     pub folder_id: String,
     pub relative_path: String,
     pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_file_id: Option<String>,
     pub expected_version: Option<String>,
     pub expected_sha256: String,
     pub total_size_bytes: u64,

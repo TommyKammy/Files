@@ -761,6 +761,7 @@ export interface InitSyncUploadInput {
   folderId: string;
   relativePath: string;
   mimeType?: string;
+  expectedFileId?: string | null;
   expectedVersion?: string | null;
   expectedSha256: string;
   totalSizeBytes: number;
@@ -847,6 +848,21 @@ export async function initSyncUpload(
     }
     expectedVersion = String(input.expectedVersion);
   }
+  let expectedFileId: string | null = null;
+  if (input.expectedFileId !== undefined && input.expectedFileId !== null) {
+    const trimmed = String(input.expectedFileId).trim();
+    if (trimmed.length === 0 || trimmed.length > 128 || CONTROL_CHAR_RE.test(trimmed)) {
+      throw new OltpDomainError('INVALID_FILE_ID', 400, 'expectedFileId must be 1..128 printable chars');
+    }
+    expectedFileId = trimmed;
+  }
+  if (expectedFileId !== null && expectedVersion === null) {
+    throw new OltpDomainError(
+      'INVALID_VERSION',
+      400,
+      'expectedVersion is required when expectedFileId is specified'
+    );
+  }
 
   const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
   if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
@@ -908,7 +924,7 @@ export async function initSyncUpload(
     }
   }
 
-  const existingFile = await tx
+  const matchingFiles = await tx
     .selectFrom('files')
     .select(['id', 'version', 'classification', 'mime_type'])
     .where('tenant_id', '=', user.tenantId)
@@ -916,7 +932,12 @@ export async function initSyncUpload(
     .where('name', '=', parsedPath.fileName)
     .where('deleted_at', 'is', null)
     .where('upload_state', '=', 'active')
-    .executeTakeFirst();
+    .orderBy('id', 'asc')
+    .execute();
+  const existingFile =
+    (expectedFileId !== null
+      ? matchingFiles.find((f) => f.id === expectedFileId)
+      : undefined) ?? matchingFiles[0];
 
   const targetAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
   const requiredInitFolderCap = existingFile ? 'item.upload_version' : 'item.upload_new';
@@ -958,7 +979,11 @@ export async function initSyncUpload(
       .where('file_version', '=', String(existingFile.version))
       .executeTakeFirst();
 
-    if (expectedVersion === null || String(existingFile.version) !== expectedVersion) {
+    if (
+      expectedVersion === null ||
+      String(existingFile.version) !== expectedVersion ||
+      (expectedFileId !== null && existingFile.id !== expectedFileId)
+    ) {
       return {
         status: 'conflict',
         fileId: existingFile.id,
@@ -974,8 +999,8 @@ export async function initSyncUpload(
         sha256: expectedSha256,
       };
     }
-  } else if (expectedVersion !== null) {
-    // Caller expected to update an existing version that no longer exists
+  } else if (expectedVersion !== null || expectedFileId !== null) {
+    // Caller expected to update an existing file/version that no longer exists at this path.
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists at expected version');
   }
 
@@ -1308,14 +1333,14 @@ export async function commitSyncUpload(
   const currentFile = session.file_id
     ? await tx
         .selectFrom('files')
-        .select(['id', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
+        .select(['id', 'folder_id', 'name', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', session.file_id)
         .forUpdate()
         .executeTakeFirst()
     : await tx
         .selectFrom('files')
-        .select(['id', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
+        .select(['id', 'folder_id', 'name', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
         .where('tenant_id', '=', user.tenantId)
         .where('folder_id', '=', session.folder_id)
         .where('name', '=', session.file_name)
@@ -1324,8 +1349,52 @@ export async function commitSyncUpload(
         .forUpdate()
         .executeTakeFirst();
 
+  if (session.file_id && !currentFile) {
+    throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists');
+  }
   if (currentFile && (currentFile.deleted_at !== null || currentFile.upload_state !== 'active')) {
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file is no longer active');
+  }
+  if (
+    session.file_id &&
+    currentFile &&
+    (currentFile.folder_id !== session.folder_id || currentFile.name !== session.file_name)
+  ) {
+    // Target file moved/renamed away between init and commit; report conflict against any
+    // replacement occupant at the path (or the moved file itself) so caller preserves edits.
+    const occupant = await tx
+      .selectFrom('files')
+      .select(['id', 'version'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('folder_id', '=', session.folder_id)
+      .where('name', '=', session.file_name)
+      .where('deleted_at', 'is', null)
+      .where('upload_state', '=', 'active')
+      .forUpdate()
+      .executeTakeFirst();
+    const conflictTarget = occupant ?? currentFile;
+    const conflictObj = await tx
+      .selectFrom('file_objects')
+      .select('content_sha256')
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', conflictTarget.id)
+      .where('file_version', '=', String(conflictTarget.version))
+      .executeTakeFirst();
+    await tx
+      .updateTable('sync_upload_sessions')
+      .set({ status: 'aborted', updated_at: now })
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', session.id)
+      .execute();
+    return {
+      result: {
+        status: 'conflict',
+        fileId: conflictTarget.id,
+        currentVersion: String(conflictTarget.version),
+        currentSha256: conflictObj?.content_sha256?.toLowerCase() ?? null,
+      },
+      cleanupSessionKey,
+    };
   }
 
   if (session.mime_type === FILES_NOTE_MIME_TYPE) {
