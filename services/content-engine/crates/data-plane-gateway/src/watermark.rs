@@ -177,6 +177,19 @@ fn find_matching_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
             i += 2;
             continue;
         }
+        if b == b'<' {
+            // Hexadecimal string `<...>`: advance past closing `>` so `<...>>>`
+            // is never mistaken for a `>>` dictionary terminator.
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
         if b == b'>' && bytes[i + 1] == b'>' {
             depth = depth.saturating_sub(1);
             if depth == 0 {
@@ -225,6 +238,16 @@ fn find_top_level_key(dict_inner: &[u8], key: &[u8]) -> Option<usize> {
         if b == b'<' && dict_inner.get(i + 1) == Some(&b'<') {
             dict_depth += 1;
             i += 2;
+            continue;
+        }
+        if b == b'<' {
+            i += 1;
+            while i < dict_inner.len() && dict_inner[i] != b'>' {
+                i += 1;
+            }
+            if i < dict_inner.len() {
+                i += 1;
+            }
             continue;
         }
         if b == b'>' && dict_inner.get(i + 1) == Some(&b'>') {
@@ -560,6 +583,18 @@ fn rewrite_page_dict(
             i += 2;
             continue;
         }
+        if b == b'<' {
+            let start_hex = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.extend_from_slice(&bytes[start_hex..i]);
+            continue;
+        }
         if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
             dict_depth = dict_depth.saturating_sub(1);
             out.extend_from_slice(b">>");
@@ -748,6 +783,18 @@ fn inject_font_into_resources(
             dict_depth += 1;
             out.extend_from_slice(b"<<");
             i += 2;
+            continue;
+        }
+        if b == b'<' {
+            let start_hex = i;
+            i += 1;
+            while i < res_inner.len() && res_inner[i] != b'>' {
+                i += 1;
+            }
+            if i < res_inner.len() {
+                i += 1;
+            }
+            out.extend_from_slice(&res_inner[start_hex..i]);
             continue;
         }
         if b == b'>' && res_inner.get(i + 1) == Some(&b'>') {
@@ -1281,5 +1328,45 @@ mod tests {
         ));
         assert!(text.contains("/Contents [8 0 R 4 0 R 9 0 R]"));
         assert!(text.contains("/Note (literal /Font) /Font << /F1 5 0 R /FWM 7 0 R >>"));
+    }
+
+    #[test]
+    fn preserves_hex_string_adjacent_to_closing_dict_delimiter() {
+        let stream = b"BT /F1 12 Tf 72 720 Td (Hex) Tj ET\n";
+        let objs = vec![
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /LastModified <443A3230323631323139>>>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream.len(),
+                String::from_utf8_lossy(stream)
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+        let mut compact_hex_pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for o in &objs {
+            offsets.push(compact_hex_pdf.len());
+            compact_hex_pdf.extend_from_slice(o.as_bytes());
+        }
+        let xref_offset = compact_hex_pdf.len();
+        compact_hex_pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            compact_hex_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        compact_hex_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        let out = apply_dynamic_watermark(&compact_hex_pdf, "application/pdf", "hex@test")
+            .expect("hex string immediately before >> must parse cleanly");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/LastModified <443A3230323631323139> >>\nendobj"));
     }
 }

@@ -85,6 +85,11 @@ function createDataPlaneConfigFromEnv():
   }
   assertValidDataPlaneSecret(ticketSecret, 'DATA_PLANE_TICKET_SECRET');
   assertValidDataPlaneSecret(internalToken, 'DATA_PLANE_INTERNAL_TOKEN');
+  if (!/^[\x21-\x7e]+$/.test(internalToken)) {
+    throw new Error(
+      'DATA_PLANE_INTERNAL_TOKEN must contain only printable ASCII characters without whitespace'
+    );
+  }
   return {
     gatewayBaseUrl,
     ticketSecret,

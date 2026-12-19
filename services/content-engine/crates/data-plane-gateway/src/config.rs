@@ -32,7 +32,7 @@ pub struct GatewayConfig {
 pub enum GatewayConfigError {
     #[error("DATA_PLANE_TICKET_SECRET must be at least {MIN_SECRET_BYTES} bytes")]
     InvalidTicketSecret,
-    #[error("DATA_PLANE_INTERNAL_TOKEN must be at least {MIN_SECRET_BYTES} bytes")]
+    #[error("DATA_PLANE_INTERNAL_TOKEN must be at least {MIN_SECRET_BYTES} printable ASCII characters with no whitespace")]
     InvalidInternalToken,
     #[error("secret/token environment variable must not contain control characters")]
     ControlCharsInSecret,
@@ -157,6 +157,9 @@ impl GatewayConfig {
         if has_control_chars(&self.internal_token) {
             return Err(GatewayConfigError::ControlCharsInSecret);
         }
+        if !self.internal_token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(GatewayConfigError::InvalidInternalToken);
+        }
         parse_reauthz_url(&self.reauthz_url, self.allow_non_loopback)
             .map_err(GatewayConfigError::InvalidReauthzUrl)?;
         if self.max_object_bytes == 0 || self.max_object_bytes > HARD_MAX_OBJECT_BYTES {
@@ -175,5 +178,43 @@ impl GatewayConfig {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> GatewayConfig {
+        GatewayConfig {
+            bind_addr: SocketAddr::new(DEFAULT_BIND_HOST, DEFAULT_BIND_PORT),
+            allow_non_loopback: false,
+            ticket_secret: "ticket-secret-0123456789abcdef0123456789abcdef".to_string(),
+            internal_token: "internal-token-0123456789abcdef0123456789abcdef".to_string(),
+            reauthz_url: "http://127.0.0.1:8791/v1/oltp/internal/delivery/reauthorize".to_string(),
+            object_store_dir: PathBuf::from("/tmp/files-gw-test"),
+            max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+            reauthz_timeout_ms: DEFAULT_REAUTHZ_TIMEOUT_MS,
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+        }
+    }
+
+    #[test]
+    fn rejects_non_ascii_or_whitespace_internal_token() {
+        assert!(valid_config().validate().is_ok());
+
+        let mut trailing_ws = valid_config();
+        trailing_ws.internal_token.push(' ');
+        assert_eq!(
+            trailing_ws.validate(),
+            Err(GatewayConfigError::InvalidInternalToken)
+        );
+
+        let mut non_ascii = valid_config();
+        non_ascii.internal_token.push('あ');
+        assert_eq!(
+            non_ascii.validate(),
+            Err(GatewayConfigError::InvalidInternalToken)
+        );
     }
 }
