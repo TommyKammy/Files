@@ -145,22 +145,30 @@ fn extract_trailer_dict(pdf: &[u8], startxref: usize) -> Result<(u32, String), W
 fn find_matching_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start;
     let mut depth = 0usize;
-    let mut in_string = false;
+    let mut paren_depth = 0usize;
     while i + 1 < bytes.len() {
         let b = bytes[i];
-        if in_string {
+        if paren_depth > 0 {
             if b == b'\\' {
                 i += 2;
                 continue;
             }
-            if b == b')' {
-                in_string = false;
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
             }
             i += 1;
             continue;
         }
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
         if b == b'(' {
-            in_string = true;
+            paren_depth = 1;
             i += 1;
             continue;
         }
@@ -176,6 +184,72 @@ fn find_matching_dict_end(bytes: &[u8], start: usize) -> Option<usize> {
             }
             i += 2;
             continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_top_level_key(dict_inner: &[u8], key: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut dict_depth = 0usize;
+    let mut array_depth = 0usize;
+    let mut paren_depth = 0usize;
+
+    while i < dict_inner.len() {
+        let b = dict_inner[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i = (i + 2).min(dict_inner.len());
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < dict_inner.len() && dict_inner[i] != b'\n' && dict_inner[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b == b'<' && dict_inner.get(i + 1) == Some(&b'<') {
+            dict_depth += 1;
+            i += 2;
+            continue;
+        }
+        if b == b'>' && dict_inner.get(i + 1) == Some(&b'>') {
+            dict_depth = dict_depth.saturating_sub(1);
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            array_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            array_depth = array_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if dict_depth == 0
+            && array_depth == 0
+            && dict_inner[i..].starts_with(key)
+            && dict_inner
+                .get(i + key.len())
+                .is_none_or(|&next| is_pdf_delimiter(next))
+        {
+            return Some(i);
         }
         i += 1;
     }
@@ -285,123 +359,94 @@ fn parse_obj_num_from_ref(raw_ref: &str) -> Option<u32> {
 }
 
 fn parse_dict_u32_bytes(dict_inner: &[u8], key: &[u8]) -> Option<u32> {
-    let mut search = 0usize;
-    while let Some(pos) = find_bytes_from(dict_inner, key, search) {
-        if !dict_inner
-            .get(pos + key.len())
-            .is_none_or(|&b| is_pdf_delimiter(b))
-        {
-            search = pos + key.len();
-            continue;
-        }
-        let mut j = pos + key.len();
-        while j < dict_inner.len() && dict_inner[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let start = j;
-        while j < dict_inner.len() && dict_inner[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j == start {
-            return None;
-        }
-        return std::str::from_utf8(&dict_inner[start..j])
-            .ok()?
-            .parse::<u32>()
-            .ok();
+    let pos = find_top_level_key(dict_inner, key)?;
+    let mut j = pos + key.len();
+    while j < dict_inner.len() && dict_inner[j].is_ascii_whitespace() {
+        j += 1;
     }
-    None
+    let start = j;
+    while j < dict_inner.len() && dict_inner[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    std::str::from_utf8(&dict_inner[start..j])
+        .ok()?
+        .parse::<u32>()
+        .ok()
 }
 
 fn parse_indirect_ref_obj_num(dict_inner: &[u8], key: &[u8]) -> Option<u32> {
-    let mut search = 0usize;
-    while let Some(pos) = find_bytes_from(dict_inner, key, search) {
-        if !dict_inner
-            .get(pos + key.len())
-            .is_none_or(|&b| is_pdf_delimiter(b))
-        {
-            search = pos + key.len();
-            continue;
-        }
-        let mut k = pos + key.len();
-        while k < dict_inner.len() && dict_inner[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        let n_start = k;
-        while k < dict_inner.len() && dict_inner[k].is_ascii_digit() {
-            k += 1;
-        }
-        let n = &dict_inner[n_start..k];
-        while k < dict_inner.len() && dict_inner[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        let g_start = k;
-        while k < dict_inner.len() && dict_inner[k].is_ascii_digit() {
-            k += 1;
-        }
-        let g = &dict_inner[g_start..k];
-        while k < dict_inner.len() && dict_inner[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        if !n.is_empty()
-            && !g.is_empty()
-            && dict_inner.get(k) == Some(&b'R')
-            && dict_inner.get(k + 1).is_none_or(|&b| is_pdf_delimiter(b))
-        {
-            return std::str::from_utf8(n).ok()?.parse::<u32>().ok();
-        }
-        return None;
+    let pos = find_top_level_key(dict_inner, key)?;
+    let mut k = pos + key.len();
+    while k < dict_inner.len() && dict_inner[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    let n_start = k;
+    while k < dict_inner.len() && dict_inner[k].is_ascii_digit() {
+        k += 1;
+    }
+    let n = &dict_inner[n_start..k];
+    while k < dict_inner.len() && dict_inner[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    let g_start = k;
+    while k < dict_inner.len() && dict_inner[k].is_ascii_digit() {
+        k += 1;
+    }
+    let g = &dict_inner[g_start..k];
+    while k < dict_inner.len() && dict_inner[k].is_ascii_whitespace() {
+        k += 1;
+    }
+    if !n.is_empty()
+        && !g.is_empty()
+        && dict_inner.get(k) == Some(&b'R')
+        && dict_inner.get(k + 1).is_none_or(|&b| is_pdf_delimiter(b))
+    {
+        return std::str::from_utf8(n).ok()?.parse::<u32>().ok();
     }
     None
 }
 
 fn is_page_dict(dict: &[u8]) -> bool {
-    let mut search = 0usize;
-    while let Some(pos_rel) = find_bytes_from(dict, b"/Type", search) {
-        let mut pos = pos_rel + 5;
-        while pos < dict.len() && dict[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if let Some(after_page) = dict[pos..].strip_prefix(b"/Page") {
-            let next = after_page.first();
-            return !matches!(next, Some(&b) if b.is_ascii_alphanumeric() || b == b'_');
-        }
-        search = pos_rel + 5;
+    let Some(pos_rel) = find_top_level_key(dict, b"/Type") else {
+        return false;
+    };
+    let mut pos = pos_rel + 5;
+    while pos < dict.len() && dict[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if let Some(after_page) = dict[pos..].strip_prefix(b"/Page") {
+        let next = after_page.first();
+        return !matches!(next, Some(&b) if b.is_ascii_alphanumeric() || b == b'_');
     }
     false
 }
 
 fn parse_pdf_box(dict_inner: &[u8], key: &[u8]) -> Option<(f64, f64, f64, f64)> {
-    let mut search = 0usize;
-    while let Some(pos) = find_bytes_from(dict_inner, key, search) {
-        let after_key = dict_inner.get(pos + key.len());
-        if !matches!(after_key, None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[')) {
-            search = pos + key.len();
-            continue;
-        }
-        let mut j = pos + key.len();
-        while j < dict_inner.len() && dict_inner[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if dict_inner.get(j) != Some(&b'[') {
-            return None;
-        }
-        let close_rel = dict_inner[j + 1..].iter().position(|&b| b == b']')?;
-        let inner = std::str::from_utf8(&dict_inner[j + 1..j + 1 + close_rel]).ok()?;
-        let nums: Vec<f64> = inner
-            .split_whitespace()
-            .filter_map(|t| t.parse::<f64>().ok())
-            .collect();
-        if nums.len() != 4 || nums.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        let min_x = nums[0].min(nums[2]);
-        let min_y = nums[1].min(nums[3]);
-        let max_x = nums[0].max(nums[2]);
-        let max_y = nums[1].max(nums[3]);
-        return Some((min_x, min_y, max_x, max_y));
+    let pos = find_top_level_key(dict_inner, key)?;
+    let mut j = pos + key.len();
+    while j < dict_inner.len() && dict_inner[j].is_ascii_whitespace() {
+        j += 1;
     }
-    None
+    if dict_inner.get(j) != Some(&b'[') {
+        return None;
+    }
+    let close_rel = dict_inner[j + 1..].iter().position(|&b| b == b']')?;
+    let inner = std::str::from_utf8(&dict_inner[j + 1..j + 1 + close_rel]).ok()?;
+    let nums: Vec<f64> = inner
+        .split_whitespace()
+        .filter_map(|t| t.parse::<f64>().ok())
+        .collect();
+    if nums.len() != 4 || nums.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let min_x = nums[0].min(nums[2]);
+    let min_y = nums[1].min(nums[3]);
+    let max_x = nums[0].max(nums[2]);
+    let max_y = nums[1].max(nums[3]);
+    Some((min_x, min_y, max_x, max_y))
 }
 
 fn choose_watermark_font_name(dict_inner: &[u8]) -> String {
@@ -472,11 +517,70 @@ fn rewrite_page_dict(
     let bytes = dict_inner;
     let mut out = Vec::with_capacity(bytes.len() + 128);
     let mut i = 0usize;
+    let mut dict_depth = 0usize;
+    let mut array_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut has_contents = false;
     let mut has_resources = false;
 
     while i < bytes.len() {
-        if bytes[i..].starts_with(b"/Contents")
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(b);
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                out.push(bytes[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            dict_depth += 1;
+            out.extend_from_slice(b"<<");
+            i += 2;
+            continue;
+        }
+        if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
+            dict_depth = dict_depth.saturating_sub(1);
+            out.extend_from_slice(b">>");
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            array_depth += 1;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            array_depth = array_depth.saturating_sub(1);
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if dict_depth == 0
+            && array_depth == 0
+            && bytes[i..].starts_with(b"/Contents")
             && bytes.get(i + 9).is_none_or(|&b| is_pdf_delimiter(b))
         {
             has_contents = true;
@@ -532,7 +636,9 @@ fn rewrite_page_dict(
             }
             // Fail closed rather than claiming watermarked: true with untouched /Contents.
             return Err(WatermarkError::UnsupportedPdfStructure);
-        } else if bytes[i..].starts_with(b"/Resources")
+        } else if dict_depth == 0
+            && array_depth == 0
+            && bytes[i..].starts_with(b"/Resources")
             && matches!(
                 bytes.get(i + 10),
                 None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'<')
@@ -601,11 +707,70 @@ fn inject_font_into_resources(
     font_name: &str,
 ) -> Result<Vec<u8>, WatermarkError> {
     let mut i = 0usize;
+    let mut dict_depth = 0usize;
+    let mut array_depth = 0usize;
+    let mut paren_depth = 0usize;
     let mut out = Vec::with_capacity(res_inner.len() + 64);
     let mut injected = false;
 
     while i < res_inner.len() {
+        let b = res_inner[i];
+        if paren_depth > 0 {
+            if b == b'\\' && i + 1 < res_inner.len() {
+                out.push(b);
+                out.push(res_inner[i + 1]);
+                i += 2;
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < res_inner.len() && res_inner[i] != b'\n' && res_inner[i] != b'\r' {
+                out.push(res_inner[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b'<' && res_inner.get(i + 1) == Some(&b'<') {
+            dict_depth += 1;
+            out.extend_from_slice(b"<<");
+            i += 2;
+            continue;
+        }
+        if b == b'>' && res_inner.get(i + 1) == Some(&b'>') {
+            dict_depth = dict_depth.saturating_sub(1);
+            out.extend_from_slice(b">>");
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            array_depth += 1;
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            array_depth = array_depth.saturating_sub(1);
+            out.push(b);
+            i += 1;
+            continue;
+        }
         if !injected
+            && dict_depth == 0
+            && array_depth == 0
             && res_inner[i..].starts_with(b"/Font")
             && matches!(
                 res_inner.get(i + 5),
@@ -1101,5 +1266,20 @@ mod tests {
         assert!(text.contains("/Font << /FWM 5 0 R /FWM_1 7 0 R >>"));
         assert!(text.contains("BT /FWM_1 "));
         assert!(!text.contains("/FWM 5 0 R /FWM 7 0 R"));
+    }
+
+    #[test]
+    fn ignores_nested_annotation_contents_and_string_literals_when_rewriting_page_dict() {
+        let annot_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [<< /Subtype /Text /Contents (comment text) /Note (nested (>>) /Contents) >>] /Note (literal /Contents \\(fake\\)) /Contents 4 0 R /Resources << /Note (literal /Font) /Font << /F1 5 0 R >> >>",
+        );
+        let out = apply_dynamic_watermark(&annot_pdf, "application/pdf", "annot@test")
+            .expect("nested annotation /Contents must not be treated as page /Contents");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains(
+            "/Annots [<< /Subtype /Text /Contents (comment text) /Note (nested (>>) /Contents) >>]"
+        ));
+        assert!(text.contains("/Contents [8 0 R 4 0 R 9 0 R]"));
+        assert!(text.contains("/Note (literal /Font) /Font << /F1 5 0 R /FWM 7 0 R >>"));
     }
 }
