@@ -371,6 +371,7 @@ export interface BootstrapResponse {
   invitePolicy?: InvitePolicy;
   rootFolders: FolderSummary[];
   pinnedFolders: FolderSummary[];
+  rootNextCursor?: string | null;
   currentSeq: number;
   purgedBeforeSeq: number;
   authzEpoch?: string | null;

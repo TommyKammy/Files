@@ -147,6 +147,7 @@ export interface SyncStoreMutableState {
   syncSeq: number;
   purgedBeforeSeq: number;
   authzEpoch: string | null;
+  cacheGeneration: number;
   rootFolderIds: string[];
   rootNextCursor: string | null;
   pinnedFolderIds: string[];
@@ -246,6 +247,7 @@ export function createInitialSyncStoreState(): SyncStoreMutableState {
     syncSeq: 0,
     purgedBeforeSeq: 0,
     authzEpoch: null,
+    cacheGeneration: 0,
     rootFolderIds: [],
     rootNextCursor: null,
     pinnedFolderIds: [],

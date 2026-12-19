@@ -263,6 +263,12 @@ export function buildDirectorySyncContext(
     set authzEpoch(value) {
       host.state.authzEpoch = value;
     },
+    get cacheGeneration() {
+      return host.state.cacheGeneration;
+    },
+    set cacheGeneration(value) {
+      host.state.cacheGeneration = value;
+    },
     get bootstrapDone() {
       return host.state.bootstrapDone;
     },
@@ -617,6 +623,12 @@ export function buildPersistenceContext(
     },
     set authzEpoch(value) {
       host.state.authzEpoch = value;
+    },
+    get cacheGeneration() {
+      return host.state.cacheGeneration;
+    },
+    set cacheGeneration(value) {
+      host.state.cacheGeneration = value;
     },
     get rootFolderIds() {
       return host.state.rootFolderIds;

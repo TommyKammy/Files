@@ -1101,3 +1101,92 @@ test('WorkspaceSyncStore forwards authzEpoch and resets/re-bootstraps cache when
     ['root-new']
   );
 });
+
+test('WorkspaceSyncStore discards stale in-flight directory responses when authzEpoch changes and issues a fresh request', async () => {
+  const userA = makeUser();
+  const rootOld = makeFolder('root-old');
+  const revokedChild = makeFolder('child-revoked', { parent_id: 'root-old' });
+  const freshChild = makeFolder('child-fresh', { parent_id: 'root-old' });
+  let resolveStaleDir!: (value: FolderChildrenResponse) => void;
+  let dirFetchCount = 0;
+  let bootstrapCalls = 0;
+
+  const store = new WorkspaceSyncStore({
+    persistence: new MemorySyncPersistence(),
+    fetchBootstrap: async (): Promise<BootstrapResponse> => {
+      bootstrapCalls += 1;
+      return {
+        user: userA,
+        policy: makePolicy(),
+        rootFolders: [rootOld],
+        pinnedFolders: [],
+        currentSeq: bootstrapCalls === 1 ? 10 : 12,
+        purgedBeforeSeq: 0,
+        authzEpoch: bootstrapCalls === 1 ? '1:1' : '2:2',
+      };
+    },
+    fetchDelta: async (): Promise<SyncDeltaResponse> => ({
+      resetRequired: true,
+      currentSeq: 12,
+      purgedBeforeSeq: 0,
+      nextSeq: 12,
+      hasMore: false,
+      changes: [],
+      authzEpoch: '2:2',
+    }),
+    fetchFolderChildren: async (): Promise<FolderChildrenResponse> => {
+      dirFetchCount += 1;
+      if (dirFetchCount === 1) {
+        return new Promise<FolderChildrenResponse>((resolve) => {
+          resolveStaleDir = resolve;
+        });
+      }
+      return {
+        folder: rootOld,
+        effectiveRole: 'viewer',
+        accessMode: 'full',
+        folders: [freshChild],
+        files: [],
+        breadcrumbs: [],
+        nextCursor: null,
+      };
+    },
+    fetchRootFolders: async () => ({ folders: [rootOld], nextCursor: null }),
+    enableRealtime: false,
+  });
+
+  await store.bootstrap();
+  store.setActiveFolder('root-old');
+
+  // Start a directory load under epoch 1:1 (stays in flight)
+  const staleLoad = store.ensureDirectoryLoaded('root-old');
+  assert.equal(dirFetchCount, 1);
+
+  // Authz epoch advances to 2:2 -> clears cache, bumps cacheGeneration, forces fresh reload
+  await store.syncDelta();
+  assert.equal(dirFetchCount, 2);
+  assert.deepEqual(
+    store.getDirectoryView('root-old').folders.map((f) => f.id),
+    ['child-fresh']
+  );
+
+  // Now the pre-reset response arrives with revoked metadata -> MUST be discarded!
+  resolveStaleDir({
+    folder: rootOld,
+    effectiveRole: 'owner',
+    accessMode: 'full',
+    folders: [revokedChild],
+    files: [],
+    breadcrumbs: [],
+    nextCursor: null,
+  });
+  await staleLoad;
+
+  assert.equal(store.getSnapshot().authzEpoch, '2:2');
+  assert.deepEqual(
+    store.getDirectoryView('root-old').folders.map((f) => f.id),
+    ['child-fresh']
+  );
+  assert.equal(store.getDirectoryView('root-old').effectiveRole, 'viewer');
+  assert.equal(store.hasCachedDirectory('child-revoked'), false);
+});

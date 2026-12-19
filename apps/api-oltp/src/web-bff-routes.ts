@@ -40,6 +40,8 @@ import {
   StaleCursorError,
   type AuthorizedFileItem,
   type AuthorizedFolderItem,
+  type DirectorySortBy,
+  type DirectorySortDir,
   type KeysetCursor,
   type OltpAuthUser,
 } from './repositories/authorization-repository.js';
@@ -161,9 +163,34 @@ interface WebSessionContext {
   ipAddress: string;
 }
 
+const VALID_DIRECTORY_SORT_BY = new Set<DirectorySortBy>([
+  'name',
+  'updated_at',
+  'size_bytes',
+  'classification',
+]);
+const VALID_DIRECTORY_SORT_DIR = new Set<DirectorySortDir>(['asc', 'desc']);
+
+function parseDirectorySort(
+  rawBy: string | undefined,
+  rawDir: string | undefined
+): { sortBy: DirectorySortBy; sortDir: DirectorySortDir } {
+  const sortBy =
+    rawBy && VALID_DIRECTORY_SORT_BY.has(rawBy as DirectorySortBy)
+      ? (rawBy as DirectorySortBy)
+      : 'name';
+  const sortDir =
+    rawDir && VALID_DIRECTORY_SORT_DIR.has(rawDir as DirectorySortDir)
+      ? (rawDir as DirectorySortDir)
+      : 'asc';
+  return { sortBy, sortDir };
+}
+
 interface DirPaginationCursor {
   phase: 'folders' | 'files';
   cursor: string | null;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
 }
 
 function encodeDirCursor(value: DirPaginationCursor): string {
@@ -174,6 +201,8 @@ function decodeDirCursor(raw: string | undefined): {
   ok: true;
   phase: 'folders' | 'files';
   innerCursor: KeysetCursor | null;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
 } | {
   ok: false;
 } {
@@ -184,26 +213,54 @@ function decodeDirCursor(raw: string | undefined): {
     try {
       const parsed = JSON.parse(
         Buffer.from(raw.slice(DIR_CURSOR_PREFIX.length), 'base64url').toString('utf8')
-      ) as { phase?: unknown; cursor?: unknown };
+      ) as { phase?: unknown; cursor?: unknown; sortBy?: unknown; sortDir?: unknown };
       if (parsed.phase !== 'folders' && parsed.phase !== 'files') {
         return { ok: false };
       }
+      if (
+        parsed.sortBy !== undefined &&
+        (typeof parsed.sortBy !== 'string' ||
+          !VALID_DIRECTORY_SORT_BY.has(parsed.sortBy as DirectorySortBy))
+      ) {
+        return { ok: false };
+      }
+      if (
+        parsed.sortDir !== undefined &&
+        (typeof parsed.sortDir !== 'string' ||
+          !VALID_DIRECTORY_SORT_DIR.has(parsed.sortDir as DirectorySortDir))
+      ) {
+        return { ok: false };
+      }
+      const sortBy = parsed.sortBy as DirectorySortBy | undefined;
+      const sortDir = parsed.sortDir as DirectorySortDir | undefined;
       if (parsed.cursor === null || parsed.cursor === undefined) {
-        return { ok: true, phase: parsed.phase, innerCursor: null };
+        return { ok: true, phase: parsed.phase, innerCursor: null, sortBy, sortDir };
       }
       if (typeof parsed.cursor !== 'string') {
         return { ok: false };
       }
       const inner = decodeKeysetCursor(parsed.cursor);
       if (!inner) return { ok: false };
-      return { ok: true, phase: parsed.phase, innerCursor: inner };
+      return {
+        ok: true,
+        phase: parsed.phase,
+        innerCursor: inner,
+        sortBy: sortBy ?? inner.sortBy,
+        sortDir: sortDir ?? inner.sortDir,
+      };
     } catch {
       return { ok: false };
     }
   }
   const legacy = decodeKeysetCursor(raw);
   if (!legacy) return { ok: false };
-  return { ok: true, phase: 'folders', innerCursor: legacy };
+  return {
+    ok: true,
+    phase: 'folders',
+    innerCursor: legacy,
+    sortBy: legacy.sortBy,
+    sortDir: legacy.sortDir,
+  };
 }
 
 function parseOptionalExpectedVersion(raw: unknown): {
@@ -972,10 +1029,29 @@ export function registerWebBffRoutes(
         .where('tenant_id', '=', user.tenantId)
         .executeTakeFirst();
 
-      const rootsList = await listAuthorizedFolders(tx, user, {
-        parentId: null,
-        limit: 200,
-      });
+      const allRootItems: AuthorizedFolderItem[] = [];
+      let rootCursor: KeysetCursor | null = null;
+      let rootNextCursor: string | null = null;
+      const maxRootPages = 50;
+      for (let pageIdx = 0; pageIdx < maxRootPages; pageIdx += 1) {
+        const rootsPage = await listAuthorizedFolders(tx, user, {
+          parentId: null,
+          limit: 200,
+          cursor: rootCursor,
+        });
+        allRootItems.push(...rootsPage.items);
+        rootNextCursor = rootsPage.nextCursor;
+        if (rootsPage.nextCursor === null || rootsPage.items.length === 0) {
+          rootNextCursor = null;
+          break;
+        }
+        const decodedNext = decodeKeysetCursor(rootsPage.nextCursor);
+        if (!decodedNext) {
+          rootNextCursor = null;
+          break;
+        }
+        rootCursor = decodedNext;
+      }
       const allPinnedRows = await tx
         .selectFrom('folders')
         .select([
@@ -993,12 +1069,17 @@ export function registerWebBffRoutes(
         .orderBy('name', 'asc')
         .orderBy('id', 'asc')
         .execute();
-      const updatedMap = await loadFolderUpdatedAtMap(
-        tx,
-        user.tenantId,
-        rootsList.items.map((f) => f.id)
-      );
-      const rootFolders = rootsList.items.map((f) =>
+      const updatedMap = new Map<string, string>();
+      const rootIds = allRootItems.map((f) => f.id);
+      for (let i = 0; i < rootIds.length; i += 500) {
+        const chunkMap = await loadFolderUpdatedAtMap(
+          tx,
+          user.tenantId,
+          rootIds.slice(i, i + 500)
+        );
+        for (const [k, v] of chunkMap) updatedMap.set(k, v);
+      }
+      const rootFolders = allRootItems.map((f) =>
         toFolderSummary(f, updatedMap.get(f.id) ?? new Date().toISOString())
       );
       const pinnedFolders: Array<Record<string, unknown>> = [];
@@ -1046,6 +1127,7 @@ export function registerWebBffRoutes(
         invitePolicy: 'editors',
         rootFolders,
         pinnedFolders,
+        rootNextCursor,
         currentSeq: Number(seqRow.rows[0]?.max_seq ?? '0'),
         purgedBeforeSeq: Number(horizonRow?.purged_before_seq ?? '0'),
         authzEpoch,
@@ -1270,10 +1352,28 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user } = auth.session;
 
+    const { sortBy, sortDir } = parseDirectorySort(
+      c.req.query('sortBy'),
+      c.req.query('sortDir')
+    );
+    const effectiveSortBy: Exclude<DirectorySortBy, 'size_bytes'> =
+      sortBy === 'size_bytes' ? 'name' : sortBy;
+    const effectiveSortDir: DirectorySortDir = sortBy === 'size_bytes' ? 'asc' : sortDir;
+
     const rawCursor = c.req.query('cursor');
     const cursor = decodeKeysetCursor(rawCursor);
     if (rawCursor && !cursor) {
       return c.json({ error: 'Invalid cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+    if (
+      cursor &&
+      ((cursor.sortBy ?? 'name') !== effectiveSortBy ||
+        (cursor.sortDir ?? 'asc') !== effectiveSortDir)
+    ) {
+      return c.json(
+        { error: 'Cursor does not match requested sort order', code: 'INVALID_CURSOR' },
+        400
+      );
     }
 
     try {
@@ -1282,6 +1382,8 @@ export function registerWebBffRoutes(
           parentId: null,
           limit: 100,
           cursor,
+          sortBy: effectiveSortBy,
+          sortDir: effectiveSortDir,
         });
         const updatedMap = await loadFolderUpdatedAtMap(
           tx,
@@ -1359,9 +1461,28 @@ export function registerWebBffRoutes(
     const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10);
     const limit = Number.isSafeInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
 
-    const decodedCursor = decodeDirCursor(c.req.query('cursor'));
+    const { sortBy, sortDir } = parseDirectorySort(
+      c.req.query('sortBy'),
+      c.req.query('sortDir')
+    );
+    const folderSortBy: Exclude<DirectorySortBy, 'size_bytes'> =
+      sortBy === 'size_bytes' ? 'name' : sortBy;
+    const folderSortDir: DirectorySortDir = sortBy === 'size_bytes' ? 'asc' : sortDir;
+
+    const rawCursor = c.req.query('cursor');
+    const decodedCursor = decodeDirCursor(rawCursor);
     if (!decodedCursor.ok) {
       return c.json({ error: 'Invalid cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+    if (
+      rawCursor &&
+      ((decodedCursor.sortBy ?? 'name') !== sortBy ||
+        (decodedCursor.sortDir ?? 'asc') !== sortDir)
+    ) {
+      return c.json(
+        { error: 'Cursor does not match requested sort order', code: 'INVALID_CURSOR' },
+        400
+      );
     }
 
     try {
@@ -1404,6 +1525,8 @@ export function registerWebBffRoutes(
             parentId: folderId,
             limit,
             cursor: decodedCursor.innerCursor,
+            sortBy: folderSortBy,
+            sortDir: folderSortDir,
           });
           const folderUpdatedMap = await loadFolderUpdatedAtMap(
             tx,
@@ -1418,6 +1541,8 @@ export function registerWebBffRoutes(
             nextCursor = encodeDirCursor({
               phase: 'folders',
               cursor: childFoldersList.nextCursor,
+              sortBy,
+              sortDir,
             });
           } else if (access.accessMode === 'full') {
             // Folder phase finished; fill remaining page slots with files (or probe 1 file).
@@ -1426,23 +1551,31 @@ export function registerWebBffRoutes(
               const filesList = await listAndSearchAuthorizedFiles(tx, user, {
                 folderId,
                 limit: remaining,
+                sortBy,
+                sortDir,
               });
               files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
               if (filesList.nextCursor !== null) {
                 nextCursor = encodeDirCursor({
                   phase: 'files',
                   cursor: filesList.nextCursor,
+                  sortBy,
+                  sortDir,
                 });
               }
             } else {
               const probe = await listAndSearchAuthorizedFiles(tx, user, {
                 folderId,
                 limit: 1,
+                sortBy,
+                sortDir,
               });
               if (probe.items.length > 0) {
                 nextCursor = encodeDirCursor({
                   phase: 'files',
                   cursor: null,
+                  sortBy,
+                  sortDir,
                 });
               }
             }
@@ -1453,12 +1586,16 @@ export function registerWebBffRoutes(
             folderId,
             limit,
             cursor: decodedCursor.innerCursor,
+            sortBy,
+            sortDir,
           });
           files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
           if (filesList.nextCursor !== null) {
             nextCursor = encodeDirCursor({
               phase: 'files',
               cursor: filesList.nextCursor,
+              sortBy,
+              sortDir,
             });
           }
         }

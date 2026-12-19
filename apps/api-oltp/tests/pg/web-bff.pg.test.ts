@@ -1539,4 +1539,256 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(streamCancelled).toBe(true);
     expect(chunkCalls).toBeLessThan(5);
   });
+
+  it('Round 5 regressions: bootstrap paginates >200 root folders and directory endpoints apply cursor-bound sort orders', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: adminId }),
+    });
+    expect(loginRes.status).toBe(200);
+    const adminToken = extractCookie(loginRes, 'files_session_local');
+    const adminCookie = `files_session_local=${encodeURIComponent(adminToken!)}`;
+
+    // [4990390007] Seed 205 accessible root folders and verify bootstrap returns all of them
+    const rootBatchIds = Array.from({ length: 205 }, (_, i) => `r5-root-${suffix}-${String(i).padStart(3, '0')}`);
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('folders')
+        .values(
+          rootBatchIds.map((id, i) => ({
+            id,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: `R5Root-${String(i).padStart(3, '0')}`,
+            depth: 0,
+            classification: 'internal' as const,
+            created_by: adminId,
+          }))
+        )
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values(
+          rootBatchIds.map((id) => ({
+            tenant_id: tenantId,
+            ancestor_id: id,
+            descendant_id: id,
+            depth: 0,
+          }))
+        )
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values(
+          rootBatchIds.map((id, i) => ({
+            id: `perm-r5-root-${suffix}-${i}`,
+            tenant_id: tenantId,
+            target_type: 'folder' as const,
+            target_id: id,
+            grantee_type: 'user' as const,
+            grantee_id: adminId,
+            role: 'owner' as const,
+            granted_by: adminId,
+          }))
+        )
+        .execute();
+    });
+
+    const bootRes = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(bootRes.status).toBe(200);
+    const bootBody = (await bootRes.json()) as {
+      rootFolders: Array<{ id: string }>;
+      rootNextCursor: string | null;
+    };
+    const returnedRootIds = new Set(bootBody.rootFolders.map((f) => f.id));
+    expect(bootBody.rootFolders.length).toBeGreaterThanOrEqual(205);
+    expect(bootBody.rootNextCursor).toBeNull();
+    for (const id of rootBatchIds) {
+      expect(returnedRootIds.has(id)).toBe(true);
+    }
+
+    // [4990390010] Paginated root listing respects sortBy=name&sortDir=desc and rejects mismatched cursor
+    const rootsDescP1 = await app.request(
+      `${API_ORIGIN}/api/folders/roots?sortBy=name&sortDir=desc`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(rootsDescP1.status).toBe(200);
+    const rootsDescP1Body = (await rootsDescP1.json()) as {
+      folders: Array<{ name: string }>;
+      nextCursor: string | null;
+    };
+    expect(rootsDescP1Body.folders.length).toBe(100);
+    expect(rootsDescP1Body.nextCursor).toBeTruthy();
+    for (let i = 1; i < rootsDescP1Body.folders.length; i += 1) {
+      expect(
+        rootsDescP1Body.folders[i - 1]!.name.toLowerCase() >=
+          rootsDescP1Body.folders[i]!.name.toLowerCase()
+      ).toBe(true);
+    }
+    const mismatchedRootCursorRes = await app.request(
+      `${API_ORIGIN}/api/folders/roots?sortBy=name&sortDir=asc&cursor=${encodeURIComponent(rootsDescP1Body.nextCursor!)}`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(mismatchedRootCursorRes.status).toBe(400);
+    expect(((await mismatchedRootCursorRes.json()) as { code?: string }).code).toBe(
+      'INVALID_CURSOR'
+    );
+
+    // [4990390010] Paginated children listing honors size_bytes/updated_at/classification DESC across pages
+    const sortDirId = `r5-sort-dir-${suffix}`;
+    const baseTime = Date.parse('2026-12-01T00:00:00.000Z');
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('folders')
+        .values({
+          id: sortDirId,
+          tenant_id: tenantId,
+          parent_id: null,
+          name: `R5SortDir-${suffix}`,
+          depth: 0,
+          classification: 'unset',
+          created_by: adminId,
+        })
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values({
+          tenant_id: tenantId,
+          ancestor_id: sortDirId,
+          descendant_id: sortDirId,
+          depth: 0,
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-r5-sortdir-${suffix}`,
+          tenant_id: tenantId,
+          target_type: 'folder',
+          target_id: sortDirId,
+          grantee_type: 'user',
+          grantee_id: adminId,
+          role: 'owner',
+          granted_by: adminId,
+        })
+        .execute();
+
+      await tx
+        .insertInto('files')
+        .values([
+          {
+            id: `r5-f-1-${suffix}`,
+            tenant_id: tenantId,
+            folder_id: sortDirId,
+            name: 'alpha.bin',
+            extension: 'bin',
+            mime_type: 'application/octet-stream',
+            size_bytes: '100',
+            upload_state: 'active',
+            classification: 'public',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+            updated_at: new Date(baseTime + 1000),
+          },
+          {
+            id: `r5-f-2-${suffix}`,
+            tenant_id: tenantId,
+            folder_id: sortDirId,
+            name: 'beta.bin',
+            extension: 'bin',
+            mime_type: 'application/octet-stream',
+            size_bytes: '900',
+            upload_state: 'active',
+            classification: 'confidential',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+            updated_at: new Date(baseTime + 3000),
+          },
+          {
+            id: `r5-f-3-${suffix}`,
+            tenant_id: tenantId,
+            folder_id: sortDirId,
+            name: 'gamma.bin',
+            extension: 'bin',
+            mime_type: 'application/octet-stream',
+            size_bytes: '500',
+            upload_state: 'active',
+            classification: 'internal',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+            updated_at: new Date(baseTime + 2000),
+          },
+        ])
+        .execute();
+    });
+
+    const collectAllChildFiles = async (sortBy: string, sortDir: string): Promise<string[]> => {
+      const names: string[] = [];
+      let cursor: string | null = null;
+      let firstCursor: string | null = null;
+      for (let i = 0; i < 5; i += 1) {
+        const qs = new URLSearchParams({ sortBy, sortDir, limit: '2' });
+        if (cursor) qs.set('cursor', cursor);
+        const res = await app.request(
+          `${API_ORIGIN}/api/folders/${encodeURIComponent(sortDirId)}/children?${qs.toString()}`,
+          { headers: { Cookie: adminCookie } }
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          files: Array<{ name: string }>;
+          nextCursor: string | null;
+        };
+        for (const f of body.files) names.push(f.name);
+        if (!firstCursor && body.nextCursor) firstCursor = body.nextCursor;
+        cursor = body.nextCursor;
+        if (!cursor) break;
+      }
+      expect(cursor).toBeNull();
+      // Cursor bound to sort order rejects mismatched sortDir
+      if (firstCursor) {
+        const badRes = await app.request(
+          `${API_ORIGIN}/api/folders/${encodeURIComponent(sortDirId)}/children?sortBy=${sortBy}&sortDir=asc&limit=2&cursor=${encodeURIComponent(firstCursor)}`,
+          { headers: { Cookie: adminCookie } }
+        );
+        expect(badRes.status).toBe(400);
+        expect(((await badRes.json()) as { code?: string }).code).toBe('INVALID_CURSOR');
+      }
+      return names;
+    };
+
+    expect(await collectAllChildFiles('size_bytes', 'desc')).toEqual([
+      'beta.bin',
+      'gamma.bin',
+      'alpha.bin',
+    ]);
+    expect(await collectAllChildFiles('updated_at', 'desc')).toEqual([
+      'beta.bin',
+      'gamma.bin',
+      'alpha.bin',
+    ]);
+    expect(await collectAllChildFiles('classification', 'desc')).toEqual([
+      'beta.bin',
+      'gamma.bin',
+      'alpha.bin',
+    ]);
+  });
 });

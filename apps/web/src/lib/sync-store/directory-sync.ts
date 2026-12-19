@@ -59,6 +59,7 @@ export interface DirectorySyncContext {
   tosStatus: import('@/types/files').TosStatus | null;
   purgedBeforeSeq: number;
   authzEpoch: string | null;
+  cacheGeneration: number;
   bootstrapDone: boolean;
   syncSeq: number;
   rootFolderIds: string[];
@@ -175,6 +176,9 @@ function isUnauthorizedError(err: unknown): boolean {
         // If authz generation changed or client sync cursor predates Cron purge horizon,
         // drop cached directories/items immediately.
         if (authzEpochChanged) {
+          ctx.cacheGeneration += 1;
+          ctx.inFlightDirs.clear();
+          ctx.inFlightLoadMore.clear();
           ctx.directoriesByKey.clear();
           ctx.foldersById.clear();
           ctx.filesById.clear();
@@ -195,7 +199,7 @@ function isUnauthorizedError(err: unknown): boolean {
         }
 
         ctx.rootFolderIds = res.rootFolders.map((f) => f.id);
-        ctx.rootNextCursor = null;
+        ctx.rootNextCursor = res.rootNextCursor ?? null;
         ctx.pinnedFolderIds = res.pinnedFolders.map((f) => f.id);
 
         ctx.directoriesByKey.set(ROOT_DIR_KEY, {
@@ -205,7 +209,7 @@ function isUnauthorizedError(err: unknown): boolean {
           accessMode: 'full',
           folderIds: ctx.rootFolderIds,
           fileIds: [],
-          nextCursor: null,
+          nextCursor: res.rootNextCursor ?? null,
           breadcrumbs: [],
           lastAccessedAt: nowMs,
           revalidatedAt: nowMs,
@@ -285,6 +289,9 @@ function isUnauthorizedError(err: unknown): boolean {
             scopeFolderIds: [],
             seq: delta.currentSeq,
           });
+          ctx.cacheGeneration += 1;
+          ctx.inFlightDirs.clear();
+          ctx.inFlightLoadMore.clear();
           ctx.directoriesByKey.clear();
           ctx.foldersById.clear();
           ctx.filesById.clear();
@@ -297,6 +304,9 @@ function isUnauthorizedError(err: unknown): boolean {
         }
 
         if (delta.resetRequired) {
+          ctx.cacheGeneration += 1;
+          ctx.inFlightDirs.clear();
+          ctx.inFlightLoadMore.clear();
           ctx.invalidateAllCachedDirectories();
           ctx.syncSeq = delta.currentSeq;
           shouldReloadActive = true;
@@ -407,18 +417,23 @@ function isUnauthorizedError(err: unknown): boolean {
       return;
     }
 
+    const reqGen = ctx.cacheGeneration;
     const existingReq = ctx.inFlightDirs.get(dirKey);
     if (existingReq) {
       await existingReq;
       const afterCached = ctx.directoriesByKey.get(dirKey);
       if (
-        (afterCached?.sortBy ?? 'name') === sortBy &&
-        (afterCached?.sortDir ?? 'asc') === sortDir
+        ctx.cacheGeneration === reqGen &&
+        Boolean(afterCached) &&
+        !afterCached!.stale &&
+        (afterCached!.sortBy ?? 'name') === sortBy &&
+        (afterCached!.sortDir ?? 'asc') === sortDir
       ) {
         return;
       }
     }
 
+    const runGen = ctx.cacheGeneration;
     let run: Promise<void> | null = null;
     run = (async () => {
       if (!options?.isPrefetch) {
@@ -432,6 +447,7 @@ function isUnauthorizedError(err: unknown): boolean {
             sortBy,
             sortDir,
           });
+          if (ctx.cacheGeneration !== runGen) return;
           for (const f of rootsRes.folders) {
             ctx.foldersById.set(f.id, f);
           }
@@ -459,6 +475,7 @@ function isUnauthorizedError(err: unknown): boolean {
             sortBy,
             sortDir,
           });
+          if (ctx.cacheGeneration !== runGen) return;
           const pathOnly = res.accessMode === 'path';
           // Path-only access must never keep stale cached files from a
           // previously broader grant.
@@ -507,6 +524,7 @@ function isUnauthorizedError(err: unknown): boolean {
           await ctx.purgeCurrentScope();
           return;
         }
+        if (ctx.cacheGeneration !== runGen) return;
         if (!options?.isPrefetch) {
           throw err;
         }
@@ -543,6 +561,7 @@ function isUnauthorizedError(err: unknown): boolean {
     const sortBy = options?.sortBy ?? initial?.sortBy ?? 'name';
     const sortDir = options?.sortDir ?? initial?.sortDir ?? 'asc';
 
+    const runGen = ctx.cacheGeneration;
     let run: Promise<void> | null = null;
     run = (async () => {
       try {
@@ -551,6 +570,7 @@ function isUnauthorizedError(err: unknown): boolean {
             sortBy,
             sortDir,
           });
+          if (ctx.cacheGeneration !== runGen) return;
           const latest = ctx.directoriesByKey.get(ROOT_DIR_KEY);
           if (
             !latest ||
@@ -584,6 +604,7 @@ function isUnauthorizedError(err: unknown): boolean {
             sortBy,
             sortDir,
           });
+          if (ctx.cacheGeneration !== runGen) return;
           const latest = ctx.directoriesByKey.get(dirKey);
           if (
             !latest ||

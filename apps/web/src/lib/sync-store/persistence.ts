@@ -27,6 +27,7 @@ export interface PersistenceContext {
   syncSeq: number;
   purgedBeforeSeq: number;
   authzEpoch: string | null;
+  cacheGeneration: number;
   rootFolderIds: string[];
   rootNextCursor: string | null;
   pinnedFolderIds: string[];
@@ -54,6 +55,7 @@ export function resetMemoryOnly(ctx: PersistenceContext): void {
   ctx.syncSeq = 0;
   ctx.purgedBeforeSeq = 0;
   ctx.authzEpoch = null;
+  ctx.cacheGeneration += 1;
   ctx.rootFolderIds = [];
   ctx.rootNextCursor = null;
   ctx.pinnedFolderIds = [];
