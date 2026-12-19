@@ -2818,3 +2818,47 @@ async fn mid_upload_same_size_edit_invalidates_cached_mtime_and_reuploads() {
         b"BBBB-2222"
     );
 }
+
+#[tokio::test]
+async fn download_records_verified_mtime_and_local_only_edit_on_bootstrap_clears_fast_skip() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("doc.txt", b"REMOTE-11".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let local_path = dir.path().join("doc.txt");
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    // Initial download installs the verified temp file and binds mtimeMs to its metadata.
+    let s1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s1.downloaded, 1);
+    let m1: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    let disk_mtime = files_sync::manifest::file_mtime_ms(&local_path);
+    assert_eq!(m1["files"]["doc.txt"]["mtimeMs"].as_i64(), Some(disk_mtime));
+    assert!(disk_mtime > 0);
+
+    // Simulate a same-size local edit with backdated mtime (older than 2s racy-clean window)
+    // alongside an authz_epoch bump that forces bootstrap while remote SHA stays unchanged.
+    fs::write(&local_path, b"LOCAL--22").unwrap();
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(&local_path) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(5);
+        let _ = f.set_modified(old);
+    }
+    state.lock().unwrap().authz_epoch = "epoch-2".to_string();
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.mode, "bootstrap");
+    assert_eq!(s2.uploaded, 1);
+    assert_eq!(
+        state.lock().unwrap().files.get("doc.txt").unwrap().bytes,
+        b"LOCAL--22"
+    );
+}

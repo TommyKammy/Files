@@ -1052,10 +1052,27 @@ async fn apply_remote_upsert(
             summary.conflicts += 1;
             return Ok(());
         }
+        // Bind fast-skip mtime strictly to the bytes hashed above; invalidate to 0 if the
+        // file mutated during the hash read or its size changed.
+        let pre_hash_size = fs::symlink_metadata(&local_abs).ok().map(|m| m.len());
+        let pre_hash_mtime = file_mtime_ms(&local_abs);
         let local_abs_clone = local_abs.clone();
-        let (local_sha, _) = tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
-            .await
-            .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        let (local_sha, local_size) =
+            tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
+                .await
+                .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        let post_hash_size = fs::symlink_metadata(&local_abs).ok().map(|m| m.len());
+        let post_hash_mtime = file_mtime_ms(&local_abs);
+        let bound_mtime_ms = if pre_hash_mtime > 0
+            && pre_hash_mtime == post_hash_mtime
+            && pre_hash_size == Some(local_size)
+            && post_hash_size == Some(local_size)
+            && local_size == size_bytes
+        {
+            pre_hash_mtime
+        } else {
+            0
+        };
 
         if sha256_eq_ct(&local_sha, sha256) {
             let entry = ManifestEntry {
@@ -1064,7 +1081,7 @@ async fn apply_remote_upsert(
                 version: version.to_string(),
                 sha256: sha256.to_ascii_lowercase(),
                 size_bytes,
-                mtime_ms: file_mtime_ms(&local_abs),
+                mtime_ms: bound_mtime_ms,
             };
             let entry_changed = prev_entry.as_ref() != Some(&entry);
             manifest.files.insert(safe_rel.clone(), entry.clone());
@@ -1103,7 +1120,7 @@ async fn apply_remote_upsert(
                     version: version.to_string(),
                     sha256: entry.sha256.clone(),
                     size_bytes: entry.size_bytes,
-                    mtime_ms: entry.mtime_ms,
+                    mtime_ms: 0,
                 };
                 let entry_changed = prev_entry.as_ref() != Some(&updated);
                 manifest.files.insert(safe_rel.clone(), updated.clone());
@@ -1267,7 +1284,7 @@ async fn apply_remote_upsert(
         version: version.to_string(),
         sha256: sha256.to_ascii_lowercase(),
         size_bytes,
-        mtime_ms: file_mtime_ms(&local_abs),
+        mtime_ms: dl_outcome.installed_mtime_ms,
     };
     manifest.files.insert(safe_rel.clone(), entry.clone());
     tracked_index.upsert(&safe_rel, file_id, &local_abs);
@@ -2203,7 +2220,7 @@ pub async fn run_sync_once_with_shutdown(
                                 version: remote.version.clone(),
                                 sha256: remote.sha256.to_ascii_lowercase(),
                                 size_bytes: remote.size_bytes,
-                                mtime_ms: file_mtime_ms(&scanned.abs_path),
+                                mtime_ms: dl_outcome.installed_mtime_ms,
                             };
                             manifest
                                 .files

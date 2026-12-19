@@ -391,12 +391,18 @@ pub async fn acquire_root_lock(
     }
 }
 
+pub fn metadata_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 pub fn file_mtime_ms(path: &Path) -> i64 {
     fs::symlink_metadata(path)
         .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .map(|m| metadata_mtime_ms(&m))
         .unwrap_or(0)
 }
 
