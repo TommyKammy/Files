@@ -419,6 +419,12 @@ describe.skipIf(!ADMIN_URL)(
           return (await res.json()) as { ticket: string; gatewayUrl: string };
         };
 
+        if (!HAS_GW_BIN && process.env.REQUIRE_DATA_PLANE_GATEWAY_E2E === '1') {
+          throw new Error(
+            `REQUIRE_DATA_PLANE_GATEWAY_E2E=1 but compiled Rust gateway binary was not found at ${GW_BIN}`
+          );
+        }
+
         if (!HAS_GW_BIN) {
           // When Rust gateway binary is not built (e.g. Node-only oltp-ci job), verify the
           // Control Plane reauthorize endpoint contract, live revocation, epoch check, and outbox directly.

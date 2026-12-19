@@ -345,6 +345,14 @@ fn build_page_watermark_stream(
     ))
 }
 
+fn is_pdf_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
+}
+
 fn rewrite_page_dict(
     dict_inner: &[u8],
     font_obj_id: u32,
@@ -359,10 +367,7 @@ fn rewrite_page_dict(
 
     while i < bytes.len() {
         if bytes[i..].starts_with(b"/Contents")
-            && matches!(
-                bytes.get(i + 9),
-                None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[')
-            )
+            && bytes.get(i + 9).is_none_or(|&b| is_pdf_delimiter(b))
         {
             has_contents = true;
             let mut j = i + 9;
@@ -382,33 +387,41 @@ fn rewrite_page_dict(
                     i = j + close_rel + 1;
                     continue;
                 }
-            } else {
-                // Single indirect ref: e.g. `4 0 R`
-                let rest = &bytes[j..];
-                let mut tokens = rest
-                    .split(|b| b.is_ascii_whitespace())
-                    .filter(|s| !s.is_empty());
-                if let (Some(n), Some(g), Some(r)) = (tokens.next(), tokens.next(), tokens.next()) {
-                    if !n.is_empty()
-                        && n.iter().all(|b| b.is_ascii_digit())
-                        && !g.is_empty()
-                        && g.iter().all(|b| b.is_ascii_digit())
-                        && r == b"R"
-                    {
-                        if let Some(r_end) = rest.iter().position(|&b| b == b'R').map(|p| p + 1) {
-                            out.extend_from_slice(
-                                format!("/Contents [{save_stream_obj_id} 0 R ").as_bytes(),
-                            );
-                            out.extend_from_slice(n);
-                            out.push(b' ');
-                            out.extend_from_slice(g);
-                            out.extend_from_slice(format!(" R {wm_stream_obj_id} 0 R]").as_bytes());
-                            i = j + r_end;
-                            continue;
-                        }
-                    }
-                }
+                return Err(WatermarkError::UnsupportedPdfStructure);
             }
+            // Single indirect ref: e.g. `4 0 R` (possibly immediately followed by `/Resources`, `<`, etc.)
+            let mut k = j;
+            let n_start = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            let n = &bytes[n_start..k];
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            let g_start = k;
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            let g = &bytes[g_start..k];
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if !n.is_empty()
+                && !g.is_empty()
+                && bytes.get(k) == Some(&b'R')
+                && bytes.get(k + 1).is_none_or(|&b| is_pdf_delimiter(b))
+            {
+                out.extend_from_slice(format!("/Contents [{save_stream_obj_id} 0 R ").as_bytes());
+                out.extend_from_slice(n);
+                out.push(b' ');
+                out.extend_from_slice(g);
+                out.extend_from_slice(format!(" R {wm_stream_obj_id} 0 R]").as_bytes());
+                i = k + 1;
+                continue;
+            }
+            // Fail closed rather than claiming watermarked: true with untouched /Contents.
+            return Err(WatermarkError::UnsupportedPdfStructure);
         } else if bytes[i..].starts_with(b"/Resources")
             && matches!(
                 bytes.get(i + 10),
@@ -870,6 +883,25 @@ mod tests {
         );
         assert_eq!(
             apply_dynamic_watermark(&no_box_pdf, "application/pdf", "wm@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+    }
+
+    #[test]
+    fn rewrites_compact_contents_ref_and_fails_closed_on_unrewritable_contents() {
+        let compact_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R/Resources<< /Font << /F1 5 0 R >> >>",
+        );
+        let out = apply_dynamic_watermark(&compact_pdf, "application/pdf", "compact@test")
+            .expect("compact /Contents 4 0 R/Resources must be rewritten");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/Contents [8 0 R 4 0 R 9 0 R]/Resources <<"));
+
+        let bad_contents_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents (inline) /Resources << /Font << /F1 5 0 R >> >>",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&bad_contents_pdf, "application/pdf", "compact@test"),
             Err(WatermarkError::UnsupportedPdfStructure)
         );
     }
