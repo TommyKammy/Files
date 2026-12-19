@@ -529,18 +529,26 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       if (res.status === 404) {
         return null;
       }
-      if (ifMatch) {
+      if (res.status === 416) {
+        const meta = await headObject(safeKey, ifMatch);
+        if (!meta) {
+          return null;
+        }
+        if (ifMatch && !meta.etag) {
+          throw new ObjectStorePreconditionError(
+            'S3 HEAD response omitted ETag required for inspected-version binding'
+          );
+        }
+        if (offset === meta.sizeBytes) {
+          return new Uint8Array(0);
+        }
+        return null;
+      }
+      if (ifMatch && (res.status === 200 || res.status === 206)) {
         const actualEtag = res.headers.get('etag')?.trim();
         if (!actualEtag || actualEtag !== ifMatch) {
           throw new ObjectStorePreconditionError();
         }
-      }
-      if (res.status === 416) {
-        const meta = await headObject(safeKey, ifMatch);
-        if (meta && offset === meta.sizeBytes) {
-          return new Uint8Array(0);
-        }
-        return null;
       }
       if (res.status === 206) {
         const body = new Uint8Array(await res.arrayBuffer());

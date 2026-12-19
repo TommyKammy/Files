@@ -101,6 +101,21 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
     );
     expect(exactEof416).toEqual(new Uint8Array(0));
 
+    // HTTP 416 omits ETag on GET response; conditional HEAD must verify ifMatchEtag cleanly
+    const exactEof416Bound = await bundle.syncObjectStore.getObjectSlice(
+      'tenants/t1/files/doc.txt',
+      payload.length,
+      10,
+      { ifMatchEtag: meta!.etag }
+    );
+    expect(exactEof416Bound).toEqual(new Uint8Array(0));
+
+    await expect(
+      bundle.syncObjectStore.getObjectSlice('tenants/t1/files/doc.txt', payload.length, 10, {
+        ifMatchEtag: '"stale-etag"',
+      })
+    ).rejects.toBeInstanceOf(ObjectStorePreconditionError);
+
     const beyondEof416 = await bundle.syncObjectStore.getObjectSlice(
       'tenants/t1/files/doc.txt',
       payload.length + 5,
