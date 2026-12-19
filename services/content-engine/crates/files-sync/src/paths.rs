@@ -162,6 +162,42 @@ pub fn conflict_copy_relative_path(
     validate_relative_path(&out)
 }
 
+/// Preserves `local_abs` under a bounded `.conflict-<8hex>` copy name.
+/// If the target conflict name already exists, verifies its full SHA-256 matches `local_sha256`
+/// before deduplicating; otherwise probes alternate deterministic hash suffixes so user edits
+/// inside an existing conflict copy or prefix collisions never discard working bytes.
+pub fn preserve_local_conflict_copy(
+    root_real: &Path,
+    relative_path: &str,
+    local_abs: &Path,
+    local_sha256: &str,
+) -> Result<String, SyncError> {
+    for attempt in 0u32..100 {
+        let hash_seed = if attempt == 0 {
+            local_sha256.to_string()
+        } else {
+            sha256_bytes_hex(format!("{local_sha256}:{attempt}").as_bytes())
+        };
+        let conflict_rel = conflict_copy_relative_path(relative_path, &hash_seed)?;
+        let conflict_abs = resolve_safe_local_path(root_real, &conflict_rel)?;
+        if !conflict_abs.exists() {
+            fs::rename(local_abs, &conflict_abs)
+                .map_err(|e| SyncError::Io(format!("failed to save conflict copy: {e}")))?;
+            return Ok(conflict_rel);
+        }
+        let (existing_sha, _) = sha256_file_hex(&conflict_abs)?;
+        if sha256_eq_ct(&existing_sha, local_sha256) {
+            fs::remove_file(local_abs).map_err(|e| {
+                SyncError::Io(format!("failed to remove duplicate working file: {e}"))
+            })?;
+            return Ok(conflict_rel);
+        }
+    }
+    Err(SyncError::Io(
+        "exhausted conflict copy slots without discarding local edits".to_string(),
+    ))
+}
+
 pub fn resolve_safe_local_path(
     root_real: &Path,
     relative_path: &str,

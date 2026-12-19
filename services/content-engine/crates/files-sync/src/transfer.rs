@@ -1,10 +1,10 @@
 //! Parallel chunked upload and download with per-chunk and full-file SHA-256 verification.
 
 use crate::client::{CommitUploadResponse, InitUploadRequest, InitUploadResponse, SyncClient};
-use crate::config::MAX_SYNC_FILE_BYTES;
+use crate::config::{effective_upload_chunk_size, MAX_SYNC_FILE_BYTES};
 use crate::manifest::{create_private_file, next_tmp_name};
 use crate::paths::{
-    conflict_copy_relative_path, ensure_parent_dirs_no_symlink, infer_mime_type,
+    ensure_parent_dirs_no_symlink, infer_mime_type, preserve_local_conflict_copy,
     resolve_safe_local_path, sha256_bytes_hex, sha256_eq_ct, sha256_file_hex,
 };
 use crate::SyncError;
@@ -50,7 +50,7 @@ pub async fn upload_file_parallel(
             params.relative_path
         )));
     }
-    let chunk_size = params.chunk_size_bytes;
+    let chunk_size = effective_upload_chunk_size(params.total_size_bytes, params.chunk_size_bytes);
     let chunk_count = if params.total_size_bytes == 0 {
         1usize
     } else {
@@ -298,27 +298,11 @@ pub async fn download_file_parallel(
             None => !sha256_eq_ct(&cur_sha, params.expected_sha256),
         };
         if modified_during_download {
-            let conflict_rel = match conflict_copy_relative_path(&rel_path, &cur_sha) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
-            };
-            let conflict_abs = match resolve_safe_local_path(&root_real, &conflict_rel) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(e);
-                }
-            };
-            if !conflict_abs.exists() {
-                if let Err(e) = fs::rename(&target_path, &conflict_abs) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(SyncError::Io(format!(
-                        "failed to preserve mid-download conflict copy: {e}"
-                    )));
-                }
+            if let Err(e) =
+                preserve_local_conflict_copy(&root_real, &rel_path, &target_path, &cur_sha)
+            {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e);
             }
             preserved_conflict = true;
         }

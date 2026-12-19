@@ -722,12 +722,13 @@ export async function initSyncUpload(
     !targetAccess.exists ||
     targetAccess.deletedAt !== null ||
     targetAccess.accessMode !== 'full' ||
-    !can(targetAccess.capabilities, requiredInitFolderCap)
+    !can(targetAccess.capabilities, requiredInitFolderCap) ||
+    !can(targetAccess.capabilities, 'item.download')
   ) {
     throw new OltpDomainError(
       'FORBIDDEN',
       403,
-      `Forbidden: ${requiredInitFolderCap} capability required`
+      `Forbidden: ${requiredInitFolderCap} and item.download capabilities required for sync`
     );
   }
 
@@ -891,9 +892,10 @@ export async function uploadSyncChunk(
     !folderAccess.exists ||
     folderAccess.deletedAt !== null ||
     folderAccess.accessMode !== 'full' ||
-    !can(folderAccess.capabilities, requiredFolderCap)
+    !can(folderAccess.capabilities, requiredFolderCap) ||
+    !can(folderAccess.capabilities, 'item.download')
   ) {
-    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredFolderCap} capability revoked`);
+    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredFolderCap} and item.download capabilities revoked`);
   }
   if (session.file_id) {
     if (await isFileQuarantinedInTx(tx, user.tenantId, session.file_id)) {
@@ -1035,9 +1037,10 @@ export async function commitSyncUpload(
     !folderAccess ||
     !folderAccess.exists ||
     folderAccess.accessMode !== 'full' ||
-    !can(folderAccess.capabilities, requiredCommitFolderCap)
+    !can(folderAccess.capabilities, requiredCommitFolderCap) ||
+    !can(folderAccess.capabilities, 'item.download')
   ) {
-    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCommitFolderCap} capability revoked`);
+    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCommitFolderCap} and item.download capabilities revoked`);
   }
 
   const chunksMap = session.uploaded_chunks_json ?? {};

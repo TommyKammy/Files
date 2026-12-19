@@ -649,5 +649,39 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         ])
       ).rejects.toThrow();
     }
+
+    // 5. Upload-only folder role (`uploader`) must be rejected before upload init so local
+    //    source files cannot be accepted into sync and later purged for lacking item.download.
+    const uploaderUser = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ($1, $2, 'sync-uploader@example.test', 'Sync Uploader', 'member', 'member', 'active')`,
+      [uploaderUser, tenantA]
+    );
+    await adminPool.query(
+      `INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+       VALUES ($1, $2, 'folder', $3, 'user', $4, 'uploader', $5)`,
+      [crypto.randomUUID(), tenantA, rootFolderA, uploaderUser, userA]
+    );
+    const upOnlyBytes = Buffer.from('upload-only-source-file', 'utf8');
+    const upOnlyRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': uploaderUser,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'uploader-only.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(upOnlyBytes),
+        totalSizeBytes: upOnlyBytes.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(upOnlyRes.status).toBe(403);
   });
 });

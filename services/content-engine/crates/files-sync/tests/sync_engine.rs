@@ -8,7 +8,7 @@ use files_sync::client::{
     BootstrapEntry, BootstrapResponse, CommitUploadResponse, DeltaChange, DeltaResponse,
     InitUploadRequest, InitUploadResponse, SyncClient,
 };
-use files_sync::config::{parse_base_url, AuthConfig, SyncConfig};
+use files_sync::config::{effective_upload_chunk_size, parse_base_url, AuthConfig, SyncConfig};
 use files_sync::engine::{run_sync_once, run_watch};
 use files_sync::paths::{
     conflict_copy_relative_path, is_conflict_copy_name, sha256_bytes_hex, validate_relative_path,
@@ -56,6 +56,7 @@ struct MockState {
     next_file_num: u64,
     corrupt_download_chunk: bool,
     force_401: bool,
+    force_403: bool,
     force_commit_conflict: bool,
     tenant_id: Option<String>,
     principal_id: Option<String>,
@@ -143,6 +144,13 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
     if s.force_401 {
         return unauthorized_resp();
     }
+    if s.force_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+        )
+            .into_response();
+    }
     if let Some((path, bytes)) = s.mid_download_edit.take() {
         fs::write(&path, &bytes).unwrap();
     }
@@ -194,6 +202,13 @@ async fn handle_delta(State(state): State<SharedState>, uri: Uri) -> Response {
     let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if s.force_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+        )
+            .into_response();
     }
     if let Some((path, bytes)) = s.mid_download_edit.take() {
         fs::write(&path, &bytes).unwrap();
@@ -251,6 +266,13 @@ async fn handle_init(
     let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if s.force_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+        )
+            .into_response();
     }
     if let Some(existing) = s.files.get(&req.relative_path) {
         let exp = req
@@ -319,6 +341,13 @@ async fn handle_upload_chunk(
     if s.force_401 {
         return unauthorized_resp();
     }
+    if s.force_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+        )
+            .into_response();
+    }
     let provided = headers
         .get("x-chunk-sha256")
         .and_then(|v| v.to_str().ok())
@@ -343,6 +372,13 @@ async fn handle_commit(
     let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if s.force_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+        )
+            .into_response();
     }
     let sess = match s.sessions.remove(&sid) {
         Some(x) => x,
@@ -401,6 +437,13 @@ async fn handle_download_chunk(
     let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if s.force_403 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+        )
+            .into_response();
     }
     if let Some((path, bytes)) = s.mid_download_edit.take() {
         fs::write(&path, &bytes).unwrap();
@@ -892,4 +935,90 @@ async fn preserves_edits_written_while_download_is_in_progress() {
         fs::read(dir.path().join(format!("live.conflict-{short8}.txt"))).unwrap(),
         mid_edit
     );
+}
+
+#[test]
+fn effective_upload_chunk_size_keeps_chunk_count_within_server_limit() {
+    let size_17m: u64 = 17 * 1024 * 1024;
+    let eff_17m = effective_upload_chunk_size(size_17m, 4096);
+    assert!(size_17m.div_ceil(eff_17m as u64) <= 4096);
+    assert_eq!(eff_17m % 4096, 0);
+
+    let size_64m: u64 = 64 * 1024 * 1024;
+    let eff_64m = effective_upload_chunk_size(size_64m, 4096);
+    assert!(size_64m.div_ceil(eff_64m as u64) <= 4096);
+    assert!(eff_64m <= 8 * 1024 * 1024);
+
+    assert_eq!(effective_upload_chunk_size(1024 * 1024, 65536), 65536);
+}
+
+#[tokio::test]
+async fn edited_existing_conflict_copy_does_not_discard_working_bytes() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // User creates a modified file at the deterministic conflict copy path first.
+    let repeated_edit = b"repeated-local-edit".to_vec();
+    let sha = sha256_bytes_hex(&repeated_edit);
+    let primary_conflict = conflict_copy_relative_path("doc.txt", &sha).unwrap();
+    fs::write(
+        dir.path().join(&primary_conflict),
+        b"user-edited-old-conflict-copy",
+    )
+    .unwrap();
+
+    // Remote advances to v2 while working file has `repeated_edit`.
+    state
+        .lock()
+        .unwrap()
+        .put_file("doc.txt", b"remote-v2".to_vec());
+    fs::write(dir.path().join("doc.txt"), &repeated_edit).unwrap();
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+
+    // Primary conflict copy kept user's edits, AND a secondary copy preserved `repeated_edit`.
+    assert_eq!(
+        fs::read(dir.path().join(&primary_conflict)).unwrap(),
+        b"user-edited-old-conflict-copy"
+    );
+    let alt_hash = sha256_bytes_hex(format!("{sha}:1").as_bytes());
+    let alt_conflict = conflict_copy_relative_path("doc.txt", &alt_hash).unwrap();
+    assert_eq!(
+        fs::read(dir.path().join(&alt_conflict)).unwrap(),
+        repeated_edit
+    );
+}
+
+#[tokio::test]
+async fn root_403_revocation_purges_tracked_files_and_clears_manifest() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("secret.txt", b"sensitive".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert!(dir.path().join("secret.txt").exists());
+    assert!(dir.path().join(RESERVED_MANIFEST_NAME).exists());
+
+    state.lock().unwrap().force_403 = true;
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.is_auth_revoked());
+    assert!(!dir.path().join("secret.txt").exists());
+    assert!(!dir.path().join(RESERVED_MANIFEST_NAME).exists());
 }

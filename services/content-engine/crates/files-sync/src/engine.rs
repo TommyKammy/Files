@@ -7,7 +7,7 @@ use crate::manifest::{
     SyncManifest,
 };
 use crate::paths::{
-    conflict_copy_relative_path, ensure_root_dir_real, is_conflict_copy_name, is_reserved_name,
+    ensure_root_dir_real, is_conflict_copy_name, is_reserved_name, preserve_local_conflict_copy,
     resolve_safe_local_path, sha256_eq_ct, sha256_file_hex, validate_relative_path,
 };
 use crate::transfer::{
@@ -107,16 +107,26 @@ fn preserve_conflict_copy(
     local_abs: &Path,
     local_sha256: &str,
 ) -> Result<String, SyncError> {
-    let conflict_rel = conflict_copy_relative_path(relative_path, local_sha256)?;
-    let conflict_abs = resolve_safe_local_path(root_real, &conflict_rel)?;
-    if !conflict_abs.exists() {
-        fs::rename(local_abs, &conflict_abs)
-            .map_err(|e| SyncError::Io(format!("failed to save conflict copy: {e}")))?;
-    } else {
-        // Avoid clobbering an existing conflict copy with the same hash prefix.
-        let _ = fs::remove_file(local_abs);
+    preserve_local_conflict_copy(root_real, relative_path, local_abs, local_sha256)
+}
+
+fn purge_all_tracked_on_root_revocation(
+    root_real: &Path,
+    manifest: &mut SyncManifest,
+) -> Result<(), SyncError> {
+    let paths: Vec<String> = manifest.files.keys().cloned().collect();
+    for rel in paths {
+        let _ = remove_local_tracked_file(root_real, &rel)?;
     }
-    Ok(conflict_rel)
+    manifest.files.clear();
+    manifest.cursor_seq = 0;
+    manifest.authz_epoch = None;
+    let manifest_path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
+    if manifest_path.exists() {
+        fs::remove_file(&manifest_path)
+            .map_err(|e| SyncError::Io(format!("failed to clear revoked manifest: {e}")))?;
+    }
+    Ok(())
 }
 
 fn remove_local_tracked_file(root_real: &Path, relative_path: &str) -> Result<bool, SyncError> {
@@ -323,7 +333,7 @@ pub async fn run_sync_once(
     if !need_bootstrap {
         summary.mode = "delta".to_string();
         loop {
-            let delta = client
+            let delta = match client
                 .delta(
                     &config.folder_id,
                     manifest.cursor_seq,
@@ -332,7 +342,15 @@ pub async fn run_sync_once(
                     manifest.principal_id.as_deref(),
                     200,
                 )
-                .await?;
+                .await
+            {
+                Ok(d) => d,
+                Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
+                    purge_all_tracked_on_root_revocation(&root_real, &mut manifest)?;
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            };
             if let (Some(bound_t), Some(resp_t)) =
                 (manifest.tenant_id.as_deref(), delta.tenant_id.as_deref())
             {
@@ -407,7 +425,14 @@ pub async fn run_sync_once(
 
     if need_bootstrap {
         summary.mode = "bootstrap".to_string();
-        let boot = client.bootstrap(&config.folder_id).await?;
+        let boot = match client.bootstrap(&config.folder_id).await {
+            Ok(b) => b,
+            Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
+                purge_all_tracked_on_root_revocation(&root_real, &mut manifest)?;
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if let (Some(bound_t), Some(resp_t)) =
             (manifest.tenant_id.as_deref(), boot.tenant_id.as_deref())
         {
@@ -552,7 +577,14 @@ pub async fn run_sync_once(
                 )?;
                 summary.conflicts += 1;
                 // Fetch canonical server state and download the latest version.
-                let boot = client.bootstrap(&config.folder_id).await?;
+                let boot = match client.bootstrap(&config.folder_id).await {
+                    Ok(b) => b,
+                    Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
+                        purge_all_tracked_on_root_revocation(&root_real, &mut manifest)?;
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
                 let remote_by_path: BTreeMap<String, BootstrapEntry> = boot
                     .entries
                     .into_iter()

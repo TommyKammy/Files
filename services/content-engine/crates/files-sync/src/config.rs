@@ -8,7 +8,22 @@ use std::time::Duration;
 pub const DEFAULT_CHUNK_SIZE_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MIN_CHUNK_SIZE_BYTES: usize = 4 * 1024;
 pub const MAX_CHUNK_SIZE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_SYNC_CHUNKS: usize = 4096;
 pub const MAX_SYNC_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Ensures upload chunk counts stay within the server's `MAX_SYNC_CHUNKS` limit (4096)
+/// while honoring configured chunk sizes within `[MIN_CHUNK_SIZE_BYTES, MAX_CHUNK_SIZE_BYTES]`.
+pub fn effective_upload_chunk_size(total_size_bytes: u64, requested_chunk_size: usize) -> usize {
+    let mut chunk_size = requested_chunk_size.clamp(MIN_CHUNK_SIZE_BYTES, MAX_CHUNK_SIZE_BYTES);
+    if total_size_bytes > 0 {
+        let min_for_limit = total_size_bytes.div_ceil(MAX_SYNC_CHUNKS as u64) as usize;
+        if min_for_limit > chunk_size {
+            let aligned = min_for_limit.div_ceil(MIN_CHUNK_SIZE_BYTES) * MIN_CHUNK_SIZE_BYTES;
+            chunk_size = aligned.min(MAX_CHUNK_SIZE_BYTES);
+        }
+    }
+    chunk_size
+}
 pub const DEFAULT_CONCURRENCY: usize = 4;
 pub const MAX_CONCURRENCY: usize = 16;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
