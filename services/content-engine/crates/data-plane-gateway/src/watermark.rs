@@ -402,12 +402,36 @@ fn parse_page_contents_obj_ids(dict_inner: &[u8]) -> Result<Vec<u32>, WatermarkE
 
 fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), WatermarkError> {
     let mut depth: i64 = 0;
+    let mut paren_depth = 0usize;
+    let mut string_escaped = false;
+    let mut in_hex_string = false;
     let mut in_inline_image_dict = false;
     let mut in_inline_image_data = false;
+    let mut awaiting_id_ws = false;
+    let mut after_id_cr = false;
+
     for &stream_bytes in streams {
         let mut i = 0usize;
-        let mut paren_depth = 0usize;
         while i < stream_bytes.len() {
+            if awaiting_id_ws {
+                awaiting_id_ws = false;
+                if stream_bytes[i] == b'\r' {
+                    after_id_cr = true;
+                    i += 1;
+                    continue;
+                }
+                if stream_bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                    continue;
+                }
+            }
+            if after_id_cr {
+                after_id_cr = false;
+                if stream_bytes[i] == b'\n' {
+                    i += 1;
+                    continue;
+                }
+            }
             if in_inline_image_data {
                 if stream_bytes[i..].starts_with(b"EI")
                     && (i == 0 || stream_bytes[i - 1].is_ascii_whitespace())
@@ -422,14 +446,24 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
             }
             let b = stream_bytes[i];
             if paren_depth > 0 {
-                if b == b'\\' {
-                    i = (i + 2).min(stream_bytes.len());
+                if string_escaped {
+                    string_escaped = false;
+                    i += 1;
                     continue;
                 }
-                if b == b'(' {
+                if b == b'\\' {
+                    string_escaped = true;
+                } else if b == b'(' {
                     paren_depth += 1;
                 } else if b == b')' {
                     paren_depth -= 1;
+                }
+                i += 1;
+                continue;
+            }
+            if in_hex_string {
+                if b == b'>' {
+                    in_hex_string = false;
                 }
                 i += 1;
                 continue;
@@ -447,13 +481,8 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
                 continue;
             }
             if b == b'<' && stream_bytes.get(i + 1) != Some(&b'<') {
+                in_hex_string = true;
                 i += 1;
-                while i < stream_bytes.len() && stream_bytes[i] != b'>' {
-                    i += 1;
-                }
-                if i < stream_bytes.len() {
-                    i += 1;
-                }
                 continue;
             }
             // Skip PDF name tokens (e.g. `/Q` or `/q` font/resource names) so `/`
@@ -483,13 +512,8 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
             {
                 in_inline_image_dict = false;
                 in_inline_image_data = true;
+                awaiting_id_ws = true;
                 i += 2;
-                // Skip the single spec-mandated whitespace byte (or CRLF) after `ID`.
-                if stream_bytes.get(i) == Some(&b'\r') && stream_bytes.get(i + 1) == Some(&b'\n') {
-                    i += 2;
-                } else if stream_bytes.get(i).is_some_and(|w| w.is_ascii_whitespace()) {
-                    i += 1;
-                }
                 continue;
             }
             if !in_inline_image_dict
@@ -509,7 +533,12 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
             i += 1;
         }
     }
-    if depth != 0 || in_inline_image_dict || in_inline_image_data {
+    if depth != 0
+        || paren_depth != 0
+        || in_hex_string
+        || in_inline_image_dict
+        || in_inline_image_data
+    {
         return Err(WatermarkError::UnsupportedPdfStructure);
     }
     Ok(())
@@ -2404,5 +2433,21 @@ mod tests {
             apply_dynamic_watermark(&inline_img_pdf, "application/pdf", "inlineimg@test")
                 .expect("inline image pixel bytes ` Q ` must not trigger q/Q imbalance");
         assert!(String::from_utf8_lossy(&inline_img_wm).contains("inlineimg@test"));
+
+        // Literal string split across `/Contents [4 0 R 5 0 R]` containing `Q` must succeed.
+        let lit_p1 = b"BT /F1 12 Tf (abc\n";
+        let lit_p2 = b"Q xyz) Tj ET\n";
+        let split_lit_pdf = build_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R 5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>\nendobj\n".to_string(),
+            format!("4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", lit_p1.len(), String::from_utf8_lossy(lit_p1)),
+            format!("5 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", lit_p2.len(), String::from_utf8_lossy(lit_p2)),
+            "6 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ]);
+        let split_lit_wm =
+            apply_dynamic_watermark(&split_lit_pdf, "application/pdf", "splitlit@test")
+                .expect("literal string split across /Contents streams must preserve paren_depth");
+        assert!(String::from_utf8_lossy(&split_lit_wm).contains("splitlit@test"));
     }
 }
