@@ -98,6 +98,45 @@ fn safe_ascii_filename(raw: &str) -> String {
     }
 }
 
+/// Encodes a filename as an RFC 5987 UTF-8 `attr-char` value for
+/// `Content-Disposition: ...; filename*=UTF-8''<encoded>`.
+fn rfc5987_encode_filename(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\'))
+        .take(255)
+        .collect();
+    let trimmed = cleaned.trim();
+    let source = if trimmed.is_empty() {
+        "file.bin"
+    } else {
+        trimmed
+    };
+    let mut out = String::with_capacity(source.len());
+    for &b in source.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn build_content_disposition(disposition_kind: &str, file_name: &str) -> String {
+    let safe_name = safe_ascii_filename(file_name);
+    let encoded_name = rfc5987_encode_filename(file_name);
+    format!("{disposition_kind}; filename=\"{safe_name}\"; filename*=UTF-8''{encoded_name}")
+}
+
 fn error_into_response(err: DeliveryError, corr_id: String) -> Response {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = ApiErrorResponse::new(err.code, err.message, corr_id.clone());
@@ -172,13 +211,12 @@ async fn execute_delivery(state: GatewayState, headers: HeaderMap, raw_ticket: S
                 DeliveryIntent::Preview => "inline",
                 DeliveryIntent::Download => "attachment",
             };
-            let safe_name = safe_ascii_filename(&delivered.file_name);
             let mut resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, delivered.mime_type)
                 .header(
                     header::CONTENT_DISPOSITION,
-                    format!("{disposition_kind}; filename=\"{safe_name}\""),
+                    build_content_disposition(disposition_kind, &delivered.file_name),
                 )
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(
@@ -268,4 +306,31 @@ pub fn build_gateway_router(state: GatewayState) -> Router {
         .route("/v1/delivery", get(handle_delivery_bearer))
         .route("/v1/delivery/{ticket}", get(handle_delivery_path))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_unicode_filenames_with_rfc5987_and_sanitizes_control_chars() {
+        assert_eq!(safe_ascii_filename("契約書.pdf"), "___.pdf");
+        assert_eq!(
+            rfc5987_encode_filename("契約書.pdf"),
+            "%E5%A5%91%E7%B4%84%E6%9B%B8.pdf"
+        );
+        assert_eq!(
+            build_content_disposition("attachment", "契約書.pdf"),
+            "attachment; filename=\"___.pdf\"; filename*=UTF-8''%E5%A5%91%E7%B4%84%E6%9B%B8.pdf"
+        );
+
+        let tricky = "dir/evil\r\n\"name;%.pdf";
+        let encoded = rfc5987_encode_filename(tricky);
+        assert_eq!(encoded, "direvil%22name%3B%25.pdf");
+        let header_str = build_content_disposition("attachment", tricky);
+        assert!(HeaderValue::from_str(&header_str).is_ok());
+        assert!(!header_str.contains('\r'));
+        assert!(!header_str.contains('\n'));
+        assert_eq!(rfc5987_encode_filename("  /\\\r\n  "), "file.bin");
+    }
 }
