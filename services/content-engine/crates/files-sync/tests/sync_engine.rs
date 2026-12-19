@@ -72,6 +72,7 @@ struct MockState {
     force_upload_init_name_conflict_prefix: Option<String>,
     download_chunk_delay_ms: u64,
     unsupported_file_ids: Vec<String>,
+    extra_bootstrap_entries: Vec<BootstrapEntry>,
     inject_remote_on_first_init: Option<(String, Vec<u8>)>,
     tenant_id: Option<String>,
     principal_id: Option<String>,
@@ -184,7 +185,7 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
     if let Some((path, bytes)) = s.mid_download_edit.take() {
         fs::write(&path, &bytes).unwrap();
     }
-    let entries = s
+    let mut entries: Vec<BootstrapEntry> = s
         .files
         .values()
         .map(|f| BootstrapEntry {
@@ -204,6 +205,7 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         })
         .collect();
+    entries.extend(s.extra_bootstrap_entries.iter().cloned());
     Json(BootstrapResponse {
         tenant_id: s
             .tenant_id
@@ -2233,4 +2235,146 @@ async fn reserved_metadata_case_and_hardlink_aliases_are_rejected_without_corrup
         fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap(),
         manifest_before_hardlink
     );
+}
+
+#[tokio::test]
+async fn tracked_and_user_created_conflict_like_names_upload_while_generated_copies_stay_local() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    {
+        let mut s = state.lock().unwrap();
+        s.put_file("report.conflict-0123abcd.txt", b"remote-v1".to_vec());
+        s.put_file("real.txt", b"real-v1".to_vec());
+    }
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(
+        fs::read(dir.path().join("report.conflict-0123abcd.txt")).unwrap(),
+        b"remote-v1"
+    );
+
+    // Edit tracked conflict-like filename, create a new user file with a conflict-like name,
+    // and trigger a real client-generated conflict copy on `real.txt`.
+    fs::write(dir.path().join("report.conflict-0123abcd.txt"), b"local-v2").unwrap();
+    fs::write(dir.path().join("notes.conflict-deadbeef.txt"), b"brand-new").unwrap();
+    fs::write(dir.path().join("real.txt"), b"real-local-diverge").unwrap();
+    state
+        .lock()
+        .unwrap()
+        .put_file("real.txt", b"real-remote-v2".to_vec());
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+    assert_eq!(s2.uploaded, 2);
+
+    let generated_name =
+        conflict_copy_relative_path("real.txt", &sha256_bytes_hex(b"real-local-diverge")).unwrap();
+    assert!(dir.path().join(&generated_name).exists());
+    {
+        let s = state.lock().unwrap();
+        assert_eq!(
+            s.files
+                .get("report.conflict-0123abcd.txt")
+                .map(|f| f.bytes.as_slice()),
+            Some(&b"local-v2"[..])
+        );
+        assert_eq!(
+            s.files
+                .get("notes.conflict-deadbeef.txt")
+                .map(|f| f.bytes.as_slice()),
+            Some(&b"brand-new"[..])
+        );
+        assert!(
+            !s.files.contains_key(&generated_name),
+            "client-generated conflict copy must not be uploaded"
+        );
+    }
+
+    // Subsequent sync cycle still skips the generated conflict copy.
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.uploaded, 0);
+    assert!(!state.lock().unwrap().files.contains_key(&generated_name));
+}
+
+#[tokio::test]
+async fn duplicate_remote_path_owned_by_distinct_file_ids_preserves_first_owner_and_recovers() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let dup_bytes = b"owner-2-bytes".to_vec();
+    let dup_sha = sha256_bytes_hex(&dup_bytes);
+    let first = {
+        let mut s = state.lock().unwrap();
+        let f1 = s.put_file("shared.txt", b"owner-1-bytes".to_vec());
+        s.extra_bootstrap_entries.push(BootstrapEntry {
+            file_id: "file-dup-2".to_string(),
+            folder_id: "folder-root".to_string(),
+            relative_path: "shared.txt".to_string(),
+            file_name: "shared.txt".to_string(),
+            version: "1".to_string(),
+            sha256: dup_sha.clone(),
+            size_bytes: dup_bytes.len() as u64,
+            mime_type: "application/octet-stream".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        });
+        f1
+    };
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let s1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s1.downloaded, 1);
+    assert_eq!(s1.conflicts, 1);
+    assert_eq!(
+        fs::read(dir.path().join("shared.txt")).unwrap(),
+        b"owner-1-bytes"
+    );
+    let m1: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(m1["files"]["shared.txt"]["fileId"], first.file_id);
+    assert!(m1["pendingDownloads"]
+        .as_object()
+        .unwrap()
+        .contains_key("file-dup-2"));
+
+    // Once the first owner is removed remotely, the duplicate ID recovers cleanly on next sync.
+    {
+        let mut s = state.lock().unwrap();
+        s.extra_bootstrap_entries.clear();
+        s.delete_file("shared.txt");
+        s.files.insert(
+            "shared.txt".to_string(),
+            RemoteFile {
+                file_id: "file-dup-2".to_string(),
+                folder_id: "folder-root".to_string(),
+                relative_path: "shared.txt".to_string(),
+                version: 1,
+                bytes: dup_bytes.clone(),
+                sha256: dup_sha,
+            },
+        );
+        s.authz_epoch = "epoch-2".to_string();
+    }
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 0);
+    assert_eq!(s2.downloaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("shared.txt")).unwrap(),
+        b"owner-2-bytes"
+    );
+    let m2: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(m2["files"]["shared.txt"]["fileId"], "file-dup-2");
+    assert!(m2["pendingDownloads"].as_object().unwrap().is_empty());
 }

@@ -288,7 +288,7 @@ pub async fn upload_file_parallel(
 }
 
 pub struct DownloadOutcome {
-    pub preserved_conflict: bool,
+    pub preserved_conflict_path: Option<String>,
 }
 
 pub struct DownloadParams<'a> {
@@ -372,7 +372,7 @@ pub async fn download_file_parallel(
 
     // Re-check target immediately before replacement so edits written while chunks were
     // downloading are preserved as a conflict copy instead of being silently overwritten.
-    let mut preserved_conflict = false;
+    let mut preserved_conflict_path: Option<String> = None;
     if target_path.exists() {
         let target_check = target_path.clone();
         let cur_sha_res = tokio::task::spawn_blocking(move || sha256_file_hex(&target_check)).await;
@@ -396,13 +396,15 @@ pub async fn download_file_parallel(
             None => !sha256_eq_ct(&cur_sha, params.expected_sha256),
         };
         if modified_during_download {
-            if let Err(e) =
-                preserve_local_conflict_copy(&root_real, &rel_path, &target_path, &cur_sha)
-            {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e);
+            match preserve_local_conflict_copy(&root_real, &rel_path, &target_path, &cur_sha) {
+                Ok(conflict_rel) => {
+                    preserved_conflict_path = Some(conflict_rel);
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(e);
+                }
             }
-            preserved_conflict = true;
         }
     }
 
@@ -412,7 +414,9 @@ pub async fn download_file_parallel(
             "failed to atomically move downloaded file into place: {e}"
         )));
     }
-    Ok(DownloadOutcome { preserved_conflict })
+    Ok(DownloadOutcome {
+        preserved_conflict_path,
+    })
 }
 
 async fn download_into_temp(

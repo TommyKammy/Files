@@ -64,6 +64,8 @@ pub struct SyncManifest {
     pub pending_downloads: BTreeMap<String, PendingDownload>,
     #[serde(default)]
     pub unsupported_file_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub generated_conflict_copies: BTreeSet<String>,
 }
 
 impl SyncManifest {
@@ -80,6 +82,7 @@ impl SyncManifest {
             files: BTreeMap::new(),
             pending_downloads: BTreeMap::new(),
             unsupported_file_ids: BTreeSet::new(),
+            generated_conflict_copies: BTreeSet::new(),
         }
     }
 }
@@ -109,6 +112,12 @@ pub enum ManifestJournalOp {
     },
     RemoveUnsupported {
         file_id: String,
+    },
+    AddConflictCopy {
+        relative_path: String,
+    },
+    RemoveConflictCopy {
+        relative_path: String,
     },
     SetWatermark {
         cursor_seq: u64,
@@ -397,6 +406,12 @@ fn apply_journal_op(manifest: &mut SyncManifest, op: ManifestJournalOp) {
         }
         ManifestJournalOp::RemoveUnsupported { file_id } => {
             manifest.unsupported_file_ids.remove(&file_id);
+        }
+        ManifestJournalOp::AddConflictCopy { relative_path } => {
+            manifest.generated_conflict_copies.insert(relative_path);
+        }
+        ManifestJournalOp::RemoveConflictCopy { relative_path } => {
+            manifest.generated_conflict_copies.remove(&relative_path);
         }
         ManifestJournalOp::SetWatermark {
             cursor_seq,
