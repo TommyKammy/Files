@@ -569,6 +569,72 @@ fn is_page_dict(dict: &[u8]) -> bool {
     false
 }
 
+fn find_matching_array_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start;
+    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            i += 2;
+            continue;
+        }
+        if b == b'<' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_pdf_box(dict_inner: &[u8], key: &[u8]) -> Option<(f64, f64, f64, f64)> {
     let pos = find_top_level_key(dict_inner, key)?;
     let mut j = pos + key.len();
@@ -578,8 +644,8 @@ fn parse_pdf_box(dict_inner: &[u8], key: &[u8]) -> Option<(f64, f64, f64, f64)> 
     if dict_inner.get(j) != Some(&b'[') {
         return None;
     }
-    let close_rel = dict_inner[j + 1..].iter().position(|&b| b == b']')?;
-    let inner = std::str::from_utf8(&dict_inner[j + 1..j + 1 + close_rel]).ok()?;
+    let close_pos = find_matching_array_end(dict_inner, j)?;
+    let inner = std::str::from_utf8(&dict_inner[j + 1..close_pos]).ok()?;
     let nums: Vec<f64> = inner
         .split_whitespace()
         .filter_map(|t| t.parse::<f64>().ok())
@@ -747,8 +813,8 @@ fn rewrite_page_dict(
                 j += 1;
             }
             if bytes.get(j) == Some(&b'[') {
-                if let Some(close_rel) = bytes[j..].iter().position(|&b| b == b']') {
-                    let existing = trim_ascii_bytes(&bytes[j + 1..j + close_rel]);
+                if let Some(close_pos) = find_matching_array_end(bytes, j) {
+                    let existing = trim_ascii_bytes(&bytes[j + 1..close_pos]);
                     if !contents_array_refs_are_streams(existing, stream_obj_nums) {
                         return Err(WatermarkError::UnsupportedPdfStructure);
                     }
@@ -759,7 +825,7 @@ fn rewrite_page_dict(
                         push_pdf_sep(&mut out);
                     }
                     out.extend_from_slice(format!("{wm_stream_obj_id} 0 R]").as_bytes());
-                    i = j + close_rel + 1;
+                    i = close_pos + 1;
                     continue;
                 }
                 return Err(WatermarkError::UnsupportedPdfStructure);
@@ -1558,5 +1624,17 @@ mod tests {
             apply_dynamic_watermark(&indirect_arr_pdf, "application/pdf", "comment@test"),
             Err(WatermarkError::UnsupportedPdfStructure)
         );
+    }
+
+    #[test]
+    fn ignores_commented_closing_bracket_inside_contents_array() {
+        let pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents [4 0 R % ] fake close\n] /Resources << /Font << /F1 5 0 R >> >>",
+        );
+        let out = apply_dynamic_watermark(&pdf, "application/pdf", "arrcomment@test")
+            .expect("commented ] inside /Contents array must be ignored");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/Contents [8 0 R 4 0 R % ] fake close\n9 0 R] /Resources <<"));
+        assert!(!text.contains("9 0 R]]"));
     }
 }
