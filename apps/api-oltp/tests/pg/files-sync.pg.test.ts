@@ -15,7 +15,7 @@ import {
   type OltpDbHandle,
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
-import { createFolder } from '../../src/repositories/folder-repository.js';
+import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 
 const execFileAsync = promisify(execFile);
@@ -919,5 +919,84 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect(noteMimeNewRes.status).toBe(409);
     const noteMimeNewBody = (await noteMimeNewRes.json()) as { code?: string };
     expect(noteMimeNewBody.code).toBe('NOTE_BINARY_SYNC_UNSUPPORTED');
+
+    // 10. Moving a synced subfolder under a confidential parent raises file versions AND
+    //     carries forward file_objects mappings so sync bootstrap still exposes the files.
+    const confidentialParentId = (
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: rootFolderA,
+          name: 'ConfidentialParent',
+          classification: 'confidential',
+        })
+      )
+    ).folderId;
+    const internalChildId = (
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: rootFolderA,
+          name: 'InternalChild',
+          classification: 'internal',
+        })
+      )
+    ).folderId;
+    const escalatedFileId = crypto.randomUUID();
+    const escalatedBytes = Buffer.from('moved-and-escalated-content', 'utf8');
+    const escalatedKey = `${tenantA}/${escalatedFileId}/v1.bin`;
+    await createFsSyncObjectStore(storeDir).putObject(escalatedKey, escalatedBytes);
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'moved.txt', 'txt', 'text/plain', $4, 'active', 'internal', 1, $5, $5)`,
+      [escalatedFileId, tenantA, internalChildId, escalatedBytes.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, 1, $3, $4, $5, $6)`,
+      [tenantA, escalatedFileId, escalatedKey, sha256Hex(escalatedBytes), escalatedBytes.length, userA]
+    );
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      moveFolderSubtree(tx, {
+        tenantId: tenantA,
+        actorId: userA,
+        actorEmail: 'sync-a@example.test',
+        folderId: internalChildId,
+        targetParentId: confidentialParentId,
+      })
+    );
+    const escalatedFileRow = await adminPool.query(
+      `SELECT version, classification FROM files WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, escalatedFileId]
+    );
+    expect(Number(escalatedFileRow.rows[0]?.version)).toBe(2);
+    expect(escalatedFileRow.rows[0]?.classification).toBe('confidential');
+    const escalatedObjRow = await adminPool.query(
+      `SELECT object_key FROM file_objects WHERE tenant_id = $1 AND file_id = $2 AND file_version = 2`,
+      [tenantA, escalatedFileId]
+    );
+    expect(escalatedObjRow.rows[0]?.object_key).toBe(escalatedKey);
+
+    const postMoveBootRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=50`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(postMoveBootRes.status).toBe(200);
+    const postMoveBoot = (await postMoveBootRes.json()) as {
+      entries: Array<{ fileId: string; version: string; relativePath: string }>;
+    };
+    const movedEntry = postMoveBoot.entries.find((e) => e.fileId === escalatedFileId);
+    expect(movedEntry).toBeDefined();
+    expect(movedEntry?.version).toBe('2');
+    expect(movedEntry?.relativePath).toBe('ConfidentialParent/InternalChild/moved.txt');
   });
 });
