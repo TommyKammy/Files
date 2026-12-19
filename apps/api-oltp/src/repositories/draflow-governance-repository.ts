@@ -1669,6 +1669,13 @@ export async function triggerGovernanceEvent(
 
   // Case A: waiting for human approval
   if (step.runResult.status === 'waiting' && step.waitKind === APPROVAL_WAIT_KIND && step.approvalWait && step.checkpoint) {
+    if (step.approvalWait.operationId !== operationId) {
+      throw new OltpDomainError(
+        'INVALID_WORKFLOW_STATE',
+        422,
+        `Approval wait operationId mismatch (expected ${operationId}, got ${step.approvalWait.operationId})`
+      );
+    }
     const approvalId = crypto.randomUUID();
     const expiresAt = new Date(now.getTime() + approvalTtlSeconds * 1000);
     const updatedRun = (await tx
@@ -1793,6 +1800,13 @@ export async function triggerGovernanceEvent(
 
   // Case B: unmatched + autoCommitWhenUnmatched -> host command wait immediately
   if (step.runResult.status === 'waiting' && step.waitKind === HOST_COMMAND_WAIT_KIND && step.commandWait && step.checkpoint) {
+    if (step.commandWait.operationId !== operationId) {
+      throw new OltpDomainError(
+        'INVALID_WORKFLOW_STATE',
+        422,
+        `Host command wait operationId mismatch (expected ${operationId}, got ${step.commandWait.operationId})`
+      );
+    }
     const commandOutcome = await executeHostBusinessCommitInTx(tx, {
       tenantId: user.tenantId,
       operation: insertedOp,
@@ -1912,6 +1926,26 @@ export async function triggerGovernanceEvent(
       boss,
       { capacityPolicy: input.auditCapacityPolicy }
     );
+    await ingestSourceActivityEvent(tx, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: targetFileId,
+      family: 'activity',
+      eventType:
+        commandOutcome.status === 'succeeded'
+          ? 'governance.operation_committed'
+          : 'governance.operation_refused',
+      actorKind: 'service',
+      actorId: requester.id,
+      actorLabel: 'Files Governance Host',
+      summary:
+        commandOutcome.status === 'succeeded'
+          ? `ガバナンス処理を自動実行・確定しました (${purpose})`
+          : `ホスト再検証によりガバナンス自動処理を拒否しました (${parseFailureCode(commandOutcome.reason)})`,
+      sourceName: 'draflow',
+      sourceEventId: `operation_result:${operationId}`,
+      occurredAt: now,
+    });
     return {
       operation: mapOperationRow(updatedOp),
       run: mapRunRow(updatedRun),
@@ -2400,6 +2434,13 @@ export async function decideGovernanceApproval(
       'INVALID_WORKFLOW_STATE',
       500,
       'Expected Draflow approval branch to suspend on host command commit'
+    );
+  }
+  if (resumedAfterApproval.commandWait.operationId !== operation.id) {
+    throw new OltpDomainError(
+      'INVALID_WORKFLOW_STATE',
+      500,
+      `Host command wait operationId mismatch (expected ${operation.id}, got ${resumedAfterApproval.commandWait.operationId})`
     );
   }
 

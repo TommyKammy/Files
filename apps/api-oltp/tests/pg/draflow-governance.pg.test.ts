@@ -579,6 +579,22 @@ describe.skipIf(!ADMIN_URL)(
           .where('file_id', '=', fileTagId)
           .execute();
         expect(tagRows.map((r) => r.tag).sort()).toEqual(['internal_ok', 'reviewed']);
+
+        // 4985166087: Auto-commit must also project operation result into file timeline
+        const tlRows = await tx
+          .selectFrom('timeline_entries')
+          .select(['event_type', 'source_name'])
+          .where('tenant_id', '=', tenantA)
+          .where('item_id', '=', fileTagId)
+          .execute();
+        expect(tlRows).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              event_type: 'governance.operation_committed',
+              source_name: 'draflow',
+            }),
+          ])
+        );
       });
 
       // Quarantine via dlp.scan_completed
@@ -1161,6 +1177,37 @@ describe.skipIf(!ADMIN_URL)(
         'UNSUPPORTED_WORKFLOW_TOPOLOGY'
       );
 
+      // 4985166079: Reject custom workflow with hardcoded literal operationId on approval node (422)
+      const badLiteralOpWf = {
+        ...baseWf,
+        nodes: baseWf.nodes.map((n) =>
+          n.type === APPROVAL_NODE_TYPE
+            ? { ...n, parameters: { ...n.parameters, operationId: 'hardcoded-op' } }
+            : n
+        ),
+      };
+      const badLiteralOpRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin),
+          body: JSON.stringify({
+            definitionId: 'wf-literal-op-bad',
+            revision: 1,
+            name: 'Bad Literal OperationId',
+            triggerEvent: 'file.uploaded',
+            pinnedRuleId: 'r1-rule',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: 'pol-r1',
+            approvalPolicyRevision: 1,
+            workflow: badLiteralOpWf,
+          }),
+        })
+      );
+      expect(badLiteralOpRes.status).toBe(422);
+      expect(((await badLiteralOpRes.json()) as { code?: string }).code).toBe(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY'
+      );
+
       // Publish valid workflow for file.uploaded & dlp.scan_completed
       expect(
         (
@@ -1474,6 +1521,142 @@ describe.skipIf(!ADMIN_URL)(
           expect(f.classification).toBe('confidential');
         });
       }
+
+      // 4985166093: Moving a file's containing subtree under a confidential parent must increment
+      // files.version and invalidate any pending governance approval (TARGET_VERSION_MISMATCH).
+      let escSubId = '';
+      let escRootId = '';
+      const escFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const sub = await createFolder(tx, {
+          tenantId: tenant,
+          actorId: editor,
+          actorEmail: 'editor@dfr1.test',
+          parentId: null,
+          name: 'EscSub',
+          classification: 'internal',
+        });
+        escSubId = sub.folderId;
+
+        const root = await createFolder(tx, {
+          tenantId: tenant,
+          actorId: editor,
+          actorEmail: 'editor@dfr1.test',
+          parentId: null,
+          name: 'EscConfidentialRoot',
+          classification: 'confidential',
+        });
+        escRootId = root.folderId;
+
+        await tx
+          .insertInto('files')
+          .values({
+            id: escFileId,
+            tenant_id: tenant,
+            folder_id: escSubId,
+            name: 'esc-share.pdf',
+            extension: 'pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '128',
+            upload_state: 'active',
+            classification: 'internal',
+            current_version_id: null,
+            version: '1',
+            created_by: editor,
+            updated_by: editor,
+            deleted_at: null,
+          })
+          .execute();
+      });
+
+      expect(
+        (
+          await app.fetch(
+            new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+              method: 'POST',
+              headers: headersFor(tenant, secAdmin),
+              body: JSON.stringify({
+                definitionId: 'wf-r3-share',
+                revision: 1,
+                name: 'Share Workflow R3',
+                triggerEvent: 'file.share_requested',
+                pinnedRuleId: 'r1-rule',
+                pinnedRuleRevision: 1,
+                approvalPolicyId: 'pol-r3',
+                approvalPolicyRevision: 1,
+              }),
+            })
+          )
+        ).status
+      ).toBe(201);
+
+      const trigEsc = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'r3-esc-share-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.share_requested',
+            targetFileId: escFileId,
+            purpose: 'share_allow',
+            actionPayload: { scope: 'external_partner' },
+            eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+          }),
+        })
+      );
+      expect(trigEsc.status).toBe(201);
+      const escBundle = (await trigEsc.json()) as {
+        operation: { id: string; targetVersion: string };
+        approval: { id: string };
+      };
+      expect(escBundle.operation.targetVersion).toBe('1');
+
+      await withTenantTransaction(appDbHandle.db, tenant, (tx) =>
+        moveFolderSubtree(tx, {
+          tenantId: tenant,
+          actorId: editor,
+          actorEmail: 'editor@dfr1.test',
+          folderId: escSubId,
+          targetParentId: escRootId,
+        })
+      );
+
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const f = await tx
+          .selectFrom('files')
+          .select(['classification', 'version'])
+          .where('tenant_id', '=', tenant)
+          .where('id', '=', escFileId)
+          .executeTakeFirstOrThrow();
+        expect(f.classification).toBe('confidential');
+        expect(String(f.version)).toBe('2');
+      });
+
+      const escApproveRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${escBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, secAdmin),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(escApproveRes.status).toBe(200);
+      const escApproveBody = (await escApproveRes.json()) as {
+        operation: { status: string; failureCode: string };
+      };
+      expect(escApproveBody.operation.status).toBe('refused');
+      expect(escApproveBody.operation.failureCode).toBe('TARGET_VERSION_MISMATCH');
+
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const grants = await tx
+          .selectFrom('file_share_grants')
+          .select('id')
+          .where('tenant_id', '=', tenant)
+          .where('file_id', '=', escFileId)
+          .execute();
+        expect(grants).toHaveLength(0);
+      });
 
       // Cancel one pending operation as editor so governance.operation.canceled attribution is verified too
       const trigCancel = await app.fetch(

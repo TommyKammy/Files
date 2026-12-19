@@ -627,6 +627,7 @@ export async function moveFolderSubtree(
     const raisedFiles = await sql<{ id: string }>`
       UPDATE files fl
          SET classification = ${targetFloor},
+             version = fl.version + 1,
              updated_at = now()
        WHERE fl.tenant_id = ${input.tenantId}
          AND fl.folder_id IN (

@@ -354,5 +354,31 @@ describe('Draflow governance domain helpers & strict node policies', () => {
     expect(() => assertGovernanceWorkflowAllowed(parallelFanout, registry, expectedPin)).toThrow(
       expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 })
     );
+
+    // 7. Hardcoded literal operationId on approval node
+    const literalApprovalOpId = {
+      ...validWorkflow,
+      nodes: validWorkflow.nodes.map((n) =>
+        n.type === APPROVAL_NODE_TYPE
+          ? { ...n, parameters: { ...n.parameters, operationId: 'literal-op-id' } }
+          : n
+      ),
+    };
+    expect(() =>
+      assertGovernanceWorkflowAllowed(literalApprovalOpId, registry, expectedPin)
+    ).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 }));
+
+    // 8. Hardcoded literal operationId on hostCommand node
+    const literalCommandOpId = {
+      ...validWorkflow,
+      nodes: validWorkflow.nodes.map((n) =>
+        n.type === HOST_COMMAND_NODE_TYPE
+          ? { ...n, parameters: { ...n.parameters, operationId: 'literal-cmd-op-id' } }
+          : n
+      ),
+    };
+    expect(() =>
+      assertGovernanceWorkflowAllowed(literalCommandOpId, registry, expectedPin)
+    ).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 }));
   });
 });

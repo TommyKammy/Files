@@ -480,6 +480,24 @@ export function assertGovernanceWorkflowAllowed(
         `hostCommand node "${cmdNode.id}" must use commandType="${GOVERNANCE_COMMIT_COMMAND_TYPE}" and step="${GOVERNANCE_COMMIT_STEP_ID}"`
       );
     }
+    if (params.operationId !== '={{ $json.operationId }}') {
+      throw new OltpDomainError(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+        422,
+        `hostCommand node "${cmdNode.id}" must bind operationId to "={{ $json.operationId }}"`
+      );
+    }
+  }
+
+  for (const approvalNode of approvalNodes) {
+    const params = isPlainObject(approvalNode.parameters) ? approvalNode.parameters : {};
+    if (params.operationId !== '={{ $json.operationId }}') {
+      throw new OltpDomainError(
+        'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+        422,
+        `approval node "${approvalNode.id}" must bind operationId to "={{ $json.operationId }}"`
+      );
+    }
   }
 
   if (expectedPin) {
