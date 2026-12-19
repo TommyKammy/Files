@@ -29,10 +29,23 @@ pub const MAX_CONCURRENCY: usize = 16;
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 500;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 30;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AuthConfig {
     Bearer(String),
     TestHeaders { tenant_id: String, user_id: String },
+}
+
+impl std::fmt::Debug for AuthConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuthConfig::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            AuthConfig::TestHeaders { tenant_id, user_id } => f
+                .debug_struct("TestHeaders")
+                .field("tenant_id", tenant_id)
+                .field("user_id", user_id)
+                .finish(),
+        }
+    }
 }
 
 impl AuthConfig {
@@ -94,14 +107,17 @@ pub fn parse_base_url(raw_url: &str, allow_non_loopback: bool) -> Result<ParsedB
         Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/')),
         None => (rest, ""),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return Err(SyncError::InvalidInput(
             "invalid host authority in server URL".to_string(),
         ));
     }
-    if base_path.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if base_path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(SyncError::InvalidInput(
-            "control characters in server URL path".to_string(),
+            "control characters or whitespace in server URL path".to_string(),
         ));
     }
 

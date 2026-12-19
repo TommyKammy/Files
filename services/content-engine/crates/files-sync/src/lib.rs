@@ -28,7 +28,12 @@ pub enum SyncError {
         current_sha256: Option<String>,
     },
     #[error("not found ({status}): {message}")]
-    NotFound { status: u16, message: String },
+    NotFound {
+        status: u16,
+        message: String,
+        tenant_id: Option<String>,
+        principal_id: Option<String>,
+    },
     #[error("path collision: {0}")]
     PathCollision(String),
     #[error("invalid input: {0}")]
@@ -46,6 +51,18 @@ pub enum SyncError {
 impl SyncError {
     pub fn is_auth_revoked(&self) -> bool {
         matches!(self, SyncError::Unauthorized { .. })
+    }
+
+    pub fn is_root_gone(&self) -> bool {
+        matches!(
+            self,
+            SyncError::NotFound {
+                status: 404,
+                tenant_id: Some(_),
+                principal_id: Some(_),
+                ..
+            }
+        )
     }
 
     pub fn is_cancelled(&self) -> bool {

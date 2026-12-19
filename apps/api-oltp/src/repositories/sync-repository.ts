@@ -427,6 +427,17 @@ export async function getSyncBootstrap(
   if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
   }
+  if (
+    rootAccess.accessMode !== 'full' ||
+    !can(rootAccess.capabilities, 'folder.list') ||
+    !can(rootAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: folder.list and item.download capabilities required on sync root'
+    );
+  }
   if (rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list')) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.list capability required');
   }
@@ -442,72 +453,92 @@ export async function getSyncBootstrap(
   let hasMore = false;
   let nextCursor: string | null = null;
   if (folderIds.length > 0) {
-    let query = tx
-      .selectFrom('files as f')
-      .innerJoin('file_objects as fo', (join) =>
-        join
-          .onRef('fo.tenant_id', '=', 'f.tenant_id')
-          .onRef('fo.file_id', '=', 'f.id')
-          .onRef('fo.file_version', '=', 'f.version')
-      )
-      .select([
-        'f.id',
-        'f.folder_id',
-        'f.name',
-        'f.mime_type',
-        'f.version',
-        'f.updated_at',
-        'fo.content_sha256',
-        'fo.size_bytes',
-      ])
-      .where('f.tenant_id', '=', user.tenantId)
-      .where('f.folder_id', 'in', folderIds)
-      .where('f.deleted_at', 'is', null)
-      .where('f.upload_state', '=', 'active');
-    if (input.afterId) {
-      query = query.where('f.id', '>', input.afterId);
-    }
-    const rawRows = await query.orderBy('f.id', 'asc').limit(limit + 1).execute();
-    hasMore = rawRows.length > limit;
-    const fileRows = hasMore ? rawRows.slice(0, limit) : rawRows;
-    if (hasMore && fileRows.length > 0) {
-      nextCursor = fileRows[fileRows.length - 1]!.id;
-    }
+    // Scan in bounded batches and advance `nextCursor` strictly from authorized,
+    // non-quarantined items returned to this caller so unauthorized/quarantined file IDs
+    // can never be enumerated via `afterId`/`nextCursor` (`AC-09` / `SEC-01`).
+    const batchSize = Math.min(Math.max(limit * 2, 100), 1000);
+    let scanAfterId = input.afterId;
+    let authorizedCount = 0;
+    let lastAuthorizedId: string | null = null;
 
-    for (const row of fileRows) {
-      if (!row.folder_id) continue;
-      const folderRel = folderPaths.get(row.folder_id);
-      if (folderRel === undefined) continue;
-      if (await isFileQuarantinedInTx(tx, user.tenantId, row.id)) continue;
-      const access = await resolveTargetAccess(tx, user, 'file', row.id);
-      if (
-        !access ||
-        !access.exists ||
-        access.deletedAt !== null ||
-        access.uploadState !== 'active' ||
-        access.accessMode !== 'full' ||
-        !can(access.capabilities, 'item.download')
-      ) {
-        continue;
+    outer: while (true) {
+      let query = tx
+        .selectFrom('files as f')
+        .innerJoin('file_objects as fo', (join) =>
+          join
+            .onRef('fo.tenant_id', '=', 'f.tenant_id')
+            .onRef('fo.file_id', '=', 'f.id')
+            .onRef('fo.file_version', '=', 'f.version')
+        )
+        .select([
+          'f.id',
+          'f.folder_id',
+          'f.name',
+          'f.mime_type',
+          'f.version',
+          'f.updated_at',
+          'fo.content_sha256',
+          'fo.size_bytes',
+        ])
+        .where('f.tenant_id', '=', user.tenantId)
+        .where('f.folder_id', 'in', folderIds)
+        .where('f.deleted_at', 'is', null)
+        .where('f.upload_state', '=', 'active');
+      if (scanAfterId) {
+        query = query.where('f.id', '>', scanAfterId);
       }
-      const relPath = folderRel ? `${folderRel}/${row.name}` : row.name;
-      if (!isValidSyncRelativePath(relPath)) {
-        // Distinguish accessible files with unsupported sync paths (e.g. folder depth 17..20)
-        // from revoked/deleted files so clients do not destructively purge local copies.
-        unsupportedFileIds.push(row.id);
-        continue;
+      const batchRows = await query.orderBy('f.id', 'asc').limit(batchSize).execute();
+      if (batchRows.length === 0) {
+        break;
       }
-      entries.push({
-        fileId: row.id,
-        folderId: row.folder_id,
-        relativePath: relPath,
-        fileName: row.name,
-        version: String(row.version),
-        sha256: row.content_sha256.toLowerCase(),
-        sizeBytes: Number(row.size_bytes),
-        mimeType: row.mime_type,
-        updatedAt: row.updated_at.toISOString(),
-      });
+      scanAfterId = batchRows[batchRows.length - 1]!.id;
+
+      for (const row of batchRows) {
+        if (!row.folder_id) continue;
+        const folderRel = folderPaths.get(row.folder_id);
+        if (folderRel === undefined) continue;
+        if (await isFileQuarantinedInTx(tx, user.tenantId, row.id)) continue;
+        const access = await resolveTargetAccess(tx, user, 'file', row.id);
+        if (
+          !access ||
+          !access.exists ||
+          access.deletedAt !== null ||
+          access.uploadState !== 'active' ||
+          access.accessMode !== 'full' ||
+          !can(access.capabilities, 'item.download')
+        ) {
+          continue;
+        }
+        authorizedCount += 1;
+        if (authorizedCount > limit) {
+          hasMore = true;
+          nextCursor = lastAuthorizedId;
+          break outer;
+        }
+        lastAuthorizedId = row.id;
+        const relPath = folderRel ? `${folderRel}/${row.name}` : row.name;
+        if (!isValidSyncRelativePath(relPath)) {
+          // Distinguish accessible files with unsupported sync paths (e.g. folder depth 17..20)
+          // from revoked/deleted files so clients do not destructively purge local copies.
+          unsupportedFileIds.push(row.id);
+          continue;
+        }
+        entries.push({
+          fileId: row.id,
+          folderId: row.folder_id,
+          relativePath: relPath,
+          fileName: row.name,
+          version: String(row.version),
+          sha256: row.content_sha256.toLowerCase(),
+          sizeBytes: Number(row.size_bytes),
+          mimeType: row.mime_type,
+          updatedAt: row.updated_at.toISOString(),
+        });
+      }
+
+      if (batchRows.length < batchSize) {
+        break;
+      }
     }
   }
 
@@ -573,6 +604,17 @@ export async function getSyncDelta(
   if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
   }
+  if (
+    rootAccess.accessMode !== 'full' ||
+    !can(rootAccess.capabilities, 'folder.list') ||
+    !can(rootAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: folder.list and item.download capabilities required on sync root'
+    );
+  }
   if (rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list')) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.list capability required');
   }
@@ -585,7 +627,7 @@ export async function getSyncDelta(
   if (
     sinceSeq < purgedBeforeSeq ||
     sinceSeq > currentSeq ||
-    (input.clientAuthzEpoch !== undefined && input.clientAuthzEpoch !== authzEpoch) ||
+    input.clientAuthzEpoch !== authzEpoch ||
     (input.clientTenantId !== undefined && input.clientTenantId !== user.tenantId) ||
     (input.clientPrincipalId !== undefined && input.clientPrincipalId !== user.id)
   ) {
@@ -634,6 +676,27 @@ export async function getSyncDelta(
   );
   const changes: SyncDeltaChange[] = [];
   let nextSeq = sinceSeq;
+
+  const folderDownloadCache = new Map<string, boolean>();
+  const canDownloadInFolder = async (folderId: string): Promise<boolean> => {
+    const cached = folderDownloadCache.get(folderId);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const fa = await resolveTargetAccess(tx, user, 'folder', folderId);
+    const allowed = Boolean(
+      fa && fa.exists && fa.accessMode === 'full' && can(fa.capabilities, 'item.download')
+    );
+    folderDownloadCache.set(folderId, allowed);
+    return allowed;
+  };
+  const hasDirectFileDownloadGrant = async (fileId: string): Promise<boolean> => {
+    const fa = await resolveTargetAccess(tx, user, 'file', fileId);
+    if (!fa || !fa.exists || fa.accessMode !== 'full') {
+      return false;
+    }
+    return can(fa.capabilities, 'item.download');
+  };
 
   for (const row of pageRows) {
     const seqNum = Number(row.seq);
@@ -735,6 +798,54 @@ export async function getSyncDelta(
       (previousFolderId !== null && allSubtreeFolderIds.has(previousFolderId)) ||
       !currentInScope
     ) {
+      // Do not emit a destructive delete tombstone when an accessible active file merely
+      // moved to an unsupported sync path (e.g. depth 17..20); matches bootstrap semantics.
+      const isAccessibleUnsupportedPath = Boolean(
+        fileRow &&
+          folderRel !== undefined &&
+          relCandidate !== null &&
+          !isValidSyncRelativePath(relCandidate) &&
+          fileRow.deleted_at === null &&
+          fileRow.upload_state === 'active' &&
+          !quarantined &&
+          access &&
+          access.exists &&
+          access.deletedAt === null &&
+          access.uploadState === 'active' &&
+          access.accessMode === 'full' &&
+          can(access.capabilities, 'item.download')
+      );
+      if (isAccessibleUnsupportedPath) {
+        continue;
+      }
+
+      // Authorize tombstone emission: callers without `item.download` on any touched
+      // in-scope folder (e.g. `previewer` / `uploader`) or directly on the file must not
+      // receive deleted/quarantined file IDs (`AC-09` / `SEC-01`).
+      const touchedFolders = new Set<string>();
+      if (row.folder_id && allSubtreeFolderIds.has(row.folder_id)) {
+        touchedFolders.add(row.folder_id);
+      }
+      if (previousFolderId && allSubtreeFolderIds.has(previousFolderId)) {
+        touchedFolders.add(previousFolderId);
+      }
+      if (fileRow?.folder_id && allSubtreeFolderIds.has(fileRow.folder_id)) {
+        touchedFolders.add(fileRow.folder_id);
+      }
+      let authorizedForTombstone = false;
+      for (const fid of touchedFolders) {
+        if (await canDownloadInFolder(fid)) {
+          authorizedForTombstone = true;
+          break;
+        }
+      }
+      if (!authorizedForTombstone && fileRow) {
+        authorizedForTombstone = await hasDirectFileDownloadGrant(row.entity_id);
+      }
+      if (!authorizedForTombstone) {
+        continue;
+      }
+
       changes.push({
         seq: seqNum,
         action: 'delete',
@@ -868,6 +979,17 @@ export async function initSyncUpload(
   if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
   }
+  if (
+    rootAccess.accessMode !== 'full' ||
+    !can(rootAccess.capabilities, 'folder.list') ||
+    !can(rootAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: folder.list and item.download capabilities required on sync root'
+    );
+  }
 
   // Traverse or create intermediate subfolders under rootFolderId using the DB's
   // case-folding uniqueness contract (`uq_folders_active_name` on `lower(name)`).
@@ -906,6 +1028,21 @@ export async function initSyncUpload(
       }
       targetFolderId = existingSub.id;
     } else {
+      const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+      if (
+        !parentAccess ||
+        !parentAccess.exists ||
+        parentAccess.deletedAt !== null ||
+        parentAccess.accessMode !== 'full' ||
+        !can(parentAccess.capabilities, 'folder.create') ||
+        !can(parentAccess.capabilities, 'item.download')
+      ) {
+        throw new OltpDomainError(
+          'FORBIDDEN',
+          403,
+          'Forbidden: folder.create and item.download capabilities required to create subfolder'
+        );
+      }
       const created = await createFolder(
         tx,
         {
@@ -1280,10 +1417,11 @@ export async function commitSyncUpload(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
   }
   const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+  if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
+  }
   const requiredCommitFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
   if (
-    !folderAccess ||
-    !folderAccess.exists ||
     folderAccess.accessMode !== 'full' ||
     !can(folderAccess.capabilities, requiredCommitFolderCap) ||
     !can(folderAccess.capabilities, 'item.download')
@@ -1411,9 +1549,10 @@ export async function commitSyncUpload(
     }
     await assertNotNativeNoteTargetInTx(tx, user.tenantId, currentFile.id, currentFile.mime_type);
     const fileAccess = await resolveTargetAccess(tx, user, 'file', currentFile.id);
+    if (!fileAccess || !fileAccess.exists || fileAccess.deletedAt !== null) {
+      throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file is no longer active');
+    }
     if (
-      !fileAccess ||
-      !fileAccess.exists ||
       fileAccess.accessMode !== 'full' ||
       !can(fileAccess.capabilities, 'item.upload_version')
     ) {
@@ -1832,9 +1971,14 @@ export async function downloadSyncChunk(
       bytes = slice;
     }
   } else {
+    const expectedSliceLen = Math.min(input.length, totalSizeBytes - input.offset);
     const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
-    if (!slice) {
-      throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored object missing from sync store');
+    if (!slice || slice.byteLength !== expectedSliceLen) {
+      throw new OltpDomainError(
+        'OBJECT_NOT_FOUND',
+        404,
+        'Stored object missing or truncated in sync store'
+      );
     }
     bytes = slice;
   }

@@ -408,7 +408,7 @@ describe.skipIf(!ADMIN_URL)(
           userId: string,
           fileId: string,
           intent: 'preview' | 'download',
-          extra?: { shareGrantId?: string }
+          extra?: { shareGrantId?: string; ttlSeconds?: number }
         ) => {
           const res = await fetch(`${cpBaseUrl}/v1/oltp/files/${fileId}/delivery-ticket`, {
             method: 'POST',
@@ -454,7 +454,7 @@ describe.skipIf(!ADMIN_URL)(
               }),
             });
 
-          const tPdf = await issueTicket(viewerA, cleanPdfId, 'preview');
+          const tPdf = await issueTicket(viewerA, cleanPdfId, 'preview', { ttlSeconds: 300 });
           const tPdfDecoded = (await (async () => {
             const p = tPdf.ticket.split('.')[1]!;
             return JSON.parse(Buffer.from(p, 'base64url').toString('utf8')) as {
@@ -463,8 +463,12 @@ describe.skipIf(!ADMIN_URL)(
               fileVersion: string;
               authzEpoch: string;
               intent: 'preview' | 'download';
+              iat: number;
+              exp: number;
             };
           })());
+          // M-1: caller ttlSeconds (300) must be clamped to configured ticketTtlSeconds (60).
+          expect(tPdfDecoded.exp - tPdfDecoded.iat).toBeLessThanOrEqual(60);
           const allowPdf = await callReauthz(tPdfDecoded);
           expect(allowPdf.status).toBe(200);
           const allowPdfBody = (await allowPdf.json()) as {
@@ -475,6 +479,37 @@ describe.skipIf(!ADMIN_URL)(
           expect(allowPdfBody.allowed).toBe(true);
           expect(allowPdfBody.inspectionProfile).toBe('required');
           expect(allowPdfBody.watermarkRequired).toBe(true);
+
+          // C-1: confidential PDF with intent='download' must also enforce watermarkRequired.
+          const tPdfDl = await issueTicket(ownerA, cleanPdfId, 'download');
+          const tPdfDlDecoded = JSON.parse(
+            Buffer.from(tPdfDl.ticket.split('.')[1]!, 'base64url').toString('utf8')
+          ) as {
+            jti: string;
+            fileId: string;
+            fileVersion: string;
+            authzEpoch: string;
+            intent: 'preview' | 'download';
+          };
+          const allowPdfDl = await fetch(`${cpBaseUrl}/v1/oltp/internal/delivery/reauthorize`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${INTERNAL_TOKEN}`,
+            },
+            body: JSON.stringify({
+              ticketJti: tPdfDlDecoded.jti,
+              tenantId: tenantA,
+              actorId: ownerA,
+              fileId: tPdfDlDecoded.fileId,
+              fileVersion: tPdfDlDecoded.fileVersion,
+              authzEpoch: tPdfDlDecoded.authzEpoch,
+              intent: tPdfDlDecoded.intent,
+              shareGrantId: null,
+            }),
+          });
+          expect(allowPdfDl.status).toBe(200);
+          expect(((await allowPdfDl.json()) as { watermarkRequired: boolean }).watermarkRequired).toBe(true);
 
           const tShare = await issueTicket(viewerA, internalTxtId, 'download', { shareGrantId });
           const tShareDecoded = JSON.parse(
@@ -545,7 +580,12 @@ describe.skipIf(!ADMIN_URL)(
         await waitForHealth(`${gwBaseUrl}/health`);
 
         // 1. AC-19: Confidential PDF preview -> 200 watermarked + CSP + nosniff + exact delivered SHA-256
-        const tCleanPdf = await issueTicket(viewerA, cleanPdfId, 'preview');
+        const tCleanPdf = await issueTicket(viewerA, cleanPdfId, 'preview', { ttlSeconds: 300 });
+        const tCleanPdfPayload = JSON.parse(
+          Buffer.from(tCleanPdf.ticket.split('.')[1]!, 'base64url').toString('utf8')
+        ) as { iat: number; exp: number };
+        // M-1: caller ttlSeconds (300) must be clamped to configured ticketTtlSeconds (60).
+        expect(tCleanPdfPayload.exp - tCleanPdfPayload.iat).toBeLessThanOrEqual(60);
         const pdfResp = await fetch(tCleanPdf.gatewayUrl, {
           headers: { Authorization: `Bearer ${tCleanPdf.ticket}` },
         });
@@ -557,6 +597,16 @@ describe.skipIf(!ADMIN_URL)(
         const pdfBuf = Buffer.from(await pdfResp.arrayBuffer());
         expect(pdfResp.headers.get('x-files-delivered-sha256')).toBe(sha256Hex(pdfBuf));
         expect(pdfBuf.toString('latin1')).toContain('viewer@dpa.test');
+
+        // 1b. C-1: Confidential PDF download -> 200 watermarked (not just preview).
+        const tCleanPdfDl = await issueTicket(ownerA, cleanPdfId, 'download');
+        const pdfDlResp = await fetch(tCleanPdfDl.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tCleanPdfDl.ticket}` },
+        });
+        expect(pdfDlResp.status).toBe(200);
+        expect(pdfDlResp.headers.get('x-files-watermarked')).toBe('true');
+        const pdfDlBuf = Buffer.from(await pdfDlResp.arrayBuffer());
+        expect(pdfDlBuf.toString('latin1')).toContain('owner@dpa.test');
 
         // 2. Clean internal text download -> 200 unwatermarked, attachment, exact SHA-256
         const tInternal = await issueTicket(viewerA, internalTxtId, 'download');

@@ -15,6 +15,7 @@ import {
   type OltpDbHandle,
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
+import { validateGovernanceActionPayload } from '../../src/domain/draflow-governance.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { createSyncContentInspectorFromEnv } from '../../src/repositories/sync-content-inspector.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
@@ -839,8 +840,33 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
        VALUES ($1, $2, 'folder', $3, 'user', $4, 'viewer', $5)`,
       [crypto.randomUUID(), tenantA, rootFolderA, scopedMember, userA]
     );
-    const scopedDeltaRes = await fetch(
+    // Omitting authzEpoch on /delta must trigger resetRequired: true (no epoch bypass).
+    const noEpochDeltaRes = await fetch(
       `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=${deltaStart.currentSeq}`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': scopedMember,
+        },
+      }
+    );
+    expect(noEpochDeltaRes.status).toBe(200);
+    expect(((await noEpochDeltaRes.json()) as { resetRequired: boolean }).resetRequired).toBe(true);
+
+    const scopedBootRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=1`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': scopedMember,
+        },
+      }
+    );
+    expect(scopedBootRes.status).toBe(200);
+    const scopedBoot = (await scopedBootRes.json()) as { authzEpoch: string };
+
+    const scopedDeltaRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=${deltaStart.currentSeq}&authzEpoch=${encodeURIComponent(scopedBoot.authzEpoch)}`,
       {
         headers: {
           'X-Oltp-Tenant-Id': tenantA,
@@ -863,7 +889,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       [tenantA, crypto.randomUUID(), rootFolderA]
     );
     const deleteDeltaRes = await fetch(
-      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=${scopedDelta.nextSeq}`,
+      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=${scopedDelta.nextSeq}&authzEpoch=${encodeURIComponent(scopedBoot.authzEpoch)}`,
       {
         headers: {
           'X-Oltp-Tenant-Id': tenantA,
@@ -1497,5 +1523,266 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     };
     expect(commitAfterRenameBody.status).toBe('conflict');
     expect(commitAfterRenameBody.fileId).toBe(replacementId);
+  });
+
+  it('enforces Phase 4 hardening: previewer isolation, upload authz/soft-delete, reserved tag/DLP epoch, and MIME/extract guards', async () => {
+    const authHeaders = {
+      'Content-Type': 'application/json',
+      'X-Oltp-Tenant-Id': tenantA,
+      'X-Oltp-User-Id': userA,
+    };
+
+    // C-2: previewer (no item.download) calling /bootstrap?limit=1 gets zero entries/cursor leak
+    // and calling /delta gets zero delete tombstones.
+    const previewer = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ($1, $2, 'sync-previewer@example.test', 'Previewer', 'member', 'member', 'active')`,
+      [previewer, tenantA]
+    );
+    await adminPool.query(
+      `INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+       VALUES ($1, $2, 'folder', $3, 'user', $4, 'previewer', $5)`,
+      [crypto.randomUUID(), tenantA, rootFolderA, previewer, userA]
+    );
+    const prevBootRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=1`,
+      { headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': previewer } }
+    );
+    expect(prevBootRes.status).toBe(200);
+    const prevBoot = (await prevBootRes.json()) as {
+      entries: unknown[];
+      hasMore: boolean;
+      nextCursor: string | null;
+      authzEpoch: string;
+    };
+    expect(prevBoot.entries).toEqual([]);
+    expect(prevBoot.hasMore).toBe(false);
+    expect(prevBoot.nextCursor).toBeNull();
+
+    const deletedProbeId = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO sync_changes (tenant_id, entity_type, entity_id, folder_id, action, payload_json)
+       VALUES ($1, 'file', $2, $3, 'file.deleted', '{}'::jsonb)`,
+      [tenantA, deletedProbeId, rootFolderA]
+    );
+    const prevDeltaRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=0&authzEpoch=${encodeURIComponent(prevBoot.authzEpoch)}`,
+      { headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': previewer } }
+    );
+    expect(prevDeltaRes.status).toBe(200);
+    const prevDelta = (await prevDeltaRes.json()) as { changes: Array<{ action: string }> };
+    expect(prevDelta.changes.filter((c) => c.action === 'delete')).toEqual([]);
+
+    // H-5a: zero-permission user calling initSyncUpload with deep path gets 403 (never 400 MAX_DEPTH_EXCEEDED).
+    const noPermUser = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ($1, $2, 'sync-noperm@example.test', 'No Perm', 'member', 'member', 'active')`,
+      [noPermUser, tenantA]
+    );
+    const deepPayload = Buffer.from('probe', 'utf8');
+    const deepInitRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': noPermUser,
+      },
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: Array.from({ length: 18 }, (_, i) => `p${i}`).join('/') + '/x.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(deepPayload),
+        totalSizeBytes: deepPayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(deepInitRes.status).toBe(403);
+
+    // H-5b: commitSyncUpload into a folder whose ancestor was soft-deleted fails with 404.
+    const ancestorId = (
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: rootFolderA,
+          name: 'ToBeDeletedAncestor',
+        })
+      )
+    ).folderId;
+    const childDirId = (
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: ancestorId,
+          name: 'ChildUnderDeleted',
+        })
+      )
+    ).folderId;
+    const softDelPayload = Buffer.from('soft-delete-commit-race', 'utf8');
+    const sdInitRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'ToBeDeletedAncestor/ChildUnderDeleted/raced.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(softDelPayload),
+        totalSizeBytes: softDelPayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(sdInitRes.status).toBe(201);
+    const { sessionId: sdSid } = (await sdInitRes.json()) as { sessionId: string };
+    const sdPutRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/${sdSid}/chunks/0`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Chunk-Sha256': sha256Hex(softDelPayload),
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': userA,
+      },
+      body: softDelPayload,
+    });
+    expect(sdPutRes.status).toBe(200);
+    await adminPool.query(
+      `UPDATE folders SET deleted_at = now() WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, ancestorId]
+    );
+    const sdCommitRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/${sdSid}/commit`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: '{}',
+    });
+    expect(sdCommitRes.status).toBe(404);
+    expect(childDirId).toBeTruthy();
+
+    // H-7: Draflow governance rejects reserved tag 'quarantined' (case-insensitive).
+    expect(() => validateGovernanceActionPayload('tag', { tags: ['Quarantined'] })).toThrow(
+      /quarantined/i
+    );
+    try {
+      validateGovernanceActionPayload('tag', { tags: ['quarantined'] });
+      expect.unreachable('should throw RESERVED_TAG');
+    } catch (err) {
+      expect((err as { code?: string; status?: number }).code).toBe('RESERVED_TAG');
+      expect((err as { code?: string; status?: number }).status).toBe(400);
+    }
+
+    // H-7: enforceDlpRuleUpdate rejects name > 128 and lookaround regex, and bumps authz_epoch on valid update.
+    const ruleId = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+       VALUES ($1, $2, 'Initial Rule', 'SAFE_TOKEN', 'block', 'high', true, $3)`,
+      [ruleId, tenantA, userA]
+    );
+    try {
+      const epochBefore = Number(
+        (
+          await adminPool.query(`SELECT authz_epoch FROM tenants WHERE id = $1`, [tenantA])
+        ).rows[0]?.authz_epoch
+      );
+      const longNameRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'a'.repeat(129) }),
+      });
+      expect(longNameRes.status).toBeGreaterThanOrEqual(400);
+      expect(longNameRes.status).toBeLessThan(500);
+
+      const lookaroundRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ pattern: '(?=abc)def' }),
+      });
+      expect(lookaroundRes.status).toBeGreaterThanOrEqual(400);
+      expect(lookaroundRes.status).toBeLessThan(500);
+
+      const validUpdateRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        body: JSON.stringify({ name: 'Updated Rule' }),
+      });
+      expect(validUpdateRes.status).toBe(200);
+      const epochAfter = Number(
+        (
+          await adminPool.query(`SELECT authz_epoch FROM tenants WHERE id = $1`, [tenantA])
+        ).rows[0]?.authz_epoch
+      );
+      expect(epochAfter).toBe(epochBefore + 1);
+    } finally {
+      await adminPool.query(`DELETE FROM dlp_rules WHERE id = $1`, [ruleId]);
+    }
+
+    // H-4 / H-8: %PDF- bytes declared as text/plain, 0-byte PDF, and /v1/extract 400 map to DLP_UNSUPPORTED_FORMAT.
+    let extractCalls = 0;
+    const strictInspector = createSyncContentInspectorFromEnv(
+      {
+        CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790',
+        CONTENT_ENGINE_INTERNAL_TOKEN: '0123456789abcdef0123456789abcdef',
+      },
+      async (url) => {
+        if (String(url).endsWith('/v1/extract')) {
+          extractCalls += 1;
+          return new Response(JSON.stringify({ code: 'INVALID_PAYLOAD' }), {
+            status: 400,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      }
+    )!;
+
+    const spoofVerdict = await strictInspector.inspect({
+      tenantId: tenantA,
+      fileId: crypto.randomUUID(),
+      fileVersion: '1',
+      fileName: 'spoof.txt',
+      mimeType: 'text/plain',
+      classification: 'confidential',
+      bytes: Buffer.from('%PDF-1.7\nhello\n%%EOF\n', 'utf8'),
+      dlpRules: [],
+    });
+    expect(spoofVerdict).toEqual(
+      expect.objectContaining({ allowed: false, code: 'DLP_UNSUPPORTED_FORMAT' })
+    );
+
+    const zeroPdfVerdict = await strictInspector.inspect({
+      tenantId: tenantA,
+      fileId: crypto.randomUUID(),
+      fileVersion: '1',
+      fileName: 'empty.pdf',
+      mimeType: 'application/pdf',
+      classification: 'confidential',
+      bytes: Buffer.alloc(0),
+      dlpRules: [],
+    });
+    expect(zeroPdfVerdict).toEqual(
+      expect.objectContaining({ allowed: false, code: 'DLP_UNSUPPORTED_FORMAT' })
+    );
+    expect(extractCalls).toBe(0);
+
+    const badPdfVerdict = await strictInspector.inspect({
+      tenantId: tenantA,
+      fileId: crypto.randomUUID(),
+      fileVersion: '1',
+      fileName: 'corrupt.pdf',
+      mimeType: 'application/pdf',
+      classification: 'confidential',
+      bytes: Buffer.from('%PDF-1.4\nbroken', 'utf8'),
+      dlpRules: [],
+    });
+    expect(badPdfVerdict).toEqual(
+      expect.objectContaining({ allowed: false, code: 'DLP_UNSUPPORTED_FORMAT' })
+    );
+    expect(extractCalls).toBe(1);
   });
 });

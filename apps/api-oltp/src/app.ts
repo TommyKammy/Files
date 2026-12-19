@@ -25,7 +25,10 @@ import {
   MAX_GOVERNANCE_RULE_BYTES,
   MAX_GOVERNANCE_WORKFLOW_BYTES,
 } from './domain/draflow-governance.js';
-import type { DeliveryIntent } from './domain/data-plane-ticket.js';
+import {
+  DEFAULT_DELIVERY_TICKET_TTL_SECONDS,
+  type DeliveryIntent,
+} from './domain/data-plane-ticket.js';
 import {
   issueDeliveryTicket,
   reauthorizeDelivery,
@@ -410,6 +413,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     const provided = Buffer.from(authHeader.slice('Bearer '.length), 'utf8');
     const expected = Buffer.from(dataPlane.internalToken, 'utf8');
+    if (expected.length < 32) {
+      return false;
+    }
     return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
   };
 
@@ -2243,10 +2249,12 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       typeof body.shareGrantId === 'string' && body.shareGrantId.trim().length > 0
         ? body.shareGrantId.trim()
         : undefined;
+    const configuredTtlSeconds =
+      dataPlane.ticketTtlSeconds ?? DEFAULT_DELIVERY_TICKET_TTL_SECONDS;
     const ttlSeconds =
       typeof body.ttlSeconds === 'number' && Number.isSafeInteger(body.ttlSeconds)
-        ? body.ttlSeconds
-        : dataPlane.ticketTtlSeconds;
+        ? Math.min(body.ttlSeconds, configuredTtlSeconds)
+        : configuredTtlSeconds;
 
     try {
       const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -2315,7 +2323,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           {
             error: err.message,
             code: err.code,
-            ...(err.status === 403 ? { tenantId: user.tenantId, principalId: user.id } : {}),
+            ...(err.status === 403 || err.status === 404
+              ? { tenantId: user.tenantId, principalId: user.id }
+              : {}),
           },
           err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
@@ -2374,7 +2384,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           {
             error: err.message,
             code: err.code,
-            ...(err.status === 403 ? { tenantId: user.tenantId, principalId: user.id } : {}),
+            ...(err.status === 403 || err.status === 404
+              ? { tenantId: user.tenantId, principalId: user.id }
+              : {}),
           },
           err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );

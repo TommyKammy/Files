@@ -60,8 +60,11 @@ struct MockState {
     force_401: bool,
     force_403: bool,
     force_403_unverified: bool,
+    force_404: bool,
+    bootstrap_requests: usize,
     force_download_403_and_remove: Option<String>,
     force_download_403_keep_visible: Option<String>,
+    force_download_403_keep_visible_set: Vec<String>,
     force_commit_conflict: bool,
     download_chunk_requests: usize,
     fail_download_chunk_500: bool,
@@ -158,8 +161,21 @@ fn unauthorized_resp() -> Response {
 
 async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Response {
     let mut s = state.lock().unwrap();
+    s.bootstrap_requests += 1;
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if s.force_404 {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "FOLDER_NOT_FOUND",
+                "error": "root deleted",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
+        )
+            .into_response();
     }
     if s.force_403 {
         if s.force_403_unverified {
@@ -238,6 +254,18 @@ async fn handle_delta(State(state): State<SharedState>, uri: Uri) -> Response {
     let mut s = state.lock().unwrap();
     if s.force_401 {
         return unauthorized_resp();
+    }
+    if s.force_404 {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "code": "FOLDER_NOT_FOUND",
+                "error": "root deleted",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
+        )
+            .into_response();
     }
     if s.force_403 {
         if s.force_403_unverified {
@@ -648,6 +676,18 @@ async fn handle_download_chunk(
                     .into_response();
             }
         }
+    }
+    if let Some(pos) = s
+        .force_download_403_keep_visible_set
+        .iter()
+        .position(|rel| s.files.get(rel).is_some_and(|rf| rf.file_id == file_id))
+    {
+        s.force_download_403_keep_visible_set.remove(pos);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "DLP_BLOCKED", "error": "temporarily blocked" })),
+        )
+            .into_response();
     }
     let f = match s.files.values().find(|x| x.file_id == file_id) {
         Some(x) => x,
@@ -2630,5 +2670,110 @@ async fn unsupported_local_paths_and_deep_subtrees_are_skipped_without_blocking_
     assert_eq!(
         s.files.get("ok.txt").map(|f| f.bytes.as_slice()),
         Some(&b"supported-upload"[..])
+    );
+}
+
+#[tokio::test]
+async fn root_404_purges_local_files_and_cleans_stale_temp_files() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("docs/secret.txt", b"must-be-purged".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert!(dir.path().join("docs/secret.txt").exists());
+    let stale_tmp = dir.path().join(format!("{RESERVED_TMP_PREFIX}dl.leftover"));
+    fs::write(&stale_tmp, b"partial-secret").unwrap();
+
+    // Root folder deleted remotely -> 404 with matching tenantId/principalId must purge & sweep tmp.
+    state.lock().unwrap().force_404 = true;
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.is_root_gone(), "expected root_gone error, got: {err}");
+    assert!(!dir.path().join("docs/secret.txt").exists());
+    assert!(!stale_tmp.exists());
+}
+
+#[test]
+fn auth_config_debug_redacts_bearer_and_parse_base_url_rejects_control_chars() {
+    let secret = "super-secret-bearer-token-value";
+    let dbg = format!("{:?}", AuthConfig::Bearer(secret.to_string()));
+    assert!(!dbg.contains(secret));
+    assert!(dbg.contains("[REDACTED]"));
+
+    assert!(parse_base_url("http://127.0.0.1:8080\r\nX-Injected: 1", false).is_err());
+    assert!(parse_base_url("http://127.0.0.1:8080/api bad", false).is_err());
+    assert!(parse_base_url("http://127.0.0.1:8080/api\tpath", false).is_err());
+    assert!(parse_base_url("http://127.0.0.1:8080/api", false).is_ok());
+}
+
+#[tokio::test]
+async fn idle_delta_cycle_does_not_rewrite_manifest() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("stable.txt", b"unchanged-content".to_vec());
+    let (url, _srv) = spawn_mock_server(state).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    let m1: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    let gen1 = m1["generation"].as_u64().unwrap();
+
+    // Idle no-op delta cycle must leave manifest generation untouched.
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.mode, "delta");
+    assert_eq!(s2.downloaded, 0);
+    assert_eq!(s2.uploaded, 0);
+    let m2: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(m2["generation"].as_u64().unwrap(), gen1);
+}
+
+#[tokio::test]
+async fn multiple_file_403_download_refusals_coalesce_to_single_bootstrap_refresh() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    {
+        let mut s = state.lock().unwrap();
+        s.put_file("a.txt", b"alpha".to_vec());
+        s.put_file("b.txt", b"beta".to_vec());
+        s.put_file("c.txt", b"gamma".to_vec());
+        s.force_download_403_keep_visible_set = vec![
+            "a.txt".to_string(),
+            "b.txt".to_string(),
+            "c.txt".to_string(),
+        ];
+    }
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let summary = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(summary.mode, "bootstrap");
+    // 1 initial bootstrap + at most 1 coalesced 403 refresh across all 3 refused files.
+    let boot_count = state.lock().unwrap().bootstrap_requests;
+    assert_eq!(
+        boot_count, 2,
+        "expected exactly 1 coalesced refresh bootstrap, got {boot_count} total bootstraps"
     );
 }

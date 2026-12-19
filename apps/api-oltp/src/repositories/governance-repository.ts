@@ -434,6 +434,7 @@ export async function enforceTenantPolicyUpdate(
   }
 
   let capacityError: AuditCapacityExceededError | undefined;
+  let committedAccessEpoch: string | undefined;
   const result = await enforceWrite({
     compiled: bundle.compiled,
     resourceType: 'tenant_policy',
@@ -770,6 +771,7 @@ export async function enforceDlpRuleUpdate(
   }
 
   let capacityError: AuditCapacityExceededError | undefined;
+  let committedAccessEpoch: string | undefined;
   const result = await enforceWrite({
     compiled: bundle.compiled,
     resourceType: 'dlp_rule',
@@ -851,17 +853,24 @@ export async function enforceDlpRuleUpdate(
           changes.name !== undefined &&
           (typeof changes.name !== 'string' ||
             changes.name.trim().length === 0 ||
-            changes.name.length > 255)
+            changes.name.length > 128)
         ) {
           return { status: 'rejected' } as const;
         }
-        if (
-          changes.pattern !== undefined &&
-          (typeof changes.pattern !== 'string' ||
+        if (changes.pattern !== undefined) {
+          if (
+            typeof changes.pattern !== 'string' ||
             changes.pattern.trim().length === 0 ||
-            changes.pattern.length > 1024)
-        ) {
-          return { status: 'rejected' } as const;
+            changes.pattern.length > 120 ||
+            /\(\?[=!<]|\\[1-9]/.test(changes.pattern)
+          ) {
+            return { status: 'rejected' } as const;
+          }
+          try {
+            new RegExp(changes.pattern);
+          } catch {
+            return { status: 'rejected' } as const;
+          }
         }
         if (
           changes.action !== undefined &&
@@ -911,6 +920,9 @@ export async function enforceDlpRuleUpdate(
           .where('id', '=', params.ruleId)
           .returningAll()
           .executeTakeFirstOrThrow();
+
+        const nextTenantEpoch = await bumpTenantAuthzEpoch(tx, params.user.tenantId);
+        committedAccessEpoch = formatAccessEpoch(nextTenantEpoch, userRow.permission_epoch);
 
         const operationId = crypto.randomUUID();
         const changedFields = Object.keys(changes).sort();
@@ -995,7 +1007,7 @@ export async function enforceDlpRuleUpdate(
             state.authz_epoch,
             state.permission_epoch
           );
-          if (latestEpoch !== ctx.accessEpoch) return 'stale';
+          if (latestEpoch !== (committedAccessEpoch ?? ctx.accessEpoch)) return 'stale';
           if (String(rule.version) !== ctx.resourceVersion) return 'stale';
           return true;
         });

@@ -90,11 +90,14 @@ pub fn parse_reauthz_url(
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
         return Err("invalid host authority in DATA_PLANE_REAUTHZ_URL".to_string());
     }
-    if path.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("control characters in DATA_PLANE_REAUTHZ_URL path".to_string());
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("control characters or whitespace in DATA_PLANE_REAUTHZ_URL path".to_string());
     }
 
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
@@ -192,18 +195,33 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, ReauthzError> {
         if chunk_len == 0 {
             break;
         }
-        if pos + chunk_len + 2 > raw.len() {
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| ReauthzError::Unavailable("chunk size overflow".to_string()))?;
+        let next_pos = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| ReauthzError::Unavailable("chunk framing overflow".to_string()))?;
+        if next_pos > raw.len() {
             return Err(ReauthzError::Unavailable(
                 "truncated chunked response".to_string(),
             ));
         }
-        if out.len() + chunk_len > MAX_REAUTHZ_RESPONSE_BYTES {
+        if &raw[chunk_end..next_pos] != b"\r\n" {
+            return Err(ReauthzError::Unavailable(
+                "malformed chunk terminator".to_string(),
+            ));
+        }
+        let next_len = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| ReauthzError::Unavailable("reauthz response too large".to_string()))?;
+        if next_len > MAX_REAUTHZ_RESPONSE_BYTES {
             return Err(ReauthzError::Unavailable(
                 "reauthz response too large".to_string(),
             ));
         }
-        out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = next_pos;
     }
     Ok(out)
 }
@@ -357,5 +375,29 @@ impl ReauthzClient for HttpReauthzClient {
                 "control plane returned HTTP {status}"
             )))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_crlf_and_spaces_in_reauthz_url_authority_and_path() {
+        assert!(parse_reauthz_url("http://127.0.0.1:8080/reauthz", false).is_ok());
+        assert!(parse_reauthz_url("http://127.0.0.1\r\nX-Injected:1/reauthz", false).is_err());
+        assert!(parse_reauthz_url("http://127.0.0.1 evil/reauthz", false).is_err());
+        assert!(parse_reauthz_url("http://127.0.0.1:8080/re authz", false).is_err());
+        assert!(parse_reauthz_url("http://127.0.0.1:8080/re\r\nauthz", false).is_err());
+    }
+
+    #[test]
+    fn decode_chunked_body_rejects_overflow_and_bad_terminator() {
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+        assert!(decode_chunked_body(b"ffffffffffffffff\r\nX").is_err());
+        assert!(decode_chunked_body(b"3\r\nabcXX0\r\n\r\n").is_err());
     }
 }

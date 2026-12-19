@@ -120,6 +120,227 @@ fn parse_last_startxref(pdf: &[u8]) -> Result<usize, WatermarkError> {
         .map_err(|_| WatermarkError::UnsupportedPdfStructure)
 }
 
+fn dict_has_hex_escaped_name(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) != Some(&b'<') {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' {
+            i += 1;
+            while i < bytes.len() && !is_pdf_delimiter(bytes[i]) {
+                if bytes[i] == b'#' {
+                    return true;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_referenced_page_ids(
+    dicts: &std::collections::BTreeMap<u32, ParsedPage>,
+    node_id: u32,
+    depth: usize,
+    visited_nodes: &mut std::collections::BTreeSet<u32>,
+    leaf_pages: &mut std::collections::BTreeSet<u32>,
+) -> Result<(), WatermarkError> {
+    if depth > 32 || !visited_nodes.insert(node_id) {
+        return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+    let node = dicts
+        .get(&node_id)
+        .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let dict = &node.dict_inner;
+    if is_page_dict(dict) {
+        leaf_pages.insert(node_id);
+        return Ok(());
+    }
+    // Otherwise must be a `/Pages` node containing `/Kids [...]`.
+    if parse_indirect_ref_obj_num(dict, b"/Kids").is_some() {
+        return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+    let kids_pos =
+        find_bytes_from(dict, b"/Kids", 0).ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let mut j = kids_pos + 5;
+    while j < dict.len() && dict[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if dict.get(j) != Some(&b'[') {
+        return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+    let close_pos =
+        find_matching_array_end(dict, j).ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let kids_bytes = trim_ascii_bytes(&dict[j + 1..close_pos]);
+    let mut tokens = kids_bytes
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|s| !s.is_empty());
+    while let Some(n_tok) = tokens.next() {
+        let (Some(_g_tok), Some(b"R")) = (tokens.next(), tokens.next()) else {
+            return Err(WatermarkError::UnsupportedPdfStructure);
+        };
+        let child_id = std::str::from_utf8(n_tok)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+        collect_referenced_page_ids(dicts, child_id, depth + 1, visited_nodes, leaf_pages)?;
+    }
+    Ok(())
+}
+
+fn check_uncompressed_stream_q_balance(stream_bytes: &[u8]) -> Result<(), WatermarkError> {
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut paren_depth = 0usize;
+    while i < stream_bytes.len() {
+        let b = stream_bytes[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i = (i + 2).min(stream_bytes.len());
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < stream_bytes.len() && stream_bytes[i] != b'\n' && stream_bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b == b'<' && stream_bytes.get(i + 1) != Some(&b'<') {
+            i += 1;
+            while i < stream_bytes.len() && stream_bytes[i] != b'>' {
+                i += 1;
+            }
+            if i < stream_bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if (b == b'q' || b == b'Q')
+            && (i == 0 || is_pdf_delimiter(stream_bytes[i - 1]))
+            && stream_bytes.get(i + 1).is_none_or(|&n| is_pdf_delimiter(n))
+        {
+            if b == b'q' {
+                depth += 1;
+            } else {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(WatermarkError::UnsupportedPdfStructure);
+                }
+            }
+        }
+        i += 1;
+    }
+    if depth != 0 {
+        return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+    Ok(())
+}
+
+fn collect_stream_bodies(pdf: &[u8]) -> std::collections::BTreeMap<u32, (Vec<u8>, Vec<u8>)> {
+    let mut streams = std::collections::BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some(obj_kw) = find_bytes_from(pdf, b"obj", cursor) {
+        let prev_ok = obj_kw > 0 && pdf[obj_kw - 1].is_ascii_whitespace();
+        let next_ok = pdf.get(obj_kw + 3).is_none_or(|&b| is_pdf_delimiter(b));
+        if !prev_ok || !next_ok {
+            cursor = obj_kw + 3;
+            continue;
+        }
+        let line_start = pdf[..obj_kw]
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let header = trim_ascii_bytes(&pdf[line_start..obj_kw]);
+        let mut parts = header
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|s| !s.is_empty());
+        let (Some(obj_s), Some(_gen_s), None) = (parts.next(), parts.next(), parts.next()) else {
+            cursor = obj_kw + 3;
+            continue;
+        };
+        let Some(obj_num) = std::str::from_utf8(obj_s)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            cursor = obj_kw + 3;
+            continue;
+        };
+        let body_start = obj_kw + 3;
+        let Some(endobj_pos) = find_bytes_from(pdf, b"endobj", body_start) else {
+            break;
+        };
+        let body = &pdf[body_start..endobj_pos];
+        cursor = endobj_pos + 6;
+        if let Some(st_rel) =
+            find_bytes_from(body, b"\nstream", 0).or_else(|| find_bytes_from(body, b"\rstream", 0))
+        {
+            let mut data_start = st_rel + 7;
+            if body.get(data_start) == Some(&b'\r') {
+                data_start += 1;
+            }
+            if body.get(data_start) == Some(&b'\n') {
+                data_start += 1;
+            }
+            if let Some(endst_rel) = find_last_bytes(&body[data_start..], b"endstream") {
+                let dict_part = body[..st_rel].to_vec();
+                let stream_data = body[data_start..data_start + endst_rel].to_vec();
+                streams.insert(obj_num, (dict_part, stream_data));
+            }
+        }
+    }
+    streams
+}
+
 fn extract_trailer_dict(pdf: &[u8], startxref: usize) -> Result<(u32, String), WatermarkError> {
     if startxref >= pdf.len() {
         return Err(WatermarkError::UnsupportedPdfStructure);
@@ -132,9 +353,16 @@ fn extract_trailer_dict(pdf: &[u8], startxref: usize) -> Result<(u32, String), W
         find_bytes_from(tail, b"trailer", 4).ok_or(WatermarkError::UnsupportedPdfStructure)?;
     let dict_start = find_bytes_from(tail, b"<<", trailer_rel).ok_or(WatermarkError::InvalidPdf)?;
     let dict_end = find_matching_dict_end(tail, dict_start).ok_or(WatermarkError::InvalidPdf)?;
-    let dict_str = String::from_utf8_lossy(&tail[dict_start..dict_end + 2]);
+    let dict_bytes = &tail[dict_start..dict_end + 2];
+    if dict_has_hex_escaped_name(&tail[dict_start + 2..dict_end]) {
+        return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+    let dict_str = String::from_utf8_lossy(dict_bytes);
     if dict_str.contains("/Encrypt") {
         return Err(WatermarkError::EncryptedPdf);
+    }
+    if dict_str.contains("/XRefStm") {
+        return Err(WatermarkError::UnsupportedPdfStructure);
     }
     let size = parse_dict_u32(&dict_str, "/Size").ok_or(WatermarkError::UnsupportedPdfStructure)?;
     let root =
@@ -807,6 +1035,9 @@ fn rewrite_page_dict(
             && bytes[i..].starts_with(b"/Contents")
             && bytes.get(i + 9).is_none_or(|&b| is_pdf_delimiter(b))
         {
+            if has_contents {
+                return Err(WatermarkError::UnsupportedPdfStructure);
+            }
             has_contents = true;
             let mut j = i + 9;
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -1074,6 +1305,23 @@ fn apply_pdf_incremental_watermark(
     let orig_startxref = parse_last_startxref(pdf)?;
     let (orig_size, root_ref) = extract_trailer_dict(pdf, orig_startxref)?;
     let (dicts, stream_obj_nums) = parse_indirect_dicts(pdf);
+    let stream_bodies = collect_stream_bodies(pdf);
+    for obj in dicts.values() {
+        if dict_has_hex_escaped_name(&obj.dict_inner) {
+            return Err(WatermarkError::UnsupportedPdfStructure);
+        }
+        if find_bytes_from(&obj.dict_inner, b"/ObjStm", 0).is_some() {
+            return Err(WatermarkError::UnsupportedPdfStructure);
+        }
+    }
+    for (dict_part, _) in stream_bodies.values() {
+        if dict_has_hex_escaped_name(dict_part)
+            || find_bytes_from(dict_part, b"/ObjStm", 0).is_some()
+        {
+            return Err(WatermarkError::UnsupportedPdfStructure);
+        }
+    }
+
     let dedup_pages: std::collections::BTreeMap<u32, &ParsedPage> = dicts
         .iter()
         .filter(|(_, obj)| is_page_dict(&obj.dict_inner))
@@ -1083,8 +1331,9 @@ fn apply_pdf_incremental_watermark(
         return Err(WatermarkError::InvalidPdf);
     }
 
-    // Verify complete page coverage against Catalog -> Pages -> /Count so a
-    // silently missed page never produces a partial `watermarked: true` response.
+    // Verify complete page coverage by walking Catalog -> Pages -> /Kids and matching
+    // exact referenced page IDs against `/Count` and `dedup_pages` so orphan/fake `/Type /Page`
+    // objects cannot mask an unwatermarked real page.
     let root_obj_num =
         parse_obj_num_from_ref(&root_ref).ok_or(WatermarkError::UnsupportedPdfStructure)?;
     let catalog = dicts
@@ -1097,8 +1346,31 @@ fn apply_pdf_incremental_watermark(
         .ok_or(WatermarkError::UnsupportedPdfStructure)?;
     let declared_count = parse_dict_u32_bytes(&pages_root.dict_inner, b"/Count")
         .ok_or(WatermarkError::UnsupportedPdfStructure)?;
-    if declared_count == 0 || dedup_pages.len() != declared_count as usize {
+    let mut visited_nodes = std::collections::BTreeSet::new();
+    let mut referenced_page_ids = std::collections::BTreeSet::new();
+    collect_referenced_page_ids(
+        &dicts,
+        pages_obj_num,
+        0,
+        &mut visited_nodes,
+        &mut referenced_page_ids,
+    )?;
+    if declared_count == 0
+        || referenced_page_ids.len() != declared_count as usize
+        || dedup_pages.len() != declared_count as usize
+        || !referenced_page_ids
+            .iter()
+            .all(|id| dedup_pages.contains_key(id))
+    {
         return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+
+    // Validate q/Q graphics-state balance on uncompressed page content streams so
+    // an attacker cannot pop our isolating `q` or push an unclosed `0 0 0 0 cm`.
+    for (dict_part, data) in stream_bodies.values() {
+        if find_bytes_from(dict_part, b"/Filter", 0).is_none() {
+            check_uncompressed_stream_q_balance(data)?;
+        }
     }
 
     let escaped = escape_pdf_ascii_string(clean_text);
@@ -1116,10 +1388,23 @@ fn apply_pdf_incremental_watermark(
     // Isolate original page contents with leading `q` (save_stream_obj_id) and
     // trailing `Q` so any CTM or clipping path left active by the original stream
     // is reset before drawing the watermark.
+    let max_existing_id = dicts
+        .keys()
+        .chain(stream_obj_nums.iter())
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let min_next_id = max_existing_id
+        .checked_add(1)
+        .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let font_obj_id = orig_size.max(min_next_id);
+    let save_stream_obj_id = font_obj_id
+        .checked_add(1)
+        .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let mut next_obj_id = save_stream_obj_id
+        .checked_add(1)
+        .ok_or(WatermarkError::UnsupportedPdfStructure)?;
     let save_stream = "q\n";
-    let font_obj_id = orig_size;
-    let save_stream_obj_id = orig_size + 1;
-    let mut next_obj_id = orig_size + 2;
     let total_wm_bytes: usize = page_wm_streams.iter().map(|(_, _, s)| s.len()).sum();
 
     let mut out = Vec::with_capacity(pdf.len() + total_wm_bytes + 1024);
@@ -1149,7 +1434,9 @@ fn apply_pdf_incremental_watermark(
     // 3. Per-page watermark content streams + updated page dictionaries
     for (page, font_name, wm_stream) in page_wm_streams {
         let wm_stream_obj_id = next_obj_id;
-        next_obj_id += 1;
+        next_obj_id = next_obj_id
+            .checked_add(1)
+            .ok_or(WatermarkError::UnsupportedPdfStructure)?;
 
         entries.push((wm_stream_obj_id, 0, out.len()));
         let stream_obj = format!(
@@ -1636,5 +1923,133 @@ mod tests {
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("/Contents [8 0 R 4 0 R % ] fake close\n9 0 R] /Resources <<"));
         assert!(!text.contains("9 0 R]]"));
+    }
+
+    #[test]
+    fn rejects_hex_escaped_names_xrefstm_objstm_duplicate_contents_orphan_page_unbalanced_q_and_size_overflow(
+    ) {
+        // 1. `/#43ontents` hex-escape bypass rejected
+        let hex_contents_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /#43ontents 4 0 R /Resources << /Font << /F1 5 0 R >> >>",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&hex_contents_pdf, "application/pdf", "hex@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        // 2. `/#45ncrypt` hex-escape bypass in trailer rejected
+        let enc_hex = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >>",
+        );
+        let enc_hex_replaced = String::from_utf8_lossy(&enc_hex)
+            .replace("/Root 1 0 R", "/Root 1 0 R /#45ncrypt 9 0 R")
+            .into_bytes();
+        assert_eq!(
+            apply_dynamic_watermark(&enc_hex_replaced, "application/pdf", "enchex@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        // 3. Hybrid `/XRefStm` trailer rejected
+        let xrefstm_pdf = String::from_utf8_lossy(&enc_hex)
+            .replace("/Root 1 0 R", "/Root 1 0 R /XRefStm 100")
+            .into_bytes();
+        assert_eq!(
+            apply_dynamic_watermark(&xrefstm_pdf, "application/pdf", "xrefstm@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        // 4. Duplicate `/Contents` keys rejected
+        let dup_contents_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >>",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&dup_contents_pdf, "application/pdf", "dup@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        // 5. Unbalanced `q` / `Q` inside uncompressed content stream rejected
+        let unbalanced_stream = b"q 0 0 0 0 cm BT /F1 12 Tf (hi) Tj ET";
+        let objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                unbalanced_stream.len(),
+                String::from_utf8_lossy(unbalanced_stream)
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ];
+        let mut unbalanced_pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for o in &objs {
+            offsets.push(unbalanced_pdf.len());
+            unbalanced_pdf.extend_from_slice(o.as_bytes());
+        }
+        let xref_off = unbalanced_pdf.len();
+        unbalanced_pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            unbalanced_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        unbalanced_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&unbalanced_pdf, "application/pdf", "qbal@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        // 6. Orphan `/Type /Page` not referenced by `/Pages -> /Kids` rejected
+        let orphan_objs = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            "4 0 obj\n<< /Length 2 >>\nstream\n\n\nendstream\nendobj\n".to_string(),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            "6 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+        ];
+        let mut orphan_pdf = b"%PDF-1.4\n".to_vec();
+        let mut o_off = vec![0usize];
+        for o in &orphan_objs {
+            o_off.push(orphan_pdf.len());
+            orphan_pdf.extend_from_slice(o.as_bytes());
+        }
+        let ox = orphan_pdf.len();
+        orphan_pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", orphan_objs.len() + 1).as_bytes(),
+        );
+        for off in &o_off[1..] {
+            orphan_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        orphan_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{ox}\n%%EOF\n",
+                orphan_objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&orphan_pdf, "application/pdf", "orphan@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        // 7. `/Size 4294967295` overflow rejected without panic
+        let overflow_pdf = String::from_utf8_lossy(&enc_hex)
+            .replace("/Size 7", "/Size 4294967295")
+            .into_bytes();
+        assert_ne!(
+            overflow_pdf, enc_hex,
+            "test fixture replacement for /Size must match"
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&overflow_pdf, "application/pdf", "overflow@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
     }
 }

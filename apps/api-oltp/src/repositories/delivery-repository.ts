@@ -596,8 +596,8 @@ export async function reauthorizeDelivery(
 
   const canDownload = can(access.capabilities, 'item.download');
   const watermarkRequired =
-    input.intent === 'preview' &&
-    (!canDownload || (requireWatermarkConfidential && fileRow.classification === 'confidential'));
+    (input.intent === 'preview' && !canDownload) ||
+    (requireWatermarkConfidential && fileRow.classification === 'confidential');
   const watermarkText = watermarkRequired
     ? `${user.email} | ${fileRow.classification.toUpperCase()} | ${now.toISOString()}`
     : null;
