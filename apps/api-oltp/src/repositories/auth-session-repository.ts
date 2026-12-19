@@ -338,7 +338,8 @@ export async function syncOidcUserAndCreateSession(
       .where('idp_issuer', '=', claims.issuer)
       .where('external_idp_id', '=', claims.externalIdpId)
       .where('user_type', '=', 'member')
-      .forUpdate()
+      // Non-key columns only: avoid FK KEY SHARE lock-upgrade conflicts.
+      .forNoKeyUpdate()
       .executeTakeFirst();
 
     // 2. First-time link for pre-registered unlinked member ONLY when email is IdP-verified.
@@ -361,7 +362,8 @@ export async function syncOidcUserAndCreateSession(
         .where(sql`lower(email)`, '=', claims.email.toLowerCase())
         .where('external_idp_id', 'is', null)
         .where('user_type', '=', 'member')
-        .forUpdate()
+        // Non-key columns only: avoid FK KEY SHARE lock-upgrade conflicts.
+        .forNoKeyUpdate()
         .executeTakeFirst();
     }
 

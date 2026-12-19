@@ -466,19 +466,22 @@ export async function enforceTenantPolicyUpdate(
     commit: async (command) => {
       await params.hooks?.onBeforeFinalCheck?.();
       return withTenantTransaction(db, params.user.tenantId, async (tx) => {
-        const tenantRow = await tx
-          .selectFrom('tenants')
-          .select(['id', 'authz_epoch'])
-          .where('id', '=', params.user.tenantId)
-          .forUpdate()
-          .executeTakeFirst();
-
+        // Lock `users` -> `tenants` (both FOR NO KEY UPDATE) to match scim-repository.ts
+        // and auth-session-repository.ts while staying compatible with FK KEY SHARE locks
+        // and still serializing permission_epoch / authz_epoch updates.
         const userRow = await tx
           .selectFrom('users')
           .select(['id', 'status', 'permission_epoch'])
           .where('tenant_id', '=', params.user.tenantId)
           .where('id', '=', params.user.id)
-          .forUpdate()
+          .forNoKeyUpdate()
+          .executeTakeFirst();
+
+        const tenantRow = await tx
+          .selectFrom('tenants')
+          .select(['id', 'authz_epoch'])
+          .where('id', '=', params.user.tenantId)
+          .forNoKeyUpdate()
           .executeTakeFirst();
 
         const policyRow = await tx
@@ -806,19 +809,22 @@ export async function enforceDlpRuleUpdate(
     commit: async (command) => {
       await params.hooks?.onBeforeFinalCheck?.();
       return withTenantTransaction(db, params.user.tenantId, async (tx) => {
-        const tenantRow = await tx
-          .selectFrom('tenants')
-          .select(['id', 'authz_epoch'])
-          .where('id', '=', params.user.tenantId)
-          .forUpdate()
-          .executeTakeFirst();
-
+        // Lock `users` -> `tenants` (both FOR NO KEY UPDATE) to match scim-repository.ts
+        // and auth-session-repository.ts while staying compatible with FK KEY SHARE locks
+        // and still serializing permission_epoch / authz_epoch updates.
         const userRow = await tx
           .selectFrom('users')
           .select(['id', 'status', 'permission_epoch'])
           .where('tenant_id', '=', params.user.tenantId)
           .where('id', '=', params.user.id)
-          .forUpdate()
+          .forNoKeyUpdate()
+          .executeTakeFirst();
+
+        const tenantRow = await tx
+          .selectFrom('tenants')
+          .select(['id', 'authz_epoch'])
+          .where('id', '=', params.user.tenantId)
+          .forNoKeyUpdate()
           .executeTakeFirst();
 
         const ruleRow = await tx

@@ -754,6 +754,38 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       expect(userPatch.status).toBe(200);
     }
 
+    // 3c. Concurrent SCIM membership edits on adminA + governance tenant-policy updates must not deadlock
+    for (let i = 0; i < 5; i += 1) {
+      const op = i % 2 === 0 ? 'Add' : 'Remove';
+      const [scimRes, govRes] = await Promise.all([
+        app.request(`${APP_ORIGIN}/scim/v2/Groups/${grpA.id}`, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${scimToken}`,
+            'Content-Type': 'application/scim+json',
+          },
+          body: JSON.stringify({
+            Operations: [
+              op === 'Add'
+                ? { op: 'Add', path: 'members', value: [{ value: adminA }] }
+                : { op: 'Remove', path: `members[value eq "${adminA}"]` },
+            ],
+          }),
+        }),
+        app.request(`${APP_ORIGIN}/v1/oltp/governance/tenant-policy`, {
+          method: 'PATCH',
+          headers: {
+            Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+            Origin: APP_ORIGIN,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ maxLinkExpirationDays: 10 + i }),
+        }),
+      ]);
+      expect(scimRes.status).toBe(200);
+      expect([200, 409]).toContain(govRes.status);
+    }
+
     // 4. FORCE RLS isolates tenantB from tenantA sessions and scim_tokens
     const crossSessions = await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
       tx.selectFrom('sessions').select('id').execute()
