@@ -7,6 +7,7 @@ export interface SyncObjectStore {
   getChunk(chunkKey: string): Promise<Uint8Array | null>;
   deleteSessionChunks(sessionKey: string): Promise<void>;
   putObject(objectKey: string, bytes: Uint8Array): Promise<void>;
+  deleteObject(objectKey: string): Promise<void>;
   getObjectSlice(objectKey: string, offset: number, length: number): Promise<Uint8Array | null>;
 }
 
@@ -143,6 +144,11 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
     async putObject(objectKey: string, bytes: Uint8Array): Promise<void> {
       const { rootReal, absPath } = await resolveSafeTarget(objectKey);
       await writeAtomic(absPath, rootReal, bytes);
+    },
+
+    async deleteObject(objectKey: string): Promise<void> {
+      const { absPath } = await resolveSafeTarget(objectKey);
+      await fs.rm(absPath, { force: true }).catch(() => undefined);
     },
 
     async getObjectSlice(objectKey: string, offset: number, length: number): Promise<Uint8Array | null> {

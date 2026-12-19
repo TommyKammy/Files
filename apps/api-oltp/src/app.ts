@@ -2292,19 +2292,32 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     const user = c.get('authUser');
     const folderId = c.req.query('folderId')?.trim();
+    const afterId = c.req.query('afterId')?.trim() || undefined;
+    const limitRaw = c.req.query('limit')?.trim();
     if (!folderId) {
       return c.json({ error: 'folderId query parameter is required', code: 'INVALID_REQUEST' }, 400);
     }
+    let limit: number | undefined;
+    if (limitRaw !== undefined && limitRaw.length > 0) {
+      if (!/^[1-9][0-9]*$/.test(limitRaw)) {
+        return c.json({ error: 'limit must be a positive integer', code: 'INVALID_REQUEST' }, 400);
+      }
+      limit = Number.parseInt(limitRaw, 10);
+    }
     try {
       const result = await withTenantTransaction(db, user.tenantId, (tx) =>
-        getSyncBootstrap(tx, user, { folderId })
+        getSyncBootstrap(tx, user, { folderId, afterId, limit })
       );
       return c.json(result, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          {
+            error: err.message,
+            code: err.code,
+            ...(err.status === 403 ? { tenantId: user.tenantId, principalId: user.id } : {}),
+          },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -2358,8 +2371,12 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          {
+            error: err.message,
+            code: err.code,
+            ...(err.status === 403 ? { tenantId: user.tenantId, principalId: user.id } : {}),
+          },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -2559,15 +2576,20 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     const user = c.get('authUser');
     const sessionId = c.req.param('sessionId');
+    let writtenObjectKey: string | undefined;
     try {
-      const { result, cleanupSessionKey } = await withTenantTransaction(db, user.tenantId, (tx) =>
-        commitSyncUpload(tx, user, syncObjectStore, boss, {
-          sessionId,
-          correlationId: c.get('correlationId'),
-          actorIp: c.req.header('x-forwarded-for') ?? undefined,
-          auditCapacityPolicy,
-        })
-      );
+      const { result, cleanupSessionKey, writtenObjectKey: savedKey } =
+        await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const out = await commitSyncUpload(tx, user, syncObjectStore, boss, {
+            sessionId,
+            correlationId: c.get('correlationId'),
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            auditCapacityPolicy,
+          });
+          writtenObjectKey = out.writtenObjectKey;
+          return out;
+        });
+      void savedKey;
       if (cleanupSessionKey) {
         await syncObjectStore.deleteSessionChunks(cleanupSessionKey).catch(() => undefined);
       }
@@ -2576,6 +2598,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       return c.json(result, 200);
     } catch (err) {
+      if (writtenObjectKey) {
+        await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+      }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
           const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>

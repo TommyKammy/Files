@@ -4,6 +4,7 @@ import { sql, type Transaction } from 'kysely';
 import type { OltpDatabase } from '../db/types.js';
 import { can, type ClassificationLabel } from '../domain/capabilities.js';
 import {
+  assertAuditCapacityAvailable,
   enqueueOutboxEvent,
   recordAuditLog,
   type AuditScopeSnapshot,
@@ -45,8 +46,8 @@ export function validateSyncRelativePath(raw: string): {
   dirSegments: string[];
   fileName: string;
 } {
-  if (!raw || raw.length > 1024) {
-    throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath must be 1..1024 characters');
+  if (!raw || Buffer.byteLength(raw, 'utf8') > 1024) {
+    throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath must be 1..1024 UTF-8 bytes');
   }
   if (raw.startsWith('/') || raw.endsWith('/') || raw.includes('\\') || CONTROL_CHAR_RE.test(raw)) {
     throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains disallowed characters');
@@ -60,7 +61,7 @@ export function validateSyncRelativePath(raw: string): {
       !seg ||
       seg === '.' ||
       seg === '..' ||
-      seg.length > 255 ||
+      Buffer.byteLength(seg, 'utf8') > 255 ||
       seg !== seg.trim()
     ) {
       throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains invalid segment');
@@ -76,6 +77,15 @@ export function validateSyncRelativePath(raw: string): {
     dirSegments: segments.slice(0, -1),
     fileName,
   };
+}
+
+function isValidSyncRelativePath(raw: string): boolean {
+  try {
+    validateSyncRelativePath(raw);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function inferExtension(fileName: string): string | null {
@@ -294,13 +304,15 @@ export interface SyncBootstrapResult {
   authzEpoch: string;
   currentSeq: number;
   purgedBeforeSeq: number;
+  hasMore: boolean;
+  nextCursor: string | null;
   entries: SyncBootstrapEntry[];
 }
 
 export async function getSyncBootstrap(
   tx: Transaction<OltpDatabase>,
   caller: OltpAuthUser,
-  input: { folderId: string }
+  input: { folderId: string; afterId?: string; limit?: number }
 ): Promise<SyncBootstrapResult> {
   const user = await ensureActiveUser(tx, caller);
   const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
@@ -315,10 +327,13 @@ export async function getSyncBootstrap(
   const { currentSeq, purgedBeforeSeq } = await getSyncWatermarksInTx(tx, user.tenantId);
   const folderPaths = await buildSubtreeFolderPathMap(tx, user.tenantId, input.folderId);
   const folderIds = [...folderPaths.keys()];
+  const limit = Math.min(Math.max(Math.floor(input.limit ?? 500), 1), 1000);
 
   const entries: SyncBootstrapEntry[] = [];
+  let hasMore = false;
+  let nextCursor: string | null = null;
   if (folderIds.length > 0) {
-    const fileRows = await tx
+    let query = tx
       .selectFrom('files as f')
       .innerJoin('file_objects as fo', (join) =>
         join
@@ -339,16 +354,23 @@ export async function getSyncBootstrap(
       .where('f.tenant_id', '=', user.tenantId)
       .where('f.folder_id', 'in', folderIds)
       .where('f.deleted_at', 'is', null)
-      .where('f.upload_state', '=', 'active')
-      .orderBy('f.name', 'asc')
-      .orderBy('f.id', 'asc')
-      .execute();
+      .where('f.upload_state', '=', 'active');
+    if (input.afterId) {
+      query = query.where('f.id', '>', input.afterId);
+    }
+    const rawRows = await query.orderBy('f.id', 'asc').limit(limit + 1).execute();
+    hasMore = rawRows.length > limit;
+    const fileRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    if (hasMore && fileRows.length > 0) {
+      nextCursor = fileRows[fileRows.length - 1]!.id;
+    }
 
     for (const row of fileRows) {
       if (!row.folder_id) continue;
       const folderRel = folderPaths.get(row.folder_id);
       if (folderRel === undefined) continue;
       const relPath = folderRel ? `${folderRel}/${row.name}` : row.name;
+      if (!isValidSyncRelativePath(relPath)) continue;
       if (await isFileQuarantinedInTx(tx, user.tenantId, row.id)) continue;
       const access = await resolveTargetAccess(tx, user, 'file', row.id);
       if (
@@ -382,6 +404,8 @@ export async function getSyncBootstrap(
     authzEpoch,
     currentSeq,
     purgedBeforeSeq,
+    hasMore,
+    nextCursor,
     entries,
   };
 }
@@ -530,9 +554,17 @@ export async function getSyncDelta(
         ? await resolveTargetAccess(tx, user, 'file', fileRow.id)
         : null;
 
+    const relCandidate =
+      fileRow && folderRel !== undefined
+        ? folderRel
+          ? `${folderRel}/${fileRow.name}`
+          : fileRow.name
+        : null;
     if (
       fileRow &&
       folderRel !== undefined &&
+      relCandidate !== null &&
+      isValidSyncRelativePath(relCandidate) &&
       fileRow.deleted_at === null &&
       fileRow.upload_state === 'active' &&
       !quarantined &&
@@ -549,7 +581,7 @@ export async function getSyncDelta(
         seq: seqNum,
         action: 'upsert',
         fileId: fileRow.id,
-        relativePath: folderRel ? `${folderRel}/${fileRow.name}` : fileRow.name,
+        relativePath: relCandidate,
         version: String(fileRow.version),
         sha256: fileRow.content_sha256.toLowerCase(),
         sizeBytes: Number(fileRow.size_bytes),
@@ -995,7 +1027,11 @@ export async function commitSyncUpload(
     actorIp?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   }
-): Promise<{ result: CommitSyncUploadResult; cleanupSessionKey: string | null }> {
+): Promise<{
+  result: CommitSyncUploadResult;
+  cleanupSessionKey: string | null;
+  writtenObjectKey?: string;
+}> {
   const user = await ensureActiveUser(tx, caller);
   const session = await tx
     .selectFrom('sync_upload_sessions')
@@ -1150,6 +1186,9 @@ export async function commitSyncUpload(
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists');
   }
 
+  // Fail closed on audit capacity BEFORE materializing the full-file object on disk.
+  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
+
   const fileId = currentFile?.id ?? crypto.randomUUID();
   const nextVersion = currentFile ? (BigInt(currentFile.version) + 1n).toString() : '1';
   const classification: ClassificationLabel = currentFile?.classification ?? folderRow.classification;
@@ -1157,139 +1196,145 @@ export async function commitSyncUpload(
 
   await store.putObject(objectKey, assembled);
 
-  if (currentFile) {
+  try {
+    if (currentFile) {
+      await tx
+        .updateTable('files')
+        .set({
+          mime_type: session.mime_type,
+          size_bytes: String(totalSize),
+          version: nextVersion,
+          updated_by: user.id,
+          updated_at: now,
+        })
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', fileId)
+        .execute();
+    } else {
+      await tx
+        .insertInto('files')
+        .values({
+          id: fileId,
+          tenant_id: user.tenantId,
+          folder_id: session.folder_id,
+          name: session.file_name,
+          extension: inferExtension(session.file_name),
+          mime_type: session.mime_type,
+          size_bytes: String(totalSize),
+          upload_state: 'active',
+          classification,
+          current_version_id: null,
+          version: nextVersion,
+          created_by: user.id,
+          updated_by: user.id,
+          deleted_at: null,
+        })
+        .execute();
+    }
+
     await tx
-      .updateTable('files')
-      .set({
-        mime_type: session.mime_type,
+      .insertInto('file_objects')
+      .values({
+        tenant_id: user.tenantId,
+        file_id: fileId,
+        file_version: nextVersion,
+        object_key: objectKey,
+        content_sha256: actualSha,
         size_bytes: String(totalSize),
-        version: nextVersion,
-        updated_by: user.id,
+        created_by: user.id,
+      })
+      .execute();
+
+    await lockTenantSyncFeed(tx, user.tenantId);
+
+    const changeRow = await tx
+      .insertInto('sync_changes')
+      .values({
+        tenant_id: user.tenantId,
+        entity_type: 'file',
+        entity_id: fileId,
+        folder_id: session.folder_id,
+        action: 'file.synced',
+        payload_json: {
+          version: nextVersion,
+          sha256: actualSha,
+          sizeBytes: totalSize,
+        },
+      })
+      .returning('seq')
+      .executeTakeFirstOrThrow();
+
+    await tx
+      .updateTable('sync_upload_sessions')
+      .set({
+        file_id: fileId,
+        status: 'committed',
         updated_at: now,
       })
       .where('tenant_id', '=', user.tenantId)
-      .where('id', '=', fileId)
+      .where('id', '=', session.id)
       .execute();
-  } else {
-    await tx
-      .insertInto('files')
-      .values({
-        id: fileId,
-        tenant_id: user.tenantId,
-        folder_id: session.folder_id,
-        name: session.file_name,
-        extension: inferExtension(session.file_name),
-        mime_type: session.mime_type,
-        size_bytes: String(totalSize),
-        upload_state: 'active',
-        classification,
-        current_version_id: null,
-        version: nextVersion,
-        created_by: user.id,
-        updated_by: user.id,
-        deleted_at: null,
-      })
-      .execute();
-  }
 
-  await tx
-    .insertInto('file_objects')
-    .values({
-      tenant_id: user.tenantId,
-      file_id: fileId,
-      file_version: nextVersion,
-      object_key: objectKey,
-      content_sha256: actualSha,
-      size_bytes: String(totalSize),
-      created_by: user.id,
-    })
-    .execute();
-
-  await lockTenantSyncFeed(tx, user.tenantId);
-
-  const changeRow = await tx
-    .insertInto('sync_changes')
-    .values({
-      tenant_id: user.tenantId,
-      entity_type: 'file',
-      entity_id: fileId,
-      folder_id: session.folder_id,
-      action: 'file.synced',
-      payload_json: {
-        version: nextVersion,
-        sha256: actualSha,
-        sizeBytes: totalSize,
-      },
-    })
-    .returning('seq')
-    .executeTakeFirstOrThrow();
-
-  await tx
-    .updateTable('sync_upload_sessions')
-    .set({
-      file_id: fileId,
-      status: 'committed',
-      updated_at: now,
-    })
-    .where('tenant_id', '=', user.tenantId)
-    .where('id', '=', session.id)
-    .execute();
-
-  const operationId = crypto.randomUUID();
-  const scopeSnapshot = scopeForFile(user.tenantId, fileId, user.id, classification);
-  await recordAuditLog(tx, {
-    tenantId: user.tenantId,
-    operationId,
-    actorId: user.id,
-    actorEmail: user.email,
-    actorIp: input.actorIp,
-    action: 'sync.upload.committed',
-    targetType: 'file',
-    targetId: fileId,
-    status: 'allowed',
-    scopeSnapshot,
-    correlationId: input.correlationId ?? null,
-    metadata: {
-      sessionId: session.id,
-      version: nextVersion,
-      sizeBytes: totalSize,
-      sha256: actualSha,
-      seq: String(changeRow.seq),
-    },
-  });
-  await enqueueOutboxEvent(
-    tx,
-    {
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = scopeForFile(user.tenantId, fileId, user.id, classification);
+    await recordAuditLog(tx, {
       tenantId: user.tenantId,
       operationId,
-      eventType: 'sync.file.uploaded',
-      sink: 'retraced',
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'sync.upload.committed',
+      targetType: 'file',
+      targetId: fileId,
+      status: 'allowed',
       scopeSnapshot,
-      payload: {
-        actorId: user.id,
-        fileId,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        sessionId: session.id,
         version: nextVersion,
         sizeBytes: totalSize,
         sha256: actualSha,
-        status: 'allowed',
+        seq: String(changeRow.seq),
       },
-    },
-    boss,
-    { capacityPolicy: input.auditCapacityPolicy }
-  );
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'sync.file.uploaded',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          fileId,
+          version: nextVersion,
+          sizeBytes: totalSize,
+          sha256: actualSha,
+          status: 'allowed',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
 
-  return {
-    result: {
-      status: 'committed',
-      fileId,
-      relativePath: session.relative_path,
-      version: nextVersion,
-      sha256: actualSha,
-      sizeBytes: totalSize,
-      seq: String(changeRow.seq),
-    },
-    cleanupSessionKey,
-  };
+    return {
+      result: {
+        status: 'committed',
+        fileId,
+        relativePath: session.relative_path,
+        version: nextVersion,
+        sha256: actualSha,
+        sizeBytes: totalSize,
+        seq: String(changeRow.seq),
+      },
+      cleanupSessionKey,
+      writtenObjectKey: objectKey,
+    };
+  } catch (err) {
+    await store.deleteObject(objectKey).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function downloadSyncChunk(

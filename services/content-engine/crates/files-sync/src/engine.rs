@@ -1,7 +1,7 @@
 //! Sync engine orchestration: bootstrap, delta, 3-way conflict handling, revocation purge, and watch loop.
 
 use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
-use crate::config::SyncConfig;
+use crate::config::{AuthConfig, SyncConfig};
 use crate::manifest::{
     file_mtime_ms, load_manifest, remove_empty_parent_dirs, save_manifest, ManifestEntry,
     SyncManifest,
@@ -108,6 +108,142 @@ fn preserve_conflict_copy(
     local_sha256: &str,
 ) -> Result<String, SyncError> {
     preserve_local_conflict_copy(root_real, relative_path, local_abs, local_sha256)
+}
+
+fn is_root_403_bound_to_manifest(
+    config: &SyncConfig,
+    manifest: &SyncManifest,
+    err_tenant: Option<&str>,
+    err_principal: Option<&str>,
+) -> bool {
+    let (Some(bound_t), Some(bound_p)) = (
+        manifest.tenant_id.as_deref(),
+        manifest.principal_id.as_deref(),
+    ) else {
+        return false;
+    };
+    if let (Some(et), Some(ep)) = (err_tenant, err_principal) {
+        return et == bound_t && ep == bound_p;
+    }
+    if let AuthConfig::TestHeaders { tenant_id, user_id } = &config.auth {
+        return tenant_id == bound_t && user_id == bound_p;
+    }
+    false
+}
+
+fn handle_root_403(
+    config: &SyncConfig,
+    root_real: &Path,
+    manifest: &mut SyncManifest,
+    err: SyncError,
+) -> SyncError {
+    if let SyncError::Unauthorized {
+        status: 403,
+        ref tenant_id,
+        ref principal_id,
+        ..
+    } = err
+    {
+        if is_root_403_bound_to_manifest(
+            config,
+            manifest,
+            tenant_id.as_deref(),
+            principal_id.as_deref(),
+        ) {
+            if let Err(purge_err) = purge_all_tracked_on_root_revocation(root_real, manifest) {
+                tracing::error!(error = %purge_err, "failed to purge local files on root revocation");
+            }
+        } else {
+            tracing::warn!(
+                "refusing destructive root purge on 403 because caller identity does not match bound manifest"
+            );
+        }
+    }
+    err
+}
+
+struct FullBootstrap {
+    tenant_id: Option<String>,
+    principal_id: Option<String>,
+    authz_epoch: String,
+    current_seq: u64,
+    entries: Vec<BootstrapEntry>,
+}
+
+async fn fetch_all_bootstrap_pages(
+    client: &SyncClient,
+    config: &SyncConfig,
+    root_real: &Path,
+    manifest: &mut SyncManifest,
+) -> Result<FullBootstrap, SyncError> {
+    let mut after_id: Option<String> = None;
+    let mut all_entries: Vec<BootstrapEntry> = Vec::new();
+    let mut tenant_id: Option<String> = None;
+    let mut principal_id: Option<String> = None;
+    let mut authz_epoch = String::new();
+    let mut current_seq: Option<u64> = None;
+
+    loop {
+        let page = match client
+            .bootstrap(&config.folder_id, after_id.as_deref(), 500)
+            .await
+        {
+            Ok(p) => p,
+            Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
+                return Err(handle_root_403(config, root_real, manifest, err));
+            }
+            Err(err) => return Err(err),
+        };
+        if let (Some(bound_t), Some(resp_t)) =
+            (manifest.tenant_id.as_deref(), page.tenant_id.as_deref())
+        {
+            if bound_t != resp_t {
+                return Err(SyncError::InvalidInput(
+                    "sync root is bound to a different tenant".to_string(),
+                ));
+            }
+        }
+        if let (Some(bound_p), Some(resp_p)) = (
+            manifest.principal_id.as_deref(),
+            page.principal_id.as_deref(),
+        ) {
+            if bound_p != resp_p {
+                return Err(SyncError::InvalidInput(
+                    "sync root is bound to a different authenticated principal".to_string(),
+                ));
+            }
+        }
+        if tenant_id.is_none() {
+            tenant_id = page.tenant_id;
+        }
+        if principal_id.is_none() {
+            principal_id = page.principal_id;
+        }
+        if authz_epoch.is_empty() {
+            authz_epoch = page.authz_epoch;
+        }
+        // Keep the first page's watermark so any change committed to an earlier page
+        // while subsequent pages are fetched is still replayed on the next delta cycle.
+        if current_seq.is_none() {
+            current_seq = Some(page.current_seq);
+        }
+        all_entries.extend(page.entries);
+        if !page.has_more {
+            break;
+        }
+        match page.next_cursor {
+            Some(c) if !c.is_empty() => after_id = Some(c),
+            _ => break,
+        }
+    }
+
+    Ok(FullBootstrap {
+        tenant_id,
+        principal_id,
+        authz_epoch,
+        current_seq: current_seq.unwrap_or(0),
+        entries: all_entries,
+    })
 }
 
 fn purge_all_tracked_on_root_revocation(
@@ -263,7 +399,7 @@ async fn apply_remote_upsert(
         }
     }
 
-    let dl_outcome = download_file_parallel(
+    let dl_res = download_file_parallel(
         client,
         DownloadParams {
             root_real,
@@ -277,7 +413,32 @@ async fn apply_remote_upsert(
             concurrency: config.concurrency,
         },
     )
-    .await?;
+    .await;
+    let dl_outcome = match dl_res {
+        Ok(o) => o,
+        Err(SyncError::Unauthorized { status: 403, .. }) => {
+            // File-level 403 (quarantine / DLP block / revoked file ACL): refresh root
+            // visibility instead of permanently terminating watch mode or purging the root.
+            let boot = fetch_all_bootstrap_pages(client, config, root_real, manifest).await?;
+            let still_visible = boot.entries.iter().any(|e| e.file_id == file_id);
+            if !still_visible {
+                if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
+                    if remove_local_tracked_file(root_real, &old_rel)? {
+                        summary.deleted_local += 1;
+                    }
+                    manifest.files.remove(&old_rel);
+                } else if remove_local_tracked_file(root_real, &safe_rel)? {
+                    summary.deleted_local += 1;
+                }
+                return Ok(());
+            }
+            // Still visible in root (e.g. DLP policy blocked download): skip without killing watch.
+            tracing::warn!(file_id = %file_id, "file download denied (403); skipping file after visibility refresh");
+            summary.skipped += 1;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     if dl_outcome.preserved_conflict {
         summary.conflicts += 1;
     }
@@ -346,8 +507,7 @@ pub async fn run_sync_once(
             {
                 Ok(d) => d,
                 Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
-                    purge_all_tracked_on_root_revocation(&root_real, &mut manifest)?;
-                    return Err(err);
+                    return Err(handle_root_403(config, &root_real, &mut manifest, err));
                 }
                 Err(err) => return Err(err),
             };
@@ -425,33 +585,7 @@ pub async fn run_sync_once(
 
     if need_bootstrap {
         summary.mode = "bootstrap".to_string();
-        let boot = match client.bootstrap(&config.folder_id).await {
-            Ok(b) => b,
-            Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
-                purge_all_tracked_on_root_revocation(&root_real, &mut manifest)?;
-                return Err(err);
-            }
-            Err(err) => return Err(err),
-        };
-        if let (Some(bound_t), Some(resp_t)) =
-            (manifest.tenant_id.as_deref(), boot.tenant_id.as_deref())
-        {
-            if bound_t != resp_t {
-                return Err(SyncError::InvalidInput(
-                    "sync root is bound to a different tenant".to_string(),
-                ));
-            }
-        }
-        if let (Some(bound_p), Some(resp_p)) = (
-            manifest.principal_id.as_deref(),
-            boot.principal_id.as_deref(),
-        ) {
-            if bound_p != resp_p {
-                return Err(SyncError::InvalidInput(
-                    "sync root is bound to a different authenticated principal".to_string(),
-                ));
-            }
-        }
+        let boot = fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest).await?;
         let remote_ids: BTreeSet<String> = boot.entries.iter().map(|e| e.file_id.clone()).collect();
 
         // Purge any previously tracked files that are no longer visible (revoked / deleted).
@@ -569,29 +703,32 @@ pub async fn run_sync_once(
                 summary.skipped += 1;
             }
             UploadOutcome::Conflict { .. } => {
-                let _conflict_rel = preserve_conflict_copy(
-                    &root_real,
-                    &scanned.relative_path,
-                    &scanned.abs_path,
-                    &local_sha,
-                )?;
+                if scanned.abs_path.exists() {
+                    let abs_rehash = scanned.abs_path.clone();
+                    let (fresh_sha, _) =
+                        tokio::task::spawn_blocking(move || sha256_file_hex(&abs_rehash))
+                            .await
+                            .map_err(|e| {
+                                SyncError::Protocol(format!("conflict rehash panicked: {e}"))
+                            })??;
+                    let _conflict_rel = preserve_conflict_copy(
+                        &root_real,
+                        &scanned.relative_path,
+                        &scanned.abs_path,
+                        &fresh_sha,
+                    )?;
+                }
                 summary.conflicts += 1;
                 // Fetch canonical server state and download the latest version.
-                let boot = match client.bootstrap(&config.folder_id).await {
-                    Ok(b) => b,
-                    Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
-                        purge_all_tracked_on_root_revocation(&root_real, &mut manifest)?;
-                        return Err(err);
-                    }
-                    Err(err) => return Err(err),
-                };
+                let boot =
+                    fetch_all_bootstrap_pages(client, config, &root_real, &mut manifest).await?;
                 let remote_by_path: BTreeMap<String, BootstrapEntry> = boot
                     .entries
                     .into_iter()
                     .map(|e| (e.relative_path.clone(), e))
                     .collect();
                 if let Some(remote) = remote_by_path.get(&scanned.relative_path) {
-                    let dl_outcome = download_file_parallel(
+                    let dl_res = download_file_parallel(
                         client,
                         DownloadParams {
                             root_real: &root_real,
@@ -605,22 +742,61 @@ pub async fn run_sync_once(
                             concurrency: config.concurrency,
                         },
                     )
-                    .await?;
-                    if dl_outcome.preserved_conflict {
-                        summary.conflicts += 1;
+                    .await;
+                    match dl_res {
+                        Ok(dl_outcome) => {
+                            if dl_outcome.preserved_conflict {
+                                summary.conflicts += 1;
+                            }
+                            manifest.files.insert(
+                                remote.relative_path.clone(),
+                                ManifestEntry {
+                                    file_id: remote.file_id.clone(),
+                                    relative_path: remote.relative_path.clone(),
+                                    version: remote.version.clone(),
+                                    sha256: remote.sha256.to_ascii_lowercase(),
+                                    size_bytes: remote.size_bytes,
+                                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                                },
+                            );
+                            summary.downloaded += 1;
+                        }
+                        Err(SyncError::Unauthorized { status: 403, .. }) => {
+                            let refreshed = fetch_all_bootstrap_pages(
+                                client,
+                                config,
+                                &root_real,
+                                &mut manifest,
+                            )
+                            .await?;
+                            let still_visible = refreshed
+                                .entries
+                                .iter()
+                                .any(|e| e.file_id == remote.file_id);
+                            if !still_visible {
+                                if let Some(old_rel) =
+                                    find_manifest_key_by_file_id(&manifest, &remote.file_id)
+                                {
+                                    if remove_local_tracked_file(&root_real, &old_rel)? {
+                                        summary.deleted_local += 1;
+                                    }
+                                    manifest.files.remove(&old_rel);
+                                } else if remove_local_tracked_file(
+                                    &root_real,
+                                    &remote.relative_path,
+                                )? {
+                                    summary.deleted_local += 1;
+                                }
+                            } else {
+                                tracing::warn!(
+                                    file_id = %remote.file_id,
+                                    "conflict recovery download denied (403); skipping file after visibility refresh"
+                                );
+                                summary.skipped += 1;
+                            }
+                        }
+                        Err(err) => return Err(err),
                     }
-                    manifest.files.insert(
-                        remote.relative_path.clone(),
-                        ManifestEntry {
-                            file_id: remote.file_id.clone(),
-                            relative_path: remote.relative_path.clone(),
-                            version: remote.version.clone(),
-                            sha256: remote.sha256.to_ascii_lowercase(),
-                            size_bytes: remote.size_bytes,
-                            mtime_ms: file_mtime_ms(&scanned.abs_path),
-                        },
-                    );
-                    summary.downloaded += 1;
                 }
                 // Do not advance cursor_seq or authz_epoch here; only a single entry was applied.
             }

@@ -36,6 +36,10 @@ pub struct BootstrapResponse {
     pub authz_epoch: String,
     pub current_seq: u64,
     pub purged_before_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub entries: Vec<BootstrapEntry>,
 }
 
@@ -152,6 +156,10 @@ struct ErrorBody {
     current_version: Option<String>,
     #[serde(default)]
     current_sha256: Option<String>,
+    #[serde(default)]
+    tenant_id: Option<String>,
+    #[serde(default)]
+    principal_id: Option<String>,
 }
 
 struct HttpResponse {
@@ -277,11 +285,18 @@ impl SyncClient {
         parse_http_response(&raw, max_body_bytes)
     }
 
-    pub async fn bootstrap(&self, folder_id: &str) -> Result<BootstrapResponse, SyncError> {
-        let pq = self.full_path(&format!(
-            "/v1/oltp/sync/bootstrap?folderId={}",
-            percent_encode_query(folder_id)
-        ));
+    pub async fn bootstrap(
+        &self,
+        folder_id: &str,
+        after_id: Option<&str>,
+        limit: u32,
+    ) -> Result<BootstrapResponse, SyncError> {
+        let mut qs = format!("folderId={}&limit={limit}", percent_encode_query(folder_id));
+        if let Some(after) = after_id {
+            qs.push_str("&afterId=");
+            qs.push_str(&percent_encode_query(after));
+        }
+        let pq = self.full_path(&format!("/v1/oltp/sync/bootstrap?{qs}"));
         let resp = self
             .send("GET", &pq, &[], &[], MAX_JSON_RESPONSE_BYTES)
             .await?;
@@ -482,6 +497,8 @@ fn map_error_status(status: u16, body: &[u8]) -> SyncError {
             status,
             code,
             message,
+            tenant_id: parsed.as_ref().and_then(|p| p.tenant_id.clone()),
+            principal_id: parsed.as_ref().and_then(|p| p.principal_id.clone()),
         },
         404 => SyncError::NotFound { status, message },
         409 => SyncError::Conflict {

@@ -16,6 +16,8 @@ pub enum SyncError {
         status: u16,
         code: String,
         message: String,
+        tenant_id: Option<String>,
+        principal_id: Option<String>,
     },
     #[error("conflict ({status}): {message}")]
     Conflict {

@@ -57,6 +57,8 @@ struct MockState {
     corrupt_download_chunk: bool,
     force_401: bool,
     force_403: bool,
+    force_403_unverified: bool,
+    force_download_403_and_remove: Option<String>,
     force_commit_conflict: bool,
     tenant_id: Option<String>,
     principal_id: Option<String>,
@@ -145,9 +147,24 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
         return unauthorized_resp();
     }
     if s.force_403 {
+        if s.force_403_unverified {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "FORBIDDEN",
+                    "error": "different principal denied"
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "root revoked",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
         )
             .into_response();
     }
@@ -187,6 +204,8 @@ async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Respon
         authz_epoch: s.authz_epoch.clone(),
         current_seq: s.seq,
         purged_before_seq: 0,
+        has_more: false,
+        next_cursor: None,
         entries,
     })
     .into_response()
@@ -204,9 +223,24 @@ async fn handle_delta(State(state): State<SharedState>, uri: Uri) -> Response {
         return unauthorized_resp();
     }
     if s.force_403 {
+        if s.force_403_unverified {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "FORBIDDEN",
+                    "error": "different principal denied"
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "root revoked",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
         )
             .into_response();
     }
@@ -268,9 +302,24 @@ async fn handle_init(
         return unauthorized_resp();
     }
     if s.force_403 {
+        if s.force_403_unverified {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "FORBIDDEN",
+                    "error": "different principal denied"
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "root revoked",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
         )
             .into_response();
     }
@@ -342,9 +391,24 @@ async fn handle_upload_chunk(
         return unauthorized_resp();
     }
     if s.force_403 {
+        if s.force_403_unverified {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "FORBIDDEN",
+                    "error": "different principal denied"
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "root revoked",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
         )
             .into_response();
     }
@@ -374,9 +438,24 @@ async fn handle_commit(
         return unauthorized_resp();
     }
     if s.force_403 {
+        if s.force_403_unverified {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "FORBIDDEN",
+                    "error": "different principal denied"
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "root revoked",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
         )
             .into_response();
     }
@@ -439,14 +518,37 @@ async fn handle_download_chunk(
         return unauthorized_resp();
     }
     if s.force_403 {
+        if s.force_403_unverified {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "code": "FORBIDDEN",
+                    "error": "different principal denied"
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "code": "FORBIDDEN", "error": "root revoked" })),
+            Json(serde_json::json!({
+                "code": "FORBIDDEN",
+                "error": "root revoked",
+                "tenantId": s.tenant_id.clone().unwrap_or_else(|| "tenant-test".to_string()),
+                "principalId": s.principal_id.clone().unwrap_or_else(|| "user-test".to_string()),
+            })),
         )
             .into_response();
     }
     if let Some((path, bytes)) = s.mid_download_edit.take() {
         fs::write(&path, &bytes).unwrap();
+    }
+    if let Some(target_rel) = s.force_download_403_and_remove.take() {
+        s.delete_file(&target_rel);
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "code": "FILE_QUARANTINED", "error": "file revoked" })),
+        )
+            .into_response();
     }
     let f = match s.files.values().find(|x| x.file_id == file_id) {
         Some(x) => x,
@@ -1021,4 +1123,63 @@ async fn root_403_revocation_purges_tracked_files_and_clears_manifest() {
     assert!(err.is_auth_revoked());
     assert!(!dir.path().join("secret.txt").exists());
     assert!(!dir.path().join(RESERVED_MANIFEST_NAME).exists());
+}
+
+#[tokio::test]
+async fn unverified_root_403_does_not_purge_bound_files() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("keep-me.txt", b"unsynced-safe".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert!(dir.path().join("keep-me.txt").exists());
+
+    {
+        let mut s = state.lock().unwrap();
+        s.force_403 = true;
+        s.force_403_unverified = true;
+    }
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.is_auth_revoked());
+    assert!(dir.path().join("keep-me.txt").exists());
+    assert!(dir.path().join(RESERVED_MANIFEST_NAME).exists());
+}
+
+#[tokio::test]
+async fn file_level_403_refreshes_visibility_and_purges_only_revoked_file() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("stay.txt", b"ok".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("drop.txt", b"will-be-revoked".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert!(dir.path().join("drop.txt").exists());
+
+    {
+        let mut s = state.lock().unwrap();
+        s.put_file("drop.txt", b"updated-then-quarantined".to_vec());
+        s.force_download_403_and_remove = Some("drop.txt".to_string());
+    }
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.deleted_local, 1);
+    assert!(!dir.path().join("drop.txt").exists());
+    assert!(dir.path().join("stay.txt").exists());
 }

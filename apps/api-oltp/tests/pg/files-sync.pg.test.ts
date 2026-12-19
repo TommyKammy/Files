@@ -683,5 +683,41 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       }),
     });
     expect(upOnlyRes.status).toBe(403);
+
+    // 6. Bootstrap pagination returns bounded pages with keyset cursor (`hasMore`, `nextCursor`).
+    const page1Res = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=1`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      hasMore: boolean;
+      nextCursor: string | null;
+      entries: Array<{ fileId: string }>;
+    };
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeTruthy();
+
+    const page2Res = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=1&afterId=${encodeURIComponent(page1.nextCursor!)}`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      entries: Array<{ fileId: string }>;
+    };
+    expect(
+      page2.entries.every((e) => !page1.entries.some((p1) => p1.fileId === e.fileId))
+    ).toBe(true);
   });
 });

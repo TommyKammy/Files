@@ -1247,6 +1247,21 @@ async function executeHostBusinessCommitInTx(
         nextVersion.toString(),
         requester.id
       );
+      await lockTenantSyncFeed(tx, tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: operation.target_id,
+          folder_id: fileRow.folder_id,
+          action: 'file.updated',
+          payload_json: {
+            version: nextVersion.toString(),
+            reason: 'tag',
+          },
+        })
+        .execute();
       resultData = {
         action: 'tag',
         fileId: operation.target_id,

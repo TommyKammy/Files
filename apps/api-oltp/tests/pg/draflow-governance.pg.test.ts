@@ -656,6 +656,15 @@ describe.skipIf(!ADMIN_URL)(
         expect(carriedTagObj.content_sha256).toBe(tagSha);
         expect(String(carriedTagObj.size_bytes)).toBe('5678');
 
+        const tagSyncEv = await tx
+          .selectFrom('sync_changes')
+          .select(['action', 'entity_id'])
+          .where('tenant_id', '=', tenantA)
+          .where('entity_id', '=', fileTagId)
+          .where('action', '=', 'file.updated')
+          .executeTakeFirst();
+        expect(tagSyncEv).toEqual({ action: 'file.updated', entity_id: fileTagId });
+
         // 4985166087: Auto-commit must also project operation result into file timeline
         const tlRows = await tx
           .selectFrom('timeline_entries')

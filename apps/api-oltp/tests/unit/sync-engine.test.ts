@@ -23,6 +23,7 @@ describe('OLTP sync engine unit guards', () => {
       'a/./b.txt',
       ' reports/a.txt',
       'reports /a.txt',
+      `${'あ'.repeat(100)}.txt`,
       '.files-sync-state.json',
       'sub/.files-sync-tmp.1234',
       'bad\u0000name.txt',
