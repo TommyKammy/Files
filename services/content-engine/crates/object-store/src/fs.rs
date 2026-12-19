@@ -107,10 +107,13 @@ impl ObjectStore for FsObjectStore {
                     buf.extend_from_slice(&chunk[..n]);
                 }
 
+                let sha256_hex = hex_lower(&hasher.finalize());
+                let etag = Some(format!("\"{sha256_hex}\""));
                 Ok(StoredObject {
                     bytes: buf,
-                    sha256_hex: hex_lower(&hasher.finalize()),
+                    sha256_hex,
                     size_bytes: total,
+                    etag,
                 })
             })
             .await

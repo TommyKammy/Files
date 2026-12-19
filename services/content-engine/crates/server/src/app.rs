@@ -651,7 +651,7 @@ async fn extract_handler(
     let max_output_chars = payload.max_output_chars;
     let extract_limits = ExtractLimits::default();
 
-    let fetched_bytes = if let Some(ref key) = payload.object_key {
+    let (fetched_bytes, fetched_etag) = if let Some(ref key) = payload.object_key {
         let Some(ref store) = state.object_store else {
             return error_response(
                 StatusCode::NOT_IMPLEMENTED,
@@ -672,11 +672,11 @@ async fn extract_handler(
             .read_object(key, extract_limits.max_input_bytes as u64)
             .await
         {
-            Ok(obj) => Some(obj.bytes),
+            Ok(obj) => (Some(obj.bytes), obj.etag),
             Err(err) => return map_store_error_response(err, corr_id),
         }
     } else {
-        None
+        (None, None)
     };
 
     let b64_opt = if fetched_bytes.is_some() {
@@ -737,12 +737,16 @@ async fn extract_handler(
         .await;
 
     match extract_result {
-        Ok(Ok(resp)) => (
-            StatusCode::OK,
-            [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(resp),
-        )
-            .into_response(),
+        Ok(Ok(resp)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Some(ref etag) = fetched_etag {
+                if let Ok(v) = HeaderValue::from_str(etag) {
+                    headers.insert(HeaderName::from_static("x-object-etag"), v);
+                }
+            }
+            (StatusCode::OK, headers, Json(resp)).into_response()
+        }
         Ok(Err(ExtractTaskError::BadRequest(msg))) => {
             error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg, corr_id)
         }

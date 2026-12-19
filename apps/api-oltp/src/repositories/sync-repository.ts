@@ -20,7 +20,10 @@ import {
   lockTenantFolderHierarchy,
   OltpDomainError,
 } from './folder-repository.js';
-import type { SyncObjectStore } from './sync-object-store.js';
+import {
+  ObjectStorePreconditionError,
+  type SyncObjectStore,
+} from './sync-object-store.js';
 import {
   ContentInspectorIntegrityError,
   ContentInspectorObjectNotFoundError,
@@ -300,13 +303,19 @@ export interface SyncContentInspector {
     expectedSha256?: string;
     bytes?: Uint8Array;
     dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>;
-  }): Promise<{ allowed: boolean; code?: string; message?: string }>;
+  }): Promise<{
+    allowed: boolean;
+    code?: string;
+    message?: string;
+    inspectedObjectEtag?: string;
+  }>;
 }
 
 interface SyncInspectionVerdict {
   allowed: boolean;
   code?: string;
   message?: string;
+  inspectedObjectEtag?: string;
 }
 
 interface SyncInspectionCacheBucket {
@@ -1876,6 +1885,11 @@ export async function downloadSyncChunk(
     }
 
     const inspector = input.contentInspector;
+    const baseMime = (fileRow.mime_type.split(';')[0] ?? '').trim().toLowerCase();
+    const delegateByObjectKey =
+      Boolean(inspector.prefersObjectKey) &&
+      OBJECT_KEY_EXTRACTOR_MIMES.has(baseMime) &&
+      totalSizeBytes > 0;
     const bucket = getSyncInspectionBucket(store, inspector);
     const inspectionKey = buildSyncInspectionCacheKey({
       tenantId: user.tenantId,
@@ -1903,12 +1917,6 @@ export async function downloadSyncChunk(
         verdict = await existingInflight;
       } else {
         const runInspection = (async (): Promise<SyncInspectionVerdict> => {
-          const baseMime = (fileRow.mime_type.split(';')[0] ?? '').trim().toLowerCase();
-          const delegateByObjectKey =
-            Boolean(inspector.prefersObjectKey) &&
-            OBJECT_KEY_EXTRACTOR_MIMES.has(baseMime) &&
-            totalSizeBytes > 0;
-
           let fullBytes: Uint8Array | undefined;
           if (!delegateByObjectKey) {
             const loaded = await store.getObjectSlice(objRow.object_key, 0, totalSizeBytes);
@@ -1964,6 +1972,13 @@ export async function downloadSyncChunk(
               'Required content inspection failed; sync delivery refused fail-closed'
             );
           }
+          if (delegateByObjectKey && result.allowed && !result.inspectedObjectEtag) {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Content inspection did not return an object ETag required for safe range delivery'
+            );
+          }
           if (fullBytes) {
             inspectedFullBytes = fullBytes;
           }
@@ -2004,7 +2019,33 @@ export async function downloadSyncChunk(
       const full: Uint8Array = inspectedFullBytes;
       bytes = full.subarray(input.offset, input.offset + expectedSliceLen);
     } else {
-      const slice = await store.getObjectSlice(objRow.object_key, input.offset, input.length);
+      if (delegateByObjectKey && !verdict.inspectedObjectEtag) {
+        bucket.entries.delete(inspectionKey);
+        throw new OltpDomainError(
+          'CONTENT_INSPECTION_UNAVAILABLE',
+          503,
+          'Missing inspected object ETag binding; refusing unverified range delivery'
+        );
+      }
+      let slice: Uint8Array | null;
+      try {
+        slice = await store.getObjectSlice(
+          objRow.object_key,
+          input.offset,
+          input.length,
+          delegateByObjectKey ? { ifMatchEtag: verdict.inspectedObjectEtag } : undefined
+        );
+      } catch (err) {
+        if (err instanceof ObjectStorePreconditionError) {
+          bucket.entries.delete(inspectionKey);
+          throw new OltpDomainError(
+            'OBJECT_VERSION_CHANGED',
+            409,
+            'Stored object changed after inspection; retry sync download'
+          );
+        }
+        throw err;
+      }
       if (!slice || slice.byteLength !== expectedSliceLen) {
         throw new OltpDomainError(
           'OBJECT_NOT_FOUND',

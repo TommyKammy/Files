@@ -1253,6 +1253,13 @@ async fn v1_zip_and_extract_stream_object_key_from_fs_store_and_enforce_tenant_p
         .await
         .unwrap();
     assert_eq!(extract_resp.status(), StatusCode::OK);
+    assert_eq!(
+        extract_resp
+            .headers()
+            .get("x-object-etag")
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("\"{}\"", sha256_hex(pdf_bytes)).as_str())
+    );
     let ext: ExtractTextResponse =
         serde_json::from_slice(&extract_resp.into_body().collect().await.unwrap().to_bytes())
             .unwrap();

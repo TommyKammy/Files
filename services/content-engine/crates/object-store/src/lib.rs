@@ -25,6 +25,7 @@ pub struct StoredObject {
     pub bytes: Vec<u8>,
     pub sha256_hex: String,
     pub size_bytes: u64,
+    pub etag: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -50,6 +51,7 @@ pub type BoxStoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Incremental bounded stream of object bytes (`<= 64 KiB` chunks).
 pub struct ObjectStream {
     rx: mpsc::Receiver<Result<Vec<u8>, ObjectStoreError>>,
+    etag: Option<String>,
     _task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -58,7 +60,20 @@ impl ObjectStream {
         rx: mpsc::Receiver<Result<Vec<u8>, ObjectStoreError>>,
         task: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
-        Self { rx, _task: task }
+        Self {
+            rx,
+            etag: None,
+            _task: task,
+        }
+    }
+
+    pub fn with_etag(mut self, etag: Option<String>) -> Self {
+        self.etag = etag;
+        self
+    }
+
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
     }
 
     pub async fn next_chunk(&mut self) -> Option<Result<Vec<u8>, ObjectStoreError>> {

@@ -461,12 +461,39 @@ describePg(
         );
         const syncedPdf = fs.readFileSync(path.join(syncDir, 'confidential-board.pdf'));
         expect(sha256Hex(syncedPdf)).toBe(sha256Hex(pdfBytes));
-        // Confirm at least one S3 Range GET occurred (slice delivery instead of full-object Node inspection buffer)
+        // Confirm at least one S3 Range GET occurred with If-Match binding (never unverified slice)
         expect(
           s3Server.requestLog.some(
             (r) => r.method === 'GET' && r.url.includes(pdfFileId) && Boolean(r.range)
           )
         ).toBe(true);
+
+        // Overwrite the S3 object in place after inspection cached its ETag -> conditional Range GET must fail 409 OBJECT_VERSION_CHANGED
+        const overwrittenPdf = buildMinimalPdf('TAMPERED AFTER INSPECTION');
+        s3Server.objects.set(pdfKey, {
+          bytes: overwrittenPdf,
+          contentType: 'application/pdf',
+          etag: sha256Hex(overwrittenPdf).slice(0, 32),
+        });
+        const staleDownloadRes = await fetch(
+          `${apiUrl}/v1/oltp/sync/files/${pdfFileId}/chunks?offset=0&length=4096`,
+          {
+            headers: {
+              'X-Oltp-Tenant-Id': tenantId,
+              'X-Oltp-User-Id': ownerId,
+            },
+          }
+        );
+        expect(staleDownloadRes.status).toBe(409);
+        const staleBody = (await staleDownloadRes.json()) as { code: string };
+        expect(staleBody.code).toBe('OBJECT_VERSION_CHANGED');
+
+        // Restore original PDF bytes so subsequent test state stays clean
+        s3Server.objects.set(pdfKey, {
+          bytes: pdfBytes,
+          contentType: 'application/pdf',
+          etag: sha256Hex(pdfBytes).slice(0, 32),
+        });
 
         // 5. Note attachment PUT & GET stored in S3 with Content-Type preserved
         const pngBytes = Buffer.from([

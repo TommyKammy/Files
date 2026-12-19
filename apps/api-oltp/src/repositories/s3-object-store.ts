@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
-import { createFsSyncObjectStore, validateObjectKey, type SyncObjectStore } from './sync-object-store.js';
+import {
+  createFsSyncObjectStore,
+  ObjectStorePreconditionError,
+  validateObjectKey,
+  type ObjectSliceOptions,
+  type SyncObjectStore,
+} from './sync-object-store.js';
 
 const EMPTY_PAYLOAD_SHA256 =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -152,6 +158,7 @@ export function signS3Request(params: {
   sessionToken?: string;
   contentType?: string;
   range?: string;
+  ifMatch?: string;
   payloadSha256: string;
   now?: Date;
 }): Record<string, string> {
@@ -172,6 +179,9 @@ export function signS3Request(params: {
   }
   if (params.range) {
     headerPairs.push(['range', params.range.trim()]);
+  }
+  if (params.ifMatch) {
+    headerPairs.push(['if-match', params.ifMatch.trim()]);
   }
   if (params.sessionToken) {
     headerPairs.push(['x-amz-security-token', params.sessionToken.trim()]);
@@ -216,6 +226,9 @@ export function signS3Request(params: {
   }
   if (params.range) {
     out.range = params.range.trim();
+  }
+  if (params.ifMatch) {
+    out['if-match'] = params.ifMatch.trim();
   }
   if (params.sessionToken) {
     out['x-amz-security-token'] = params.sessionToken.trim();
@@ -318,6 +331,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     body?: Uint8Array;
     contentType?: string;
     range?: string;
+    ifMatch?: string;
   }): Promise<Response> => {
     const target = buildTarget(input.objectKey, input.query);
     const payloadSha256 = input.body ? sha256Hex(input.body) : EMPTY_PAYLOAD_SHA256;
@@ -332,6 +346,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       sessionToken,
       contentType: input.contentType,
       range: input.range,
+      ifMatch: input.ifMatch,
       payloadSha256,
     });
     const res = await fetchFn(target.url, {
@@ -347,9 +362,15 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     return res;
   };
 
-  const headObject = async (objectKey: string): Promise<S3ObjectMetadata | null> => {
+  const headObject = async (
+    objectKey: string,
+    ifMatch?: string
+  ): Promise<S3ObjectMetadata | null> => {
     const safeKey = validateObjectKey(objectKey);
-    const res = await execute({ method: 'HEAD', objectKey: safeKey });
+    const res = await execute({ method: 'HEAD', objectKey: safeKey, ifMatch });
+    if (res.status === 412) {
+      throw new ObjectStorePreconditionError();
+    }
     if (res.status === 404) return null;
     if (!res.ok) {
       throw new Error(`S3 HEAD failed for object (HTTP ${res.status})`);
@@ -360,6 +381,9 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       throw new Error('S3 HEAD response missing valid Content-Length');
     }
     const etag = res.headers.get('etag') ?? undefined;
+    if (ifMatch && etag && etag.trim() !== ifMatch.trim()) {
+      throw new ObjectStorePreconditionError();
+    }
     return {
       sizeBytes,
       mimeType: res.headers.get('content-type') ?? 'application/octet-stream',
@@ -466,7 +490,12 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       await deleteObjectInternal(objectKey);
     },
 
-    async getObjectSlice(objectKey: string, offset: number, length: number): Promise<Uint8Array | null> {
+    async getObjectSlice(
+      objectKey: string,
+      offset: number,
+      length: number,
+      options?: ObjectSliceOptions
+    ): Promise<Uint8Array | null> {
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -476,9 +505,15 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
         throw new Error('Invalid slice offset or length');
       }
       const safeKey = validateObjectKey(objectKey);
+      const ifMatch = options?.ifMatchEtag?.trim() || undefined;
       if (length === 0) {
-        const meta = await headObject(safeKey);
+        const meta = await headObject(safeKey, ifMatch);
         if (!meta || offset > meta.sizeBytes) return null;
+        if (ifMatch && !meta.etag) {
+          throw new ObjectStorePreconditionError(
+            'S3 HEAD response omitted ETag required for inspected-version binding'
+          );
+        }
         return new Uint8Array(0);
       }
       const endInclusive = offset + length - 1;
@@ -486,12 +521,22 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
         method: 'GET',
         objectKey: safeKey,
         range: `bytes=${offset}-${endInclusive}`,
+        ifMatch,
       });
+      if (res.status === 412) {
+        throw new ObjectStorePreconditionError();
+      }
       if (res.status === 404) {
         return null;
       }
+      if (ifMatch) {
+        const actualEtag = res.headers.get('etag')?.trim();
+        if (!actualEtag || actualEtag !== ifMatch) {
+          throw new ObjectStorePreconditionError();
+        }
+      }
       if (res.status === 416) {
-        const meta = await headObject(safeKey);
+        const meta = await headObject(safeKey, ifMatch);
         if (meta && offset === meta.sizeBytes) {
           return new Uint8Array(0);
         }

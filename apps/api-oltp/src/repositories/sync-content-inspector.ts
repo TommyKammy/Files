@@ -173,11 +173,11 @@ export function createContentEngineSyncInspector(
   const useObjectKey = Boolean(config.useObjectKey);
   const fetchFn = config.fetchFn ?? fetch;
 
-  const postJson = async (
+  const postJsonWithHeaders = async (
     endpointPath: string,
     payload: Record<string, unknown>,
     correlationId: string
-  ): Promise<Record<string, unknown>> => {
+  ): Promise<{ body: Record<string, unknown>; headers: Headers }> => {
     const response = await fetchFn(`${baseUrl}${endpointPath}`, {
       method: 'POST',
       headers: {
@@ -195,8 +195,14 @@ export function createContentEngineSyncInspector(
     if (!isPlainObject(parsed)) {
       throw new Error(`content engine ${endpointPath} returned non-object JSON`);
     }
-    return parsed;
+    return { body: parsed, headers: response.headers };
   };
+
+  const postJson = async (
+    endpointPath: string,
+    payload: Record<string, unknown>,
+    correlationId: string
+  ): Promise<Record<string, unknown>> => (await postJsonWithHeaders(endpointPath, payload, correlationId)).body;
 
   return {
     prefersObjectKey: useObjectKey,
@@ -205,6 +211,7 @@ export function createContentEngineSyncInspector(
       const baseMime = normalizeBaseMime(input.mimeType);
 
       let text: string;
+      let inspectedObjectEtag: string | undefined;
       if (PLAIN_TEXT_MIMES.has(baseMime) || baseMime.startsWith('text/')) {
         if (!input.bytes) {
           throw new Error('Raw bytes are required for plain-text DLP inspection');
@@ -262,7 +269,14 @@ export function createContentEngineSyncInspector(
               input.bytes!.byteLength
             ).toString('base64');
           }
-          extractBody = await postJson('/v1/extract', extractRequest, operationId);
+          const extractRes = await postJsonWithHeaders('/v1/extract', extractRequest, operationId);
+          extractBody = extractRes.body;
+          if (useKeyFetch) {
+            const rawEtag = extractRes.headers.get('x-object-etag')?.trim();
+            if (rawEtag) {
+              inspectedObjectEtag = rawEtag;
+            }
+          }
         } catch (err) {
           if (err instanceof ContentEngineHttpError && useKeyFetch && err.status === 404) {
             throw new ContentInspectorObjectNotFoundError();
@@ -435,7 +449,10 @@ export function createContentEngineSyncInspector(
         }
       }
 
-      return { allowed: true };
+      return {
+        allowed: true,
+        ...(inspectedObjectEtag ? { inspectedObjectEtag } : {}),
+      };
     },
   };
 }

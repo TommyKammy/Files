@@ -105,6 +105,7 @@ export async function startSigV4S3TestServer(
         contentType:
           typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : undefined,
         range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+        ifMatch: typeof req.headers['if-match'] === 'string' ? req.headers['if-match'] : undefined,
         payloadSha256: payloadSha,
         now: parsedDate,
       });
@@ -214,6 +215,14 @@ export async function startSigV4S3TestServer(
     if (!stored) {
       res.statusCode = 404;
       res.end('NoSuchKey');
+      return;
+    }
+
+    const ifMatchHeader =
+      typeof req.headers['if-match'] === 'string' ? req.headers['if-match'].trim() : null;
+    if (ifMatchHeader && ifMatchHeader !== `"${stored.etag}"`) {
+      res.statusCode = 412;
+      res.end('PreconditionFailed');
       return;
     }
 

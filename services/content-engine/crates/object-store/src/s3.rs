@@ -243,6 +243,7 @@ struct ParsedResponseHead {
     status: u16,
     content_length: Option<u64>,
     is_chunked: bool,
+    etag: Option<String>,
     leftover: Vec<u8>,
 }
 
@@ -265,6 +266,7 @@ fn parse_response_head(raw: &[u8]) -> Result<ParsedResponseHead, ObjectStoreErro
 
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;
+    let mut etag: Option<String> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
@@ -285,6 +287,8 @@ fn parse_response_head(raw: &[u8]) -> Result<ParsedResponseHead, ObjectStoreErro
                 && val.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if key.eq_ignore_ascii_case("etag") && !val.is_empty() && val.len() <= 256 {
+                etag = Some(val.to_string());
             }
         }
     }
@@ -293,6 +297,7 @@ fn parse_response_head(raw: &[u8]) -> Result<ParsedResponseHead, ObjectStoreErro
         status,
         content_length,
         is_chunked,
+        etag,
         leftover: raw[sep + 4..].to_vec(),
     })
 }
@@ -644,7 +649,7 @@ impl ObjectStore for S3ObjectStore {
                 }
             });
 
-            Ok(ObjectStream::new(rx, Some(task)))
+            Ok(ObjectStream::new(rx, Some(task)).with_etag(head.etag))
         })
     }
 
@@ -655,6 +660,7 @@ impl ObjectStore for S3ObjectStore {
     ) -> BoxStoreFuture<'a, Result<StoredObject, ObjectStoreError>> {
         Box::pin(async move {
             let mut stream = self.open_object_stream(object_key, max_bytes, None).await?;
+            let etag = stream.etag().map(str::to_string);
             let mut out = Vec::new();
             let mut hasher = Sha256::new();
             let mut total: u64 = 0;
@@ -675,6 +681,7 @@ impl ObjectStore for S3ObjectStore {
                 bytes: out,
                 sha256_hex: hex_lower(&hasher.finalize()),
                 size_bytes: total,
+                etag,
             })
         })
     }

@@ -4,6 +4,7 @@ import {
   createS3ObjectStore,
   signS3Request,
 } from '../../src/repositories/s3-object-store.js';
+import { ObjectStorePreconditionError } from '../../src/repositories/sync-object-store.js';
 import {
   startSigV4S3TestServer,
   type S3TestServerHandle,
@@ -62,6 +63,22 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
 
     const midSlice = await bundle.syncObjectStore.getObjectSlice('tenants/t1/files/doc.txt', 10, 6);
     expect(Buffer.from(midSlice!).toString('utf8')).toBe('abcdef');
+
+    const meta = await bundle.headObject('tenants/t1/files/doc.txt');
+    expect(meta?.etag).toBeTruthy();
+    const boundSlice = await bundle.syncObjectStore.getObjectSlice(
+      'tenants/t1/files/doc.txt',
+      10,
+      6,
+      { ifMatchEtag: meta!.etag }
+    );
+    expect(Buffer.from(boundSlice!).toString('utf8')).toBe('abcdef');
+
+    await expect(
+      bundle.syncObjectStore.getObjectSlice('tenants/t1/files/doc.txt', 10, 6, {
+        ifMatchEtag: '"stale-etag"',
+      })
+    ).rejects.toBeInstanceOf(ObjectStorePreconditionError);
 
     const zeroAtEnd = await bundle.syncObjectStore.getObjectSlice(
       'tenants/t1/files/doc.txt',

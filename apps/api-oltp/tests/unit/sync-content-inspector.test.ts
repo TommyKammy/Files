@@ -37,7 +37,13 @@ describe('ContentEngineSyncInspector objectKey extraction mode', () => {
               inputSha256: expectedPdfSha,
               excerpt,
             }),
-            { status: 200, headers: { 'content-type': 'application/json' } }
+            {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'x-object-etag': '"etag-v1-abc"',
+              },
+            }
           );
         }
         return new Response(
@@ -68,7 +74,7 @@ describe('ContentEngineSyncInspector objectKey extraction mode', () => {
       dlpRules: [],
     });
 
-    expect(verdict).toEqual({ allowed: true });
+    expect(verdict).toEqual({ allowed: true, inspectedObjectEtag: '"etag-v1-abc"' });
     expect(calls).toHaveLength(2);
     expect(calls[0]!.url).toBe('http://127.0.0.1:8790/v1/extract');
     expect(calls[0]!.body.objectKey).toBe('tenants/tenant-1/files/board.pdf');
