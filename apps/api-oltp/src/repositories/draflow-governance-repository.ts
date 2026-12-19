@@ -67,6 +67,10 @@ import {
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 
 const GOVERNANCE_ADMIN_ROLES = new Set<UserRole>(['sys_admin', 'sec_admin']);
+const PRIVILEGED_TRIGGER_EVENTS = new Set<GovernanceTriggerEvent>([
+  'dlp.scan_completed',
+  'file.classification_changed',
+]);
 const DEFAULT_APPROVAL_TTL_SECONDS = 24 * 60 * 60;
 const MAX_APPROVAL_TTL_SECONDS = 30 * 24 * 60 * 60;
 
@@ -949,6 +953,21 @@ export async function publishGovernanceWorkflow(
   };
 }
 
+async function isFileQuarantinedInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string
+): Promise<boolean> {
+  const row = await tx
+    .selectFrom('file_tags')
+    .select('tag')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('tag', '=', 'quarantined')
+    .executeTakeFirst();
+  return Boolean(row);
+}
+
 async function computeDestinationClassificationFloor(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
@@ -1187,6 +1206,12 @@ async function executeHostBusinessCommitInTx(
       break;
     }
     case 'share_allow': {
+      if (await isFileQuarantinedInTx(tx, tenantId, operation.target_id)) {
+        return {
+          status: 'refused',
+          reason: 'FILE_QUARANTINED: target file is quarantined and cannot be shared',
+        };
+      }
       const { scope, expiresInHours } = payload as {
         scope: FileShareScope;
         expiresInHours?: number;
@@ -1267,12 +1292,21 @@ async function executeHostBusinessCommitInTx(
         })
         .onConflict((oc) => oc.columns(['tenant_id', 'file_id', 'tag']).doNothing())
         .execute();
+      const revokedGrants = await tx
+        .updateTable('file_share_grants')
+        .set({ revoked_at: now })
+        .where('tenant_id', '=', tenantId)
+        .where('file_id', '=', operation.target_id)
+        .where('revoked_at', 'is', null)
+        .returning('id')
+        .execute();
       resultData = {
         action: 'quarantine',
         fileId: operation.target_id,
         classification: 'confidential',
         targetFolderId: targetFolderId ?? fileRow.folder_id,
         reasonCode: reasonCode ?? null,
+        revokedShareGrantCount: revokedGrants.length,
         newVersion: nextVersion.toString(),
       };
       break;
@@ -1453,6 +1487,53 @@ export async function triggerGovernanceEvent(
     };
   }
 
+  if (PRIVILEGED_TRIGGER_EVENTS.has(triggerEvent) && !GOVERNANCE_ADMIN_ROLES.has(requester.role)) {
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      actorId: requester.id,
+      actorEmail: requester.email,
+      actorIp: input.actorIp,
+      action: 'governance.operation.denied',
+      targetType: 'file',
+      targetId: targetFileId,
+      status: 'blocked',
+      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
+      correlationId: input.correlationId ?? null,
+      metadata: { triggerEvent, purpose, reason: 'privileged_trigger_event' },
+    });
+    return {
+      denied: true,
+      status: 403,
+      code: 'PRIVILEGED_TRIGGER_EVENT',
+      message: 'Only sec_admin or sys_admin may trigger system governance events',
+    };
+  }
+
+  if (
+    !GOVERNANCE_ADMIN_ROLES.has(requester.role) &&
+    Object.keys(eventFacts).some((k) => /^dlp/i.test(k))
+  ) {
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      actorId: requester.id,
+      actorEmail: requester.email,
+      actorIp: input.actorIp,
+      action: 'governance.operation.denied',
+      targetType: 'file',
+      targetId: targetFileId,
+      status: 'blocked',
+      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
+      correlationId: input.correlationId ?? null,
+      metadata: { triggerEvent, purpose, reason: 'untrusted_dlp_event_facts' },
+    });
+    return {
+      denied: true,
+      status: 403,
+      code: 'UNTRUSTED_EVENT_FACTS',
+      message: 'Only sec_admin or sys_admin may supply DLP scanner eventFacts',
+    };
+  }
+
   const accessCheck = await checkRequesterPurposeAccess(
     tx,
     user.tenantId,
@@ -1523,6 +1604,31 @@ export async function triggerGovernanceEvent(
     .executeTakeFirst();
   if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'Target file not found');
+  }
+
+  if (
+    purpose === 'share_allow' &&
+    (await isFileQuarantinedInTx(tx, user.tenantId, targetFileId))
+  ) {
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      actorId: requester.id,
+      actorEmail: requester.email,
+      actorIp: input.actorIp,
+      action: 'governance.operation.denied',
+      targetType: 'file',
+      targetId: targetFileId,
+      status: 'blocked',
+      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
+      correlationId: input.correlationId ?? null,
+      metadata: { triggerEvent, purpose, reason: 'file_quarantined' },
+    });
+    return {
+      denied: true,
+      status: 403,
+      code: 'FILE_QUARANTINED',
+      message: 'Cannot request sharing grant for a quarantined file',
+    };
   }
 
   let wfQuery = tx

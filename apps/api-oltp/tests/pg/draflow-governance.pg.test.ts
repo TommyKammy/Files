@@ -316,6 +316,33 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(wfDlpR1.status).toBe(201);
 
+      // Publish classification-only rule for user-triggered file.uploaded (untrusted callers cannot supply dlpMatchCount)
+      const pubUploadRule = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/rules', {
+          method: 'POST',
+          headers: headersFor(tenantA, secAdminA),
+          body: JSON.stringify({
+            rule: {
+              schema: RULE_SCHEMA,
+              schemaVersion: 1,
+              id: 'upload-cls-rule',
+              revision: 1,
+              semanticsVersion: SEMANTICS_STRICT_1,
+              title: 'Require approval for confidential uploads',
+              inputSchema: {
+                id: 'upload-cls-input',
+                revision: 1,
+                fields: {
+                  classification: { type: 'string', required: true, nullable: false },
+                },
+              },
+              when: { field: 'classification', op: 'eq', value: 'confidential' },
+            },
+          }),
+        })
+      );
+      expect(pubUploadRule.status).toBe(201);
+
       const wfUploadR1 = await app.fetch(
         new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
           method: 'POST',
@@ -325,7 +352,7 @@ describe.skipIf(!ADMIN_URL)(
             revision: 1,
             name: 'Upload Tag/Move v1',
             triggerEvent: 'file.uploaded',
-            pinnedRuleId: 'gov-rule',
+            pinnedRuleId: 'upload-cls-rule',
             pinnedRuleRevision: 1,
             approvalPolicyId: 'pol-upload',
             approvalPolicyRevision: 1,
@@ -345,7 +372,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileShareId,
             purpose: 'share_allow',
             actionPayload: { scope: 'external_partner', expiresInHours: 48 },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -380,7 +407,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileShareId,
             purpose: 'share_allow',
             actionPayload: { scope: 'external_partner', expiresInHours: 48 },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -396,7 +423,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileShareId,
             purpose: 'share_allow',
             actionPayload: { scope: 'internal_link' },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -523,7 +550,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileMoveId,
             purpose: 'move',
             actionPayload: { targetFolderId: destFolderId },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -560,7 +587,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileTagId,
             purpose: 'tag',
             actionPayload: { tags: ['reviewed', 'internal_ok'] },
-            eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+            eventFacts: { classification: 'internal' },
           }),
         })
       );
@@ -666,7 +693,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: filePinId,
             purpose: 'share_allow',
             actionPayload: { scope: 'company_read' },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -748,7 +775,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileRaceId,
             purpose: 'share_allow',
             actionPayload: { scope: 'company_read' },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -789,7 +816,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileRejectId,
             purpose: 'share_allow',
             actionPayload: { scope: 'external_partner' },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -822,7 +849,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileRejectId,
             purpose: 'share_allow',
             actionPayload: { scope: 'internal_link' },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -856,7 +883,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: fileRevokeId,
             purpose: 'share_allow',
             actionPayload: { scope: 'external_partner' },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 0 },
+            eventFacts: { classification: 'confidential' },
           }),
         })
       );
@@ -1085,7 +1112,7 @@ describe.skipIf(!ADMIN_URL)(
               mime_type: 'application/pdf',
               size_bytes: '128',
               upload_state: 'active',
-              classification: 'confidential',
+              classification: 'internal',
               current_version_id: null,
               version: '1',
               created_by: editor,
@@ -1278,7 +1305,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: internalFileId,
             purpose: 'move',
             actionPayload: { targetFolderId: destChildId },
-            eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+            eventFacts: { classification: 'internal' },
           }),
         })
       );
@@ -1388,7 +1415,7 @@ describe.skipIf(!ADMIN_URL)(
               targetFileId: deadlockFileId,
               purpose: 'tag',
               actionPayload: { tags: [`seed-${i}`] },
-              eventFacts: { classification: 'confidential', dlpMatchCount: 1 },
+              eventFacts: { classification: 'internal' },
             }),
           })
         );
@@ -1415,7 +1442,7 @@ describe.skipIf(!ADMIN_URL)(
                 targetFileId: deadlockFileId,
                 purpose: 'tag',
                 actionPayload: { tags: [`conc-${i}`] },
-                eventFacts: { classification: 'confidential', dlpMatchCount: 1 },
+                eventFacts: { classification: 'internal' },
               }),
             })
           ),
@@ -1480,7 +1507,7 @@ describe.skipIf(!ADMIN_URL)(
               targetFileId: raceMoveFileId,
               purpose: 'move',
               actionPayload: { targetFolderId: movingDestId },
-              eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+              eventFacts: { classification: 'internal' },
             }),
           })
         );
@@ -1599,7 +1626,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: escFileId,
             purpose: 'share_allow',
             actionPayload: { scope: 'external_partner' },
-            eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+            eventFacts: { classification: 'internal' },
           }),
         })
       );
@@ -1668,7 +1695,7 @@ describe.skipIf(!ADMIN_URL)(
             targetFileId: deadlockFileId,
             purpose: 'tag',
             actionPayload: { tags: ['cancel-me'] },
-            eventFacts: { classification: 'confidential', dlpMatchCount: 1 },
+            eventFacts: { classification: 'internal' },
           }),
         })
       );
@@ -1723,6 +1750,234 @@ describe.skipIf(!ADMIN_URL)(
         expect(sawWorkflowPublished).toBe(true);
         expect(sawCanceled).toBe(true);
       });
+
+      // Phase 3 hardening H-3: non-admin cannot trigger dlp.scan_completed or supply dlpMatchCount facts
+      const privTriggerRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'h3-priv-trig-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'dlp.scan_completed',
+            targetFileId: deadlockFileId,
+            purpose: 'tag',
+            actionPayload: { tags: ['nope'] },
+            eventFacts: { classification: 'internal' },
+          }),
+        })
+      );
+      expect(privTriggerRes.status).toBe(403);
+      expect(((await privTriggerRes.json()) as { code?: string }).code).toBe(
+        'PRIVILEGED_TRIGGER_EVENT'
+      );
+
+      const spoofDlpFactRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'h3-spoof-dlp-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: deadlockFileId,
+            purpose: 'tag',
+            actionPayload: { tags: ['bypass'] },
+            eventFacts: { dlpMatchCount: 0 },
+          }),
+        })
+      );
+      expect(spoofDlpFactRes.status).toBe(403);
+      expect(((await spoofDlpFactRes.json()) as { code?: string }).code).toBe(
+        'UNTRUSTED_EVENT_FACTS'
+      );
+
+      // Phase 3 hardening H-3: quarantine revokes existing active file_share_grants and blocks share_allow
+      const quarShareFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('files')
+          .values({
+            id: quarShareFileId,
+            tenant_id: tenant,
+            folder_id: srcFolderId,
+            name: 'shared-then-quar.pdf',
+            extension: 'pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '128',
+            upload_state: 'active',
+            classification: 'internal',
+            current_version_id: null,
+            version: '1',
+            created_by: editor,
+            updated_by: editor,
+            deleted_at: null,
+          })
+          .execute();
+      });
+
+      // Grant share_allow first
+      const initShareTrig = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'h3-share-init-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.share_requested',
+            targetFileId: quarShareFileId,
+            purpose: 'share_allow',
+            actionPayload: { scope: 'external_partner', expiresInHours: 24 },
+          }),
+        })
+      );
+      expect(initShareTrig.status).toBe(201);
+      const initShareBundle = (await initShareTrig.json()) as { approval: { id: string } };
+      expect(
+        (
+          await app.fetch(
+            new Request(
+              `http://127.0.0.1/v1/oltp/governance/approvals/${initShareBundle.approval.id}/decide`,
+              {
+                method: 'POST',
+                headers: headersFor(tenant, secAdmin),
+                body: JSON.stringify({ decision: 'approved' }),
+              }
+            )
+          )
+        ).status
+      ).toBe(200);
+
+      // Quarantine the file as secAdmin -> must atomically revoke active share grant
+      const trigQuarShared = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin, { 'Idempotency-Key': 'h3-quar-revoke-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'dlp.scan_completed',
+            targetFileId: quarShareFileId,
+            purpose: 'quarantine',
+            actionPayload: { targetFolderId: quarantineFolderId, reasonCode: 'DLP_PII' },
+            eventFacts: { dlpMatchCount: 2 },
+          }),
+        })
+      );
+      expect(trigQuarShared.status).toBe(201);
+      const quarSharedBundle = (await trigQuarShared.json()) as { approval: { id: string } };
+      const approveQuarShared = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${quarSharedBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, secAdmin2),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(approveQuarShared.status).toBe(200);
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const grants = await tx
+          .selectFrom('file_share_grants')
+          .select('revoked_at')
+          .where('tenant_id', '=', tenant)
+          .where('file_id', '=', quarShareFileId)
+          .execute();
+        expect(grants).toHaveLength(1);
+        expect(grants[0]?.revoked_at).not.toBeNull();
+      });
+
+      // Subsequent share_allow trigger on quarantined file must be rejected with 403 FILE_QUARANTINED
+      const shareAfterQuar = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin, { 'Idempotency-Key': 'h3-share-after-quar' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.share_requested',
+            targetFileId: quarShareFileId,
+            purpose: 'share_allow',
+            actionPayload: { scope: 'external_partner' },
+          }),
+        })
+      );
+      expect(shareAfterQuar.status).toBe(403);
+      expect(((await shareAfterQuar.json()) as { code?: string }).code).toBe('FILE_QUARANTINED');
+
+      // Pending share_allow approved after file gets quarantined tag must be refused with FILE_QUARANTINED
+      const pendingShareFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('files')
+          .values({
+            id: pendingShareFileId,
+            tenant_id: tenant,
+            folder_id: srcFolderId,
+            name: 'pending-then-quar.pdf',
+            extension: 'pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '128',
+            upload_state: 'active',
+            classification: 'internal',
+            current_version_id: null,
+            version: '1',
+            created_by: editor,
+            updated_by: editor,
+            deleted_at: null,
+          })
+          .execute();
+      });
+      const pendingShareRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'h3-pending-quar-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.share_requested',
+            targetFileId: pendingShareFileId,
+            purpose: 'share_allow',
+            actionPayload: { scope: 'external_partner' },
+          }),
+        })
+      );
+      expect(pendingShareRes.status).toBe(201);
+      const pendingShareBundle = (await pendingShareRes.json()) as { approval: { id: string } };
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('file_tags')
+          .values({
+            tenant_id: tenant,
+            file_id: pendingShareFileId,
+            tag: 'quarantined',
+            applied_by: secAdmin,
+            operation_id: null,
+            created_at: new Date(),
+          })
+          .execute();
+      });
+      const approvePendingQuar = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${pendingShareBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, secAdmin),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(approvePendingQuar.status).toBe(200);
+      const pendingQuarBody = (await approvePendingQuar.json()) as {
+        operation: { status: string; failureCode: string };
+      };
+      expect(pendingQuarBody.operation.status).toBe('refused');
+      expect(pendingQuarBody.operation.failureCode).toBe('FILE_QUARANTINED');
+
+      // Phase 3 hardening L-2: oversized rule body returns 413 PAYLOAD_TOO_LARGE
+      const hugeRuleRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/rules', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin),
+          body: JSON.stringify({
+            rule: {
+              ...buildRule({ id: 'huge-rule', revision: 1 }),
+              title: 'a'.repeat(70_000),
+            },
+          }),
+        })
+      );
+      expect(hugeRuleRes.status).toBe(413);
+      expect(((await hugeRuleRes.json()) as { code?: string }).code).toBe('PAYLOAD_TOO_LARGE');
     });
   }
 );

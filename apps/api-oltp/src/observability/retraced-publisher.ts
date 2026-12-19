@@ -144,6 +144,9 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'published':
     case 'request':
     case 'requested':
+    case 'upload':
+    case 'uploaded':
+    case 'attachment_uploaded':
       return 'c';
     case 'read':
     case 'view':

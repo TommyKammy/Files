@@ -22,6 +22,10 @@ import {
   NoteValidationError,
 } from './domain/nobita-note.js';
 import {
+  MAX_GOVERNANCE_RULE_BYTES,
+  MAX_GOVERNANCE_WORKFLOW_BYTES,
+} from './domain/draflow-governance.js';
+import {
   AuditCapacityExceededError,
   type OutboxCapacityPolicy,
 } from './observability/audit-types.js';
@@ -1295,7 +1299,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     },
     user: { tenantId: string; id: string; email: string },
     denied: {
-      action: 'note.create.denied' | 'note.update.denied';
+      action:
+        | 'note.create.denied'
+        | 'note.read.denied'
+        | 'note.update.denied'
+        | 'note.restore.denied'
+        | 'note.delete.denied'
+        | 'note.attachment_upload.denied'
+        | 'note.attachment_read.denied';
       targetType: 'folder' | 'file';
       targetId: string;
       reason: string;
@@ -1313,6 +1324,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         targetType: denied.targetType,
         targetId: denied.targetId,
         status: 'blocked',
+        scopeSnapshot: {
+          tenantId: user.tenantId,
+          targetType: denied.targetType,
+          targetId: denied.targetId,
+          actorId: user.id,
+          capturedAt: new Date().toISOString(),
+        },
         correlationId: c.get('correlationId') ?? null,
         metadata: { reason: denied.reason },
       })
@@ -1413,6 +1431,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       const snapshot = await withTenantTransaction(db, user.tenantId, (tx) =>
         getFilesNote(tx, user, fileId)
       );
+      if ('denied' in snapshot) {
+        return recordNoteDenialAndRespond(c, user, snapshot.denied);
+      }
       return c.json(snapshot);
     } catch (err) {
       if (err instanceof OltpDomainError) {
@@ -1517,6 +1538,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       const versions = await withTenantTransaction(db, user.tenantId, (tx) =>
         listNoteVersions(tx, user, fileId)
       );
+      if ('denied' in versions) {
+        return recordNoteDenialAndRespond(c, user, versions.denied);
+      }
       return c.json({ versions });
     } catch (err) {
       if (err instanceof OltpDomainError) {
@@ -1614,6 +1638,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           boss
         )
       );
+      if ('denied' in res) {
+        return recordNoteDenialAndRespond(c, user, res.denied);
+      }
       return c.json(res);
     } catch (err) {
       if (err instanceof OltpDomainError) {
@@ -1687,9 +1714,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           },
           boss
         );
+        if ('denied' in created) {
+          return created;
+        }
         await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
         return created;
       });
+      if ('denied' in record) {
+        return recordNoteDenialAndRespond(c, user, record.denied);
+      }
       return c.json(record, 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
@@ -1720,6 +1753,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       const record = await withTenantTransaction(db, user.tenantId, (tx) =>
         getAuthorizedNoteAttachment(tx, user, fileId, attachmentId)
       );
+      if ('denied' in record) {
+        return recordNoteDenialAndRespond(c, user, record.denied);
+      }
       const stored = await noteAttachmentStore.getObject(record.objectKey);
       if (!stored) {
         return c.json({ error: 'Attachment payload missing', code: 'NOT_FOUND' }, 404);
@@ -1747,8 +1783,23 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   app.post('/v1/oltp/governance/rules', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
-    const body = (await c.req.json().catch(() => null)) as { rule?: unknown } | null;
-    if (!body || body.rule === undefined) {
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_GOVERNANCE_RULE_BYTES + 4_096) {
+      return c.json(
+        {
+          error: `Rule request body exceeds maximum size (${MAX_GOVERNANCE_RULE_BYTES} bytes)`,
+          code: 'PAYLOAD_TOO_LARGE',
+        },
+        413
+      );
+    }
+    let body: { rule?: unknown } | null = null;
+    try {
+      body = JSON.parse(rawText) as { rule?: unknown } | null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.rule === undefined) {
       return c.json({ error: 'rule payload is required', code: 'INVALID_REQUEST' }, 400);
     }
     try {
@@ -1773,7 +1824,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          err.status as 400 | 403 | 404 | 409 | 413 | 422 | 500
         );
       }
       throw err;
@@ -1783,8 +1834,23 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   app.post('/v1/oltp/governance/workflows', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
-    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!body) {
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_GOVERNANCE_WORKFLOW_BYTES + 8_192) {
+      return c.json(
+        {
+          error: `Workflow request body exceeds maximum size (${MAX_GOVERNANCE_WORKFLOW_BYTES} bytes)`,
+          code: 'PAYLOAD_TOO_LARGE',
+        },
+        413
+      );
+    }
+    let body: Record<string, unknown> | null = null;
+    try {
+      body = JSON.parse(rawText) as Record<string, unknown> | null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
     }
     try {
@@ -1818,7 +1884,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500
+          err.status as 400 | 403 | 404 | 409 | 413 | 422 | 500
         );
       }
       throw err;

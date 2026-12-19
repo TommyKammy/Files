@@ -205,7 +205,14 @@ async function computeInheritedFolderClassification(
 
 export interface NoteDeniedResult {
   denied: {
-    action: 'note.create.denied' | 'note.update.denied';
+    action:
+      | 'note.create.denied'
+      | 'note.read.denied'
+      | 'note.update.denied'
+      | 'note.restore.denied'
+      | 'note.delete.denied'
+      | 'note.attachment_upload.denied'
+      | 'note.attachment_read.denied';
     targetType: 'folder' | 'file';
     targetId: string;
     reason: string;
@@ -421,6 +428,7 @@ export async function createFilesNote(
     tenantId: user.tenantId,
     targetType: 'file',
     targetId: fileId,
+    actorId: user.id,
     classification: effectiveClassification,
     capturedAt: now.toISOString(),
   };
@@ -540,17 +548,21 @@ export async function getFilesNote(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   fileId: string
-): Promise<FilesNoteSnapshot> {
+): Promise<FilesNoteSnapshot | NoteDeniedResult> {
   const access = await resolveTargetAccess(tx, user, 'file', fileId);
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Forbidden: item.preview capability required'
-    );
+    return {
+      denied: {
+        action: 'note.read.denied',
+        targetType: 'file',
+        targetId: fileId,
+        reason: 'missing item.preview capability',
+        message: 'Forbidden: item.preview capability required',
+      },
+    };
   }
 
   const row = await tx
@@ -787,6 +799,7 @@ export async function saveFilesNote(
     tenantId: user.tenantId,
     targetType: 'file',
     targetId: input.fileId,
+    actorId: user.id,
     classification: fileRow.classification,
     capturedAt: now.toISOString(),
   };
@@ -907,13 +920,31 @@ export async function listNoteVersions(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   fileId: string
-): Promise<NoteVersionSummary[]> {
+): Promise<NoteVersionSummary[] | NoteDeniedResult> {
   const access = await resolveTargetAccess(tx, user, 'file', fileId);
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
-    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.preview required');
+    return {
+      denied: {
+        action: 'note.read.denied',
+        targetType: 'file',
+        targetId: fileId,
+        reason: 'missing item.preview capability',
+        message: 'Forbidden: item.preview required',
+      },
+    };
+  }
+
+  const noteDoc = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileId)
+    .executeTakeFirst();
+  if (!noteDoc) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
 
   const rows = await tx
@@ -959,6 +990,33 @@ export async function restoreNoteVersion(
   },
   boss?: PgBoss
 ): Promise<FilesNoteSnapshot | NoteDeniedResult> {
+  // Authorize and confirm note existence BEFORE reading note_versions to prevent existence/version oracles.
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
+    return {
+      denied: {
+        action: 'note.restore.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        reason: 'missing item.edit_content capability',
+        message: 'Forbidden: item.edit_content capability required to restore note version',
+      },
+    };
+  }
+
+  const noteDoc = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .executeTakeFirst();
+  if (!noteDoc) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+
   const versionRow = await tx
     .selectFrom('note_versions')
     .select(['version_num', 'doc_json', 'doc_schema_version'])
@@ -1005,21 +1063,44 @@ export async function softDeleteFilesNote(
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<{ ok: true; fileId: string; deletedAt: string }> {
+): Promise<{ ok: true; fileId: string; deletedAt: string } | NoteDeniedResult> {
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'classification', 'deleted_at'])
+    .select(['id', 'mime_type', 'classification', 'deleted_at'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', input.fileId)
     .forUpdate()
     .executeTakeFirst();
 
+  const noteDoc = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .forUpdate()
+    .executeTakeFirst();
+
   const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
-  if (!fileRow || !access || !access.exists || access.deletedAt !== null) {
+  if (
+    !fileRow ||
+    !noteDoc ||
+    fileRow.mime_type !== FILES_NOTE_MIME_TYPE ||
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null
+  ) {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
-    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.delete capability required');
+    return {
+      denied: {
+        action: 'note.delete.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        reason: 'missing item.delete capability',
+        message: 'Forbidden: item.delete capability required',
+      },
+    };
   }
 
   const now = new Date();
@@ -1039,6 +1120,7 @@ export async function softDeleteFilesNote(
     tenantId: user.tenantId,
     targetType: 'file',
     targetId: input.fileId,
+    actorId: user.id,
     classification: fileRow.classification,
     capturedAt: now.toISOString(),
   };
@@ -1091,7 +1173,7 @@ export async function registerNoteAttachment(
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<NoteAttachmentRecord> {
+): Promise<NoteAttachmentRecord | NoteDeniedResult> {
   const normalizedDeclaredMime = input.declaredMimeType.split(';')[0]?.trim().toLowerCase() ?? '';
   if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(normalizedDeclaredMime)) {
     throw new OltpDomainError(
@@ -1122,11 +1204,15 @@ export async function registerNoteAttachment(
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Forbidden: item.edit_content required to upload note attachment'
-    );
+    return {
+      denied: {
+        action: 'note.attachment_upload.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        reason: 'missing item.edit_content capability',
+        message: 'Forbidden: item.edit_content required to upload note attachment',
+      },
+    };
   }
 
   const noteDoc = await tx
@@ -1167,6 +1253,7 @@ export async function registerNoteAttachment(
     tenantId: user.tenantId,
     targetType: 'file',
     targetId: input.fileId,
+    actorId: user.id,
     classification: access.classification,
     capturedAt: now.toISOString(),
   };
@@ -1228,13 +1315,21 @@ export async function getAuthorizedNoteAttachment(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   fileId: string,
   attachmentId: string
-): Promise<NoteAttachmentRecord> {
+): Promise<NoteAttachmentRecord | NoteDeniedResult> {
   const access = await resolveTargetAccess(tx, user, 'file', fileId);
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
-    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.preview required');
+    return {
+      denied: {
+        action: 'note.attachment_read.denied',
+        targetType: 'file',
+        targetId: fileId,
+        reason: 'missing item.preview capability',
+        message: 'Forbidden: item.preview required',
+      },
+    };
   }
 
   const row = await tx
