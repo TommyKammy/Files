@@ -1371,5 +1371,73 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
       { aiRuntime: capRuntime }
     );
     expect(retryRecovered.status).toBe('pending_review');
+
+    // 13. Phase 2 dispatch-error bookkeeping recovery when Retraced backlog fills during inference
+    const fillOutboxRow = async () =>
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .insertInto('outbox_events')
+          .values({
+            id: `ob-p2-${crypto.randomUUID().slice(0, 8)}`,
+            tenant_id: tenantA,
+            operation_id: `p2-fill-${crypto.randomUUID().slice(0, 8)}`,
+            sink: 'retraced',
+            event_type: 'file.updated',
+            payload_json: {},
+            scope_snapshot_json: {
+              tenantId: tenantA,
+              targetType: 'file',
+              targetId: acceptFileId,
+              actorId: ownerA,
+              classification: 'internal',
+              capturedAt: new Date().toISOString(),
+            },
+            status: 'pending',
+            attempts: 0,
+            max_attempts: 5,
+          })
+          .execute()
+      );
+
+    const p2PendingNow = (
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .selectFrom('outbox_events')
+          .select((eb) => eb.fn.countAll<string>().as('cnt'))
+          .where('tenant_id', '=', tenantA)
+          .where('sink', '=', 'retraced')
+          .where('status', '=', 'pending')
+          .executeTakeFirstOrThrow()
+      )
+    ).cnt;
+    const p2FailRuntime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async () => {
+        await fillOutboxRow();
+        return new Response('boom', { status: 503 });
+      }) as typeof fetch
+    );
+    const p2RecoverOpId = 'op-p2-err-recover-1';
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: p2RecoverOpId },
+        {
+          aiRuntime: p2FailRuntime,
+          auditCapacityPolicy: { maxPendingCount: Number(p2PendingNow) + 1, enforceWriteHalt: true },
+        }
+      )
+    ).rejects.toMatchObject({ name: 'AuditCapacityExceededError' });
+
+    const p2RecoveredLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select('outcome')
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', p2RecoverOpId)
+        .execute()
+    );
+    expect(p2RecoveredLedger).toEqual([{ outcome: 'failed' }]);
   });
 });

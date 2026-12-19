@@ -419,6 +419,11 @@ export async function classifyFileWithAiGuard(
       );
     }
 
+    // Serialize daily budget check per tenant (`AI-01`) BEFORE locking/reading `files`
+    // so lock order is strictly `ai_op -> ai_budget -> files (FOR SHARE)`.
+    const lockKey = `ai_budget:${activeUser.tenantId}`;
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`.execute(tx);
+
     const fileRow = await tx
       .selectFrom('files')
       .select([
@@ -436,10 +441,29 @@ export async function classifyFileWithAiGuard(
       ])
       .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', input.fileId)
+      .forShare()
       .executeTakeFirst();
 
     if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
       throw new OltpDomainError('NOT_FOUND', 404, 'Active file not found');
+    }
+
+    // Re-verify live authz AFTER locking `files` FOR SHARE so concurrent moves/reclassifications
+    // cannot swap folder/classification between authz check and scope reservation.
+    const accessLocked = await resolveTargetAccess(tx, activeUser, 'file', input.fileId);
+    if (
+      !accessLocked?.exists ||
+      accessLocked.deletedAt !== null ||
+      !can(accessLocked.capabilities, 'classification.edit') ||
+      !can(accessLocked.capabilities, 'item.preview')
+    ) {
+      throw new OltpDomainError(
+        accessLocked?.exists && accessLocked.deletedAt === null ? 'FORBIDDEN' : 'NOT_FOUND',
+        accessLocked?.exists && accessLocked.deletedAt === null ? 403 : 404,
+        accessLocked?.exists && accessLocked.deletedAt === null
+          ? 'Insufficient permissions to classify file'
+          : 'File not found'
+      );
     }
 
     if (await isFileQuarantinedInTx(tx, activeUser.tenantId, fileRow.id)) {
@@ -490,9 +514,6 @@ export async function classifyFileWithAiGuard(
       tenantPolicy,
     });
 
-    // Serialize daily budget check per tenant (`AI-01`).
-    const lockKey = `ai_budget:${activeUser.tenantId}`;
-    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`.execute(tx);
     const dayStart = new Date();
     dayStart.setUTCHours(0, 0, 0, 0);
     const usageRes = await tx
@@ -672,24 +693,73 @@ export async function classifyFileWithAiGuard(
     if (err instanceof AiConcurrencyLimitError) {
       // Pre-dispatch rejection: release the pending reservation so it does not consume daily budget
       // or block retries, while retaining a durable audit + Retraced outbox event.
+      try {
+        await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
+          await tx
+            .deleteFrom('ai_usage_ledger')
+            .where('tenant_id', '=', phase1.activeUser.tenantId)
+            .where('id', '=', phase1.ledgerId)
+            .where('outcome', '=', 'pending')
+            .execute();
+          await recordAiAuditAndOutboxInTx(tx, deps, {
+            tenantId: phase1.activeUser.tenantId,
+            operationId,
+            outboxOperationId: `${operationId}:concurrency:${phase1.ledgerId}`,
+            fileId: input.fileId,
+            actorId: phase1.activeUser.id,
+            actorEmail: phase1.activeUser.email,
+            actorIp: input.actorIp,
+            correlationId: input.correlationId,
+            action: 'ai.concurrency_limited',
+            status: 'blocked',
+            classification: phase1.fileClassification,
+            metadata: {
+              dataScope: phase1.dataScope,
+              errorCode: mappedError.code,
+            },
+          });
+        });
+      } catch (bookkeepingErr) {
+        // Best-effort reservation release even when audit/outbox write halts (e.g. AuditCapacityExceededError).
+        try {
+          await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
+            await tx
+              .deleteFrom('ai_usage_ledger')
+              .where('tenant_id', '=', phase1.activeUser.tenantId)
+              .where('id', '=', phase1.ledgerId)
+              .where('outcome', '=', 'pending')
+              .execute();
+          });
+        } catch {
+          // Preserve bookkeeping error.
+        }
+        throw bookkeepingErr;
+      }
+      throw mappedError;
+    }
+
+    const outcome =
+      err instanceof AiExternalEgressBlockedError ? 'blocked_egress' : 'failed';
+    try {
       await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
         await tx
-          .deleteFrom('ai_usage_ledger')
+          .updateTable('ai_usage_ledger')
+          .set({ outcome })
           .where('tenant_id', '=', phase1.activeUser.tenantId)
           .where('id', '=', phase1.ledgerId)
-          .where('outcome', '=', 'pending')
           .execute();
         await recordAiAuditAndOutboxInTx(tx, deps, {
           tenantId: phase1.activeUser.tenantId,
           operationId,
-          outboxOperationId: `${operationId}:concurrency:${phase1.ledgerId}`,
+          outboxOperationId: `${operationId}:${outcome}:${phase1.ledgerId}`,
           fileId: input.fileId,
           actorId: phase1.activeUser.id,
           actorEmail: phase1.activeUser.email,
           actorIp: input.actorIp,
           correlationId: input.correlationId,
-          action: 'ai.concurrency_limited',
-          status: 'blocked',
+          action:
+            outcome === 'blocked_egress' ? 'ai.egress_blocked' : 'ai.classification_failed',
+          status: outcome === 'blocked_egress' ? 'blocked' : 'failed',
           classification: phase1.fileClassification,
           metadata: {
             dataScope: phase1.dataScope,
@@ -697,37 +767,23 @@ export async function classifyFileWithAiGuard(
           },
         });
       });
-      throw mappedError;
+    } catch (bookkeepingErr) {
+      // Best-effort reservation recovery even when failure audit/outbox rolls back.
+      try {
+        await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
+          await tx
+            .updateTable('ai_usage_ledger')
+            .set({ outcome })
+            .where('tenant_id', '=', phase1.activeUser.tenantId)
+            .where('id', '=', phase1.ledgerId)
+            .where('outcome', '=', 'pending')
+            .execute();
+        });
+      } catch {
+        // Preserve bookkeeping error.
+      }
+      throw bookkeepingErr;
     }
-
-    const outcome =
-      err instanceof AiExternalEgressBlockedError ? 'blocked_egress' : 'failed';
-    await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
-      await tx
-        .updateTable('ai_usage_ledger')
-        .set({ outcome })
-        .where('tenant_id', '=', phase1.activeUser.tenantId)
-        .where('id', '=', phase1.ledgerId)
-        .execute();
-      await recordAiAuditAndOutboxInTx(tx, deps, {
-        tenantId: phase1.activeUser.tenantId,
-        operationId,
-        outboxOperationId: `${operationId}:${outcome}:${phase1.ledgerId}`,
-        fileId: input.fileId,
-        actorId: phase1.activeUser.id,
-        actorEmail: phase1.activeUser.email,
-        actorIp: input.actorIp,
-        correlationId: input.correlationId,
-        action:
-          outcome === 'blocked_egress' ? 'ai.egress_blocked' : 'ai.classification_failed',
-        status: outcome === 'blocked_egress' ? 'blocked' : 'failed',
-        classification: phase1.fileClassification,
-        metadata: {
-          dataScope: phase1.dataScope,
-          errorCode: mappedError.code,
-        },
-      });
-    });
     throw mappedError;
   }
 
