@@ -1791,4 +1791,215 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       'alpha.bin',
     ]);
   });
+
+  it('Round 6 regressions: search uses recursive folder_closures scope and applies extension/updatedFrom/updatedTo filters', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: adminId }),
+    });
+    expect(loginRes.status).toBe(200);
+    const adminToken = extractCookie(loginRes, 'files_session_local');
+    const adminCookie = `files_session_local=${encodeURIComponent(adminToken!)}`;
+
+    const scopeRootId = `r6-root-${suffix}`;
+    const scopeMidId = `r6-mid-${suffix}`;
+    const scopeLeafId = `r6-leaf-${suffix}`;
+    const outsideId = `r6-out-${suffix}`;
+    const inRangeTs = new Date('2026-11-15T12:00:00.000Z');
+    const outRangeTs = new Date('2026-10-01T12:00:00.000Z');
+
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('folders')
+        .values([
+          {
+            id: scopeRootId,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: `R6ScopeRoot-${suffix}`,
+            depth: 0,
+            classification: 'internal',
+            created_by: adminId,
+            updated_at: outRangeTs,
+          },
+          {
+            id: scopeMidId,
+            tenant_id: tenantId,
+            parent_id: scopeRootId,
+            name: `R6ScopeMid-${suffix}`,
+            depth: 1,
+            classification: 'internal',
+            created_by: adminId,
+            updated_at: outRangeTs,
+          },
+          {
+            id: scopeLeafId,
+            tenant_id: tenantId,
+            parent_id: scopeMidId,
+            name: `R6ScopeLeaf-${suffix}`,
+            depth: 2,
+            classification: 'internal',
+            created_by: adminId,
+            updated_at: inRangeTs,
+          },
+          {
+            id: outsideId,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: `R6Outside-${suffix}`,
+            depth: 0,
+            classification: 'internal',
+            created_by: adminId,
+            updated_at: outRangeTs,
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values([
+          { tenant_id: tenantId, ancestor_id: scopeRootId, descendant_id: scopeRootId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: scopeMidId, descendant_id: scopeMidId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: scopeRootId, descendant_id: scopeMidId, depth: 1 },
+          { tenant_id: tenantId, ancestor_id: scopeLeafId, descendant_id: scopeLeafId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: scopeMidId, descendant_id: scopeLeafId, depth: 1 },
+          { tenant_id: tenantId, ancestor_id: scopeRootId, descendant_id: scopeLeafId, depth: 2 },
+          { tenant_id: tenantId, ancestor_id: outsideId, descendant_id: outsideId, depth: 0 },
+        ])
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: `perm-r6-root-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: scopeRootId,
+            grantee_type: 'user',
+            grantee_id: adminId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+          {
+            id: `perm-r6-out-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: outsideId,
+            grantee_type: 'user',
+            grantee_id: adminId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('files')
+        .values([
+          {
+            id: `r6-f-root-${suffix}`,
+            tenant_id: tenantId,
+            folder_id: scopeRootId,
+            name: `r6-root-note-${suffix}.txt`,
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '42',
+            upload_state: 'active',
+            classification: 'internal',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+            updated_at: outRangeTs,
+          },
+          {
+            id: `r6-f-leaf-${suffix}`,
+            tenant_id: tenantId,
+            folder_id: scopeLeafId,
+            name: `r6-leaf-spec-${suffix}.pdf`,
+            extension: 'pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '4096',
+            upload_state: 'active',
+            classification: 'internal',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+            updated_at: inRangeTs,
+          },
+          {
+            id: `r6-f-out-${suffix}`,
+            tenant_id: tenantId,
+            folder_id: outsideId,
+            name: `r6-outside-${suffix}.txt`,
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '10',
+            upload_state: 'active',
+            classification: 'internal',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+            updated_at: outRangeTs,
+          },
+        ])
+        .execute();
+    });
+
+    // [4990419536] Recursive folderId scope returns nested leaf folder & nested file, excludes outside
+    const scopedRes = await app.request(
+      `${API_ORIGIN}/api/search?folderId=${encodeURIComponent(scopeRootId)}`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(scopedRes.status).toBe(200);
+    const scopedBody = (await scopedRes.json()) as {
+      folders: Array<{ id: string }>;
+      results: Array<{ id: string }>;
+    };
+    const scopedFolderIds = new Set(scopedBody.folders.map((f) => f.id));
+    const scopedFileIds = new Set(scopedBody.results.map((f) => f.id));
+    expect(scopedFolderIds.has(scopeLeafId)).toBe(true);
+    expect(scopedFolderIds.has(outsideId)).toBe(false);
+    expect(scopedFileIds.has(`r6-f-root-${suffix}`)).toBe(true);
+    expect(scopedFileIds.has(`r6-f-leaf-${suffix}`)).toBe(true);
+    expect(scopedFileIds.has(`r6-f-out-${suffix}`)).toBe(false);
+
+    // [4990419540] Extension filter is file-only (folders: []) and filters accurately
+    const extRes = await app.request(`${API_ORIGIN}/api/search?extension=PDF`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(extRes.status).toBe(200);
+    const extBody = (await extRes.json()) as {
+      folders: Array<{ id: string }>;
+      results: Array<{ id: string }>;
+    };
+    expect(extBody.folders).toEqual([]);
+    expect(extBody.results.map((f) => f.id)).toEqual([`r6-f-leaf-${suffix}`]);
+
+    // [4990419540] Date range filter applies to both files and folders before pagination
+    const dateRes = await app.request(
+      `${API_ORIGIN}/api/search?updatedFrom=2026-11-10&updatedTo=2026-11-20&limit=10&offset=0`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(dateRes.status).toBe(200);
+    const dateBody = (await dateRes.json()) as {
+      folders: Array<{ id: string }>;
+      results: Array<{ id: string }>;
+      hasMore: boolean;
+    };
+    expect(dateBody.folders.map((f) => f.id)).toEqual([scopeLeafId]);
+    expect(dateBody.results.map((f) => f.id)).toEqual([`r6-f-leaf-${suffix}`]);
+    expect(dateBody.hasMore).toBe(false);
+  });
 });

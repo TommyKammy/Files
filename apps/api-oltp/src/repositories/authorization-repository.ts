@@ -504,6 +504,12 @@ export async function listAuthorizedFolders(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   options?: {
     parentId?: string | null;
+    subtreeAncestorId?: string;
+    classification?: ClassificationLabel;
+    query?: string;
+    updatedFrom?: string;
+    updatedTo?: string;
+    fullAccessOnly?: boolean;
     limit?: number;
     cursor?: KeysetCursor | null;
     sortBy?: DirectorySortBy;
@@ -545,25 +551,47 @@ export async function listAuthorizedFolders(
       : options.parentId === null
         ? sql`f.parent_id IS NULL`
         : sql`f.parent_id = ${options.parentId}`;
+  const subtreeFilter = options?.subtreeAncestorId
+    ? sql`f.id IN (
+        SELECT fc.descendant_id
+          FROM folder_closures fc
+         WHERE fc.tenant_id = f.tenant_id
+           AND fc.ancestor_id = ${options.subtreeAncestorId}
+      )`
+    : sql`TRUE`;
+  const classFilter = options?.classification
+    ? sql`f.classification = ${options.classification}`
+    : sql`TRUE`;
+  const trimmedQuery = options?.query?.trim() ?? '';
+  const queryFilter = trimmedQuery
+    ? sql`f.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+    : sql`TRUE`;
+  const updatedFromFilter = options?.updatedFrom
+    ? sql`f.updated_at >= ${options.updatedFrom}::timestamptz`
+    : sql`TRUE`;
+  const updatedToFilter = options?.updatedTo
+    ? sql`f.updated_at <= ${options.updatedTo}::timestamptz`
+    : sql`TRUE`;
 
-  const visibilityPredicate = sql<boolean>`(
-    EXISTS (
-      SELECT 1
-        FROM folder_closures fc
-        JOIN folders anc
-          ON anc.tenant_id = fc.tenant_id
-         AND anc.id = fc.ancestor_id
-         AND anc.deleted_at IS NULL
-        JOIN permissions p
-          ON p.tenant_id = fc.tenant_id
-         AND p.target_type = 'folder'
-         AND p.target_id = fc.ancestor_id
-       WHERE fc.tenant_id = f.tenant_id
-         AND fc.descendant_id = f.id
-         AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
-    )
-    OR ${folderHasReachableDescendantSql('f', user.id)}
+  const directOrInheritedGrantSql = sql<boolean>`EXISTS (
+    SELECT 1
+      FROM folder_closures fc
+      JOIN folders anc
+        ON anc.tenant_id = fc.tenant_id
+       AND anc.id = fc.ancestor_id
+       AND anc.deleted_at IS NULL
+      JOIN permissions p
+        ON p.tenant_id = fc.tenant_id
+       AND p.target_type = 'folder'
+       AND p.target_id = fc.ancestor_id
+     WHERE fc.tenant_id = f.tenant_id
+       AND fc.descendant_id = f.id
+       AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
   )`;
+
+  const visibilityPredicate = options?.fullAccessOnly
+    ? directOrInheritedGrantSql
+    : sql<boolean>`(${directOrInheritedGrantSql} OR ${folderHasReachableDescendantSql('f', user.id)})`;
 
   const noDeletedAncestor = folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true);
 
@@ -574,6 +602,11 @@ export async function listAuthorizedFolders(
        AND f.deleted_at IS NULL
        AND ${noDeletedAncestor}
        AND ${parentFilter}
+       AND ${subtreeFilter}
+       AND ${classFilter}
+       AND ${queryFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
        AND ${visibilityPredicate}
   `.execute(tx);
   const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
@@ -643,6 +676,11 @@ export async function listAuthorizedFolders(
        AND f.deleted_at IS NULL
        AND ${noDeletedAncestor}
        AND ${parentFilter}
+       AND ${subtreeFilter}
+       AND ${classFilter}
+       AND ${queryFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
        AND ${visibilityPredicate}
        ${cursorSql}
      ${orderBySql}
@@ -711,8 +749,14 @@ export async function listAndSearchAuthorizedFiles(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   options?: {
     folderId?: string | null;
+    subtreeAncestorId?: string;
     classification?: ClassificationLabel;
     query?: string;
+    extension?: string;
+    updatedFrom?: string;
+    updatedTo?: string;
+    minSize?: number;
+    maxSize?: number;
     limit?: number;
     cursor?: KeysetCursor | null;
     sortBy?: DirectorySortBy;
@@ -748,6 +792,14 @@ export async function listAndSearchAuthorizedFiles(
       : options.folderId === null
         ? sql`fl.folder_id IS NULL`
         : sql`fl.folder_id = ${options.folderId}`;
+  const subtreeFilter = options?.subtreeAncestorId
+    ? sql`fl.folder_id IN (
+        SELECT fc.descendant_id
+          FROM folder_closures fc
+         WHERE fc.tenant_id = fl.tenant_id
+           AND fc.ancestor_id = ${options.subtreeAncestorId}
+      )`
+    : sql`TRUE`;
   const classFilter = options?.classification
     ? sql`fl.classification = ${options.classification}`
     : sql`TRUE`;
@@ -755,6 +807,23 @@ export async function listAndSearchAuthorizedFiles(
   const queryFilter = trimmedQuery
     ? sql`fl.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
     : sql`TRUE`;
+  const extFilter = options?.extension
+    ? sql`lower(fl.extension) = ${options.extension}`
+    : sql`TRUE`;
+  const updatedFromFilter = options?.updatedFrom
+    ? sql`fl.updated_at >= ${options.updatedFrom}::timestamptz`
+    : sql`TRUE`;
+  const updatedToFilter = options?.updatedTo
+    ? sql`fl.updated_at <= ${options.updatedTo}::timestamptz`
+    : sql`TRUE`;
+  const minSizeFilter =
+    options?.minSize !== undefined
+      ? sql`fl.size_bytes >= ${String(options.minSize)}::bigint`
+      : sql`TRUE`;
+  const maxSizeFilter =
+    options?.maxSize !== undefined
+      ? sql`fl.size_bytes <= ${String(options.maxSize)}::bigint`
+      : sql`TRUE`;
 
   const authSql = filePreviewAuthorizedSql('fl', user.id);
 
@@ -765,8 +834,14 @@ export async function listAndSearchAuthorizedFiles(
        AND fl.deleted_at IS NULL
        AND fl.upload_state = 'active'
        AND ${folderFilter}
+       AND ${subtreeFilter}
        AND ${classFilter}
        AND ${queryFilter}
+       AND ${extFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
+       AND ${minSizeFilter}
+       AND ${maxSizeFilter}
        AND ${authSql}
   `.execute(tx);
   const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
@@ -853,8 +928,14 @@ export async function listAndSearchAuthorizedFiles(
        AND fl.deleted_at IS NULL
        AND fl.upload_state = 'active'
        AND ${folderFilter}
+       AND ${subtreeFilter}
        AND ${classFilter}
        AND ${queryFilter}
+       AND ${extFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
+       AND ${minSizeFilter}
+       AND ${maxSizeFilter}
        AND ${authSql}
        ${cursorSql}
      ${orderBySql}

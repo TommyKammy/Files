@@ -3352,6 +3352,27 @@ export function registerWebBffRoutes(
   // -------------------------------------------------------------------------
   // Search (authorized pre-filter via Closure Table)
   // -------------------------------------------------------------------------
+  const parseOptionalDateBound = (
+    raw: string | undefined,
+    bound: 'from' | 'to'
+  ): string | undefined => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return undefined;
+    const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? bound === 'from'
+        ? `${trimmed}T00:00:00.000Z`
+        : `${trimmed}T23:59:59.999Z`
+      : trimmed;
+    if (Number.isNaN(Date.parse(normalized))) return undefined;
+    return normalized;
+  };
+  const parseOptionalNonNegativeInt = (raw: string | undefined): number | undefined => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  };
+
   app.get('/api/search', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
@@ -3368,6 +3389,13 @@ export function registerWebBffRoutes(
       classification = rawClass as ClassificationLabel;
     }
     const rawFolderId = c.req.query('folderId')?.trim() || undefined;
+    const extension =
+      (c.req.query('extension') ?? '').trim().replace(/^\.+/, '').toLowerCase() || undefined;
+    const updatedFrom = parseOptionalDateBound(c.req.query('updatedFrom'), 'from');
+    const updatedTo = parseOptionalDateBound(c.req.query('updatedTo'), 'to');
+    const minSize = parseOptionalNonNegativeInt(c.req.query('minSize'));
+    const maxSize = parseOptionalNonNegativeInt(c.req.query('maxSize'));
+
     const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10);
     const limit = Number.isSafeInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
     const rawOffset = Number.parseInt(c.req.query('offset') ?? '0', 10);
@@ -3379,189 +3407,210 @@ export function registerWebBffRoutes(
     }
     const offset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
 
-    const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
-      let results: Array<Record<string, unknown>> = [];
-      let filesHasMore = false;
-      let foldersHasMore = false;
+    const payload = await withTenantTransaction(
+      db,
+      user.tenantId,
+      async (tx) => {
+        let results: Array<Record<string, unknown>> = [];
+        let filesHasMore = false;
+        let foldersHasMore = false;
 
-      if (type !== 'folder') {
-        const sliced: AuthorizedFileItem[] = [];
-        let skipped = 0;
-        let searchCursor: KeysetCursor | null = null;
-        let moreAfterPage = false;
+        if (type !== 'folder') {
+          const sliced: AuthorizedFileItem[] = [];
+          let skipped = 0;
+          let searchCursor: KeysetCursor | null = null;
+          let moreAfterPage = false;
 
-        // Advance through keyset pages to reach requested offset (supports > 200 matches).
-        while (sliced.length < limit) {
-          const remainingToSkip = Math.max(0, offset - skipped);
-          const batchLimit = Math.min(Math.max(remainingToSkip + (limit - sliced.length) + 1, 1), 200);
-          const page = await listAndSearchAuthorizedFiles(tx, user, {
-            folderId: rawFolderId,
-            classification,
-            query: query || undefined,
-            limit: batchLimit,
-            cursor: searchCursor,
-          });
-          if (page.items.length === 0) {
-            moreAfterPage = false;
-            break;
-          }
-          for (let idx = 0; idx < page.items.length; idx += 1) {
-            const item = page.items[idx]!;
-            if (skipped < offset) {
-              skipped += 1;
-              continue;
+          // Advance through keyset pages to reach requested offset (supports > 200 matches).
+          while (sliced.length < limit) {
+            const remainingToSkip = Math.max(0, offset - skipped);
+            const batchLimit = Math.min(Math.max(remainingToSkip + (limit - sliced.length) + 1, 1), 200);
+            const page = await listAndSearchAuthorizedFiles(tx, user, {
+              subtreeAncestorId: rawFolderId,
+              classification,
+              query: query || undefined,
+              extension,
+              updatedFrom,
+              updatedTo,
+              minSize,
+              maxSize,
+              limit: batchLimit,
+              cursor: searchCursor,
+            });
+            if (page.items.length === 0) {
+              moreAfterPage = false;
+              break;
             }
-            if (sliced.length < limit) {
-              sliced.push(item);
-            } else {
+            for (let idx = 0; idx < page.items.length; idx += 1) {
+              const item = page.items[idx]!;
+              if (skipped < offset) {
+                skipped += 1;
+                continue;
+              }
+              if (sliced.length < limit) {
+                sliced.push(item);
+              } else {
+                moreAfterPage = true;
+                break;
+              }
+            }
+            if (moreAfterPage) {
+              break;
+            }
+            if (page.nextCursor === null) {
+              moreAfterPage = false;
+              break;
+            }
+            searchCursor = decodeKeysetCursor(page.nextCursor);
+            if (!searchCursor) {
+              moreAfterPage = false;
+              break;
+            }
+            if (sliced.length >= limit) {
               moreAfterPage = true;
               break;
             }
           }
-          if (moreAfterPage) {
-            break;
-          }
-          if (page.nextCursor === null) {
-            moreAfterPage = false;
-            break;
-          }
-          searchCursor = decodeKeysetCursor(page.nextCursor);
-          if (!searchCursor) {
-            moreAfterPage = false;
-            break;
-          }
-          if (sliced.length >= limit) {
-            moreAfterPage = true;
-            break;
-          }
-        }
-        filesHasMore = moreAfterPage;
+          filesHasMore = moreAfterPage;
 
-        const fileIds = sliced.map((f) => f.id);
-        const folderIds = [...new Set(sliced.map((f) => f.folderId).filter((id): id is string => Boolean(id)))];
-        const fileUpdatedMap = new Map<string, string>();
-        const folderNameMap = new Map<string, string>();
+          const fileIds = sliced.map((f) => f.id);
+          const folderIds = [...new Set(sliced.map((f) => f.folderId).filter((id): id is string => Boolean(id)))];
+          const fileUpdatedMap = new Map<string, string>();
+          const folderNameMap = new Map<string, string>();
 
-        if (fileIds.length > 0) {
-          const rows = await tx
-            .selectFrom('files')
-            .select(['id', 'updated_at'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', 'in', fileIds)
-            .execute();
-          for (const r of rows) fileUpdatedMap.set(r.id, r.updated_at.toISOString());
-        }
-        if (folderIds.length > 0) {
-          const rows = await tx
-            .selectFrom('folders')
-            .select(['id', 'name'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', 'in', folderIds)
-            .execute();
-          for (const r of rows) folderNameMap.set(r.id, r.name);
+          if (fileIds.length > 0) {
+            const rows = await tx
+              .selectFrom('files')
+              .select(['id', 'updated_at'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', 'in', fileIds)
+              .execute();
+            for (const r of rows) fileUpdatedMap.set(r.id, r.updated_at.toISOString());
+          }
+          if (folderIds.length > 0) {
+            const rows = await tx
+              .selectFrom('folders')
+              .select(['id', 'name'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', 'in', folderIds)
+              .execute();
+            for (const r of rows) folderNameMap.set(r.id, r.name);
+          }
+
+          results = sliced.map((f) => ({
+            id: f.id,
+            folderId: f.folderId,
+            folderName: f.folderId ? folderNameMap.get(f.folderId) ?? null : null,
+            name: f.name,
+            extension: f.extension,
+            mimeType: f.mimeType,
+            sizeBytes: Number(f.sizeBytes),
+            classification: f.classification,
+            aiSuggestedLabel: null,
+            aiConfidence: null,
+            updatedAt: fileUpdatedMap.get(f.id) ?? new Date().toISOString(),
+          }));
         }
 
-        results = sliced.map((f) => ({
-          id: f.id,
-          folderId: f.folderId,
-          folderName: f.folderId ? folderNameMap.get(f.folderId) ?? null : null,
-          name: f.name,
-          extension: f.extension,
-          mimeType: f.mimeType,
-          sizeBytes: Number(f.sizeBytes),
-          classification: f.classification,
-          aiSuggestedLabel: null,
-          aiConfidence: null,
-          updatedAt: fileUpdatedMap.get(f.id) ?? new Date().toISOString(),
-        }));
-      }
+        let folders: Array<Record<string, unknown>> = [];
+        const hasFileOnlyFilter = Boolean(extension || minSize !== undefined || maxSize !== undefined);
+        if (type !== 'file' && !hasFileOnlyFilter) {
+          const filtered: AuthorizedFolderItem[] = [];
+          let folderSkipped = 0;
+          let folderCursor: KeysetCursor | null = null;
+          let moreFoldersAfterPage = false;
 
-      let folders: Array<Record<string, unknown>> = [];
-      if (type !== 'file') {
-        const qLower = query.toLowerCase();
-        const filtered: AuthorizedFolderItem[] = [];
-        let folderSkipped = 0;
-        let folderCursor: KeysetCursor | null = null;
-        const maxFolderPages = 100;
-
-        for (let pageIdx = 0; pageIdx < maxFolderPages; pageIdx += 1) {
-          const list = await listAuthorizedFolders(tx, user, {
-            parentId: rawFolderId ?? undefined,
-            limit: 200,
-            cursor: folderCursor,
-          });
-          if (list.items.length === 0) {
-            foldersHasMore = false;
-            break;
-          }
-          for (const f of list.items) {
-            if (f.accessMode !== 'full') continue;
-            if (classification && f.classification !== classification) continue;
-            if (qLower && !f.name.toLowerCase().includes(qLower)) continue;
-            if (folderSkipped < offset) {
-              folderSkipped += 1;
-              continue;
+          while (filtered.length < limit) {
+            const remainingToSkip = Math.max(0, offset - folderSkipped);
+            const batchLimit = Math.min(Math.max(remainingToSkip + (limit - filtered.length) + 1, 1), 200);
+            const list = await listAuthorizedFolders(tx, user, {
+              subtreeAncestorId: rawFolderId,
+              classification,
+              query: query || undefined,
+              updatedFrom,
+              updatedTo,
+              fullAccessOnly: true,
+              limit: batchLimit,
+              cursor: folderCursor,
+            });
+            if (list.items.length === 0) {
+              moreFoldersAfterPage = false;
+              break;
             }
-            if (filtered.length < limit) {
-              filtered.push(f);
-            } else {
-              foldersHasMore = true;
+            for (const f of list.items) {
+              if (folderSkipped < offset) {
+                folderSkipped += 1;
+                continue;
+              }
+              if (filtered.length < limit) {
+                filtered.push(f);
+              } else {
+                moreFoldersAfterPage = true;
+                break;
+              }
+            }
+            if (moreFoldersAfterPage) {
+              break;
+            }
+            if (list.nextCursor === null) {
+              moreFoldersAfterPage = false;
+              break;
+            }
+            const nextCursor = decodeKeysetCursor(list.nextCursor);
+            if (!nextCursor) {
+              moreFoldersAfterPage = false;
+              break;
+            }
+            folderCursor = nextCursor;
+            if (filtered.length >= limit) {
+              moreFoldersAfterPage = true;
               break;
             }
           }
-          if (foldersHasMore) break;
-          if (list.nextCursor === null) {
-            foldersHasMore = false;
-            break;
+          foldersHasMore = moreFoldersAfterPage;
+
+          const updatedMap = await loadFolderUpdatedAtMap(
+            tx,
+            user.tenantId,
+            filtered.map((f) => f.id)
+          );
+          const parentIds = [
+            ...new Set(filtered.map((f) => f.parentId).filter((id): id is string => Boolean(id))),
+          ];
+          const parentNameMap = new Map<string, string>();
+          if (parentIds.length > 0) {
+            const rows = await tx
+              .selectFrom('folders')
+              .select(['id', 'name'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', 'in', parentIds)
+              .execute();
+            for (const r of rows) parentNameMap.set(r.id, r.name);
           }
-          const nextCursor = decodeKeysetCursor(list.nextCursor);
-          if (!nextCursor) {
-            foldersHasMore = false;
-            break;
-          }
-          folderCursor = nextCursor;
+          folders = filtered.map((f) => ({
+            id: f.id,
+            parentId: f.parentId,
+            parentName: f.parentId ? parentNameMap.get(f.parentId) ?? null : null,
+            name: f.name,
+            depth: f.depth,
+            classification: f.classification,
+            updatedAt: updatedMap.get(f.id) ?? new Date().toISOString(),
+          }));
         }
 
-        const updatedMap = await loadFolderUpdatedAtMap(
-          tx,
-          user.tenantId,
-          filtered.map((f) => f.id)
-        );
-        const parentIds = [
-          ...new Set(filtered.map((f) => f.parentId).filter((id): id is string => Boolean(id))),
-        ];
-        const parentNameMap = new Map<string, string>();
-        if (parentIds.length > 0) {
-          const rows = await tx
-            .selectFrom('folders')
-            .select(['id', 'name'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', 'in', parentIds)
-            .execute();
-          for (const r of rows) parentNameMap.set(r.id, r.name);
-        }
-        folders = filtered.map((f) => ({
-          id: f.id,
-          parentId: f.parentId,
-          parentName: f.parentId ? parentNameMap.get(f.parentId) ?? null : null,
-          name: f.name,
-          depth: f.depth,
-          classification: f.classification,
-          updatedAt: updatedMap.get(f.id) ?? new Date().toISOString(),
-        }));
-      }
-
-      const hasMore = filesHasMore || foldersHasMore;
-      return {
-        query,
-        limit,
-        offset,
-        hasMore,
-        nextOffset: hasMore ? offset + limit : null,
-        folders,
-        results,
-      };
-    });
+        const hasMore = filesHasMore || foldersHasMore;
+        return {
+          query,
+          limit,
+          offset,
+          hasMore,
+          nextOffset: hasMore ? offset + limit : null,
+          folders,
+          results,
+        };
+      },
+      { isolationLevel: 'repeatable read' }
+    );
 
     return c.json(payload, 200);
   });
