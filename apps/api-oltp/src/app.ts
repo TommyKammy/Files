@@ -25,6 +25,11 @@ import {
   MAX_GOVERNANCE_RULE_BYTES,
   MAX_GOVERNANCE_WORKFLOW_BYTES,
 } from './domain/draflow-governance.js';
+import type { DeliveryIntent } from './domain/data-plane-ticket.js';
+import {
+  issueDeliveryTicket,
+  reauthorizeDelivery,
+} from './repositories/delivery-repository.js';
 import {
   AuditCapacityExceededError,
   type OutboxCapacityPolicy,
@@ -126,6 +131,12 @@ export interface OltpAppOptions {
   noteAttachmentStore?: {
     putObject: (objectKey: string, bytes: Uint8Array, mimeType: string) => Promise<void>;
     getObject: (objectKey: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  };
+  dataPlane?: {
+    gatewayBaseUrl: string;
+    ticketSecret: string;
+    internalToken: string;
+    ticketTtlSeconds?: number;
   };
 }
 
@@ -268,8 +279,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   Variables: { authUser: OltpAuthUser; correlationId: string };
 }> {
   const app = new Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>();
-  const { db, boss, telemetry, retracedPublisher, auditCapacityPolicy, noteAttachmentStore } =
-    options;
+  const {
+    db,
+    boss,
+    telemetry,
+    retracedPublisher,
+    auditCapacityPolicy,
+    noteAttachmentStore,
+    dataPlane,
+  } = options;
 
   app.onError((err, c) => {
     if (err instanceof AuditCapacityExceededError) {
@@ -370,7 +388,88 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
   });
 
+  const verifyInternalBearerToken = (authHeader: string | undefined): boolean => {
+    if (!dataPlane || !authHeader || !authHeader.startsWith('Bearer ')) {
+      return false;
+    }
+    const provided = Buffer.from(authHeader.slice('Bearer '.length), 'utf8');
+    const expected = Buffer.from(dataPlane.internalToken, 'utf8');
+    return provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+  };
+
+  app.post('/v1/oltp/internal/delivery/reauthorize', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!dataPlane) {
+      return c.json(
+        { error: 'Data plane gateway is not configured', code: 'DATA_PLANE_UNCONFIGURED' },
+        503
+      );
+    }
+    if (!verifyInternalBearerToken(c.req.header('authorization'))) {
+      return c.json({ error: 'Invalid internal bearer token', code: 'UNAUTHORIZED' }, 401);
+    }
+    const body = (await c.req.json().catch(() => null)) as {
+      ticketJti?: unknown;
+      tenantId?: unknown;
+      actorId?: unknown;
+      fileId?: unknown;
+      fileVersion?: unknown;
+      authzEpoch?: unknown;
+      intent?: unknown;
+      shareGrantId?: unknown;
+      correlationId?: unknown;
+    } | null;
+    if (
+      !body ||
+      typeof body.ticketJti !== 'string' ||
+      typeof body.tenantId !== 'string' ||
+      typeof body.actorId !== 'string' ||
+      typeof body.fileId !== 'string' ||
+      typeof body.fileVersion !== 'string' ||
+      typeof body.authzEpoch !== 'string' ||
+      (body.intent !== 'preview' && body.intent !== 'download')
+    ) {
+      return c.json({ error: 'Invalid reauthorization payload', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const decision = await withTenantTransaction(db, body.tenantId, (tx) =>
+      reauthorizeDelivery(
+        tx,
+        {
+          ticketJti: body.ticketJti as string,
+          tenantId: body.tenantId as string,
+          actorId: body.actorId as string,
+          fileId: body.fileId as string,
+          fileVersion: body.fileVersion as string,
+          authzEpoch: body.authzEpoch as string,
+          intent: body.intent as DeliveryIntent,
+          shareGrantId:
+            typeof body.shareGrantId === 'string' && body.shareGrantId.trim().length > 0
+              ? body.shareGrantId.trim()
+              : null,
+          correlationId:
+            typeof body.correlationId === 'string'
+              ? body.correlationId
+              : c.get('correlationId'),
+          auditCapacityPolicy,
+        },
+        boss
+      )
+    );
+    if (!decision.allowed) {
+      return c.json(
+        { error: decision.message, code: decision.code },
+        decision.status
+      );
+    }
+    return c.json(decision, 200);
+  });
+
   app.use('/v1/oltp/*', async (c, next) => {
+    if (c.req.path.startsWith('/v1/oltp/internal/')) {
+      await next();
+      return;
+    }
     let user: OltpAuthUser | null = null;
     if (options.authenticate) {
       user = await options.authenticate(c.req.raw.headers);
@@ -2088,6 +2187,74 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         );
       }
       return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/files/:fileId/delivery-ticket', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!dataPlane) {
+      return c.json(
+        { error: 'Data plane gateway is not configured', code: 'DATA_PLANE_UNCONFIGURED' },
+        503
+      );
+    }
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      intent?: unknown;
+      shareGrantId?: unknown;
+      ttlSeconds?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const intent = body.intent === undefined ? 'preview' : body.intent;
+    if (intent !== 'preview' && intent !== 'download') {
+      return c.json(
+        { error: 'intent must be "preview" or "download"', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const shareGrantId =
+      typeof body.shareGrantId === 'string' && body.shareGrantId.trim().length > 0
+        ? body.shareGrantId.trim()
+        : undefined;
+    const ttlSeconds =
+      typeof body.ttlSeconds === 'number' && Number.isSafeInteger(body.ttlSeconds)
+        ? body.ttlSeconds
+        : dataPlane.ticketTtlSeconds;
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
+        issueDeliveryTicket(
+          tx,
+          user,
+          {
+            fileId,
+            intent,
+            shareGrantId,
+            ttlSeconds,
+            gatewayBaseUrl: dataPlane.gatewayBaseUrl,
+            ticketSecret: dataPlane.ticketSecret,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in outcome) {
+        return c.json({ error: outcome.message, code: outcome.code }, outcome.status);
+      }
+      return c.json(outcome, 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(

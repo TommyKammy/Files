@@ -16,6 +16,7 @@ import {
 } from './observability/retraced-publisher.js';
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
 import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
+import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
 
 function parsePositiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -66,6 +67,35 @@ function createRetracedPublisherFromEnv(): RetracedPublisher | undefined {
     component: 'files-api-oltp',
     version: process.env.OTEL_SERVICE_VERSION?.trim() || '0.1.0',
   });
+}
+
+function createDataPlaneConfigFromEnv():
+  | { gatewayBaseUrl: string; ticketSecret: string; internalToken: string; ticketTtlSeconds?: number }
+  | undefined {
+  const gatewayBaseUrl = process.env.DATA_PLANE_GATEWAY_URL?.trim();
+  const ticketSecret = process.env.DATA_PLANE_TICKET_SECRET;
+  const internalToken = process.env.DATA_PLANE_INTERNAL_TOKEN;
+  if (!gatewayBaseUrl && !ticketSecret && !internalToken) {
+    return undefined;
+  }
+  if (!gatewayBaseUrl || !ticketSecret || !internalToken) {
+    throw new Error(
+      'Partial data plane configuration: DATA_PLANE_GATEWAY_URL, DATA_PLANE_TICKET_SECRET, and DATA_PLANE_INTERNAL_TOKEN must all be set together'
+    );
+  }
+  assertValidDataPlaneSecret(ticketSecret, 'DATA_PLANE_TICKET_SECRET');
+  assertValidDataPlaneSecret(internalToken, 'DATA_PLANE_INTERNAL_TOKEN');
+  if (!/^[\x21-\x7e]+$/.test(internalToken)) {
+    throw new Error(
+      'DATA_PLANE_INTERNAL_TOKEN must contain only printable ASCII characters without whitespace'
+    );
+  }
+  return {
+    gatewayBaseUrl,
+    ticketSecret,
+    internalToken,
+    ticketTtlSeconds: parsePositiveIntEnv('DATA_PLANE_TICKET_TTL_SECONDS', 60),
+  };
 }
 
 function parseBindAddr(): { hostname: string; port: number } {
@@ -204,12 +234,14 @@ export async function startServer(): Promise<void> {
     await worker.start();
   }
 
+  const dataPlane = createDataPlaneConfigFromEnv();
   const app = createOltpApp({
     db: dbHandle.db,
     boss,
     telemetry,
     retracedPublisher,
     auditCapacityPolicy,
+    dataPlane,
   });
   const server = serve(
     {

@@ -58,9 +58,21 @@ jobs:
       - name: Run @files/api-oltp unit tests
         run: pnpm --filter @files/api-oltp test
 
+      - name: Setup Rust toolchain (for live Data Plane Gateway E2E)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/content-engine
+
+      - name: Build Rust Data Plane Gateway binary
+        run: cargo build --manifest-path services/content-engine/Cargo.toml --bin files-data-plane-gateway --locked
+
       - name: Run @files/api-oltp real PostgreSQL integration & RLS tests
         env:
           OLTP_PG_ADMIN_URL: postgres://files_migrator:ci_migrator_password@127.0.0.1:5432/files_oltp_ci
+          REQUIRE_DATA_PLANE_GATEWAY_E2E: "1"
         run: pnpm --filter @files/api-oltp test:pg
 
       - name: Typecheck & test @files/api TimelineKit/Nobita & @files/web UI

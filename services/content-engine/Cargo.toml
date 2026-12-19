@@ -6,6 +6,7 @@ members = [
   "crates/extractor",
   "crates/dlp-engine",
   "crates/server",
+  "crates/data-plane-gateway",
 ]
 
 [workspace.package]

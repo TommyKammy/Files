@@ -451,6 +451,17 @@ export interface FileShareGrantsTable {
   created_at: Generated<Date>;
 }
 
+export interface FileObjectsTable {
+  tenant_id: string;
+  file_id: string;
+  file_version: string;
+  object_key: string;
+  content_sha256: string;
+  size_bytes: string;
+  created_by: string;
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -480,6 +491,7 @@ export interface OltpDatabase {
   governance_approval_requests: GovernanceApprovalRequestsTable;
   file_tags: FileTagsTable;
   file_share_grants: FileShareGrantsTable;
+  file_objects: FileObjectsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;
