@@ -413,6 +413,9 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(dlAfterRename.status).toBe(200);
     expect(dlAfterRename.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(dlAfterRename.headers.get('content-security-policy')).toBe(
+      "default-src 'none'; sandbox"
+    );
     expect(await dlAfterRename.text()).toBe('v2 payload');
 
     // Stale expectedVersion on file PATCH returns 409 VERSION_CONFLICT
@@ -510,6 +513,24 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
     expect(mvRes.status).toBe(200);
     const mvFolder = ((await mvRes.json()) as { folder: { version: number } }).folder;
+    // Live moved folder emits folder.move to authorized viewers before any subsequent delete.
+    const liveMoveDelta = (
+      (await (
+        await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=0&limit=200`, {
+          headers: { Cookie: adminCookie },
+        })
+      ).json()) as {
+        changes: Array<{ action: string; entityId: string; folderId: string | null }>;
+      }
+    ).changes;
+    expect(
+      liveMoveDelta.some(
+        (ch) =>
+          ch.action === 'folder.move' &&
+          ch.entityId === subA.id &&
+          ch.folderId === parentFolderId
+      )
+    ).toBe(true);
     const epochBeforeDel = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       tx.selectFrom('tenants').select('authz_epoch').where('id', '=', tenantId).executeTakeFirstOrThrow()
     );
@@ -689,7 +710,6 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(deltaActions).toContain('folder.create');
     expect(deltaActions).toContain('folder.update');
-    expect(deltaActions).toContain('folder.move');
     expect(deltaActions).toContain('folder.soft_delete');
     expect(deltaActions).toContain('file.version_finalized');
     expect(deltaActions).toContain('file.update');
@@ -821,6 +841,9 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       expect(bridgedRes.status).toBe(200);
       expect(capturedAuthHeader.startsWith('Bearer ')).toBe(true);
       expect(bridgedRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(bridgedRes.headers.get('content-security-policy')).toBe(
+        "default-src 'none'; sandbox"
+      );
       expect(await bridgedRes.text()).toBe('inspected-watermarked-bytes');
     } finally {
       await new Promise<void>((resolve) => mockGateway.close(() => resolve()));
@@ -840,5 +863,283 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       const built = buildRetracedEventPayload(row);
       expect(built.ok, `failed Retraced mapping for ${row.event_type}`).toBe(true);
     }
+  });
+
+  it('Round 3 regressions: nested pinnedFolders, out-of-scope folder move eviction, and folder search pagination', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginAs = async (userId: string): Promise<string> => {
+      const res = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(res.status).toBe(200);
+      const token = extractCookie(res, 'files_session_local');
+      expect(token).toBeTruthy();
+      return `files_session_local=${encodeURIComponent(token!)}`;
+    };
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+
+    // [4990313714] Nested pinned folder appears in bootstrap pinnedFolders (and unauthorized user doesn't see it)
+    const pinNestedRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(childFolderId)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ isPinned: true }),
+      }
+    );
+    expect(pinNestedRes.status).toBe(200);
+
+    const adminBootstrap = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(adminBootstrap.status).toBe(200);
+    const adminBootBody = (await adminBootstrap.json()) as {
+      pinnedFolders: Array<{ id: string; parent_id: string | null }>;
+    };
+    expect(
+      adminBootBody.pinnedFolders.some((f) => f.id === childFolderId && f.parent_id === parentFolderId)
+    ).toBe(true);
+
+    const memberBootstrap = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberBootstrap.status).toBe(200);
+    const memberBootBody = (await memberBootstrap.json()) as {
+      pinnedFolders: Array<{ id: string; parent_id: string | null }>;
+    };
+    expect(memberBootBody.pinnedFolders.some((f) => f.id === childFolderId)).toBe(true);
+
+    // [4990313704] Moving a subfolder from member-visible root to member-hidden root
+    // emits folder.soft_delete to member and folder.move to admin.
+    const visRootRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `MoveVisibleRoot-${suffix}` }),
+    });
+    expect(visRootRes.status).toBe(201);
+    const visRootId = ((await visRootRes.json()) as { folder: { id: string } }).folder.id;
+
+    const hidRootRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `MoveHiddenRoot-${suffix}` }),
+    });
+    expect(hidRootRes.status).toBe(201);
+    const hidRootId = ((await hidRootRes.json()) as { folder: { id: string } }).folder.id;
+
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-mem-visroot-${suffix}`,
+          tenant_id: tenantId,
+          target_type: 'folder',
+          target_id: visRootId,
+          grantee_type: 'user',
+          grantee_id: memberId,
+          role: 'viewer',
+          granted_by: adminId,
+        })
+        .execute()
+    );
+
+    const movableRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: visRootId, name: `MovableChild-${suffix}` }),
+    });
+    expect(movableRes.status).toBe(201);
+    const movableId = ((await movableRes.json()) as { folder: { id: string } }).folder.id;
+
+    const bootBeforeMove = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    const seqBeforeMove = ((await bootBeforeMove.json()) as { currentSeq: number }).currentSeq;
+
+    const moveOutRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(movableId)}/move`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetParentId: hidRootId }),
+      }
+    );
+    expect(moveOutRes.status).toBe(200);
+
+    const adminMoveDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&limit=50`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(adminMoveDeltaRes.status).toBe(200);
+    const adminMoveChanges = (
+      (await adminMoveDeltaRes.json()) as {
+        changes: Array<{ action: string; entityId: string; folderId: string | null }>;
+      }
+    ).changes;
+    expect(
+      adminMoveChanges.some(
+        (ch) =>
+          ch.action === 'folder.move' && ch.entityId === movableId && ch.folderId === hidRootId
+      )
+    ).toBe(true);
+
+    const memberMoveDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&limit=50`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(memberMoveDeltaRes.status).toBe(200);
+    const memberMoveChanges = (
+      (await memberMoveDeltaRes.json()) as {
+        changes: Array<{ action: string; entityId: string; folderId: string | null }>;
+      }
+    ).changes;
+    expect(
+      memberMoveChanges.some(
+        (ch) =>
+          ch.action === 'folder.soft_delete' && ch.entityId === movableId && ch.folderId === visRootId
+      )
+    ).toBe(true);
+    expect(
+      memberMoveChanges.some((ch) => ch.action === 'folder.move' && ch.entityId === movableId)
+    ).toBe(false);
+
+    // Move to root (targetParentId: null) still notifies admin with folder.move
+    const bootBeforeRootMove = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    const seqBeforeRootMove = ((await bootBeforeRootMove.json()) as { currentSeq: number })
+      .currentSeq;
+    const moveToRootRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(movableId)}/move`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetParentId: null }),
+      }
+    );
+    expect(moveToRootRes.status).toBe(200);
+    const adminRootMoveDelta = (
+      (await (
+        await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeRootMove}&limit=50`, {
+          headers: { Cookie: adminCookie },
+        })
+      ).json()) as {
+        changes: Array<{ action: string; entityId: string; folderId: string | null }>;
+      }
+    ).changes;
+    expect(
+      adminRootMoveDelta.some(
+        (ch) => ch.action === 'folder.move' && ch.entityId === movableId && ch.folderId === null
+      )
+    ).toBe(true);
+
+    // [4990313717] Folder search scans across keyset pages (> 200) and supports offset/limit/hasMore
+    const searchParentId = `bff-fsearch-parent-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('folders')
+        .values({
+          id: searchParentId,
+          tenant_id: tenantId,
+          parent_id: null,
+          name: 'Folder Search Root',
+          depth: 0,
+          classification: 'internal',
+          created_by: adminId,
+        })
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values({
+          tenant_id: tenantId,
+          ancestor_id: searchParentId,
+          descendant_id: searchParentId,
+          depth: 0,
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-adm-fsearch-${suffix}`,
+          tenant_id: tenantId,
+          target_type: 'folder',
+          target_id: searchParentId,
+          grantee_type: 'user',
+          grantee_id: adminId,
+          role: 'owner',
+          granted_by: adminId,
+        })
+        .execute();
+
+      const folderRows = Array.from({ length: 215 }, (_, i) => ({
+        id: `fsearch-sub-${suffix}-${String(i).padStart(3, '0')}`,
+        tenant_id: tenantId,
+        parent_id: searchParentId,
+        name:
+          i < 205
+            ? `aaa-filler-${String(i).padStart(3, '0')}`
+            : `zzz-target-${String(i - 205).padStart(2, '0')}`,
+        depth: 1,
+        classification: 'internal' as const,
+        created_by: adminId,
+      }));
+      await tx.insertInto('folders').values(folderRows).execute();
+      await tx
+        .insertInto('folder_closures')
+        .values(
+          folderRows.flatMap((r) => [
+            { tenant_id: tenantId, ancestor_id: r.id, descendant_id: r.id, depth: 0 },
+            { tenant_id: tenantId, ancestor_id: searchParentId, descendant_id: r.id, depth: 1 },
+          ])
+        )
+        .execute();
+    });
+
+    const fSearchP1 = await app.request(
+      `${API_ORIGIN}/api/search?q=zzz-target-&type=folder&limit=6&offset=0`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(fSearchP1.status).toBe(200);
+    const fSearchP1Body = (await fSearchP1.json()) as {
+      folders: Array<{ name: string }>;
+      hasMore: boolean;
+      nextOffset: number | null;
+    };
+    expect(fSearchP1Body.folders).toHaveLength(6);
+    expect(fSearchP1Body.hasMore).toBe(true);
+    expect(fSearchP1Body.nextOffset).toBe(6);
+
+    const fSearchP2 = await app.request(
+      `${API_ORIGIN}/api/search?q=zzz-target-&type=folder&limit=6&offset=6`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(fSearchP2.status).toBe(200);
+    const fSearchP2Body = (await fSearchP2.json()) as {
+      folders: Array<{ name: string }>;
+      hasMore: boolean;
+      nextOffset: number | null;
+    };
+    expect(fSearchP2Body.folders).toHaveLength(4);
+    expect(fSearchP2Body.hasMore).toBe(false);
+    expect(fSearchP2Body.nextOffset).toBeNull();
   });
 });

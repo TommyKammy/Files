@@ -969,21 +969,53 @@ export function registerWebBffRoutes(
       });
       const allPinnedRows = await tx
         .selectFrom('folders')
-        .select(['id', 'updated_at'])
+        .select([
+          'id',
+          'parent_id',
+          'name',
+          'classification',
+          'is_pinned',
+          'version',
+          'updated_at',
+        ])
         .where('tenant_id', '=', user.tenantId)
         .where('is_pinned', '=', true)
         .where('deleted_at', 'is', null)
+        .orderBy('name', 'asc')
+        .orderBy('id', 'asc')
         .execute();
       const updatedMap = await loadFolderUpdatedAtMap(
         tx,
         user.tenantId,
         rootsList.items.map((f) => f.id)
       );
-      const pinnedIds = new Set(allPinnedRows.map((r) => r.id));
       const rootFolders = rootsList.items.map((f) =>
         toFolderSummary(f, updatedMap.get(f.id) ?? new Date().toISOString())
       );
-      const pinnedFolders = rootFolders.filter((rf) => pinnedIds.has(String(rf.id)));
+      const pinnedFolders: Array<Record<string, unknown>> = [];
+      for (const r of allPinnedRows) {
+        const access = await resolveTargetAccess(tx, user, 'folder', r.id);
+        if (
+          !access ||
+          !access.exists ||
+          access.deletedAt !== null ||
+          access.accessMode !== 'full'
+        ) {
+          continue;
+        }
+        pinnedFolders.push({
+          id: r.id,
+          parent_id: r.parent_id,
+          name: r.name,
+          classification: r.classification,
+          is_pinned: r.is_pinned ? 1 : 0,
+          version: Number(r.version),
+          updated_at: r.updated_at.toISOString(),
+          effectiveRole: access.effectiveRole ?? undefined,
+          capabilities: access.capabilities,
+          accessMode: access.accessMode,
+        });
+      }
 
       const seqRow = await sql<{ max_seq: string }>`
         SELECT COALESCE(MAX(seq), 0)::text AS max_seq
@@ -1078,6 +1110,46 @@ export function registerWebBffRoutes(
         const isSelfUserEvent = row.entity_type === 'user' && row.entity_id === user.id;
         let visible = isSelfUserEvent;
         if (!visible && (row.entity_type === 'folder' || row.entity_type === 'file')) {
+          if (
+            row.entity_type === 'folder' &&
+            (row.action === 'folder.moved' || row.action === 'folder.move')
+          ) {
+            const p = row.payload_json ?? {};
+            const fromParentId =
+              typeof p.fromParentId === 'string' && p.fromParentId.length > 0
+                ? p.fromParentId
+                : null;
+            const movedAccess = await resolveTargetAccess(tx, user, 'folder', row.entity_id);
+            const canAccessMoved = Boolean(
+              movedAccess &&
+                movedAccess.exists &&
+                movedAccess.deletedAt === null &&
+                movedAccess.accessMode !== null
+            );
+            let canAccessOldParent = false;
+            if (fromParentId !== null) {
+              const oldParentAccess = await resolveTargetAccess(tx, user, 'folder', fromParentId);
+              canAccessOldParent = Boolean(oldParentAccess && oldParentAccess.accessMode !== null);
+            } else {
+              canAccessOldParent = isTenantAdmin(user);
+            }
+            if (canAccessMoved) {
+              const projected = await projectSyncDeltaEventForWeb(tx, user, row);
+              if (projected) changes.push(projected);
+            } else if (canAccessOldParent) {
+              changes.push({
+                seq: Number(row.seq),
+                entityType: 'folder',
+                entityId: row.entity_id,
+                folderId: fromParentId,
+                targetUserId: null,
+                action: 'folder.soft_delete',
+                payload: {},
+                createdAt: row.created_at.toISOString(),
+              });
+            }
+            continue;
+          }
           if (
             row.action.endsWith('.deleted') ||
             row.action.endsWith('.soft_delete') ||
@@ -1444,6 +1516,7 @@ export function registerWebBffRoutes(
 
     try {
       const created = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
         if (parentId === null) {
           if (!isTenantAdmin(user)) {
             throw new OltpDomainError(
@@ -1724,6 +1797,7 @@ export function registerWebBffRoutes(
 
     try {
       const moved = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
         const before = await tx
           .selectFrom('folders')
           .select(['id', 'parent_id'])
@@ -2395,6 +2469,7 @@ export function registerWebBffRoutes(
             gatewayRes.headers.get('content-disposition') ||
             formatContentDisposition(disposition, ticketResult.fileName),
           'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
           'Cache-Control': 'private, no-store',
         });
         const contentLen = gatewayRes.headers.get('content-length');
@@ -2585,6 +2660,7 @@ export function registerWebBffRoutes(
           'Content-Length': String(delivery.bytes.byteLength),
           'Content-Disposition': formatContentDisposition(disposition, delivery.name),
           'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
           'Cache-Control': 'private, no-store',
         },
       });
@@ -2926,7 +3002,8 @@ export function registerWebBffRoutes(
 
     const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
       let results: Array<Record<string, unknown>> = [];
-      let hasMore = false;
+      let filesHasMore = false;
+      let foldersHasMore = false;
 
       if (type !== 'folder') {
         const sliced: AuthorizedFileItem[] = [];
@@ -2979,7 +3056,7 @@ export function registerWebBffRoutes(
             break;
           }
         }
-        hasMore = moreAfterPage;
+        filesHasMore = moreAfterPage;
 
         const fileIds = sliced.map((f) => f.id);
         const folderIds = [...new Set(sliced.map((f) => f.folderId).filter((id): id is string => Boolean(id)))];
@@ -3021,18 +3098,51 @@ export function registerWebBffRoutes(
       }
 
       let folders: Array<Record<string, unknown>> = [];
-      if (type !== 'file' && offset === 0) {
-        const list = await listAuthorizedFolders(tx, user, {
-          parentId: rawFolderId ?? undefined,
-          limit: 100,
-        });
+      if (type !== 'file') {
         const qLower = query.toLowerCase();
-        const filtered = list.items.filter((f) => {
-          if (f.accessMode !== 'full') return false;
-          if (classification && f.classification !== classification) return false;
-          if (qLower && !f.name.toLowerCase().includes(qLower)) return false;
-          return true;
-        });
+        const filtered: AuthorizedFolderItem[] = [];
+        let folderSkipped = 0;
+        let folderCursor: KeysetCursor | null = null;
+        const maxFolderPages = 100;
+
+        for (let pageIdx = 0; pageIdx < maxFolderPages; pageIdx += 1) {
+          const list = await listAuthorizedFolders(tx, user, {
+            parentId: rawFolderId ?? undefined,
+            limit: 200,
+            cursor: folderCursor,
+          });
+          if (list.items.length === 0) {
+            foldersHasMore = false;
+            break;
+          }
+          for (const f of list.items) {
+            if (f.accessMode !== 'full') continue;
+            if (classification && f.classification !== classification) continue;
+            if (qLower && !f.name.toLowerCase().includes(qLower)) continue;
+            if (folderSkipped < offset) {
+              folderSkipped += 1;
+              continue;
+            }
+            if (filtered.length < limit) {
+              filtered.push(f);
+            } else {
+              foldersHasMore = true;
+              break;
+            }
+          }
+          if (foldersHasMore) break;
+          if (list.nextCursor === null) {
+            foldersHasMore = false;
+            break;
+          }
+          const nextCursor = decodeKeysetCursor(list.nextCursor);
+          if (!nextCursor) {
+            foldersHasMore = false;
+            break;
+          }
+          folderCursor = nextCursor;
+        }
+
         const updatedMap = await loadFolderUpdatedAtMap(
           tx,
           user.tenantId,
@@ -3051,7 +3161,7 @@ export function registerWebBffRoutes(
             .execute();
           for (const r of rows) parentNameMap.set(r.id, r.name);
         }
-        folders = filtered.slice(0, limit).map((f) => ({
+        folders = filtered.map((f) => ({
           id: f.id,
           parentId: f.parentId,
           parentName: f.parentId ? parentNameMap.get(f.parentId) ?? null : null,
@@ -3062,6 +3172,7 @@ export function registerWebBffRoutes(
         }));
       }
 
+      const hasMore = filesHasMore || foldersHasMore;
       return {
         query,
         limit,
