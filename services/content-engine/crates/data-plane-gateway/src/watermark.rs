@@ -149,7 +149,11 @@ fn dict_has_hex_escaped_name(bytes: &[u8]) -> bool {
             i += 1;
             continue;
         }
-        if b == b'<' && bytes.get(i + 1) != Some(&b'<') {
+        if b == b'<' {
+            if bytes.get(i + 1) == Some(&b'<') {
+                i += 2;
+                continue;
+            }
             i += 1;
             while i < bytes.len() && bytes[i] != b'>' {
                 i += 1;
@@ -157,6 +161,10 @@ fn dict_has_hex_escaped_name(bytes: &[u8]) -> bool {
             if i < bytes.len() {
                 i += 1;
             }
+            continue;
+        }
+        if b == b'>' && bytes.get(i + 1) == Some(&b'>') {
+            i += 2;
             continue;
         }
         if b == b'/' {
@@ -480,9 +488,17 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
                 i += 1;
                 continue;
             }
-            if b == b'<' && stream_bytes.get(i + 1) != Some(&b'<') {
+            if b == b'<' {
+                if stream_bytes.get(i + 1) == Some(&b'<') {
+                    i += 2;
+                    continue;
+                }
                 in_hex_string = true;
                 i += 1;
+                continue;
+            }
+            if b == b'>' && stream_bytes.get(i + 1) == Some(&b'>') {
+                i += 2;
                 continue;
             }
             // Skip PDF name tokens (e.g. `/Q` or `/q` font/resource names) so `/`
@@ -2449,5 +2465,40 @@ mod tests {
             apply_dynamic_watermark(&split_lit_pdf, "application/pdf", "splitlit@test")
                 .expect("literal string split across /Contents streams must preserve paren_depth");
         assert!(String::from_utf8_lossy(&split_lit_wm).contains("splitlit@test"));
+
+        // Marked-content property dictionary containing `(> Q)` must consume `<<`/`>>`
+        // before hex-string detection so `Q` inside the literal string is ignored.
+        let mc_stream = b"/Span << /ActualText (> Q) >> BDC BT /F1 12 Tf (hi) Tj ET EMC\n";
+        let mc_pdf = build_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                mc_stream.len(),
+                String::from_utf8_lossy(mc_stream)
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ]);
+        let mc_wm = apply_dynamic_watermark(&mc_pdf, "application/pdf", "mcdict@test")
+            .expect("marked-content dictionary with (> Q) must succeed");
+        assert!(String::from_utf8_lossy(&mc_wm).contains("mcdict@test"));
+
+        // Hex-escaped name inside a nested `<< ... >>` dict must still be rejected.
+        let nested_hex_pdf = build_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Note << /ActualText (> ) /#41 1 >> /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                b"BT /F1 12 Tf (ok) Tj ET\n".len(),
+                "BT /F1 12 Tf (ok) Tj ET\n"
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ]);
+        assert_eq!(
+            apply_dynamic_watermark(&nested_hex_pdf, "application/pdf", "nestedhex@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
     }
 }
