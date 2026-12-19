@@ -404,9 +404,36 @@ fn parse_pdf_box(dict_inner: &[u8], key: &[u8]) -> Option<(f64, f64, f64, f64)> 
     None
 }
 
+fn choose_watermark_font_name(dict_inner: &[u8]) -> String {
+    let mut candidate = "FWM".to_string();
+    let mut idx = 0u32;
+    loop {
+        let needle = format!("/{candidate}");
+        let nb = needle.as_bytes();
+        let mut collides = false;
+        let mut search = 0usize;
+        while let Some(pos) = find_bytes_from(dict_inner, nb, search) {
+            if dict_inner
+                .get(pos + nb.len())
+                .is_none_or(|&b| is_pdf_delimiter(b))
+            {
+                collides = true;
+                break;
+            }
+            search = pos + nb.len();
+        }
+        if !collides {
+            return candidate;
+        }
+        idx += 1;
+        candidate = format!("FWM_{idx}");
+    }
+}
+
 fn build_page_watermark_stream(
     dict_inner: &[u8],
     escaped_text: &str,
+    font_name: &str,
 ) -> Result<String, WatermarkError> {
     let (min_x, min_y, max_x, max_y) = parse_pdf_box(dict_inner, b"/CropBox")
         .or_else(|| parse_pdf_box(dict_inner, b"/MediaBox"))
@@ -423,7 +450,7 @@ fn build_page_watermark_stream(
     let y2 = min_y + height * 0.65;
 
     Ok(format!(
-        "Q\nq 0.60 g BT /FWM {font_size:.2} Tf 1 0 0 1 {x:.2} {y1:.2} Tm ({escaped_text}) Tj ET BT /FWM {font_size:.2} Tf 1 0 0 1 {x:.2} {y2:.2} Tm ({escaped_text}) Tj ET Q\n"
+        "Q\nq 0.60 g BT /{font_name} {font_size:.2} Tf 1 0 0 1 {x:.2} {y1:.2} Tm ({escaped_text}) Tj ET BT /{font_name} {font_size:.2} Tf 1 0 0 1 {x:.2} {y2:.2} Tm ({escaped_text}) Tj ET Q\n"
     ))
 }
 
@@ -440,6 +467,7 @@ fn rewrite_page_dict(
     font_obj_id: u32,
     save_stream_obj_id: u32,
     wm_stream_obj_id: u32,
+    font_name: &str,
 ) -> Result<Vec<u8>, WatermarkError> {
     let bytes = dict_inner;
     let mut out = Vec::with_capacity(bytes.len() + 128);
@@ -518,7 +546,8 @@ fn rewrite_page_dict(
                 if let Some(end_pos) = find_matching_dict_end(bytes, j) {
                     has_resources = true;
                     let res_inner = trim_ascii_bytes(&bytes[j + 2..end_pos]);
-                    let updated_res = inject_font_into_resources(res_inner, font_obj_id)?;
+                    let updated_res =
+                        inject_font_into_resources(res_inner, font_obj_id, font_name)?;
                     out.extend_from_slice(b"/Resources << ");
                     out.extend_from_slice(&updated_res);
                     out.extend_from_slice(b" >>");
@@ -569,6 +598,7 @@ fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
 fn inject_font_into_resources(
     res_inner: &[u8],
     font_obj_id: u32,
+    font_name: &str,
 ) -> Result<Vec<u8>, WatermarkError> {
     let mut i = 0usize;
     let mut out = Vec::with_capacity(res_inner.len() + 64);
@@ -594,7 +624,7 @@ fn inject_font_into_resources(
                         out.extend_from_slice(fonts_inner);
                         out.push(b' ');
                     }
-                    out.extend_from_slice(format!("/FWM {font_obj_id} 0 R >>").as_bytes());
+                    out.extend_from_slice(format!("/{font_name} {font_obj_id} 0 R >>").as_bytes());
                     injected = true;
                     i = end_pos + 2;
                     continue;
@@ -609,7 +639,7 @@ fn inject_font_into_resources(
     }
 
     if !injected {
-        out.extend_from_slice(format!(" /Font << /FWM {font_obj_id} 0 R >>").as_bytes());
+        out.extend_from_slice(format!(" /Font << /{font_name} {font_obj_id} 0 R >>").as_bytes());
     }
     Ok(out)
 }
@@ -659,11 +689,13 @@ fn apply_pdf_incremental_watermark(
     let escaped = escape_pdf_ascii_string(clean_text);
 
     // Build page-specific watermark streams anchored inside each page's visible
-    // CropBox/MediaBox BEFORE mutating the output buffer (fail closed if missing/degenerate).
-    let mut page_wm_streams: Vec<(&ParsedPage, String)> = Vec::with_capacity(dedup_pages.len());
+    // CropBox/MediaBox using a collision-free font resource name per page.
+    let mut page_wm_streams: Vec<(&ParsedPage, String, String)> =
+        Vec::with_capacity(dedup_pages.len());
     for page in dedup_pages.values() {
-        let wm_stream = build_page_watermark_stream(&page.dict_inner, &escaped)?;
-        page_wm_streams.push((page, wm_stream));
+        let font_name = choose_watermark_font_name(&page.dict_inner);
+        let wm_stream = build_page_watermark_stream(&page.dict_inner, &escaped, &font_name)?;
+        page_wm_streams.push((page, font_name, wm_stream));
     }
 
     // Isolate original page contents with leading `q` (save_stream_obj_id) and
@@ -673,7 +705,7 @@ fn apply_pdf_incremental_watermark(
     let font_obj_id = orig_size;
     let save_stream_obj_id = orig_size + 1;
     let mut next_obj_id = orig_size + 2;
-    let total_wm_bytes: usize = page_wm_streams.iter().map(|(_, s)| s.len()).sum();
+    let total_wm_bytes: usize = page_wm_streams.iter().map(|(_, _, s)| s.len()).sum();
 
     let mut out = Vec::with_capacity(pdf.len() + total_wm_bytes + 1024);
     out.extend_from_slice(pdf);
@@ -700,7 +732,7 @@ fn apply_pdf_incremental_watermark(
     out.extend_from_slice(save_obj.as_bytes());
 
     // 3. Per-page watermark content streams + updated page dictionaries
-    for (page, wm_stream) in page_wm_streams {
+    for (page, font_name, wm_stream) in page_wm_streams {
         let wm_stream_obj_id = next_obj_id;
         next_obj_id += 1;
 
@@ -716,6 +748,7 @@ fn apply_pdf_incremental_watermark(
             font_obj_id,
             save_stream_obj_id,
             wm_stream_obj_id,
+            &font_name,
         )?;
         entries.push((page.obj_num, page.gen_num, out.len()));
         out.extend_from_slice(format!("{} {} obj\n<< ", page.obj_num, page.gen_num).as_bytes());
@@ -1055,5 +1088,18 @@ mod tests {
             apply_dynamic_watermark(&bad_count_pdf, "application/pdf", "both-pages@test"),
             Err(WatermarkError::UnsupportedPdfStructure)
         );
+    }
+
+    #[test]
+    fn avoids_font_name_collision_when_page_already_defines_fwm() {
+        let colliding_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /FWM 5 0 R >> >>",
+        );
+        let out = apply_dynamic_watermark(&colliding_pdf, "application/pdf", "nocollide@test")
+            .expect("must pick non-colliding font resource name");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/Font << /FWM 5 0 R /FWM_1 7 0 R >>"));
+        assert!(text.contains("BT /FWM_1 "));
+        assert!(!text.contains("/FWM 5 0 R /FWM 7 0 R"));
     }
 }
