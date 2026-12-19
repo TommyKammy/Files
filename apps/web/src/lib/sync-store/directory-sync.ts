@@ -135,8 +135,12 @@ function isUnauthorizedError(err: unknown): boolean {
       ctx.revalidatingCount += 1;
       ctx.emit();
 
+      const runGen = ctx.cacheGeneration;
       try {
         const res = await ctx.fetchBootstrapFn();
+        if (ctx.cacheGeneration !== runGen) {
+          return null;
+        }
         const prevUser = ctx.user;
         const hint = ctx.readHintFn();
 
@@ -248,6 +252,9 @@ function isUnauthorizedError(err: unknown): boolean {
           await ctx.purgeCurrentScope();
           return null;
         }
+        if (ctx.cacheGeneration !== runGen) {
+          return null;
+        }
         throw err;
       } finally {
         ctx.revalidatingCount = Math.max(0, ctx.revalidatingCount - 1);
@@ -274,7 +281,11 @@ function isUnauthorizedError(err: unknown): boolean {
 
       while (rounds < MAX_DELTA_PAGES_PER_SYNC) {
         rounds += 1;
+        const pageGen = ctx.cacheGeneration;
         const delta = await ctx.fetchDeltaFn(ctx.syncSeq, 200, undefined, ctx.authzEpoch);
+        if (ctx.cacheGeneration !== pageGen) {
+          return;
+        }
         ctx.purgedBeforeSeq = delta.purgedBeforeSeq;
         const epochChanged = Boolean(
           delta.authzEpoch && ctx.authzEpoch && delta.authzEpoch !== ctx.authzEpoch

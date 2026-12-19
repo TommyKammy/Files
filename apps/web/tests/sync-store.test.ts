@@ -1190,3 +1190,104 @@ test('WorkspaceSyncStore discards stale in-flight directory responses when authz
   assert.equal(store.getDirectoryView('root-old').effectiveRole, 'viewer');
   assert.equal(store.hasCachedDirectory('child-revoked'), false);
 });
+
+test('WorkspaceSyncStore discards stale bootstrap responses captured before an authzEpoch reset', async () => {
+  const userA = makeUser();
+  const rootOld = makeFolder('root-old');
+  const pinnedRevoked = makeFolder('pinned-revoked', { is_pinned: 1 });
+  const rootNew = makeFolder('root-new');
+  let resolveStaleBoot!: (value: BootstrapResponse) => void;
+  let bootstrapCalls = 0;
+
+  const store = new WorkspaceSyncStore({
+    persistence: new MemorySyncPersistence(),
+    fetchBootstrap: async (): Promise<BootstrapResponse> => {
+      bootstrapCalls += 1;
+      if (bootstrapCalls === 1) {
+        return {
+          user: userA,
+          policy: makePolicy(),
+          rootFolders: [rootOld],
+          pinnedFolders: [pinnedRevoked],
+          currentSeq: 10,
+          purgedBeforeSeq: 0,
+          authzEpoch: '1:1',
+        };
+      }
+      if (bootstrapCalls === 2) {
+        // Stale bootstrap started under epoch 1:1 that resolves AFTER epoch 2:2 rebootstrap
+        return new Promise<BootstrapResponse>((resolve) => {
+          resolveStaleBoot = resolve;
+        });
+      }
+      return {
+        user: userA,
+        policy: makePolicy(),
+        rootFolders: [rootNew],
+        pinnedFolders: [],
+        currentSeq: 12,
+        purgedBeforeSeq: 0,
+        authzEpoch: '2:2',
+      };
+    },
+    fetchDelta: async (): Promise<SyncDeltaResponse> => ({
+      resetRequired: true,
+      currentSeq: 12,
+      purgedBeforeSeq: 0,
+      nextSeq: 12,
+      hasMore: false,
+      changes: [],
+      authzEpoch: '2:2',
+    }),
+    fetchFolderChildren: async (folderId): Promise<FolderChildrenResponse> => ({
+      folder: makeFolder(folderId),
+      effectiveRole: 'viewer',
+      accessMode: 'full',
+      folders: [],
+      files: [],
+      breadcrumbs: [],
+      nextCursor: null,
+    }),
+    fetchRootFolders: async () => ({ folders: [rootNew], nextCursor: null }),
+    enableRealtime: false,
+  });
+
+  await store.bootstrap();
+  assert.equal(store.getSnapshot().authzEpoch, '1:1');
+
+  // Start a bootstrap under epoch 1:1 (stays in flight)
+  const staleBootPromise = store.bootstrap({ force: true });
+  assert.equal(bootstrapCalls, 2);
+
+  // Meanwhile delta sees epoch 2:2, increments cacheGeneration, and finishes rebootstrap (call #3)
+  await store.syncDelta();
+  assert.equal(bootstrapCalls, 3);
+  assert.equal(store.getSnapshot().authzEpoch, '2:2');
+  assert.deepEqual(
+    store.getDirectoryView(null).folders.map((f) => f.id),
+    ['root-new']
+  );
+
+  // Now the late E1 bootstrap response arrives -> MUST be discarded!
+  const staleResult = await (() => {
+    resolveStaleBoot({
+      user: userA,
+      policy: makePolicy(),
+      rootFolders: [rootOld],
+      pinnedFolders: [pinnedRevoked],
+      currentSeq: 10,
+      purgedBeforeSeq: 0,
+      authzEpoch: '1:1',
+    });
+    return staleBootPromise;
+  })();
+
+  assert.equal(staleResult, null);
+  assert.equal(store.getSnapshot().authzEpoch, '2:2');
+  assert.equal(store.getSnapshot().syncSeq, 12);
+  assert.deepEqual(
+    store.getDirectoryView(null).folders.map((f) => f.id),
+    ['root-new']
+  );
+  assert.deepEqual(store.getPinnedFolders(), []);
+});
