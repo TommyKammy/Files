@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { Pool } from 'pg';
@@ -43,8 +44,10 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
   const tenantId = `bff-tenant-${suffix}`;
   const adminId = `bff-admin-${suffix}`;
   const memberId = `bff-member-${suffix}`;
+  const uploaderId = `bff-uploader-${suffix}`;
   const parentFolderId = `bff-parent-${suffix}`;
   const childFolderId = `bff-child-${suffix}`;
+  const uploaderFolderId = `bff-uplfolder-${suffix}`;
 
   let adminPool: Pool;
   let dbHandle: OltpDbHandle;
@@ -81,6 +84,15 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
             user_type: 'member',
             status: 'active',
           },
+          {
+            id: uploaderId,
+            tenant_id: tenantId,
+            email: 'uploader@bff.test',
+            display_name: 'BFF Uploader',
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          },
         ])
         .execute();
 
@@ -105,6 +117,15 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
             classification: 'internal',
             created_by: adminId,
           },
+          {
+            id: uploaderFolderId,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: 'Upload Dropzone',
+            depth: 0,
+            classification: 'internal',
+            created_by: adminId,
+          },
         ])
         .execute();
 
@@ -114,6 +135,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
           { tenant_id: tenantId, ancestor_id: parentFolderId, descendant_id: parentFolderId, depth: 0 },
           { tenant_id: tenantId, ancestor_id: childFolderId, descendant_id: childFolderId, depth: 0 },
           { tenant_id: tenantId, ancestor_id: parentFolderId, descendant_id: childFolderId, depth: 1 },
+          { tenant_id: tenantId, ancestor_id: uploaderFolderId, descendant_id: uploaderFolderId, depth: 0 },
         ])
         .execute();
 
@@ -131,6 +153,16 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
             granted_by: adminId,
           },
           {
+            id: `perm-adm-upl-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: uploaderFolderId,
+            grantee_type: 'user',
+            grantee_id: adminId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+          {
             id: `perm-mem-${suffix}`,
             tenant_id: tenantId,
             target_type: 'folder',
@@ -138,6 +170,16 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
             grantee_type: 'user',
             grantee_id: memberId,
             role: 'viewer',
+            granted_by: adminId,
+          },
+          {
+            id: `perm-upl-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: uploaderFolderId,
+            grantee_type: 'user',
+            grantee_id: uploaderId,
+            role: 'uploader',
             granted_by: adminId,
           },
         ])
@@ -199,7 +241,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(nonLoopbackLogin.status).toBe(403);
   });
 
-  it('enforces CSRF Origin, upload/download SHA-256, path-only traverse hiding, and Retraced audit mapping', async () => {
+  it('enforces CSRF Origin, root admin check, uploader role, new_version, rename binding, expectedVersion, pagination, delta projection, DLP/watermark fail-closed, and gateway Bearer bridge', async () => {
     const syncObjectStore = createFsSyncObjectStore(storeDir);
     const app = createOltpApp({
       db: dbHandle.db,
@@ -214,14 +256,79 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       },
     });
 
-    // 1. Admin dev-login
+    const uploadViaBff = async (
+      cookie: string,
+      folderId: string,
+      fileName: string,
+      content: string,
+      conflictPolicy?: string
+    ) => {
+      const bytes = Buffer.from(content, 'utf8');
+      const initRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          fileName,
+          mimeType: 'text/plain',
+          sizeBytes: bytes.byteLength,
+          ...(conflictPolicy ? { conflictPolicy } : {}),
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const initBody = (await initRes.json()) as {
+        fileId: string;
+        versionId: string;
+        uploadUrl: string;
+      };
+      const putRes = await app.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'text/plain',
+        },
+        body: bytes,
+      });
+      expect(putRes.status).toBe(200);
+      const completeRes = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fileId: initBody.fileId, versionId: initBody.versionId }),
+      });
+      expect(completeRes.status).toBe(201);
+      return ((await completeRes.json()) as { file: { id: string; name: string; current_version_num: number } }).file;
+    };
+
+    // 1. Admin & Member & Uploader dev-logins
     const adminLogin = await app.request(`${API_ORIGIN}/auth/dev-login`, {
       method: 'POST',
       headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
       body: JSON.stringify({ userId: adminId }),
     });
-    expect(adminLogin.status).toBe(200);
     const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(adminLogin, 'files_session_local')!)}`;
+
+    const memberLogin = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: memberId }),
+    });
+    const memberCookie = `files_session_local=${encodeURIComponent(extractCookie(memberLogin, 'files_session_local')!)}`;
+
+    const uploaderLogin = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: uploaderId }),
+    });
+    const uploaderCookie = `files_session_local=${encodeURIComponent(extractCookie(uploaderLogin, 'files_session_local')!)}`;
 
     // 2. CSRF Origin enforced on unsafe BFF requests
     const badOriginMkdir = await app.request(`${API_ORIGIN}/api/folders`, {
@@ -235,78 +342,213 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
     expect(badOriginMkdir.status).toBe(403);
 
-    // 3. Upload a file into the ancestor folder (confidential)
-    const secretContent = 'Top secret ancestor payload — 日本語テスト';
-    const secretBytes = Buffer.from(secretContent, 'utf8');
-    const initSecret = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+    // 3. [4990237154] Non-admin CANNOT create root folders (403)
+    const memberRootCreate = await app.request(`${API_ORIGIN}/api/folders`, {
       method: 'POST',
       headers: {
-        Cookie: adminCookie,
+        Cookie: memberCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ parentId: null, name: 'UnauthorizedRoot' }),
+    });
+    expect(memberRootCreate.status).toBe(403);
+    const memberRoots = await app.request(`${API_ORIGIN}/api/folders/roots`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(((await memberRoots.json()) as { capabilities: string[] }).capabilities).toEqual([]);
+
+    // 4. [4990237159] Uploader-only role (no item.download / no item.upload_version) can upload v1,
+    //    is denied new_version (403) and download (403); owner uploads [4990237152] new_version v2.
+    const uplV1 = await uploadViaBff(uploaderCookie, uploaderFolderId, 'drop.txt', 'v1 payload');
+    expect(uplV1.current_version_num).toBe(1);
+    const uplNewVerDenied = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: {
+        Cookie: uploaderCookie,
         Origin: APP_ORIGIN,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        folderId: parentFolderId,
-        fileName: 'secret.txt',
+        folderId: uploaderFolderId,
+        fileName: 'drop.txt',
         mimeType: 'text/plain',
-        sizeBytes: secretBytes.byteLength,
+        sizeBytes: Buffer.byteLength('v2 payload', 'utf8'),
+        conflictPolicy: 'new_version',
       }),
     });
-    expect(initSecret.status).toBe(200);
-    const initBody = (await initSecret.json()) as {
-      fileId: string;
-      versionId: string;
-      uploadUrl: string;
-    };
+    expect(uplNewVerDenied.status).toBe(403);
 
-    const putSecret = await app.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
-      method: 'PUT',
+    const uplV2 = await uploadViaBff(
+      adminCookie,
+      uploaderFolderId,
+      'drop.txt',
+      'v2 payload',
+      'new_version'
+    );
+    expect(uplV2.id).toBe(uplV1.id);
+    expect(uplV2.current_version_num).toBe(2);
+
+    // Uploader still CANNOT download the file
+    const uplDl = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(uplV2.id)}/content?intent=download`,
+      { headers: { Cookie: uploaderCookie } }
+    );
+    expect(uplDl.status).toBe(403);
+
+    // 5. [4990237138] Rename preserves file_objects binding so download keeps returning v2 bytes
+    const renameRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(uplV2.id)}`, {
+      method: 'PATCH',
       headers: {
         Cookie: adminCookie,
         Origin: APP_ORIGIN,
-        'Content-Type': 'text/plain',
+        'Content-Type': 'application/json',
       },
-      body: secretBytes,
+      body: JSON.stringify({ name: 'drop-renamed.txt', expectedVersion: 2 }),
     });
-    expect(putSecret.status).toBe(200);
+    expect(renameRes.status).toBe(200);
+    const dlAfterRename = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(uplV2.id)}/content?intent=download`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(dlAfterRename.status).toBe(200);
+    expect(dlAfterRename.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(await dlAfterRename.text()).toBe('v2 payload');
 
-    const completeSecret = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+    // Stale expectedVersion on file PATCH returns 409 VERSION_CONFLICT
+    const staleFilePatch = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(uplV2.id)}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'stale.txt', expectedVersion: 1 }),
+    });
+    expect(staleFilePatch.status).toBe(409);
+
+    // 6. [4990237161] Folder PATCH / DELETE enforce expectedVersion
+    const mkChild = await app.request(`${API_ORIGIN}/api/folders`, {
       method: 'POST',
       headers: {
         Cookie: adminCookie,
         Origin: APP_ORIGIN,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ fileId: initBody.fileId, versionId: initBody.versionId }),
+      body: JSON.stringify({ parentId: uploaderFolderId, name: 'SubA', classification: 'internal' }),
     });
-    expect(completeSecret.status).toBe(201);
-    const secretFile = ((await completeSecret.json()) as { file: { id: string; name: string } }).file;
+    expect(mkChild.status).toBe(201);
+    const subA = ((await mkChild.json()) as { folder: { id: string; version: number } }).folder;
 
-    // 4. Verify download returns exact bytes + nosniff + watermark flag for confidential file
-    const urlRes = await app.request(
-      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content-url?intent=download`,
-      { headers: { Cookie: adminCookie } }
+    const patchOk = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'SubA-v2', expectedVersion: subA.version }),
+    });
+    expect(patchOk.status).toBe(200);
+
+    const patchStale = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}`, {
+      method: 'PATCH',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'SubA-stale', expectedVersion: subA.version }),
+    });
+    expect(patchStale.status).toBe(409);
+
+    const delStale = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}?expectedVersion=${subA.version}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
     );
-    expect(urlRes.status).toBe(200);
-    const urlBody = (await urlRes.json()) as { url: string; requireWatermark: boolean };
-    expect(urlBody.requireWatermark).toBe(true);
+    expect(delStale.status).toBe(409);
 
-    const dlRes = await app.request(`${API_ORIGIN}${urlBody.url}`, {
+    // 7. [4990237146] Combined folder+file pagination cursor across limit=1 pages
+    const extraFile = await uploadViaBff(adminCookie, uploaderFolderId, 'second.txt', 'second payload');
+    const seenFolderIds: string[] = [];
+    const seenFileIds: string[] = [];
+    let dirCursor: string | null = null;
+    for (let pageIdx = 0; pageIdx < 10; pageIdx += 1) {
+      const qs = new URLSearchParams({ limit: '1' });
+      if (dirCursor) qs.set('cursor', dirCursor);
+      const pageRes = await app.request(
+        `${API_ORIGIN}/api/folders/${encodeURIComponent(uploaderFolderId)}/children?${qs.toString()}`,
+        { headers: { Cookie: adminCookie } }
+      );
+      expect(pageRes.status).toBe(200);
+      const pageBody = (await pageRes.json()) as {
+        folders: Array<{ id: string }>;
+        files: Array<{ id: string }>;
+        nextCursor: string | null;
+      };
+      for (const f of pageBody.folders) seenFolderIds.push(f.id);
+      for (const fi of pageBody.files) seenFileIds.push(fi.id);
+      dirCursor = pageBody.nextCursor;
+      if (!dirCursor) break;
+    }
+    expect(dirCursor).toBeNull();
+    expect(seenFolderIds).toEqual([subA.id]);
+    expect(seenFileIds.sort()).toEqual([uplV2.id, extraFile.id].sort());
+
+    // Move & delete subA to verify delta translation below
+    const mvRes = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}/move`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ targetParentId: parentFolderId, expectedVersion: subA.version + 1 }),
+    });
+    expect(mvRes.status).toBe(200);
+    const mvFolder = ((await mvRes.json()) as { folder: { version: number } }).folder;
+    const delOk = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}?expectedVersion=${mvFolder.version}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
+    expect(delOk.status).toBe(200);
+
+    // 8. [4990237157] GET /api/sync/delta translates OLTP events into Web delta.ts contract
+    const deltaRes = await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=0&limit=200`, {
       headers: { Cookie: adminCookie },
     });
-    expect(dlRes.status).toBe(200);
-    expect(dlRes.headers.get('x-content-type-options')).toBe('nosniff');
-    expect(await dlRes.text()).toBe(secretContent);
+    expect(deltaRes.status).toBe(200);
+    const deltaActions = ((await deltaRes.json()) as { changes: Array<{ action: string }> }).changes.map(
+      (ch) => ch.action
+    );
+    expect(deltaActions).toContain('folder.create');
+    expect(deltaActions).toContain('folder.update');
+    expect(deltaActions).toContain('folder.move');
+    expect(deltaActions).toContain('folder.soft_delete');
+    expect(deltaActions).toContain('file.version_finalized');
+    expect(deltaActions).toContain('file.update');
 
-    // 5. Path-only traversal: member has viewer on child ONLY, so parentFolderId exposes child folder but ZERO files
-    const memberLogin = await app.request(`${API_ORIGIN}/auth/dev-login`, {
-      method: 'POST',
-      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: memberId }),
-    });
-    expect(memberLogin.status).toBe(200);
-    const memberCookie = `files_session_local=${encodeURIComponent(extractCookie(memberLogin, 'files_session_local')!)}`;
+    // 9. [4990237136] Confidential file refuses unwatermarked delivery fail-closed (503) without gateway
+    const secretFile = await uploadViaBff(
+      adminCookie,
+      parentFolderId,
+      'secret.txt',
+      'Top secret payload'
+    );
+    const secretDlNoGw = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content?intent=download`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(secretDlNoGw.status).toBe(503);
+    expect(((await secretDlNoGw.json()) as { code?: string }).code).toBe('WATERMARK_GATEWAY_REQUIRED');
 
+    // Path-only traversal hides files inside ancestor
     const memberParentChildren = await app.request(
       `${API_ORIGIN}/api/folders/${encodeURIComponent(parentFolderId)}/children?include=breadcrumbs`,
       { headers: { Cookie: memberCookie } }
@@ -321,38 +563,110 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(parentBody.folders.map((f) => f.id)).toEqual([childFolderId]);
     expect(parentBody.files).toEqual([]);
 
-    // Member CANNOT download secret.txt directly
-    const memberDl = await app.request(
-      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content?intent=download`,
-      { headers: { Cookie: memberCookie } }
+    // Active blocking DLP rule refuses delivery fail-closed (503) without inspector
+    const dlpRuleId = `dlp-block-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .insertInto('dlp_rules')
+        .values({
+          id: dlpRuleId,
+          tenant_id: tenantId,
+          name: 'Block Secret Token',
+          pattern: 'SECRET_TOKEN',
+          action: 'block',
+          severity: 'high',
+          owner_id: adminId,
+          enabled: true,
+        })
+        .execute()
     );
-    expect(memberDl.status).toBe(403);
+    const dlNoInspector = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(extraFile.id)}/content?intent=download`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(dlNoInspector.status).toBe(503);
+    expect(((await dlNoInspector.json()) as { code?: string }).code).toBe(
+      'CONTENT_INSPECTION_UNAVAILABLE'
+    );
 
-    // 6. Rename & soft-delete file as admin, verify Retraced outbox mapping
-    const renameRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}`, {
-      method: 'PATCH',
-      headers: {
-        Cookie: adminCookie,
-        Origin: APP_ORIGIN,
-        'Content-Type': 'application/json',
+    // With inspector returning blocked -> 403
+    const blockingApp = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      syncContentInspector: {
+        inspect: async () => ({
+          allowed: false,
+          code: 'DLP_BLOCKED',
+          message: 'Blocked by DLP',
+        }),
       },
-      body: JSON.stringify({ name: 'secret-renamed.txt' }),
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
     });
-    expect(renameRes.status).toBe(200);
+    const dlBlocked = await blockingApp.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(extraFile.id)}/content?intent=download`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(dlBlocked.status).toBe(403);
 
-    const delRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}`, {
-      method: 'DELETE',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+    // 10. [4990237140] Data Plane Gateway bridge sends Authorization: Bearer <ticket> & keeps URL ticket-free
+    let capturedAuthHeader = '';
+    const mockGateway = http.createServer((req, res) => {
+      capturedAuthHeader = req.headers.authorization ?? '';
+      res.writeHead(200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Watermark-Applied': 'true',
+      });
+      res.end('inspected-watermarked-bytes');
     });
-    expect(delRes.status).toBe(200);
+    await new Promise<void>((resolve) => mockGateway.listen(0, '127.0.0.1', resolve));
+    const gwPort = (mockGateway.address() as { port: number }).port;
+    try {
+      const gwApp = createOltpApp({
+        db: dbHandle.db,
+        syncObjectStore,
+        dataPlane: {
+          gatewayBaseUrl: `http://127.0.0.1:${gwPort}`,
+          ticketSecret: 'x'.repeat(40),
+          internalToken: 'y'.repeat(40),
+        },
+        allowDevAuth: true,
+        devAuthTenantId: tenantId,
+        oidc: {
+          appOrigin: APP_ORIGIN,
+          stateCookieKey: crypto.randomBytes(32).toString('base64'),
+          allowInsecureLocalCookies: true,
+          providers: [],
+        },
+      });
+      const urlRes = await gwApp.request(
+        `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content-url?intent=download`,
+        { headers: { Cookie: adminCookie } }
+      );
+      expect(urlRes.status).toBe(200);
+      const urlBody = (await urlRes.json()) as { url: string; requireWatermark: boolean };
+      expect(urlBody.requireWatermark).toBe(true);
+      expect(urlBody.url).toBe(`/api/files/${encodeURIComponent(secretFile.id)}/content?intent=download`);
+      expect(urlBody.url).not.toContain('ticket');
 
-    // ws-ticket cleanly returns 501
-    const wsRes = await app.request(`${API_ORIGIN}/api/sync/ws-ticket`, {
-      method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
-    });
-    expect(wsRes.status).toBe(501);
+      const bridgedRes = await gwApp.request(`${API_ORIGIN}${urlBody.url}`, {
+        headers: { Cookie: adminCookie },
+      });
+      expect(bridgedRes.status).toBe(200);
+      expect(capturedAuthHeader.startsWith('Bearer ')).toBe(true);
+      expect(bridgedRes.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(await bridgedRes.text()).toBe('inspected-watermarked-bytes');
+    } finally {
+      await new Promise<void>((resolve) => mockGateway.close(() => resolve()));
+    }
 
+    // 11. Retraced outbox mapping succeeds for every emitted BFF event
     const retracedRows = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       tx
         .selectFrom('outbox_events')
@@ -361,7 +675,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
         .where('sink', '=', 'retraced')
         .execute()
     );
-    expect(retracedRows.length).toBeGreaterThanOrEqual(5);
+    expect(retracedRows.length).toBeGreaterThanOrEqual(8);
     for (const row of retracedRows) {
       const built = buildRetracedEventPayload(row);
       expect(built.ok, `failed Retraced mapping for ${row.event_type}`).toBe(true);

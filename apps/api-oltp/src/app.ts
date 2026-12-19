@@ -912,6 +912,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     devAuthTenantId: options.devAuthTenantId,
     auditCapacityPolicy,
     syncObjectStore,
+    syncContentInspector,
     dataPlane,
     readSessionCookie,
     formatCookie,

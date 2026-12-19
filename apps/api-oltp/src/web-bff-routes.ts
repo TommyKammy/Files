@@ -40,9 +40,11 @@ import {
   StaleCursorError,
   type AuthorizedFileItem,
   type AuthorizedFolderItem,
+  type KeysetCursor,
   type OltpAuthUser,
 } from './repositories/authorization-repository.js';
 import { issueDeliveryTicket } from './repositories/delivery-repository.js';
+import { carryForwardFileObjectMappingInTx } from './repositories/draflow-governance-repository.js';
 import {
   createFolder,
   lockTenantFolderHierarchy,
@@ -60,11 +62,13 @@ import {
   commitSyncUpload,
   lockTenantSyncFeed,
   MAX_SYNC_CHUNK_BYTES,
+  type SyncContentInspector,
 } from './repositories/sync-repository.js';
 
 const MAX_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
 const DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
 const SINGLE_UPLOAD_SESSION_TTL_MS = 60 * 60 * 1000;
+const DIR_CURSOR_PREFIX = 'dir1:';
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -112,6 +116,7 @@ export interface WebBffDeps {
   devAuthTenantId?: string;
   auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   syncObjectStore?: SyncObjectStore;
+  syncContentInspector?: SyncContentInspector;
   dataPlane?: {
     gatewayBaseUrl: string;
     ticketSecret: string;
@@ -148,6 +153,72 @@ interface WebSessionContext {
   displayName: string;
   sessionId: string;
   ipAddress: string;
+}
+
+interface DirPaginationCursor {
+  phase: 'folders' | 'files';
+  cursor: string | null;
+}
+
+function encodeDirCursor(value: DirPaginationCursor): string {
+  return `${DIR_CURSOR_PREFIX}${Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')}`;
+}
+
+function decodeDirCursor(raw: string | undefined): {
+  ok: true;
+  phase: 'folders' | 'files';
+  innerCursor: KeysetCursor | null;
+} | {
+  ok: false;
+} {
+  if (!raw) {
+    return { ok: true, phase: 'folders', innerCursor: null };
+  }
+  if (raw.startsWith(DIR_CURSOR_PREFIX)) {
+    try {
+      const parsed = JSON.parse(
+        Buffer.from(raw.slice(DIR_CURSOR_PREFIX.length), 'base64url').toString('utf8')
+      ) as { phase?: unknown; cursor?: unknown };
+      if (parsed.phase !== 'folders' && parsed.phase !== 'files') {
+        return { ok: false };
+      }
+      if (parsed.cursor === null || parsed.cursor === undefined) {
+        return { ok: true, phase: parsed.phase, innerCursor: null };
+      }
+      if (typeof parsed.cursor !== 'string') {
+        return { ok: false };
+      }
+      const inner = decodeKeysetCursor(parsed.cursor);
+      if (!inner) return { ok: false };
+      return { ok: true, phase: parsed.phase, innerCursor: inner };
+    } catch {
+      return { ok: false };
+    }
+  }
+  const legacy = decodeKeysetCursor(raw);
+  if (!legacy) return { ok: false };
+  return { ok: true, phase: 'folders', innerCursor: legacy };
+}
+
+function parseOptionalExpectedVersion(raw: unknown): {
+  ok: true;
+  value?: number;
+} | {
+  ok: false;
+} {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: undefined };
+  }
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw.trim())
+        ? Number.parseInt(raw.trim(), 10)
+        : Number.NaN;
+  if (!Number.isSafeInteger(num) || num < 1) {
+    return { ok: false };
+  }
+  return { ok: true, value: num };
 }
 
 export function resolveAdminCapabilities(user: OltpAuthUser): string[] | undefined {
@@ -434,6 +505,30 @@ async function loadFolderUpdatedAtMap(
   return map;
 }
 
+async function loadFileItemsForAuthorizedList(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  items: AuthorizedFileItem[]
+): Promise<Array<Record<string, unknown>>> {
+  const fileMetaMap = new Map<string, { version: string; updatedAt: Date }>();
+  if (items.length > 0) {
+    const metaRows = await tx
+      .selectFrom('files')
+      .select(['id', 'version', 'updated_at'])
+      .where('tenant_id', '=', tenantId)
+      .where(
+        'id',
+        'in',
+        items.map((f) => f.id)
+      )
+      .execute();
+    for (const m of metaRows) {
+      fileMetaMap.set(m.id, { version: m.version, updatedAt: m.updated_at });
+    }
+  }
+  return items.map((f) => authorizedFileToItem(f, fileMetaMap.get(f.id)));
+}
+
 async function loadFolderBreadcrumbs(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
@@ -472,6 +567,154 @@ async function loadFolderBreadcrumbs(
   return breadcrumbs;
 }
 
+async function projectSyncDeltaEventForWeb(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  row: {
+    seq: string;
+    entity_type: 'folder' | 'file' | 'permission' | 'user';
+    entity_id: string;
+    folder_id: string | null;
+    action: string;
+    payload_json: Record<string, unknown> | null;
+    created_at: Date;
+  }
+): Promise<Record<string, unknown> | null> {
+  const p = row.payload_json ?? {};
+  const createdAtIso = row.created_at.toISOString();
+  let action = row.action;
+  let payload: Record<string, unknown> = { ...p };
+
+  if (row.entity_type === 'folder') {
+    if (row.action === 'folder.created' || row.action === 'folder.create') {
+      action = 'folder.create';
+      const folderRow = await tx
+        .selectFrom('folders')
+        .select([
+          'id',
+          'parent_id',
+          'name',
+          'classification',
+          'is_pinned',
+          'version',
+          'updated_at',
+          'deleted_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', row.entity_id)
+        .executeTakeFirst();
+      if (folderRow && folderRow.deleted_at === null) {
+        const access = await resolveTargetAccess(tx, user, 'folder', folderRow.id);
+        if (access && access.accessMode) {
+          payload = {
+            folder: {
+              id: folderRow.id,
+              parent_id: folderRow.parent_id,
+              name: folderRow.name,
+              classification: folderRow.classification,
+              is_pinned: folderRow.is_pinned ? 1 : 0,
+              version: Number(folderRow.version),
+              updated_at: folderRow.updated_at.toISOString(),
+              effectiveRole: access.effectiveRole ?? undefined,
+              capabilities: access.capabilities,
+              accessMode: access.accessMode,
+            },
+          };
+        }
+      }
+    } else if (row.action === 'folder.updated' || row.action === 'folder.update') {
+      action = 'folder.update';
+      payload = {
+        ...p,
+        ...(typeof p.isPinned === 'boolean' ? { isPinned: p.isPinned ? 1 : 0 } : {}),
+        ...(p.version !== undefined ? { version: Number(p.version) } : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
+    } else if (row.action === 'folder.moved' || row.action === 'folder.move') {
+      action = 'folder.move';
+      payload = {
+        fromParentId: p.fromParentId ?? null,
+        toParentId: p.toParentId ?? p.targetParentId ?? row.folder_id,
+        ...(typeof p.name === 'string' ? { name: p.name } : {}),
+        ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
+        ...(p.version !== undefined ? { version: Number(p.version) } : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
+    } else if (row.action === 'folder.deleted' || row.action === 'folder.soft_delete') {
+      action = 'folder.soft_delete';
+      payload = {};
+    }
+  } else if (row.entity_type === 'file') {
+    if (row.action === 'file.synced') {
+      const fileRow = await tx
+        .selectFrom('files')
+        .select([
+          'id',
+          'folder_id',
+          'name',
+          'extension',
+          'mime_type',
+          'size_bytes',
+          'version',
+          'classification',
+          'updated_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', row.entity_id)
+        .executeTakeFirst();
+      const versionNum = Number(fileRow?.version ?? p.version ?? 1);
+      if (versionNum <= 1) {
+        action = 'file.upload_complete';
+        payload = {
+          folderId: fileRow?.folder_id ?? row.folder_id,
+          name: fileRow?.name ?? p.name ?? 'untitled',
+          extension: fileRow?.extension ?? null,
+          mimeType: fileRow?.mime_type ?? null,
+          sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
+          currentVersionNum: versionNum,
+          metaVersion: versionNum,
+          classification: fileRow?.classification ?? p.classification ?? 'unset',
+          updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
+        };
+      } else {
+        action = 'file.version_finalized';
+        payload = {
+          folderId: fileRow?.folder_id ?? row.folder_id,
+          sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
+          mimeType: fileRow?.mime_type ?? null,
+          currentVersionNum: versionNum,
+          metaVersion: versionNum,
+          updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
+        };
+      }
+    } else if (row.action === 'file.updated' || row.action === 'file.update') {
+      action = 'file.update';
+      payload = {
+        folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
+        ...(typeof p.name === 'string' ? { name: p.name } : {}),
+        ...(p.extension !== undefined ? { extension: p.extension } : {}),
+        ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
+        ...(p.metaVersion !== undefined ? { metaVersion: Number(p.metaVersion) } : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
+    } else if (row.action === 'file.deleted' || row.action === 'file.soft_delete') {
+      action = 'file.soft_delete';
+      payload = {};
+    }
+  }
+
+  return {
+    seq: Number(row.seq),
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    folderId: row.folder_id,
+    targetUserId: row.entity_type === 'user' ? row.entity_id : null,
+    action,
+    payload,
+    createdAt: createdAtIso,
+  };
+}
+
 function sha256Hex(bytes: Uint8Array): string {
   return crypto.createHash('sha256').update(bytes).digest('hex');
 }
@@ -490,7 +733,15 @@ export function registerWebBffRoutes(
   app: Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
   deps: WebBffDeps
 ): void {
-  const { db, boss, oidc, auditCapacityPolicy, syncObjectStore, dataPlane } = deps;
+  const {
+    db,
+    boss,
+    oidc,
+    auditCapacityPolicy,
+    syncObjectStore,
+    syncContentInspector,
+    dataPlane,
+  } = deps;
 
   const isDevAuthAllowed = (reqUrl: string): boolean =>
     Boolean(
@@ -827,7 +1078,12 @@ export function registerWebBffRoutes(
         const isSelfUserEvent = row.entity_type === 'user' && row.entity_id === user.id;
         let visible = isSelfUserEvent;
         if (!visible && (row.entity_type === 'folder' || row.entity_type === 'file')) {
-          if (row.action.endsWith('.deleted') || row.action.endsWith('.moved')) {
+          if (
+            row.action.endsWith('.deleted') ||
+            row.action.endsWith('.soft_delete') ||
+            row.action.endsWith('.moved') ||
+            row.action.endsWith('.move')
+          ) {
             visible = false;
             if (row.folder_id) {
               const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
@@ -839,16 +1095,8 @@ export function registerWebBffRoutes(
           }
         }
         if (!visible) continue;
-        changes.push({
-          seq: Number(row.seq),
-          entityType: row.entity_type,
-          entityId: row.entity_id,
-          folderId: row.folder_id,
-          targetUserId: row.entity_type === 'user' ? row.entity_id : null,
-          action: row.action,
-          payload: row.payload_json ?? null,
-          createdAt: row.created_at.toISOString(),
-        });
+        const projected = await projectSyncDeltaEventForWeb(tx, user, row);
+        if (projected) changes.push(projected);
       }
 
       return {
@@ -906,7 +1154,7 @@ export function registerWebBffRoutes(
           folders: list.items.map((f) =>
             toFolderSummary(f, updatedMap.get(f.id) ?? new Date().toISOString())
           ),
-          capabilities: ['folder.create'],
+          capabilities: isTenantAdmin(user) ? ['folder.create'] : [],
           nextCursor: list.nextCursor,
         };
       });
@@ -973,9 +1221,8 @@ export function registerWebBffRoutes(
     const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10);
     const limit = Number.isSafeInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
 
-    const rawCursor = c.req.query('cursor');
-    const cursor = decodeKeysetCursor(rawCursor);
-    if (rawCursor && !cursor) {
+    const decodedCursor = decodeDirCursor(c.req.query('cursor'));
+    if (!decodedCursor.ok) {
       return c.json({ error: 'Invalid cursor', code: 'INVALID_CURSOR' }, 400);
     }
 
@@ -1010,44 +1257,72 @@ export function registerWebBffRoutes(
           .executeTakeFirst();
         if (!folderDbRow) return null;
 
-        const childFoldersList = await listAuthorizedFolders(tx, user, {
-          parentId: folderId,
-          limit,
-          cursor,
-        });
-        const folderUpdatedMap = await loadFolderUpdatedAtMap(
-          tx,
-          user.tenantId,
-          childFoldersList.items.map((f) => f.id)
-        );
-        const folders = childFoldersList.items.map((f) =>
-          toFolderSummary(f, folderUpdatedMap.get(f.id) ?? new Date().toISOString())
-        );
-
+        let folders: Array<Record<string, unknown>> = [];
         let files: Array<Record<string, unknown>> = [];
-        // Path-only traversal MUST NEVER leak file listings inside intermediate folders.
-        if (access.accessMode === 'full') {
+        let nextCursor: string | null = null;
+
+        if (decodedCursor.phase === 'folders') {
+          const childFoldersList = await listAuthorizedFolders(tx, user, {
+            parentId: folderId,
+            limit,
+            cursor: decodedCursor.innerCursor,
+          });
+          const folderUpdatedMap = await loadFolderUpdatedAtMap(
+            tx,
+            user.tenantId,
+            childFoldersList.items.map((f) => f.id)
+          );
+          folders = childFoldersList.items.map((f) =>
+            toFolderSummary(f, folderUpdatedMap.get(f.id) ?? new Date().toISOString())
+          );
+
+          if (childFoldersList.nextCursor !== null) {
+            nextCursor = encodeDirCursor({
+              phase: 'folders',
+              cursor: childFoldersList.nextCursor,
+            });
+          } else if (access.accessMode === 'full') {
+            // Folder phase finished; fill remaining page slots with files (or probe 1 file).
+            const remaining = limit - folders.length;
+            if (remaining > 0) {
+              const filesList = await listAndSearchAuthorizedFiles(tx, user, {
+                folderId,
+                limit: remaining,
+              });
+              files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
+              if (filesList.nextCursor !== null) {
+                nextCursor = encodeDirCursor({
+                  phase: 'files',
+                  cursor: filesList.nextCursor,
+                });
+              }
+            } else {
+              const probe = await listAndSearchAuthorizedFiles(tx, user, {
+                folderId,
+                limit: 1,
+              });
+              if (probe.items.length > 0) {
+                nextCursor = encodeDirCursor({
+                  phase: 'files',
+                  cursor: null,
+                });
+              }
+            }
+          }
+        } else if (access.accessMode === 'full') {
+          // Path-only traversal MUST NEVER leak file listings inside intermediate folders.
           const filesList = await listAndSearchAuthorizedFiles(tx, user, {
             folderId,
             limit,
+            cursor: decodedCursor.innerCursor,
           });
-          const fileMetaMap = new Map<string, { version: string; updatedAt: Date }>();
-          if (filesList.items.length > 0) {
-            const metaRows = await tx
-              .selectFrom('files')
-              .select(['id', 'version', 'updated_at'])
-              .where('tenant_id', '=', user.tenantId)
-              .where(
-                'id',
-                'in',
-                filesList.items.map((f) => f.id)
-              )
-              .execute();
-            for (const m of metaRows) {
-              fileMetaMap.set(m.id, { version: m.version, updatedAt: m.updated_at });
-            }
+          files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
+          if (filesList.nextCursor !== null) {
+            nextCursor = encodeDirCursor({
+              phase: 'files',
+              cursor: filesList.nextCursor,
+            });
           }
-          files = filesList.items.map((f) => authorizedFileToItem(f, fileMetaMap.get(f.id)));
         }
 
         const breadcrumbs = includeBreadcrumbs
@@ -1072,7 +1347,7 @@ export function registerWebBffRoutes(
           capabilities: access.capabilities,
           folders,
           files,
-          nextCursor: childFoldersList.nextCursor,
+          nextCursor,
           ...(breadcrumbs ? { breadcrumbs } : {}),
         };
       });
@@ -1128,7 +1403,15 @@ export function registerWebBffRoutes(
 
     try {
       const created = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        if (parentId !== null) {
+        if (parentId === null) {
+          if (!isTenantAdmin(user)) {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Only tenant administrators can create root folders'
+            );
+          }
+        } else {
           const access = await resolveTargetAccess(tx, user, 'folder', parentId);
           if (!access || !access.exists || access.deletedAt !== null) {
             throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
@@ -1203,18 +1486,40 @@ export function registerWebBffRoutes(
       name?: unknown;
       classification?: unknown;
       isPinned?: unknown;
+      expectedVersion?: unknown;
     } | null;
     if (!body || typeof body !== 'object') {
       return c.json({ error: 'Invalid payload', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
     }
 
     try {
       const updated = await withTenantTransaction(db, user.tenantId, async (tx) => {
         await lockTenantFolderHierarchy(tx, user.tenantId);
+        const existing = await tx
+          .selectFrom('folders')
+          .select(['id', 'parent_id', 'version', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!existing || existing.deleted_at !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+        }
         const access = await resolveTargetAccess(tx, user, 'folder', folderId);
         if (!access || !access.exists || access.deletedAt !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(existing.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        }
+
         const patchValues: Record<string, unknown> = {
           updated_at: new Date(),
           version: sql<string>`version + 1`,
@@ -1281,7 +1586,13 @@ export function registerWebBffRoutes(
             entity_id: row.id,
             folder_id: row.parent_id,
             action: 'folder.updated',
-            payload_json: { name: row.name, classification: row.classification },
+            payload_json: {
+              name: row.name,
+              classification: row.classification,
+              isPinned: row.is_pinned ? 1 : 0,
+              version: Number(row.version),
+              updatedAt: row.updated_at.toISOString(),
+            },
           })
           .execute();
         await recordWebBffAuditAndOutboxInTx(tx, deps, {
@@ -1343,11 +1654,23 @@ export function registerWebBffRoutes(
     if (targetParentId === undefined) {
       return c.json({ error: 'Invalid targetParentId', code: 'INVALID_REQUEST' }, 400);
     }
+    const parsedVersion = parseOptionalExpectedVersion(body?.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() || `web-mv-${crypto.randomUUID()}`;
 
     try {
       const moved = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const before = await tx
+          .selectFrom('folders')
+          .select(['id', 'parent_id'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .executeTakeFirst();
+        const fromParentId = before?.parent_id ?? null;
+
         const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
         if (
           !srcAccess ||
@@ -1379,10 +1702,7 @@ export function registerWebBffRoutes(
             actorIp: ipAddress,
             folderId,
             targetParentId,
-            expectedVersion:
-              body?.expectedVersion !== undefined && Number.isSafeInteger(Number(body.expectedVersion))
-                ? Number(body.expectedVersion)
-                : undefined,
+            expectedVersion: parsedVersion.value,
             idempotencyKey,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -1412,7 +1732,14 @@ export function registerWebBffRoutes(
             entity_id: row.id,
             folder_id: row.parent_id,
             action: 'folder.moved',
-            payload_json: { targetParentId: row.parent_id },
+            payload_json: {
+              fromParentId,
+              toParentId: row.parent_id,
+              name: row.name,
+              classification: row.classification,
+              version: Number(row.version),
+              updatedAt: row.updated_at.toISOString(),
+            },
           })
           .execute();
         return {
@@ -1444,15 +1771,25 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
     const folderId = c.req.param('folderId');
+    const body = (await c.req.json().catch(() => null)) as {
+      expectedVersion?: unknown;
+    } | null;
+    const parsedVersion = parseOptionalExpectedVersion(
+      c.req.query('expectedVersion') ?? body?.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
 
     try {
       const deleted = await withTenantTransaction(db, user.tenantId, async (tx) => {
         await lockTenantFolderHierarchy(tx, user.tenantId);
         const row = await tx
           .selectFrom('folders')
-          .select(['id', 'parent_id', 'classification', 'deleted_at'])
+          .select(['id', 'parent_id', 'classification', 'version', 'deleted_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', folderId)
+          .forUpdate()
           .executeTakeFirst();
         if (!row || row.deleted_at !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
@@ -1462,14 +1799,21 @@ export function registerWebBffRoutes(
         if (!access || access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
           throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
         }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(row.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        }
 
         const now = new Date();
-        await tx
+        const updated = await tx
           .updateTable('folders')
           .set({ deleted_at: now, updated_at: now, version: sql<string>`version + 1` })
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', folderId)
-          .execute();
+          .returning('version')
+          .executeTakeFirstOrThrow();
         await lockTenantSyncFeed(tx, user.tenantId);
         await tx
           .insertInto('sync_changes')
@@ -1495,7 +1839,7 @@ export function registerWebBffRoutes(
           status: 'allowed',
           metadata: {},
         });
-        return { ok: true, id: row.id };
+        return { ok: true, id: row.id, deletedAt: now.toISOString(), version: Number(updated.version) };
       });
       return c.json(deleted, 200);
     } catch (err) {
@@ -1542,9 +1886,11 @@ export function registerWebBffRoutes(
         : 'application/octet-stream';
     const sizeBytes = Number(body?.sizeBytes);
     const conflictPolicy =
-      body?.conflictPolicy === 'rename' || body?.conflictPolicy === 'overwrite'
-        ? body.conflictPolicy
-        : 'fail';
+      body?.conflictPolicy === 'rename'
+        ? 'rename'
+        : body?.conflictPolicy === 'overwrite' || body?.conflictPolicy === 'new_version'
+          ? 'new_version'
+          : 'fail';
 
     if (!folderId || !fileName) {
       return c.json({ error: 'folderId and valid fileName are required', code: 'INVALID_REQUEST' }, 400);
@@ -1566,16 +1912,13 @@ export function registerWebBffRoutes(
         if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) {
           throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
         }
+        // Preserve non-linear 8-role capability model: uploader / previewer_uploader
+        // hold item.upload_new (and optionally item.upload_version) WITHOUT item.download.
         if (
           folderAccess.accessMode !== 'full' ||
-          !can(folderAccess.capabilities, 'item.upload_new') ||
-          !can(folderAccess.capabilities, 'item.download')
+          !can(folderAccess.capabilities, 'item.upload_new')
         ) {
-          throw new OltpDomainError(
-            'FORBIDDEN',
-            403,
-            'Forbidden: item.upload_new and item.download capabilities required'
-          );
+          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
         }
 
         let resolvedName = fileName;
@@ -1592,7 +1935,7 @@ export function registerWebBffRoutes(
           .executeTakeFirst();
 
         if (existing) {
-          if (conflictPolicy === 'overwrite') {
+          if (conflictPolicy === 'new_version') {
             if (!can(folderAccess.capabilities, 'item.upload_version')) {
               throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
             }
@@ -1707,8 +2050,7 @@ export function registerWebBffRoutes(
           !folderAccess.exists ||
           folderAccess.deletedAt !== null ||
           folderAccess.accessMode !== 'full' ||
-          !can(folderAccess.capabilities, requiredCap) ||
-          !can(folderAccess.capabilities, 'item.download')
+          !can(folderAccess.capabilities, requiredCap)
         ) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Upload permission revoked');
         }
@@ -1790,6 +2132,7 @@ export function registerWebBffRoutes(
           correlationId: c.get('correlationId'),
           actorIp: ipAddress,
           auditCapacityPolicy,
+          requireDownloadCapability: false,
         });
         cleanupSessionKey = outcome.cleanupSessionKey;
         if (outcome.result.status !== 'committed') {
@@ -1847,7 +2190,7 @@ export function registerWebBffRoutes(
   app.get('/api/files/:fileId/content-url', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const { user, ipAddress } = auth.session;
+    const { user } = auth.session;
     const fileId = c.req.param('fileId');
     const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
 
@@ -1875,41 +2218,17 @@ export function registerWebBffRoutes(
           .select('require_watermark_confidential')
           .where('tenant_id', '=', user.tenantId)
           .executeTakeFirst();
+        const canDownload = can(access.capabilities, 'item.download');
         const requireWatermark =
-          fileRow.classification === 'confidential' &&
-          Boolean(policyRow?.require_watermark_confidential ?? true);
+          (intent === 'preview' && !canDownload) ||
+          (fileRow.classification === 'confidential' &&
+            Boolean(policyRow?.require_watermark_confidential ?? true));
         const watermarkText = requireWatermark
           ? `${user.email} • ${new Date().toISOString().slice(0, 10)}`
           : null;
 
-        if (dataPlane) {
-          const ticket = await issueDeliveryTicket(
-            tx,
-            user,
-            {
-              fileId,
-              intent,
-              gatewayBaseUrl: dataPlane.gatewayBaseUrl,
-              ticketSecret: dataPlane.ticketSecret,
-              ttlSeconds: dataPlane.ticketTtlSeconds,
-              actorIp: ipAddress,
-              correlationId: c.get('correlationId'),
-              auditCapacityPolicy,
-            },
-            boss
-          );
-          if ('denied' in ticket) {
-            throw new OltpDomainError(ticket.code, ticket.status, ticket.message);
-          }
-          return {
-            url: ticket.gatewayUrl,
-            expiresAt: ticket.expiresAt,
-            disposition: intent === 'download' ? 'attachment' : 'inline',
-            requireWatermark,
-            watermarkText,
-          };
-        }
-
+        // Always return a same-origin BFF bridge URL so delivery tickets are NEVER placed in URLs
+        // and the browser sends cookie auth seamlessly whether or not Data Plane Gateway is enabled.
         return {
           url: `/api/files/${encodeURIComponent(fileId)}/content?intent=${intent}`,
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -1934,14 +2253,106 @@ export function registerWebBffRoutes(
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
+
+    // When Data Plane Gateway is configured, bridge the HMAC ticket via Authorization: Bearer
+    // server-side (never exposing the ticket in any URL) and stream inspected/watermarked bytes back.
+    if (dataPlane) {
+      try {
+        const ticketResult = await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const fileRow = await tx
+            .selectFrom('files')
+            .select(['name', 'mime_type'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', fileId)
+            .executeTakeFirst();
+          const issued = await issueDeliveryTicket(
+            tx,
+            user,
+            {
+              fileId,
+              intent,
+              gatewayBaseUrl: dataPlane.gatewayBaseUrl,
+              ticketSecret: dataPlane.ticketSecret,
+              ttlSeconds: dataPlane.ticketTtlSeconds,
+              actorIp: ipAddress,
+              correlationId: c.get('correlationId'),
+              auditCapacityPolicy,
+            },
+            boss
+          );
+          if ('denied' in issued) {
+            throw new OltpDomainError(issued.code, issued.status, issued.message);
+          }
+          return {
+            issued,
+            fileName: fileRow?.name ?? 'download',
+            mimeType: fileRow?.mime_type || 'application/octet-stream',
+          };
+        });
+
+        const gatewayRes = await fetch(ticketResult.issued.gatewayUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${ticketResult.issued.ticket}`,
+          },
+          redirect: 'manual',
+        });
+        if (gatewayRes.status >= 300 && gatewayRes.status < 400) {
+          return c.json(
+            { error: 'Unexpected redirect from data plane gateway', code: 'GATEWAY_ERROR' },
+            502
+          );
+        }
+        if (!gatewayRes.ok) {
+          const errText = await gatewayRes.text().catch(() => '');
+          let errBody: Record<string, unknown> = {
+            error: 'Data plane delivery refused',
+            code: 'GATEWAY_DELIVERY_REFUSED',
+          };
+          try {
+            const parsed = JSON.parse(errText) as Record<string, unknown>;
+            if (typeof parsed.error === 'string' || typeof parsed.code === 'string') {
+              errBody = parsed;
+            }
+          } catch {
+            // keep default error body
+          }
+          return c.json(errBody, gatewayRes.status as 400 | 401 | 403 | 404 | 409 | 422 | 502 | 503);
+        }
+        const disposition = intent === 'download' ? 'attachment' : 'inline';
+        const resHeaders = new Headers({
+          'Content-Type': gatewayRes.headers.get('content-type') || ticketResult.mimeType,
+          'Content-Disposition':
+            gatewayRes.headers.get('content-disposition') ||
+            formatContentDisposition(disposition, ticketResult.fileName),
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'private, no-store',
+        });
+        const contentLen = gatewayRes.headers.get('content-length');
+        if (contentLen) resHeaders.set('Content-Length', contentLen);
+        return new Response(gatewayRes.body, { status: 200, headers: resHeaders });
+      } catch (err) {
+        if (err instanceof OltpDomainError) {
+          return c.json(
+            { error: err.message, code: err.code },
+            err.status as 400 | 403 | 404 | 409 | 502 | 503
+          );
+        }
+        return c.json(
+          { error: 'Failed to reach data plane gateway', code: 'GATEWAY_UNAVAILABLE' },
+          502
+        );
+      }
+    }
+
     if (!syncObjectStore) {
       return c.json(
         { error: 'Object store is not configured', code: 'OBJECT_STORE_UNCONFIGURED' },
         503
       );
     }
-    const fileId = c.req.param('fileId');
-    const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
 
     try {
       const delivery = await withTenantTransaction(db, user.tenantId, async (tx) => {
@@ -1972,6 +2383,58 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
         }
 
+        // Fail-closed: never serve unwatermarked bytes when server-side watermarking is required.
+        const policyRow = await tx
+          .selectFrom('tenant_policies')
+          .select('require_watermark_confidential')
+          .where('tenant_id', '=', user.tenantId)
+          .executeTakeFirst();
+        const requireWatermarkConfidential = policyRow?.require_watermark_confidential ?? true;
+        const canDownload = can(access.capabilities, 'item.download');
+        const watermarkRequired =
+          (intent === 'preview' && !canDownload) ||
+          (requireWatermarkConfidential && fileRow.classification === 'confidential');
+        if (watermarkRequired) {
+          throw new OltpDomainError(
+            'WATERMARK_GATEWAY_REQUIRED',
+            503,
+            'Server-side watermarking requires Data Plane Gateway; delivery refused fail-closed'
+          );
+        }
+
+        // Derive required content inspection policy identically to `downloadSyncChunk` / gateway.
+        const activeDlpRows = await tx
+          .selectFrom('dlp_rules')
+          .select(['id', 'name', 'pattern', 'action'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('enabled', '=', true)
+          .where('deleted_at', 'is', null)
+          .execute();
+        const hasBlockingCustomRule = activeDlpRows.some(
+          (r) => r.action === 'block' || r.action === 'quarantine'
+        );
+        const requiresInspection = fileRow.classification === 'confidential' || hasBlockingCustomRule;
+
+        if (requiresInspection) {
+          for (const rule of activeDlpRows) {
+            const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
+            if (isBlocking && (rule.pattern.trim().length === 0 || rule.pattern.length > 120)) {
+              throw new OltpDomainError(
+                'UNSUPPORTED_DLP_RULE',
+                422,
+                'Active blocking DLP rule cannot be enforced during delivery'
+              );
+            }
+          }
+          if (!syncContentInspector) {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Required content inspection is not configured; delivery refused fail-closed'
+            );
+          }
+        }
+
         const objRow = await tx
           .selectFrom('file_objects')
           .select(['object_key', 'content_sha256', 'size_bytes'])
@@ -1990,6 +2453,37 @@ export function registerWebBffRoutes(
         }
         if (!hexEqualConstantTime(sha256Hex(bytes), objRow.content_sha256)) {
           throw new OltpDomainError('INTEGRITY_ERROR', 502, 'Stored file checksum mismatch');
+        }
+
+        if (requiresInspection && syncContentInspector) {
+          let verdict: { allowed: boolean; code?: string; message?: string };
+          try {
+            verdict = await syncContentInspector.inspect({
+              tenantId: user.tenantId,
+              fileId: fileRow.id,
+              fileVersion: String(fileRow.version),
+              fileName: fileRow.name,
+              mimeType: fileRow.mime_type,
+              classification: fileRow.classification,
+              objectKey: objRow.object_key,
+              expectedSha256: objRow.content_sha256,
+              bytes,
+              dlpRules: activeDlpRows,
+            });
+          } catch {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Required content inspection failed; delivery refused fail-closed'
+            );
+          }
+          if (!verdict.allowed) {
+            throw new OltpDomainError(
+              verdict.code ?? 'DLP_BLOCKED',
+              403,
+              verdict.message ?? 'File blocked by required content inspection policy'
+            );
+          }
         }
 
         await recordWebBffAuditAndOutboxInTx(tx, deps, {
@@ -2031,7 +2525,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 502
+          err.status as 400 | 403 | 404 | 409 | 422 | 502 | 503
         );
       }
       throw err;
@@ -2095,14 +2589,31 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
     const fileId = c.req.param('fileId');
-    const body = (await c.req.json().catch(() => null)) as { name?: unknown } | null;
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      expectedVersion?: unknown;
+    } | null;
     const nextName = validateSafeItemName(body?.name);
     if (!nextName) {
       return c.json({ error: 'Valid file name is required', code: 'INVALID_NAME' }, 400);
     }
+    const parsedVersion = parseOptionalExpectedVersion(body?.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
 
     try {
       const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const existing = await tx
+          .selectFrom('files')
+          .select(['id', 'version', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!existing || existing.deleted_at !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
         const access = await resolveTargetAccess(tx, user, 'file', fileId);
         if (!access || !access.exists || access.deletedAt !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
@@ -2110,6 +2621,13 @@ export function registerWebBffRoutes(
         if (access.accessMode !== 'full' || !can(access.capabilities, 'item.rename')) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.rename required');
         }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(existing.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
+        }
+
         const now = new Date();
         const row = await tx
           .updateTable('files')
@@ -2137,6 +2655,16 @@ export function registerWebBffRoutes(
           ])
           .executeTakeFirstOrThrow();
 
+        // Preserve current content-object binding so downloads and sync listings stay valid.
+        await carryForwardFileObjectMappingInTx(
+          tx,
+          user.tenantId,
+          row.id,
+          String(existing.version),
+          String(row.version),
+          user.id
+        );
+
         await lockTenantSyncFeed(tx, user.tenantId);
         await tx
           .insertInto('sync_changes')
@@ -2146,7 +2674,14 @@ export function registerWebBffRoutes(
             entity_id: row.id,
             folder_id: row.folder_id,
             action: 'file.updated',
-            payload_json: { name: row.name },
+            payload_json: {
+              folderId: row.folder_id,
+              name: row.name,
+              extension: row.extension,
+              classification: row.classification,
+              metaVersion: Number(row.version),
+              updatedAt: row.updated_at.toISOString(),
+            },
           })
           .execute();
         await recordWebBffAuditAndOutboxInTx(tx, deps, {
@@ -2186,14 +2721,24 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
     const fileId = c.req.param('fileId');
+    const body = (await c.req.json().catch(() => null)) as {
+      expectedVersion?: unknown;
+    } | null;
+    const parsedVersion = parseOptionalExpectedVersion(
+      c.req.query('expectedVersion') ?? body?.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
 
     try {
       const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const row = await tx
           .selectFrom('files')
-          .select(['id', 'folder_id', 'classification', 'deleted_at'])
+          .select(['id', 'folder_id', 'classification', 'version', 'deleted_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', fileId)
+          .forUpdate()
           .executeTakeFirst();
         if (!row || row.deleted_at !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
@@ -2201,6 +2746,12 @@ export function registerWebBffRoutes(
         const access = await resolveTargetAccess(tx, user, 'file', fileId);
         if (!access || access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.delete required');
+        }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(row.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
         }
         const now = new Date();
         await tx
