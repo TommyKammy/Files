@@ -1771,13 +1771,29 @@ export function registerWebBffRoutes(
     if (!parsedVersion.ok) {
       return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
     }
+    if (body.isPinned !== undefined && typeof body.isPinned !== 'boolean') {
+      return c.json({ error: 'Invalid isPinned', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      body.name === undefined &&
+      body.classification === undefined &&
+      body.isPinned === undefined
+    ) {
+      return c.json(
+        {
+          error: 'At least one updatable field (name, classification, isPinned) is required',
+          code: 'INVALID_REQUEST',
+        },
+        400
+      );
+    }
 
     try {
       const updated = await withTenantTransaction(db, user.tenantId, async (tx) => {
         await lockTenantFolderHierarchy(tx, user.tenantId);
         const existing = await tx
           .selectFrom('folders')
-          .select(['id', 'parent_id', 'classification', 'version', 'deleted_at'])
+          .select(['id', 'parent_id', 'name', 'classification', 'version', 'deleted_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', folderId)
           .forUpdate()
@@ -1786,22 +1802,29 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
         const access = await resolveTargetAccess(tx, user, 'folder', folderId);
-        if (!access || !access.exists || access.deletedAt !== null) {
+        if (
+          !access ||
+          !access.exists ||
+          access.deletedAt !== null ||
+          access.accessMode === null
+        ) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
-        if (
-          parsedVersion.value !== undefined &&
-          Number(existing.version) !== parsedVersion.value
-        ) {
-          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        if (access.accessMode !== 'full') {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Forbidden: folder write access required'
+          );
         }
 
         const patchValues: Record<string, unknown> = {
           updated_at: new Date(),
           version: sql<string>`version + 1`,
         };
+        let shouldBumpAuthzEpoch = false;
         if (body.name !== undefined) {
-          if (access.accessMode !== 'full' || !can(access.capabilities, 'folder.rename')) {
+          if (!can(access.capabilities, 'folder.rename')) {
             throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
           }
           const nextName = validateSafeItemName(body.name);
@@ -1809,13 +1832,13 @@ export function registerWebBffRoutes(
             throw new OltpDomainError('INVALID_NAME', 400, 'Invalid folder name');
           }
           patchValues.name = nextName;
+          if (nextName !== existing.name) {
+            shouldBumpAuthzEpoch = true;
+          }
         }
         let nextClassification: ClassificationLabel | undefined;
         if (body.classification !== undefined) {
-          if (
-            access.accessMode !== 'full' ||
-            !can(access.capabilities, 'classification.edit')
-          ) {
+          if (!can(access.capabilities, 'classification.edit')) {
             throw new OltpDomainError(
               'FORBIDDEN',
               403,
@@ -1829,6 +1852,22 @@ export function registerWebBffRoutes(
             throw new OltpDomainError('INVALID_REQUEST', 400, 'Invalid classification');
           }
           nextClassification = body.classification as ClassificationLabel;
+        }
+        if (body.isPinned !== undefined) {
+          if (!can(access.capabilities, 'folder.rename')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
+          }
+          patchValues.is_pinned = body.isPinned;
+        }
+
+        if (
+          parsedVersion.value !== undefined &&
+          Number(existing.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        }
+
+        if (nextClassification !== undefined) {
           if (existing.parent_id !== null) {
             const ancestorRows = await tx
               .selectFrom('folder_closures as fc')
@@ -1857,12 +1896,6 @@ export function registerWebBffRoutes(
             }
           }
           patchValues.classification = nextClassification;
-        }
-        if (typeof body.isPinned === 'boolean') {
-          if (access.accessMode !== 'full' || !can(access.capabilities, 'folder.rename')) {
-            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
-          }
-          patchValues.is_pinned = body.isPinned;
         }
 
         let row: {
@@ -1972,15 +2005,19 @@ export function registerWebBffRoutes(
           }
 
           if (raisedFolders.rows.length > 0 || raisedFiles.rows.length > 0) {
-            await tx
-              .updateTable('tenants')
-              .set({
-                authz_epoch: sql<string>`authz_epoch + 1`,
-                updated_at: new Date(),
-              })
-              .where('id', '=', user.tenantId)
-              .execute();
+            shouldBumpAuthzEpoch = true;
           }
+        }
+
+        if (shouldBumpAuthzEpoch) {
+          await tx
+            .updateTable('tenants')
+            .set({
+              authz_epoch: sql<string>`authz_epoch + 1`,
+              updated_at: new Date(),
+            })
+            .where('id', '=', user.tenantId)
+            .execute();
         }
 
         await lockTenantSyncFeed(tx, user.tenantId);

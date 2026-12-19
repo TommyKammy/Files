@@ -2115,4 +2115,115 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(delOkRes.status).toBe(200);
   });
+
+  it('Round 8 regressions: folder PATCH rejects empty/unauthorized requests and bumps authz_epoch on rename', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginAs = async (userId: string): Promise<string> => {
+      const res = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(res.status).toBe(200);
+      const token = extractCookie(res, 'files_session_local');
+      return `files_session_local=${encodeURIComponent(token!)}`;
+    };
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+    const uploaderCookie = await loginAs(uploaderId);
+
+    const r8FolderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `R8Orig-${suffix}` }),
+    });
+    expect(r8FolderRes.status).toBe(201);
+    const r8Folder = ((await r8FolderRes.json()) as { folder: { id: string; version: number } })
+      .folder;
+
+    // [4990475875] Empty PATCH returns 400 and leaves version unchanged
+    const emptyPatchRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(r8Folder.id)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }
+    );
+    expect(emptyPatchRes.status).toBe(400);
+    expect(((await emptyPatchRes.json()) as { code?: string }).code).toBe('INVALID_REQUEST');
+
+    // [4990475875] User with no access receives 404 without mutating version or leaking metadata
+    const noAccessPatchRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(r8Folder.id)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: uploaderCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `Leak-${suffix}` }),
+      }
+    );
+    expect(noAccessPatchRes.status).toBe(404);
+
+    // [4990475875] Viewer on childFolderId cannot PATCH (403 even with stale expectedVersion)
+    const viewerPatchRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(childFolderId)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `NoRename-${suffix}`, expectedVersion: 999 }),
+      }
+    );
+    expect(viewerPatchRes.status).toBe(403);
+
+    const versionAfterDenied = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('folders')
+        .select(['version', 'name'])
+        .where('tenant_id', '=', tenantId)
+        .where('id', '=', r8Folder.id)
+        .executeTakeFirstOrThrow()
+    );
+    expect(Number(versionAfterDenied.version)).toBe(r8Folder.version);
+    expect(versionAfterDenied.name).toBe(`R8Orig-${suffix}`);
+
+    // [4990475877] Renaming a folder bumps tenants.authz_epoch atomically for native sync invalidation
+    const epochBeforeRename = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('tenants')
+        .select('authz_epoch')
+        .where('id', '=', tenantId)
+        .executeTakeFirstOrThrow()
+    );
+    const renameOkRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(r8Folder.id)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `R8Renamed-${suffix}` }),
+      }
+    );
+    expect(renameOkRes.status).toBe(200);
+    const epochAfterRename = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('tenants')
+        .select('authz_epoch')
+        .where('id', '=', tenantId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(BigInt(epochAfterRename.authz_epoch)).toBeGreaterThan(
+      BigInt(epochBeforeRename.authz_epoch)
+    );
+  });
 });
