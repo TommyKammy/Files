@@ -507,6 +507,7 @@ export async function listAuthorizedFolders(
     subtreeAncestorId?: string;
     classification?: ClassificationLabel;
     query?: string;
+    queryTerms?: string[];
     updatedFrom?: string;
     updatedTo?: string;
     fullAccessOnly?: boolean;
@@ -563,9 +564,20 @@ export async function listAuthorizedFolders(
     ? sql`f.classification = ${options.classification}`
     : sql`TRUE`;
   const trimmedQuery = options?.query?.trim() ?? '';
-  const queryFilter = trimmedQuery
-    ? sql`f.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
-    : sql`TRUE`;
+  const cleanFolderTerms = (options?.queryTerms ?? [])
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  const queryFilter =
+    cleanFolderTerms.length > 0
+      ? sql.join(
+          cleanFolderTerms.map(
+            (term) => sql`f.name ILIKE ${`%${escapeLikePattern(term)}%`} ESCAPE ${'\\'}`
+          ),
+          sql` AND `
+        )
+      : trimmedQuery
+        ? sql`f.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+        : sql`TRUE`;
   const updatedFromFilter = options?.updatedFrom
     ? sql`f.updated_at >= ${options.updatedFrom}::timestamptz`
     : sql`TRUE`;
@@ -752,6 +764,7 @@ export async function listAndSearchAuthorizedFiles(
     subtreeAncestorId?: string;
     classification?: ClassificationLabel;
     query?: string;
+    queryTerms?: string[];
     extension?: string;
     updatedFrom?: string;
     updatedTo?: string;
@@ -804,9 +817,20 @@ export async function listAndSearchAuthorizedFiles(
     ? sql`fl.classification = ${options.classification}`
     : sql`TRUE`;
   const trimmedQuery = options?.query?.trim() ?? '';
-  const queryFilter = trimmedQuery
-    ? sql`fl.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
-    : sql`TRUE`;
+  const cleanFileTerms = (options?.queryTerms ?? [])
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  const queryFilter =
+    cleanFileTerms.length > 0
+      ? sql.join(
+          cleanFileTerms.map(
+            (term) => sql`fl.name ILIKE ${`%${escapeLikePattern(term)}%`} ESCAPE ${'\\'}`
+          ),
+          sql` AND `
+        )
+      : trimmedQuery
+        ? sql`fl.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+        : sql`TRUE`;
   const extFilter = options?.extension
     ? sql`lower(fl.extension) = ${options.extension}`
     : sql`TRUE`;

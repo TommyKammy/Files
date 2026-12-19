@@ -3126,6 +3126,7 @@ export function registerWebBffRoutes(
 
     try {
       const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
         const existing = await tx
           .selectFrom('files')
           .select(['id', 'version', 'deleted_at'])
@@ -3278,6 +3279,7 @@ export function registerWebBffRoutes(
 
     try {
       const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
         const row = await tx
           .selectFrom('files')
           .select(['id', 'folder_id', 'classification', 'version', 'deleted_at'])
@@ -3289,7 +3291,10 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
         const access = await resolveTargetAccess(tx, user, 'file', fileId);
-        if (!access || access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.delete required');
         }
         if (
@@ -3373,6 +3378,31 @@ export function registerWebBffRoutes(
     return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
   };
 
+  const parseSearchQuery = (
+    rawQuery: string
+  ): { classificationFilter: ClassificationLabel | null; textTerms: string[] } => {
+    let classificationFilter: ClassificationLabel | null = null;
+    const textTerms: string[] = [];
+    for (const rawPart of rawQuery.trim().split(/\s+/)) {
+      if (!rawPart) continue;
+      const isMatch = rawPart.match(/^is:(confidential|unset|internal|public)$/i);
+      if (isMatch) {
+        const label = isMatch[1]!.toLowerCase() as ClassificationLabel;
+        if (VALID_CLASSIFICATIONS.has(label)) {
+          classificationFilter = label;
+        }
+        continue;
+      }
+      if (rawPart.length <= 64) {
+        textTerms.push(rawPart);
+      }
+    }
+    return {
+      classificationFilter,
+      textTerms: [...new Set(textTerms)].slice(0, 8),
+    };
+  };
+
   app.get('/api/search', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
@@ -3389,6 +3419,9 @@ export function registerWebBffRoutes(
       classification = rawClass as ClassificationLabel;
     }
     const rawFolderId = c.req.query('folderId')?.trim() || undefined;
+    const parsedQuery = parseSearchQuery(query);
+    const effectiveClassification = classification ?? parsedQuery.classificationFilter ?? undefined;
+    const queryTerms = parsedQuery.textTerms.length > 0 ? parsedQuery.textTerms : undefined;
     const extension =
       (c.req.query('extension') ?? '').trim().replace(/^\.+/, '').toLowerCase() || undefined;
     const updatedFrom = parseOptionalDateBound(c.req.query('updatedFrom'), 'from');
@@ -3427,8 +3460,8 @@ export function registerWebBffRoutes(
             const batchLimit = Math.min(Math.max(remainingToSkip + (limit - sliced.length) + 1, 1), 200);
             const page = await listAndSearchAuthorizedFiles(tx, user, {
               subtreeAncestorId: rawFolderId,
-              classification,
-              query: query || undefined,
+              classification: effectiveClassification,
+              queryTerms,
               extension,
               updatedFrom,
               updatedTo,
@@ -3525,8 +3558,8 @@ export function registerWebBffRoutes(
             const batchLimit = Math.min(Math.max(remainingToSkip + (limit - filtered.length) + 1, 1), 200);
             const list = await listAuthorizedFolders(tx, user, {
               subtreeAncestorId: rawFolderId,
-              classification,
-              query: query || undefined,
+              classification: effectiveClassification,
+              queryTerms,
               updatedFrom,
               updatedTo,
               fullAccessOnly: true,

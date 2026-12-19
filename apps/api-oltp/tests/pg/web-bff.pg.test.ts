@@ -2002,4 +2002,117 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(dateBody.results.map((f) => f.id)).toEqual([`r6-f-leaf-${suffix}`]);
     expect(dateBody.hasMore).toBe(false);
   });
+
+  it('Round 7 regressions: search parses is:<classification> qualifiers and file PATCH/DELETE honor hierarchy lock & expectedVersion', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: adminId }),
+    });
+    expect(loginRes.status).toBe(200);
+    const adminToken = extractCookie(loginRes, 'files_session_local');
+    const adminCookie = `files_session_local=${encodeURIComponent(adminToken!)}`;
+
+    const memberLoginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: memberId }),
+    });
+    expect(memberLoginRes.status).toBe(200);
+    const memberToken = extractCookie(memberLoginRes, 'files_session_local');
+    const memberCookie = `files_session_local=${encodeURIComponent(memberToken!)}`;
+
+    // [4990443904] q=is:confidential returns normally-named confidential items only
+    const qualOnlyRes = await app.request(
+      `${API_ORIGIN}/api/search?q=${encodeURIComponent('is:confidential')}&limit=50`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(qualOnlyRes.status).toBe(200);
+    const qualOnlyBody = (await qualOnlyRes.json()) as {
+      folders: Array<{ id: string; classification: string }>;
+      results: Array<{ id: string; name: string; classification: string }>;
+    };
+    expect(qualOnlyBody.results.some((f) => f.name === 'beta.bin')).toBe(true);
+    expect(qualOnlyBody.results.every((f) => f.classification === 'confidential')).toBe(true);
+    expect(qualOnlyBody.folders.length).toBeGreaterThan(0);
+    expect(qualOnlyBody.folders.every((f) => f.classification === 'confidential')).toBe(true);
+
+    // [4990443904] Combined query: beta is:confidential matches beta.bin only
+    const combinedRes = await app.request(
+      `${API_ORIGIN}/api/search?q=${encodeURIComponent('beta is:confidential')}&limit=50`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(combinedRes.status).toBe(200);
+    const combinedBody = (await combinedRes.json()) as {
+      results: Array<{ name: string; classification: string }>;
+    };
+    expect(combinedBody.results.map((f) => f.name)).toEqual(['beta.bin']);
+
+    // [4990443900] PATCH and DELETE /api/files/:fileId succeed under hierarchy lock and reject stale version / unauthorized actor
+    const targetFileId = `r7-file-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .insertInto('files')
+        .values({
+          id: targetFileId,
+          tenant_id: tenantId,
+          folder_id: parentFolderId,
+          name: `r7-orig-${suffix}.txt`,
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '5',
+          upload_state: 'active',
+          classification: 'confidential',
+          version: '1',
+          created_by: adminId,
+          updated_by: adminId,
+        })
+        .execute()
+    );
+
+    const memberPatchRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(targetFileId)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `r7-bad-${suffix}.txt`, expectedVersion: 1 }),
+      }
+    );
+    expect(memberPatchRes.status).toBe(403);
+
+    const patchOkRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(targetFileId)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `r7-renamed-${suffix}.txt`, expectedVersion: 1 }),
+      }
+    );
+    expect(patchOkRes.status).toBe(200);
+
+    const staleDelRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(targetFileId)}?expectedVersion=1`,
+      { method: 'DELETE', headers: { Cookie: adminCookie, Origin: APP_ORIGIN } }
+    );
+    expect(staleDelRes.status).toBe(409);
+
+    const delOkRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(targetFileId)}?expectedVersion=2`,
+      { method: 'DELETE', headers: { Cookie: adminCookie, Origin: APP_ORIGIN } }
+    );
+    expect(delOkRes.status).toBe(200);
+  });
 });
