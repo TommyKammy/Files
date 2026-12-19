@@ -1088,6 +1088,47 @@ export function registerWebBffRoutes(
             if (row.folder_id) {
               const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
               visible = Boolean(parentAccess && parentAccess.accessMode !== null);
+            } else if (
+              row.entity_type === 'folder' &&
+              (row.action === 'folder.deleted' || row.action === 'folder.soft_delete')
+            ) {
+              // Root folder deletions have folder_id = null; notify admins and former root grantees.
+              if (isTenantAdmin(user)) {
+                visible = true;
+              } else {
+                const grantRow = await tx
+                  .selectFrom('permissions as p')
+                  .innerJoin('folder_closures as fc', (join) =>
+                    join
+                      .onRef('fc.tenant_id', '=', 'p.tenant_id')
+                      .onRef('fc.descendant_id', '=', 'p.target_id')
+                  )
+                  .select('p.id')
+                  .where('p.tenant_id', '=', user.tenantId)
+                  .where('p.target_type', '=', 'folder')
+                  .where('fc.ancestor_id', '=', row.entity_id)
+                  .where((eb) =>
+                    eb.or([
+                      eb.and([
+                        eb('p.grantee_type', '=', 'user'),
+                        eb('p.grantee_id', '=', user.id),
+                      ]),
+                      eb.and([
+                        eb('p.grantee_type', '=', 'group'),
+                        eb.exists(
+                          eb
+                            .selectFrom('group_members as gm')
+                            .select('gm.user_id')
+                            .whereRef('gm.tenant_id', '=', 'p.tenant_id')
+                            .whereRef('gm.group_id', '=', 'p.grantee_id')
+                            .where('gm.user_id', '=', user.id)
+                        ),
+                      ]),
+                    ])
+                  )
+                  .executeTakeFirst();
+                visible = Boolean(grantRow);
+              }
             }
           } else {
             const access = await resolveTargetAccess(tx, user, row.entity_type, row.entity_id);
@@ -1554,28 +1595,48 @@ export function registerWebBffRoutes(
           patchValues.classification = body.classification;
         }
         if (typeof body.isPinned === 'boolean') {
-          if (access.accessMode !== 'full' || !can(access.capabilities, 'folder.settings')) {
-            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.settings required');
+          if (access.accessMode !== 'full' || !can(access.capabilities, 'folder.rename')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
           }
           patchValues.is_pinned = body.isPinned;
         }
 
-        const row = await tx
-          .updateTable('folders')
-          .set(patchValues)
-          .where('tenant_id', '=', user.tenantId)
-          .where('id', '=', folderId)
-          .where('deleted_at', 'is', null)
-          .returning([
-            'id',
-            'parent_id',
-            'name',
-            'classification',
-            'is_pinned',
-            'version',
-            'updated_at',
-          ])
-          .executeTakeFirstOrThrow();
+        let row: {
+          id: string;
+          parent_id: string | null;
+          name: string;
+          classification: ClassificationLabel;
+          is_pinned: boolean;
+          version: string;
+          updated_at: Date;
+        };
+        try {
+          row = await tx
+            .updateTable('folders')
+            .set(patchValues)
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', folderId)
+            .where('deleted_at', 'is', null)
+            .returning([
+              'id',
+              'parent_id',
+              'name',
+              'classification',
+              'is_pinned',
+              'version',
+              'updated_at',
+            ])
+            .executeTakeFirstOrThrow();
+        } catch (err) {
+          if ((err as { code?: unknown })?.code === '23505') {
+            throw new OltpDomainError(
+              'NAME_CONFLICT',
+              409,
+              'A folder with this name already exists'
+            );
+          }
+          throw err;
+        }
 
         await lockTenantSyncFeed(tx, user.tenantId);
         await tx
@@ -1814,6 +1875,12 @@ export function registerWebBffRoutes(
           .where('id', '=', folderId)
           .returning('version')
           .executeTakeFirstOrThrow();
+        // Bump authz_epoch atomically so native files-sync clients invalidate deleted subtree copies.
+        await tx
+          .updateTable('tenants')
+          .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: now })
+          .where('id', '=', user.tenantId)
+          .execute();
         await lockTenantSyncFeed(tx, user.tenantId);
         await tx
           .insertInto('sync_changes')
@@ -2629,31 +2696,54 @@ export function registerWebBffRoutes(
         }
 
         const now = new Date();
-        const row = await tx
-          .updateTable('files')
-          .set({
-            name: nextName,
-            extension: extractExtension(nextName),
-            updated_by: user.id,
-            updated_at: now,
-            version: sql<string>`version + 1`,
-          })
-          .where('tenant_id', '=', user.tenantId)
-          .where('id', '=', fileId)
-          .where('deleted_at', 'is', null)
-          .returning([
-            'id',
-            'folder_id',
-            'name',
-            'extension',
-            'mime_type',
-            'size_bytes',
-            'version',
-            'classification',
-            'upload_state',
-            'updated_at',
-          ])
-          .executeTakeFirstOrThrow();
+        let row: {
+          id: string;
+          folder_id: string | null;
+          name: string;
+          extension: string | null;
+          mime_type: string;
+          size_bytes: string;
+          version: string;
+          classification: ClassificationLabel;
+          upload_state: 'pending' | 'active' | 'failed';
+          updated_at: Date;
+        };
+        try {
+          row = await tx
+            .updateTable('files')
+            .set({
+              name: nextName,
+              extension: extractExtension(nextName),
+              updated_by: user.id,
+              updated_at: now,
+              version: sql<string>`version + 1`,
+            })
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', fileId)
+            .where('deleted_at', 'is', null)
+            .returning([
+              'id',
+              'folder_id',
+              'name',
+              'extension',
+              'mime_type',
+              'size_bytes',
+              'version',
+              'classification',
+              'upload_state',
+              'updated_at',
+            ])
+            .executeTakeFirstOrThrow();
+        } catch (err) {
+          if ((err as { code?: unknown })?.code === '23505') {
+            throw new OltpDomainError(
+              'NAME_CONFLICT',
+              409,
+              'A file with this name already exists'
+            );
+          }
+          throw err;
+        }
 
         // Preserve current content-object binding so downloads and sync listings stay valid.
         await carryForwardFileObjectMappingInTx(
@@ -2826,6 +2916,12 @@ export function registerWebBffRoutes(
     const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10);
     const limit = Number.isSafeInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
     const rawOffset = Number.parseInt(c.req.query('offset') ?? '0', 10);
+    if (Number.isSafeInteger(rawOffset) && rawOffset > 10_000) {
+      return c.json(
+        { error: 'Search offset must be 0..10000', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
     const offset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
 
     const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
@@ -2833,14 +2929,57 @@ export function registerWebBffRoutes(
       let hasMore = false;
 
       if (type !== 'folder') {
-        const filesList = await listAndSearchAuthorizedFiles(tx, user, {
-          folderId: rawFolderId,
-          classification,
-          query: query || undefined,
-          limit: Math.min(limit + offset + 1, 200),
-        });
-        const sliced = filesList.items.slice(offset, offset + limit);
-        hasMore = filesList.items.length > offset + limit || filesList.nextCursor !== null;
+        const sliced: AuthorizedFileItem[] = [];
+        let skipped = 0;
+        let searchCursor: KeysetCursor | null = null;
+        let moreAfterPage = false;
+
+        // Advance through keyset pages to reach requested offset (supports > 200 matches).
+        while (sliced.length < limit) {
+          const remainingToSkip = Math.max(0, offset - skipped);
+          const batchLimit = Math.min(Math.max(remainingToSkip + (limit - sliced.length) + 1, 1), 200);
+          const page = await listAndSearchAuthorizedFiles(tx, user, {
+            folderId: rawFolderId,
+            classification,
+            query: query || undefined,
+            limit: batchLimit,
+            cursor: searchCursor,
+          });
+          if (page.items.length === 0) {
+            moreAfterPage = false;
+            break;
+          }
+          for (let idx = 0; idx < page.items.length; idx += 1) {
+            const item = page.items[idx]!;
+            if (skipped < offset) {
+              skipped += 1;
+              continue;
+            }
+            if (sliced.length < limit) {
+              sliced.push(item);
+            } else {
+              moreAfterPage = true;
+              break;
+            }
+          }
+          if (moreAfterPage) {
+            break;
+          }
+          if (page.nextCursor === null) {
+            moreAfterPage = false;
+            break;
+          }
+          searchCursor = decodeKeysetCursor(page.nextCursor);
+          if (!searchCursor) {
+            moreAfterPage = false;
+            break;
+          }
+          if (sliced.length >= limit) {
+            moreAfterPage = true;
+            break;
+          }
+        }
+        hasMore = moreAfterPage;
 
         const fileIds = sliced.map((f) => f.id);
         const folderIds = [...new Set(sliced.map((f) => f.folderId).filter((id): id is string => Boolean(id)))];

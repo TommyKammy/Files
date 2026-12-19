@@ -510,6 +510,9 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
     expect(mvRes.status).toBe(200);
     const mvFolder = ((await mvRes.json()) as { folder: { version: number } }).folder;
+    const epochBeforeDel = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.selectFrom('tenants').select('authz_epoch').where('id', '=', tenantId).executeTakeFirstOrThrow()
+    );
     const delOk = await app.request(
       `${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}?expectedVersion=${mvFolder.version}`,
       {
@@ -518,6 +521,163 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       }
     );
     expect(delOk.status).toBe(200);
+    // [4990282853] Folder delete bumps authz_epoch atomically so native files-sync invalidates deleted subtrees.
+    const epochAfterDel = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.selectFrom('tenants').select('authz_epoch').where('id', '=', tenantId).executeTakeFirstOrThrow()
+    );
+    expect(BigInt(epochAfterDel.authz_epoch)).toBeGreaterThan(BigInt(epochBeforeDel.authz_epoch));
+
+    // [4990282871] Duplicate sibling folder rename returns 409 NAME_CONFLICT (never 500).
+    const mkDupA = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: uploaderFolderId, name: 'DupOne' }),
+    });
+    const mkDupB = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: uploaderFolderId, name: 'DupTwo' }),
+    });
+    expect(mkDupA.status).toBe(201);
+    expect(mkDupB.status).toBe(201);
+    const dupB = ((await mkDupB.json()) as { folder: { id: string; version: number } }).folder;
+    const dupRenameRes = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(dupB.id)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'DupOne', expectedVersion: dupB.version }),
+    });
+    expect(dupRenameRes.status).toBe(409);
+    expect(((await dupRenameRes.json()) as { code?: string }).code).toBe('NAME_CONFLICT');
+
+    // [4990282868] Editor role can pin/unpin a folder using folder.rename capability.
+    const editorFolderId = `bff-edit-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('folders')
+        .values({
+          id: editorFolderId,
+          tenant_id: tenantId,
+          parent_id: null,
+          name: 'Editor Root',
+          depth: 0,
+          classification: 'internal',
+          created_by: adminId,
+        })
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values({ tenant_id: tenantId, ancestor_id: editorFolderId, descendant_id: editorFolderId, depth: 0 })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: `perm-adm-edit-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: editorFolderId,
+            grantee_type: 'user',
+            grantee_id: adminId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+          {
+            id: `perm-mem-edit-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: editorFolderId,
+            grantee_type: 'user',
+            grantee_id: memberId,
+            role: 'editor',
+            granted_by: adminId,
+          },
+        ])
+        .execute();
+    });
+    const pinRes = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(editorFolderId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isPinned: true }),
+    });
+    expect(pinRes.status).toBe(200);
+    expect(((await pinRes.json()) as { folder: { is_pinned: number } }).folder.is_pinned).toBe(1);
+
+    // [4990282862] Deleting a root folder emits folder.soft_delete to admins & former root grantees.
+    const delRootRes = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(editorFolderId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+    });
+    expect(delRootRes.status).toBe(200);
+    const memberDeltaRes = await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=0&limit=200`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberDeltaRes.status).toBe(200);
+    const memberDelta = ((await memberDeltaRes.json()) as {
+      changes: Array<{ action: string; entityId: string }>;
+    }).changes;
+    expect(
+      memberDelta.some((ch) => ch.action === 'folder.soft_delete' && ch.entityId === editorFolderId)
+    ).toBe(true);
+
+    // [4990282859] Search pagination reaches beyond the first 200 matching files.
+    const bulkFolderId = `bff-bulk-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('folders')
+        .values({
+          id: bulkFolderId,
+          tenant_id: tenantId,
+          parent_id: null,
+          name: 'Bulk Search Folder',
+          depth: 0,
+          classification: 'internal',
+          created_by: adminId,
+        })
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values({ tenant_id: tenantId, ancestor_id: bulkFolderId, descendant_id: bulkFolderId, depth: 0 })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-adm-bulk-${suffix}`,
+          tenant_id: tenantId,
+          target_type: 'folder',
+          target_id: bulkFolderId,
+          grantee_type: 'user',
+          grantee_id: adminId,
+          role: 'owner',
+          granted_by: adminId,
+        })
+        .execute();
+      const rows = Array.from({ length: 205 }, (_, i) => ({
+        id: `bulk-file-${suffix}-${String(i).padStart(3, '0')}`,
+        tenant_id: tenantId,
+        folder_id: bulkFolderId,
+        name: `bulkmatch-${String(i).padStart(3, '0')}.txt`,
+        extension: 'txt',
+        mime_type: 'text/plain',
+        size_bytes: '10',
+        upload_state: 'active' as const,
+        classification: 'internal' as const,
+        version: '1',
+        created_by: adminId,
+        updated_by: adminId,
+      }));
+      await tx.insertInto('files').values(rows).execute();
+    });
+    const searchPageBeyond200 = await app.request(
+      `${API_ORIGIN}/api/search?q=bulkmatch-&type=file&limit=10&offset=200`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(searchPageBeyond200.status).toBe(200);
+    const beyondBody = (await searchPageBeyond200.json()) as {
+      results: Array<{ name: string }>;
+      hasMore: boolean;
+    };
+    expect(beyondBody.results).toHaveLength(5);
+    expect(beyondBody.hasMore).toBe(false);
 
     // 8. [4990237157] GET /api/sync/delta translates OLTP events into Web delta.ts contract
     const deltaRes = await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=0&limit=200`, {
