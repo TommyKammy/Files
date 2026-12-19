@@ -413,7 +413,15 @@ export async function scimListUsers(
   scim: ScimAuthContext,
   opts: { filter?: string; offset: number; limit: number }
 ): Promise<{ rows: ScimUserDbRow[]; totalResults: number }> {
-  const parsedFilter = parseScimFilterEq(opts.filter);
+  const hasRawFilter = typeof opts.filter === 'string' && opts.filter.trim().length > 0;
+  const parsedFilter = hasRawFilter ? parseScimFilterEq(opts.filter) : null;
+  if (hasRawFilter && !parsedFilter) {
+    throw new OltpDomainError(
+      'SCIM_INVALID_FILTER',
+      400,
+      'Unsupported or malformed SCIM filter; only equality filters (<attr> eq "<value>") are supported'
+    );
+  }
   return withTenantTransaction(db, scim.tenantId, async (tx) => {
     let base = tx
       .selectFrom('users')
@@ -741,21 +749,31 @@ async function bumpEpochsForGroupMembershipChangeInTx(
   affectedUserIds: string[],
   now: Date
 ): Promise<void> {
+  // Always lock/update `users` (sorted by id) BEFORE `tenants` to match
+  // `revokeAllUserSessionsInTx` and avoid deadlocks under concurrent suspend/membership edits.
+  const uniqueSorted = [...new Set(affectedUserIds)].sort();
+  if (uniqueSorted.length > 0) {
+    await tx
+      .selectFrom('users')
+      .select('id')
+      .where('tenant_id', '=', tenantId)
+      .where('id', 'in', uniqueSorted)
+      .orderBy('id', 'asc')
+      .forUpdate()
+      .execute();
+    await tx
+      .updateTable('users')
+      .set({ permission_epoch: sql<string>`permission_epoch + 1`, updated_at: now })
+      .where('tenant_id', '=', tenantId)
+      .where('id', 'in', uniqueSorted)
+      .execute();
+  }
+
   await tx
     .updateTable('tenants')
     .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: now })
     .where('id', '=', tenantId)
     .execute();
-
-  const unique = [...new Set(affectedUserIds)];
-  if (unique.length > 0) {
-    await tx
-      .updateTable('users')
-      .set({ permission_epoch: sql<string>`permission_epoch + 1`, updated_at: now })
-      .where('tenant_id', '=', tenantId)
-      .where('id', 'in', unique)
-      .execute();
-  }
 }
 
 export async function scimListGroups(
@@ -763,7 +781,15 @@ export async function scimListGroups(
   scim: ScimAuthContext,
   opts: { filter?: string; offset: number; limit: number }
 ): Promise<{ groups: Array<{ row: ScimGroupDbRow; members: ScimGroupMemberRef[] }>; totalResults: number }> {
-  const parsedFilter = parseScimFilterEq(opts.filter);
+  const hasRawFilter = typeof opts.filter === 'string' && opts.filter.trim().length > 0;
+  const parsedFilter = hasRawFilter ? parseScimFilterEq(opts.filter) : null;
+  if (hasRawFilter && !parsedFilter) {
+    throw new OltpDomainError(
+      'SCIM_INVALID_FILTER',
+      400,
+      'Unsupported or malformed SCIM filter; only equality filters (<attr> eq "<value>") are supported'
+    );
+  }
   return withTenantTransaction(db, scim.tenantId, async (tx) => {
     let base = tx.selectFrom('groups').where('tenant_id', '=', scim.tenantId);
     if (parsedFilter) {

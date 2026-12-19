@@ -496,11 +496,17 @@ export function parseScimGroupPatch(raw: unknown): ScimGroupPatchUpdates {
             for (const id of ids) {
               removeSet.add(id);
               addSet.delete(id);
+              if (replaceMembers) {
+                replaceMembers = replaceMembers.filter((existing) => existing !== id);
+              }
             }
           } else if (op === 'add') {
             for (const id of ids) {
               addSet.add(id);
               removeSet.delete(id);
+              if (replaceMembers && !replaceMembers.includes(id)) {
+                replaceMembers.push(id);
+              }
             }
           } else {
             replaceMembers = ids;
@@ -533,9 +539,15 @@ export function parseScimGroupPatch(raw: unknown): ScimGroupPatchUpdates {
       if (targetUserId && op === 'remove') {
         removeSet.add(targetUserId);
         addSet.delete(targetUserId);
+        if (replaceMembers) {
+          replaceMembers = replaceMembers.filter((existing) => existing !== targetUserId);
+        }
       } else if (targetUserId && (op === 'add' || op === 'replace')) {
         addSet.add(targetUserId);
         removeSet.delete(targetUserId);
+        if (replaceMembers && !replaceMembers.includes(targetUserId)) {
+          replaceMembers.push(targetUserId);
+        }
       }
       continue;
     }

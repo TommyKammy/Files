@@ -492,6 +492,21 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
     expect(listUsersBody.Resources.some((u) => u.id === guestA)).toBe(false);
     expect(listUsersBody.Resources.some((u) => u.id === adminB)).toBe(false);
 
+    // Unsupported/malformed SCIM filters MUST fail closed with 400 invalidFilter (never return unfiltered listing)
+    const badUserFilter = await app.request(
+      `${APP_ORIGIN}/scim/v2/Users?filter=${encodeURIComponent('active eq false')}`,
+      { headers: { Authorization: `Bearer ${scimToken}` } }
+    );
+    expect(badUserFilter.status).toBe(400);
+    expect(((await badUserFilter.json()) as { scimType?: string }).scimType).toBe('invalidFilter');
+
+    const badGroupFilter = await app.request(
+      `${APP_ORIGIN}/scim/v2/Groups?filter=${encodeURIComponent('displayName eq "Eng" and externalId eq "x"')}`,
+      { headers: { Authorization: `Bearer ${scimToken}` } }
+    );
+    expect(badGroupFilter.status).toBe(400);
+    expect(((await badGroupFilter.json()) as { scimType?: string }).scimType).toBe('invalidFilter');
+
     // 2. Create SCIM user, sign in via OIDC, then PATCH active="False" -> instant session revocation + sync_changes
     const scimCreateRes = await app.request(`${APP_ORIGIN}/scim/v2/Users`, {
       method: 'POST',

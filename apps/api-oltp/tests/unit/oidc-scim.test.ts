@@ -317,6 +317,18 @@ describe('OIDC / SCIM domain & security guards', () => {
     expect(groupPatch.addMemberIds).toEqual(['u-3']);
     expect(groupPatch.removeMemberIds).toEqual(['u-1']);
 
+    // Ordered ops after replace MUST mutate replaceMembers consistently
+    const replaceThenEdit = parseScimGroupPatch({
+      Operations: [
+        { op: 'replace', path: 'members', value: [{ value: 'u-1' }, { value: 'u-2' }] },
+        { op: 'remove', path: 'members[value eq "u-1"]' },
+        { op: 'add', value: { members: [{ value: 'u-3' }] } },
+        { op: 'remove', value: { members: [{ value: 'u-2' }] } },
+        { op: 'add', path: 'members[value eq "u-4"]' },
+      ],
+    });
+    expect(replaceThenEdit.replaceMembers).toEqual(['u-3', 'u-4']);
+
     const actions = [
       'user.jit_provision',
       'auth.oidc_login',

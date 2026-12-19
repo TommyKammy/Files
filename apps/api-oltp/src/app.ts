@@ -904,15 +904,29 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       c.req.query('startIndex'),
       c.req.query('count')
     );
-    const { rows, totalResults } = await scimListUsers(db, scim, {
-      filter: c.req.query('filter'),
-      offset,
-      limit,
-    });
-    return scimJson(
-      scimListResponse(rows.map(toScimUserResource), totalResults, startIndex),
-      200
-    );
+    try {
+      const { rows, totalResults } = await scimListUsers(db, scim, {
+        filter: c.req.query('filter'),
+        offset,
+        limit,
+      });
+      return scimJson(
+        scimListResponse(rows.map(toScimUserResource), totalResults, startIndex),
+        200
+      );
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.code === 'SCIM_INVALID_FILTER' ? 'invalidFilter' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
   });
 
   scimApp.get('/Users/:id', async (c) => {
@@ -1052,19 +1066,33 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       c.req.query('startIndex'),
       c.req.query('count')
     );
-    const { groups, totalResults } = await scimListGroups(db, scim, {
-      filter: c.req.query('filter'),
-      offset,
-      limit,
-    });
-    return scimJson(
-      scimListResponse(
-        groups.map((g) => toScimGroupResource(g.row, g.members)),
-        totalResults,
-        startIndex
-      ),
-      200
-    );
+    try {
+      const { groups, totalResults } = await scimListGroups(db, scim, {
+        filter: c.req.query('filter'),
+        offset,
+        limit,
+      });
+      return scimJson(
+        scimListResponse(
+          groups.map((g) => toScimGroupResource(g.row, g.members)),
+          totalResults,
+          startIndex
+        ),
+        200
+      );
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.code === 'SCIM_INVALID_FILTER' ? 'invalidFilter' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
   });
 
   scimApp.get('/Groups/:id', async (c) => {
