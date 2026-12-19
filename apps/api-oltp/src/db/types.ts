@@ -36,6 +36,8 @@ export interface TenantPoliciesTable {
   ai_approved_external_regions: Generated<string[]>;
   ai_max_concurrent_requests: Generated<number>;
   ai_daily_request_budget: Generated<number>;
+  sso_require_login: Generated<boolean>;
+  sso_allowed_domains: Generated<string[]>;
   updated_by: string | null;
   updated_at: Generated<Date>;
 }
@@ -43,8 +45,11 @@ export interface TenantPoliciesTable {
 export interface UsersTable {
   id: string;
   tenant_id: string;
+  idp_issuer: string | null;
+  external_idp_id: string | null;
   email: string;
   display_name: string;
+  department: string | null;
   role: Generated<UserRole>;
   user_type: Generated<UserType>;
   status: Generated<'active' | 'suspended'>;
@@ -56,6 +61,7 @@ export interface UsersTable {
 export interface GroupsTable {
   id: string;
   tenant_id: string;
+  external_idp_id: string | null;
   name: string;
   created_at: Generated<Date>;
 }
@@ -552,12 +558,39 @@ export interface AiUsageLedgerTable {
   created_at: Generated<Date>;
 }
 
+export interface SessionsTable {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  token_hash: string;
+  idp_issuer: string | null;
+  ip_address: string | null;
+  user_agent: string | null;
+  expires_at: Date;
+  revoked_at: Date | null;
+  created_at: Generated<Date>;
+}
+
+export interface ScimTokensTable {
+  id: string;
+  tenant_id: string;
+  name: string;
+  idp_issuer: string;
+  token_hash: string;
+  last_used_at: Date | null;
+  revoked_at: Date | null;
+  created_by: string | null;
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
   users: UsersTable;
   groups: GroupsTable;
   group_members: GroupMembersTable;
+  sessions: SessionsTable;
+  scim_tokens: ScimTokensTable;
   folders: FoldersTable;
   folder_closures: FolderClosuresTable;
   files: FilesTable;

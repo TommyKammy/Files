@@ -108,6 +108,69 @@ import {
 } from './repositories/timeline-repository.js';
 import type { AiModelRuntime } from './domain/ai-egress-guard.js';
 import {
+  DEFAULT_SESSION_TTL_SECONDS,
+  LOCAL_DEV_OIDC_STATE_COOKIE,
+  LOCAL_DEV_SESSION_COOKIE,
+  OIDC_STATE_COOKIE,
+  OIDC_STATE_TTL_MS,
+  SESSION_COOKIE,
+  decryptCookiePayload,
+  encryptCookiePayload,
+  fetchBoundedIdpJson,
+  fetchOidcDiscovery,
+  generateRandomToken,
+  getOidcStateCookieName,
+  getSessionCookieName,
+  parseCookieValue,
+  sanitizeReturnTo,
+  sha256Base64Url,
+  shouldUseSecureHostCookie,
+  timingSafeEqualStrings,
+  validateOidcConfig,
+  verifyCsrfOrigin,
+  verifyOidcIdToken,
+  type OidcConfig,
+  type OidcStatePayload,
+} from './domain/oidc.js';
+import {
+  SCIM_CONTENT_TYPE,
+  normalizeScimGroupPayload,
+  normalizeScimUserPayload,
+  parseScimGroupPatch,
+  parseScimPagination,
+  parseScimUserPatch,
+  scimErrorBody,
+  scimListResponse,
+  scimServiceProviderConfig,
+  toScimGroupResource,
+  toScimUserResource,
+} from './domain/scim.js';
+import {
+  authenticateSessionToken,
+  recordOidcFailureAudit,
+  revokeSessionByToken,
+  syncOidcUserAndCreateSession,
+  tenantExists,
+} from './repositories/auth-session-repository.js';
+import {
+  authenticateScimBearerToken,
+  createScimToken,
+  listScimTokens,
+  revokeScimToken,
+  rotateScimToken,
+  scimCreateGroup,
+  scimCreateUser,
+  scimDeleteGroup,
+  scimDeleteUser,
+  scimGetGroup,
+  scimGetUser,
+  scimListGroups,
+  scimListUsers,
+  scimPatchGroup,
+  scimUpdateUser,
+  type ScimAuthContext,
+} from './repositories/scim-repository.js';
+import {
   classifyFileWithAiGuard,
   decideAiClassificationSuggestion,
   manualClassifyFile,
@@ -162,6 +225,7 @@ export interface OltpAppOptions {
   syncObjectStore?: SyncObjectStore;
   syncContentInspector?: SyncContentInspector;
   aiRuntime?: AiModelRuntime;
+  oidc?: OidcConfig;
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -315,6 +379,53 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     syncContentInspector,
     aiRuntime,
   } = options;
+  const oidc = options.oidc ? validateOidcConfig(options.oidc) : undefined;
+  const oidcFetch = oidc?.fetch ?? globalThis.fetch;
+
+  const formatCookie = (
+    name: string,
+    value: string,
+    opts: { maxAge: number; secure: boolean }
+  ): string => {
+    const parts = [
+      `${name}=${encodeURIComponent(value)}`,
+      'Path=/',
+      'HttpOnly',
+      'SameSite=Lax',
+      `Max-Age=${Math.max(0, Math.floor(opts.maxAge))}`,
+    ];
+    if (opts.secure) {
+      parts.push('Secure');
+    }
+    return parts.join('; ');
+  };
+
+  const readSessionCookie = (c: { req: { header: (k: string) => string | undefined; url: string } }): string | undefined => {
+    const cookieHeader = c.req.header('cookie');
+    const hostVal = parseCookieValue(cookieHeader, SESSION_COOKIE);
+    if (hostVal) return hostVal;
+    if (!shouldUseSecureHostCookie(c.req.url, oidc?.allowInsecureLocalCookies)) {
+      return parseCookieValue(cookieHeader, LOCAL_DEV_SESSION_COOKIE);
+    }
+    return undefined;
+  };
+
+  const appendClearCookieHeaders = (headers: Headers, names: string[], reqUrl: string): void => {
+    const allowInsecure = Boolean(oidc?.allowInsecureLocalCookies);
+    for (const name of names) {
+      const secure = name.startsWith('__Host-') || shouldUseSecureHostCookie(reqUrl, allowInsecure);
+      headers.append('Set-Cookie', formatCookie(name, '', { maxAge: 0, secure }));
+    }
+  };
+
+  const scimJson = (payload: unknown, status = 200): Response =>
+    new Response(JSON.stringify(payload), {
+      status,
+      headers: {
+        'Content-Type': SCIM_CONTENT_TYPE,
+        'Cache-Control': 'private, no-store',
+      },
+    });
 
   app.onError((err, c) => {
     if (err instanceof AuditCapacityExceededError) {
@@ -495,6 +606,646 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     return c.json(decision, 200);
   });
 
+  // -------------------------------------------------------------------------
+  // OIDC Authorization Code + PKCE S256 & Session Cookie Routes
+  // -------------------------------------------------------------------------
+  app.get('/auth/login', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!oidc || oidc.providers.length === 0) {
+      return c.json({ error: 'OIDC is not configured', code: 'OIDC_UNCONFIGURED' }, 503);
+    }
+    const requestedIdp = c.req.query('idp')?.trim();
+    const provider = requestedIdp
+      ? oidc.providers.find((p) => p.id === requestedIdp || p.provider === requestedIdp)
+      : oidc.providers[0];
+    if (!provider) {
+      return c.json({ error: 'Requested OIDC provider is not configured', code: 'OIDC_PROVIDER_NOT_FOUND' }, 400);
+    }
+    const tenantId = (c.req.query('tenant') ?? oidc.defaultTenantId ?? '').trim();
+    if (!tenantId || !(await tenantExists(db, tenantId))) {
+      return c.json({ error: 'Unknown tenant', code: 'UNKNOWN_TENANT' }, 400);
+    }
+
+    let discovery;
+    try {
+      discovery = await fetchOidcDiscovery(provider, oidcFetch);
+    } catch {
+      return c.json({ error: 'Failed to load OIDC discovery document', code: 'OIDC_DISCOVERY_ERROR' }, 502);
+    }
+    if (!discovery.authorization_endpoint) {
+      return c.json({ error: 'OIDC authorization_endpoint missing', code: 'OIDC_DISCOVERY_ERROR' }, 502);
+    }
+
+    const state = generateRandomToken(32);
+    const nonce = generateRandomToken(32);
+    const codeVerifier = generateRandomToken(48);
+    const codeChallenge = await sha256Base64Url(codeVerifier);
+    const returnTo = sanitizeReturnTo(c.req.query('returnTo'));
+
+    const sealedState = await encryptCookiePayload(oidc.stateCookieKey, {
+      state,
+      nonce,
+      codeVerifier,
+      providerId: provider.id,
+      tenantId,
+      returnTo,
+      exp: Date.now() + OIDC_STATE_TTL_MS,
+    } satisfies OidcStatePayload);
+
+    const callbackOrigin = oidc.appOrigin;
+    const redirectUri = `${callbackOrigin}/auth/callback`;
+    const authUrl = new URL(discovery.authorization_endpoint);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('client_id', provider.audience);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('scope', 'openid profile email');
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('nonce', nonce);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+
+    const secure = shouldUseSecureHostCookie(c.req.url, oidc.allowInsecureLocalCookies);
+    const cookieName = getOidcStateCookieName(c.req.url, oidc.allowInsecureLocalCookies);
+    const headers = new Headers({
+      Location: authUrl.toString(),
+      'Cache-Control': 'private, no-store',
+    });
+    headers.append(
+      'Set-Cookie',
+      formatCookie(cookieName, sealedState, {
+        maxAge: Math.floor(OIDC_STATE_TTL_MS / 1000),
+        secure,
+      })
+    );
+    return new Response(null, { status: 302, headers });
+  });
+
+  app.get('/auth/callback', async (c) => {
+    const clearHeaders = new Headers({ 'Cache-Control': 'private, no-store' });
+    appendClearCookieHeaders(
+      clearHeaders,
+      [OIDC_STATE_COOKIE, LOCAL_DEV_OIDC_STATE_COOKIE],
+      c.req.url
+    );
+    const jsonWithClear = (body: unknown, status: number): Response => {
+      clearHeaders.set('Content-Type', 'application/json; charset=utf-8');
+      return new Response(JSON.stringify(body), { status, headers: clearHeaders });
+    };
+
+    if (!oidc) {
+      return jsonWithClear({ error: 'OIDC is not configured', code: 'OIDC_UNCONFIGURED' }, 503);
+    }
+    const idpError = c.req.query('error');
+    if (idpError) {
+      return jsonWithClear({ error: 'OIDC authentication denied', code: idpError }, 401);
+    }
+
+    const code = c.req.query('code');
+    const state = c.req.query('state');
+    const cookieName = getOidcStateCookieName(c.req.url, oidc.allowInsecureLocalCookies);
+    const sealedState = parseCookieValue(c.req.header('cookie'), cookieName);
+    if (!code || !state || !sealedState) {
+      return jsonWithClear({ error: 'Invalid OIDC callback state', code: 'INVALID_OIDC_STATE' }, 400);
+    }
+
+    const statePayload = await decryptCookiePayload<OidcStatePayload>(
+      oidc.stateCookieKey,
+      sealedState
+    );
+    if (
+      !statePayload ||
+      Date.now() > statePayload.exp ||
+      !timingSafeEqualStrings(state, statePayload.state)
+    ) {
+      return jsonWithClear({ error: 'Expired or mismatched OIDC state', code: 'INVALID_OIDC_STATE' }, 400);
+    }
+
+    const provider = oidc.providers.find((p) => p.id === statePayload.providerId);
+    if (!provider) {
+      return jsonWithClear({ error: 'OIDC provider configuration not found', code: 'OIDC_PROVIDER_NOT_FOUND' }, 400);
+    }
+
+    const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
+    const correlationId = c.get('correlationId');
+
+    let discovery;
+    try {
+      discovery = await fetchOidcDiscovery(provider, oidcFetch);
+    } catch {
+      return jsonWithClear({ error: 'Failed to load OIDC discovery document', code: 'OIDC_DISCOVERY_ERROR' }, 502);
+    }
+    if (!discovery.token_endpoint) {
+      return jsonWithClear({ error: 'OIDC token_endpoint missing', code: 'OIDC_DISCOVERY_ERROR' }, 502);
+    }
+
+    const form = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: `${oidc.appOrigin}/auth/callback`,
+      client_id: provider.audience,
+      code_verifier: statePayload.codeVerifier,
+    });
+    if (provider.clientSecret) {
+      form.set('client_secret', provider.clientSecret);
+    }
+
+    let tokenBody: { id_token?: string };
+    try {
+      tokenBody = await fetchBoundedIdpJson<{ id_token?: string }>(
+        discovery.token_endpoint,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+          },
+          body: form.toString(),
+        },
+        'OIDC token exchange',
+        oidcFetch
+      );
+    } catch {
+      await recordOidcFailureAudit(
+        db,
+        {
+          tenantId: statePayload.tenantId,
+          action: 'auth.token_exchange_failed',
+          targetId: provider.id,
+          ipAddress,
+          correlationId,
+          metadata: { provider: provider.provider },
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return jsonWithClear({ error: 'Failed to exchange authorization code', code: 'TOKEN_EXCHANGE_FAILED' }, 401);
+    }
+
+    if (!tokenBody.id_token || typeof tokenBody.id_token !== 'string') {
+      return jsonWithClear({ error: 'ID token missing in token response', code: 'ID_TOKEN_MISSING' }, 401);
+    }
+
+    let claims;
+    try {
+      claims = await verifyOidcIdToken(tokenBody.id_token, provider, statePayload.nonce, oidcFetch);
+    } catch (err) {
+      const codeVal = err instanceof Error && 'code' in err ? String((err as { code: unknown }).code) : 'OIDC_VERIFICATION_FAILED';
+      await recordOidcFailureAudit(
+        db,
+        {
+          tenantId: statePayload.tenantId,
+          action: 'auth.oidc_verification_failed',
+          targetId: codeVal,
+          ipAddress,
+          correlationId,
+          metadata: { code: codeVal, provider: provider.provider },
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return jsonWithClear({ error: 'ID token verification failed', code: codeVal }, 401);
+    }
+
+    const loginResult = await syncOidcUserAndCreateSession(
+      db,
+      {
+        tenantId: statePayload.tenantId,
+        claims,
+        ipAddress,
+        userAgent: c.req.header('user-agent') ?? null,
+        correlationId,
+        sessionTtlSeconds: oidc.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS,
+      },
+      { boss, auditCapacityPolicy }
+    );
+
+    if (loginResult.kind === 'denied') {
+      return jsonWithClear(
+        { error: loginResult.message, code: loginResult.code },
+        loginResult.status
+      );
+    }
+
+    const sessionCookieName = getSessionCookieName(c.req.url, oidc.allowInsecureLocalCookies);
+    const secure = shouldUseSecureHostCookie(c.req.url, oidc.allowInsecureLocalCookies);
+    clearHeaders.set('Location', sanitizeReturnTo(statePayload.returnTo));
+    clearHeaders.append(
+      'Set-Cookie',
+      formatCookie(sessionCookieName, loginResult.rawSessionToken, {
+        maxAge: oidc.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS,
+        secure,
+      })
+    );
+    return new Response(null, { status: 302, headers: clearHeaders });
+  });
+
+  app.post('/auth/logout', async (c) => {
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+    });
+    if (oidc) {
+      const csrf = verifyCsrfOrigin({
+        method: c.req.method,
+        origin: c.req.header('origin'),
+        expectedOrigin: oidc.appOrigin,
+        allowLoopbackAliases: Boolean(oidc.allowInsecureLocalCookies),
+      });
+      if (!csrf.ok) {
+        return new Response(JSON.stringify({ error: csrf.error, code: csrf.code }), {
+          status: csrf.status,
+          headers,
+        });
+      }
+    }
+    const rawToken = readSessionCookie(c);
+    await revokeSessionByToken(
+      db,
+      rawToken,
+      {
+        ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        correlationId: c.get('correlationId'),
+      },
+      { boss, auditCapacityPolicy }
+    );
+    appendClearCookieHeaders(headers, [SESSION_COOKIE, LOCAL_DEV_SESSION_COOKIE], c.req.url);
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers });
+  });
+
+  app.get('/api/auth/me', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const rawToken = readSessionCookie(c);
+    if (!rawToken) {
+      return c.json({ error: 'Authentication required', code: 'UNAUTHORIZED' }, 401);
+    }
+    const authRes = await authenticateSessionToken(db, rawToken);
+    if (!authRes.ok) {
+      return c.json({ error: authRes.message, code: authRes.code }, authRes.status);
+    }
+    return c.json({ user: authRes.user }, 200);
+  });
+
+  // -------------------------------------------------------------------------
+  // SCIM 2.0 Provisioning Routes (RFC 7643 / 7644, Bearer token auth only)
+  // -------------------------------------------------------------------------
+  const scimApp = new Hono<{ Variables: { scim: ScimAuthContext; correlationId: string } }>();
+  scimApp.use('*', async (c, next) => {
+    const scim = await authenticateScimBearerToken(db, c.req.header('authorization'));
+    if (!scim) {
+      return scimJson(scimErrorBody(401, 'Invalid or revoked SCIM Bearer token'), 401);
+    }
+    c.set('scim', scim);
+    await next();
+  });
+
+  scimApp.get('/ServiceProviderConfig', () => scimJson(scimServiceProviderConfig(), 200));
+
+  scimApp.get('/Users', async (c) => {
+    const scim = c.get('scim');
+    const { startIndex, limit, offset } = parseScimPagination(
+      c.req.query('startIndex'),
+      c.req.query('count')
+    );
+    try {
+      const { rows, totalResults } = await scimListUsers(db, scim, {
+        filter: c.req.query('filter'),
+        offset,
+        limit,
+      });
+      return scimJson(
+        scimListResponse(rows.map(toScimUserResource), totalResults, startIndex),
+        200
+      );
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.code === 'SCIM_INVALID_FILTER' ? 'invalidFilter' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.get('/Users/:id', async (c) => {
+    const scim = c.get('scim');
+    const row = await scimGetUser(db, scim, c.req.param('id'));
+    if (!row) {
+      return scimJson(scimErrorBody(404, `User ${c.req.param('id')} not found`), 404);
+    }
+    return scimJson(toScimUserResource(row), 200);
+  });
+
+  scimApp.post('/Users', async (c) => {
+    const scim = c.get('scim');
+    const rawBody = await c.req.json().catch(() => null);
+    let parsed;
+    try {
+      parsed = normalizeScimUserPayload(rawBody);
+    } catch (err) {
+      return scimJson(scimErrorBody(400, (err as Error).message, 'invalidSyntax'), 400);
+    }
+    try {
+      const created = await scimCreateUser(
+        db,
+        scim,
+        parsed,
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return scimJson(toScimUserResource(created), 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(err.status, err.message, err.status === 409 ? 'uniqueness' : undefined),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.put('/Users/:id', async (c) => {
+    const scim = c.get('scim');
+    const rawBody = await c.req.json().catch(() => null);
+    let parsed;
+    try {
+      parsed = normalizeScimUserPayload(rawBody);
+    } catch (err) {
+      return scimJson(scimErrorBody(400, (err as Error).message, 'invalidSyntax'), 400);
+    }
+    try {
+      const updated = await scimUpdateUser(
+        db,
+        scim,
+        c.req.param('id'),
+        parsed,
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (!updated) {
+        return scimJson(scimErrorBody(404, `User ${c.req.param('id')} not found`), 404);
+      }
+      return scimJson(toScimUserResource(updated), 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(err.status, err.message, err.status === 409 ? 'uniqueness' : undefined),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.patch('/Users/:id', async (c) => {
+    const scim = c.get('scim');
+    const rawBody = await c.req.json().catch(() => null);
+    let updates;
+    try {
+      updates = parseScimUserPatch(rawBody);
+    } catch (err) {
+      return scimJson(scimErrorBody(400, (err as Error).message, 'invalidSyntax'), 400);
+    }
+    try {
+      const updated = await scimUpdateUser(
+        db,
+        scim,
+        c.req.param('id'),
+        updates,
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (!updated) {
+        return scimJson(scimErrorBody(404, `User ${c.req.param('id')} not found`), 404);
+      }
+      return scimJson(toScimUserResource(updated), 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(err.status, err.message, err.status === 409 ? 'uniqueness' : undefined),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.delete('/Users/:id', async (c) => {
+    const scim = c.get('scim');
+    const deleted = await scimDeleteUser(
+      db,
+      scim,
+      c.req.param('id'),
+      {
+        ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        correlationId: c.get('correlationId'),
+      },
+      { boss, auditCapacityPolicy }
+    );
+    if (!deleted) {
+      return scimJson(scimErrorBody(404, `User ${c.req.param('id')} not found`), 404);
+    }
+    return new Response(null, { status: 204, headers: { 'Cache-Control': 'private, no-store' } });
+  });
+
+  scimApp.get('/Groups', async (c) => {
+    const scim = c.get('scim');
+    const { startIndex, limit, offset } = parseScimPagination(
+      c.req.query('startIndex'),
+      c.req.query('count')
+    );
+    try {
+      const { groups, totalResults } = await scimListGroups(db, scim, {
+        filter: c.req.query('filter'),
+        offset,
+        limit,
+      });
+      return scimJson(
+        scimListResponse(
+          groups.map((g) => toScimGroupResource(g.row, g.members)),
+          totalResults,
+          startIndex
+        ),
+        200
+      );
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.code === 'SCIM_INVALID_FILTER' ? 'invalidFilter' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.get('/Groups/:id', async (c) => {
+    const scim = c.get('scim');
+    const found = await scimGetGroup(db, scim, c.req.param('id'));
+    if (!found) {
+      return scimJson(scimErrorBody(404, `Group ${c.req.param('id')} not found`), 404);
+    }
+    return scimJson(toScimGroupResource(found.row, found.members), 200);
+  });
+
+  scimApp.post('/Groups', async (c) => {
+    const scim = c.get('scim');
+    const rawBody = await c.req.json().catch(() => null);
+    let parsed;
+    try {
+      parsed = normalizeScimGroupPayload(rawBody);
+    } catch (err) {
+      return scimJson(scimErrorBody(400, (err as Error).message, 'invalidSyntax'), 400);
+    }
+    try {
+      const created = await scimCreateGroup(
+        db,
+        scim,
+        parsed,
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return scimJson(toScimGroupResource(created.row, created.members), 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.status === 409 ? 'uniqueness' : err.status === 400 ? 'invalidValue' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.put('/Groups/:id', async (c) => {
+    const scim = c.get('scim');
+    const rawBody = await c.req.json().catch(() => null);
+    let parsed;
+    try {
+      parsed = normalizeScimGroupPayload(rawBody);
+    } catch (err) {
+      return scimJson(scimErrorBody(400, (err as Error).message, 'invalidSyntax'), 400);
+    }
+    try {
+      const updated = await scimPatchGroup(
+        db,
+        scim,
+        c.req.param('id'),
+        {
+          displayName: parsed.displayName,
+          externalIdpId: parsed.externalIdpId,
+          replaceMembers: parsed.memberIds,
+          addMemberIds: [],
+          removeMemberIds: [],
+        },
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (!updated) {
+        return scimJson(scimErrorBody(404, `Group ${c.req.param('id')} not found`), 404);
+      }
+      return scimJson(toScimGroupResource(updated.row, updated.members), 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.status === 409 ? 'uniqueness' : err.status === 400 ? 'invalidValue' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.patch('/Groups/:id', async (c) => {
+    const scim = c.get('scim');
+    const rawBody = await c.req.json().catch(() => null);
+    let patch;
+    try {
+      patch = parseScimGroupPatch(rawBody);
+    } catch (err) {
+      return scimJson(scimErrorBody(400, (err as Error).message, 'invalidSyntax'), 400);
+    }
+    try {
+      const updated = await scimPatchGroup(
+        db,
+        scim,
+        c.req.param('id'),
+        patch,
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (!updated) {
+        return scimJson(scimErrorBody(404, `Group ${c.req.param('id')} not found`), 404);
+      }
+      return scimJson(toScimGroupResource(updated.row, updated.members), 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return scimJson(
+          scimErrorBody(
+            err.status,
+            err.message,
+            err.status === 409 ? 'uniqueness' : err.status === 400 ? 'invalidValue' : undefined
+          ),
+          err.status
+        );
+      }
+      throw err;
+    }
+  });
+
+  scimApp.delete('/Groups/:id', async (c) => {
+    const scim = c.get('scim');
+    const deleted = await scimDeleteGroup(
+      db,
+      scim,
+      c.req.param('id'),
+      {
+        ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        correlationId: c.get('correlationId'),
+      },
+      { boss, auditCapacityPolicy }
+    );
+    if (!deleted) {
+      return scimJson(scimErrorBody(404, `Group ${c.req.param('id')} not found`), 404);
+    }
+    return new Response(null, { status: 204, headers: { 'Cache-Control': 'private, no-store' } });
+  });
+
+  app.route('/scim/v2', scimApp);
+
   app.use('/v1/oltp/*', async (c, next) => {
     if (c.req.path.startsWith('/v1/oltp/internal/')) {
       await next();
@@ -503,27 +1254,45 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     let user: OltpAuthUser | null = null;
     if (options.authenticate) {
       user = await options.authenticate(c.req.raw.headers);
-    } else if (options.allowTestHeaderAuth) {
-      const tenantId = c.req.header('x-oltp-tenant-id')?.trim();
-      const userId = c.req.header('x-oltp-user-id')?.trim();
-      if (tenantId && userId) {
-        user = await withTenantTransaction(db, tenantId, async (tx) => {
-          const row = await tx
-            .selectFrom('users')
-            .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
-            .where('tenant_id', '=', tenantId)
-            .where('id', '=', userId)
-            .executeTakeFirst();
-          if (!row) return null;
-          return {
-            id: row.id,
-            tenantId: row.tenant_id,
-            email: row.email,
-            role: row.role,
-            userType: row.user_type,
-            status: row.status,
-          };
+    } else {
+      const sessionToken = readSessionCookie(c);
+      if (sessionToken) {
+        const csrf = verifyCsrfOrigin({
+          method: c.req.method,
+          origin: c.req.header('origin'),
+          expectedOrigin: oidc?.appOrigin,
+          allowLoopbackAliases: Boolean(oidc?.allowInsecureLocalCookies),
         });
+        if (!csrf.ok) {
+          return c.json({ error: csrf.error, code: csrf.code }, csrf.status);
+        }
+        const sessionRes = await authenticateSessionToken(db, sessionToken);
+        if (!sessionRes.ok) {
+          return c.json({ error: sessionRes.message, code: sessionRes.code }, sessionRes.status);
+        }
+        user = sessionRes.user;
+      } else if (options.allowTestHeaderAuth) {
+        const tenantId = c.req.header('x-oltp-tenant-id')?.trim();
+        const userId = c.req.header('x-oltp-user-id')?.trim();
+        if (tenantId && userId) {
+          user = await withTenantTransaction(db, tenantId, async (tx) => {
+            const row = await tx
+              .selectFrom('users')
+              .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
+              .where('tenant_id', '=', tenantId)
+              .where('id', '=', userId)
+              .executeTakeFirst();
+            if (!row) return null;
+            return {
+              id: row.id,
+              tenantId: row.tenant_id,
+              email: row.email,
+              role: row.role,
+              userType: row.user_type,
+              status: row.status,
+            };
+          });
+        }
       }
     }
 
@@ -533,6 +1302,95 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
     c.set('authUser', user);
     await next();
+  });
+
+  app.get('/v1/oltp/auth/me', (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    return c.json({ user: c.get('authUser') }, 200);
+  });
+
+  app.get('/v1/oltp/admin/scim-tokens', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await listScimTokens(db, c.get('authUser'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/admin/scim-tokens', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      idpIssuer?: unknown;
+    } | null;
+    try {
+      const res = await createScimToken(
+        db,
+        c.get('authUser'),
+        {
+          name: body?.name,
+          idpIssuer: body?.idpIssuer,
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/admin/scim-tokens/:tokenId/rotate', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await rotateScimToken(
+        db,
+        c.get('authUser'),
+        {
+          tokenId: c.req.param('tokenId'),
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/v1/oltp/admin/scim-tokens/:tokenId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await revokeScimToken(
+        db,
+        c.get('authUser'),
+        {
+          tokenId: c.req.param('tokenId'),
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
   });
 
   app.post('/v1/oltp/authz/check', async (c) => {

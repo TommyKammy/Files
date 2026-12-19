@@ -148,6 +148,11 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'uploaded':
     case 'attachment_uploaded':
     case 'classification_suggested':
+    case 'jit_provision':
+    case 'oidc_login':
+    case 'token_created':
+    case 'user_created':
+    case 'group_created':
       return 'c';
     case 'read':
     case 'view':
@@ -186,6 +191,16 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'classification_suggestion_accepted':
     case 'classification_suggestion_rejected':
     case 'classification_updated':
+    case 'role_sync':
+    case 'sso_domain_blocked':
+    case 'login_suspended_blocked':
+    case 'account_link_conflict':
+    case 'token_exchange_failed':
+    case 'oidc_verification_failed':
+    case 'token_rotated':
+    case 'user_updated':
+    case 'user_suspended':
+    case 'group_updated':
       return 'u';
     case 'delete':
     case 'deleted':
@@ -197,6 +212,10 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'canceled':
     case 'cancelled':
     case 'suggestion_discarded_stale':
+    case 'logout':
+    case 'token_revoked':
+    case 'user_deleted':
+    case 'group_deleted':
       return 'd';
     default:
       return undefined;

@@ -16,6 +16,7 @@ import * as migration0006 from './migrations/0006_draflow_governance_workflows.j
 import * as migration0007 from './migrations/0007_data_plane_delivery.js';
 import * as migration0008 from './migrations/0008_sync_engine.js';
 import * as migration0009 from './migrations/0009_ai_governance.js';
+import * as migration0010 from './migrations/0010_oidc_scim_sessions.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -31,6 +32,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0007_data_plane_delivery': migration0007,
       '0008_sync_engine': migration0008,
       '0009_ai_governance': migration0009,
+      '0010_oidc_scim_sessions': migration0010,
     };
   }
 }
@@ -213,6 +215,39 @@ export async function provisionAppRuntimeRole(
       IF to_regprocedure('public.get_outbox_sink_backlog_summary()') IS NOT NULL THEN
         EXECUTE 'ALTER FUNCTION public.get_outbox_sink_backlog_summary() OWNER TO ${backlogOwnerIdent.replace(/'/g, "''")}';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.get_outbox_sink_backlog_summary() TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+    END
+    $$;
+  `);
+
+  // Provision a minimal NOLOGIN BYPASSRLS owner exclusively for the pre-tenant exact-match
+  // auth/SCIM lookup functions so session & SCIM resolution work under `FORCE ROW LEVEL SECURITY`
+  // without trusting client-supplied `X-Tenant-Id` headers.
+  const authLookupOwnerIdent = quoteIdent('files_auth_lookup_owner');
+  await adminPool.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'files_auth_lookup_owner') THEN
+        EXECUTE 'CREATE ROLE ${authLookupOwnerIdent.replace(/'/g, "''")} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS NOREPLICATION';
+      ELSE
+        EXECUTE 'ALTER ROLE ${authLookupOwnerIdent.replace(/'/g, "''")} WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS NOREPLICATION';
+      END IF;
+      IF to_regclass('public.sessions') IS NOT NULL
+         AND to_regclass('public.scim_tokens') IS NOT NULL
+         AND to_regclass('public.tenants') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.sessions, public.scim_tokens, public.tenants TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
+      END IF;
+      IF to_regprocedure('public.lookup_session_tenant_by_token_hash(text)') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.lookup_session_tenant_by_token_hash(TEXT) OWNER TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.lookup_session_tenant_by_token_hash(TEXT) TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+      IF to_regprocedure('public.lookup_scim_token_by_hash(text)') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.lookup_scim_token_by_hash(TEXT) OWNER TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.lookup_scim_token_by_hash(TEXT) TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+      IF to_regprocedure('public.lookup_tenant_exists(text)') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.lookup_tenant_exists(TEXT) OWNER TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.lookup_tenant_exists(TEXT) TO ' || ${quoteLiteral(roleIdent)};
       END IF;
     END
     $$;
