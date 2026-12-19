@@ -1,6 +1,7 @@
 use files_content_engine_server::app::{build_router, AppState};
 use files_content_engine_server::config::{BindTarget, ServerConfig};
 use files_content_engine_server::server::serve_tcp;
+use files_object_store::build_object_store;
 use std::process::ExitCode;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -47,7 +48,17 @@ async fn main() -> ExitCode {
     };
 
     let bind_target = config.bind.clone();
-    let app = build_router(AppState::new(config));
+    let app_state = match config.object_store {
+        Some(ref store_cfg) => match build_object_store(store_cfg) {
+            Ok(store) => AppState::with_object_store(config, store),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize content-engine object store");
+                return ExitCode::from(2);
+            }
+        },
+        None => AppState::new(config),
+    };
+    let app = build_router(app_state);
 
     let serve_result = match bind_target {
         BindTarget::Tcp(addr) => match TcpListener::bind(addr).await {

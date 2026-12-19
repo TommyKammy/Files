@@ -1,3 +1,4 @@
+use files_object_store::{ObjectStoreBackendConfig, S3Config};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     pub request_timeout_ms: u64,
     pub max_concurrency: usize,
+    pub object_store: Option<ObjectStoreBackendConfig>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ pub enum ConfigError {
     InvalidTimeoutMs(u64),
     #[error("max_concurrency ({0}) must be between 1 and {MAX_CONCURRENCY_CEILING}")]
     InvalidMaxConcurrency(usize),
+    #[error("invalid object store configuration: {0}")]
+    InvalidObjectStore(String),
 }
 
 impl ServerConfig {
@@ -107,6 +111,7 @@ impl ServerConfig {
             "CONTENT_ENGINE_MAX_CONCURRENCY",
             DEFAULT_MAX_CONCURRENCY,
         )?;
+        let object_store = parse_object_store_config(vars, allow_non_loopback)?;
 
         let cfg = Self {
             bind,
@@ -115,6 +120,7 @@ impl ServerConfig {
             max_body_bytes,
             request_timeout_ms,
             max_concurrency,
+            object_store,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -143,7 +149,168 @@ impl ServerConfig {
         if self.max_concurrency == 0 || self.max_concurrency > MAX_CONCURRENCY_CEILING {
             return Err(ConfigError::InvalidMaxConcurrency(self.max_concurrency));
         }
+        if let Some(ObjectStoreBackendConfig::S3(ref s3_cfg)) = self.object_store {
+            s3_cfg
+                .validate()
+                .map_err(|e| ConfigError::InvalidObjectStore(e.to_string()))?;
+        }
         Ok(())
+    }
+}
+
+fn non_empty_env<'a>(vars: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
+    vars.get(key).map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+fn parse_bool_env(
+    vars: &HashMap<String, String>,
+    key: &str,
+    default: bool,
+) -> Result<bool, ConfigError> {
+    match non_empty_env(vars, key) {
+        None => Ok(default),
+        Some(raw) if raw.eq_ignore_ascii_case("true") || raw == "1" => Ok(true),
+        Some(raw) if raw.eq_ignore_ascii_case("false") || raw == "0" => Ok(false),
+        Some(raw) => Err(ConfigError::InvalidObjectStore(format!(
+            "invalid boolean value '{raw}' for {key}"
+        ))),
+    }
+}
+
+fn parse_object_store_config(
+    vars: &HashMap<String, String>,
+    allow_non_loopback: bool,
+) -> Result<Option<ObjectStoreBackendConfig>, ConfigError> {
+    let explicit_backend = non_empty_env(vars, "CONTENT_ENGINE_OBJECT_STORE_BACKEND");
+    let fs_dir = non_empty_env(vars, "CONTENT_ENGINE_OBJECT_STORE_DIR");
+    let s3_endpoint = non_empty_env(vars, "CONTENT_ENGINE_S3_ENDPOINT");
+    let s3_bucket = non_empty_env(vars, "CONTENT_ENGINE_S3_BUCKET");
+    let s3_access_key = non_empty_env(vars, "CONTENT_ENGINE_S3_ACCESS_KEY_ID");
+    let s3_secret_key = vars
+        .get("CONTENT_ENGINE_S3_SECRET_ACCESS_KEY")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str);
+    let s3_session_token = vars
+        .get("CONTENT_ENGINE_S3_SESSION_TOKEN")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str);
+    let s3_region = non_empty_env(vars, "CONTENT_ENGINE_S3_REGION");
+    let s3_force_path_style_raw = non_empty_env(vars, "CONTENT_ENGINE_S3_FORCE_PATH_STYLE");
+    let s3_timeout_raw = non_empty_env(vars, "CONTENT_ENGINE_S3_TIMEOUT_MS");
+
+    let has_any_s3 = s3_endpoint.is_some()
+        || s3_bucket.is_some()
+        || s3_access_key.is_some()
+        || s3_secret_key.is_some()
+        || s3_session_token.is_some()
+        || s3_region.is_some()
+        || s3_force_path_style_raw.is_some()
+        || s3_timeout_raw.is_some();
+
+    if fs_dir.is_some() && has_any_s3 {
+        return Err(ConfigError::InvalidObjectStore(
+            "cannot configure both CONTENT_ENGINE_OBJECT_STORE_DIR and CONTENT_ENGINE_S3_* variables"
+                .to_string(),
+        ));
+    }
+
+    let backend = match explicit_backend {
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "fs" => Some("fs"),
+            "s3" => Some("s3"),
+            other => {
+                return Err(ConfigError::InvalidObjectStore(format!(
+                    "unsupported CONTENT_ENGINE_OBJECT_STORE_BACKEND '{other}' (expected 'fs' or 's3')"
+                )));
+            }
+        },
+        None => {
+            if fs_dir.is_some() {
+                Some("fs")
+            } else if has_any_s3 {
+                Some("s3")
+            } else {
+                None
+            }
+        }
+    };
+
+    match backend {
+        None => Ok(None),
+        Some("fs") => {
+            if has_any_s3 {
+                return Err(ConfigError::InvalidObjectStore(
+                    "CONTENT_ENGINE_S3_* variables cannot be set when backend is 'fs'".to_string(),
+                ));
+            }
+            let dir = fs_dir.ok_or_else(|| {
+                ConfigError::InvalidObjectStore(
+                    "CONTENT_ENGINE_OBJECT_STORE_DIR is required when backend is 'fs'".to_string(),
+                )
+            })?;
+            Ok(Some(ObjectStoreBackendConfig::Fs {
+                root_dir: PathBuf::from(dir),
+            }))
+        }
+        Some("s3") => {
+            if fs_dir.is_some() {
+                return Err(ConfigError::InvalidObjectStore(
+                    "CONTENT_ENGINE_OBJECT_STORE_DIR cannot be set when backend is 's3'"
+                        .to_string(),
+                ));
+            }
+            let endpoint = s3_endpoint
+                .ok_or_else(|| {
+                    ConfigError::InvalidObjectStore(
+                        "CONTENT_ENGINE_S3_ENDPOINT is required when backend is 's3'".to_string(),
+                    )
+                })?
+                .to_string();
+            let bucket = s3_bucket
+                .ok_or_else(|| {
+                    ConfigError::InvalidObjectStore(
+                        "CONTENT_ENGINE_S3_BUCKET is required when backend is 's3'".to_string(),
+                    )
+                })?
+                .to_string();
+            let access_key_id = s3_access_key
+                .ok_or_else(|| {
+                    ConfigError::InvalidObjectStore(
+                        "CONTENT_ENGINE_S3_ACCESS_KEY_ID is required when backend is 's3'"
+                            .to_string(),
+                    )
+                })?
+                .to_string();
+            let secret_access_key = s3_secret_key
+                .ok_or_else(|| {
+                    ConfigError::InvalidObjectStore(
+                        "CONTENT_ENGINE_S3_SECRET_ACCESS_KEY is required when backend is 's3'"
+                            .to_string(),
+                    )
+                })?
+                .to_string();
+            let region = s3_region.unwrap_or("us-east-1").to_string();
+            let force_path_style =
+                parse_bool_env(vars, "CONTENT_ENGINE_S3_FORCE_PATH_STYLE", true)?;
+            let timeout_ms = parse_optional_u64(vars, "CONTENT_ENGINE_S3_TIMEOUT_MS", 10_000)?;
+
+            let s3_cfg = S3Config {
+                endpoint,
+                bucket,
+                region,
+                access_key_id,
+                secret_access_key,
+                session_token: s3_session_token.map(str::to_string),
+                force_path_style,
+                timeout_ms,
+                allow_non_loopback,
+            };
+            s3_cfg
+                .validate()
+                .map_err(|e| ConfigError::InvalidObjectStore(e.to_string()))?;
+            Ok(Some(ObjectStoreBackendConfig::S3(s3_cfg)))
+        }
+        Some(_) => unreachable!(),
     }
 }
 
@@ -261,6 +428,78 @@ mod tests {
         assert!(matches!(
             ServerConfig::from_env_map(&too_large),
             Err(ConfigError::InvalidMaxBodyBytes(_))
+        ));
+    }
+
+    #[test]
+    fn parses_fs_and_s3_object_store_configs_and_rejects_mixed_or_partial() {
+        let mut fs_env = valid_env();
+        fs_env.insert(
+            "CONTENT_ENGINE_OBJECT_STORE_DIR".to_string(),
+            "/tmp/files-ce-store".to_string(),
+        );
+        let cfg = ServerConfig::from_env_map(&fs_env).unwrap();
+        assert_eq!(
+            cfg.object_store,
+            Some(ObjectStoreBackendConfig::Fs {
+                root_dir: PathBuf::from("/tmp/files-ce-store"),
+            })
+        );
+
+        let mut mixed_env = fs_env;
+        mixed_env.insert(
+            "CONTENT_ENGINE_S3_BUCKET".to_string(),
+            "files-bucket".to_string(),
+        );
+        assert!(matches!(
+            ServerConfig::from_env_map(&mixed_env),
+            Err(ConfigError::InvalidObjectStore(_))
+        ));
+
+        let mut partial_s3 = valid_env();
+        partial_s3.insert(
+            "CONTENT_ENGINE_S3_ENDPOINT".to_string(),
+            "http://127.0.0.1:9000".to_string(),
+        );
+        assert!(matches!(
+            ServerConfig::from_env_map(&partial_s3),
+            Err(ConfigError::InvalidObjectStore(_))
+        ));
+
+        let mut valid_s3 = valid_env();
+        valid_s3.insert(
+            "CONTENT_ENGINE_OBJECT_STORE_BACKEND".to_string(),
+            "s3".to_string(),
+        );
+        valid_s3.insert(
+            "CONTENT_ENGINE_S3_ENDPOINT".to_string(),
+            "http://127.0.0.1:9000".to_string(),
+        );
+        valid_s3.insert(
+            "CONTENT_ENGINE_S3_BUCKET".to_string(),
+            "files-bucket".to_string(),
+        );
+        valid_s3.insert(
+            "CONTENT_ENGINE_S3_ACCESS_KEY_ID".to_string(),
+            "minioadmin".to_string(),
+        );
+        valid_s3.insert(
+            "CONTENT_ENGINE_S3_SECRET_ACCESS_KEY".to_string(),
+            "minioadmin-secret".to_string(),
+        );
+        let s3_cfg = ServerConfig::from_env_map(&valid_s3).unwrap();
+        assert!(matches!(
+            s3_cfg.object_store,
+            Some(ObjectStoreBackendConfig::S3(_))
+        ));
+
+        valid_s3.insert(
+            "CONTENT_ENGINE_S3_ENDPOINT".to_string(),
+            "http://minio.internal:9000".to_string(),
+        );
+        assert!(matches!(
+            ServerConfig::from_env_map(&valid_s3),
+            Err(ConfigError::InvalidObjectStore(_))
         ));
     }
 }

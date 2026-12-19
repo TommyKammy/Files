@@ -1,0 +1,23 @@
+[package]
+name = "files-object-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "files_object_store"
+path = "src/lib.rs"
+
+[dependencies]
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true

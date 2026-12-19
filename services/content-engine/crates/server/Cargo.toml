@@ -17,6 +17,7 @@ files-content-engine-contracts = { path = "../contracts" }
 files-content-engine-dlp = { path = "../dlp-engine" }
 files-content-engine-extractor = { path = "../extractor" }
 files-content-engine-zip = { path = "../zip-engine" }
+files-object-store = { path = "../object-store" }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

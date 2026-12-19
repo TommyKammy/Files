@@ -16,8 +16,9 @@ use files_content_engine_contracts::{
 use files_content_engine_dlp::{scan_dlp, DlpError, DlpLimits};
 use files_content_engine_extractor::{extract_text, ExtractError, ExtractLimits};
 use files_content_engine_zip::{StreamingZipWriter, ZipError, ZipLimits};
+use files_object_store::{validate_tenant_object_key, ObjectStore, ObjectStoreError, ObjectStream};
 use serde::de::DeserializeOwned;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +35,7 @@ static CORR_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub concurrency: Arc<Semaphore>,
+    pub object_store: Option<Arc<dyn ObjectStore>>,
 }
 
 impl AppState {
@@ -42,6 +44,16 @@ impl AppState {
         Self {
             config: Arc::new(config),
             concurrency,
+            object_store: None,
+        }
+    }
+
+    pub fn with_object_store(config: ServerConfig, object_store: Arc<dyn ObjectStore>) -> Self {
+        let concurrency = Arc::new(Semaphore::new(config.max_concurrency));
+        Self {
+            config: Arc::new(config),
+            concurrency,
+            object_store: Some(object_store),
         }
     }
 }
@@ -257,12 +269,117 @@ async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
 
 enum ZipBuildTaskError {
     BadRequest(String),
+    NotFound(String),
     LimitExceeded(String),
     Cancelled,
+    StoreFailure(String),
     Internal(String),
 }
 
+struct SyncStreamReader {
+    stream: ObjectStream,
+    buf: Vec<u8>,
+    pos: usize,
+    last_error: Option<ObjectStoreError>,
+}
+
+impl SyncStreamReader {
+    fn new(stream: ObjectStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+            pos: 0,
+            last_error: None,
+        }
+    }
+}
+
+impl Read for SyncStreamReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos < self.buf.len() {
+                let n = out.len().min(self.buf.len() - self.pos);
+                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+                self.pos += n;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Ok(n);
+            }
+            match self.stream.blocking_recv() {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+                Some(Err(err)) => {
+                    let msg = err.to_string();
+                    self.last_error = Some(err);
+                    return Err(std::io::Error::other(msg));
+                }
+                None => return Ok(0),
+            }
+        }
+    }
+}
+
+fn map_store_error_to_zip(err: ObjectStoreError) -> ZipBuildTaskError {
+    match err {
+        ObjectStoreError::InvalidKey | ObjectStoreError::TenantMismatch => {
+            ZipBuildTaskError::BadRequest(err.to_string())
+        }
+        ObjectStoreError::NotFound => ZipBuildTaskError::NotFound(err.to_string()),
+        ObjectStoreError::TooLarge(_) => ZipBuildTaskError::LimitExceeded(err.to_string()),
+        ObjectStoreError::Cancelled => ZipBuildTaskError::Cancelled,
+        ObjectStoreError::AccessDenied | ObjectStoreError::Io(_) => {
+            ZipBuildTaskError::StoreFailure(err.to_string())
+        }
+    }
+}
+
+fn map_store_error_response(err: ObjectStoreError, corr_id: String) -> Response {
+    match err {
+        ObjectStoreError::InvalidKey | ObjectStoreError::TenantMismatch => error_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_REQUEST",
+            err.to_string(),
+            corr_id,
+        ),
+        ObjectStoreError::NotFound => error_response(
+            StatusCode::NOT_FOUND,
+            "OBJECT_NOT_FOUND",
+            err.to_string(),
+            corr_id,
+        ),
+        ObjectStoreError::TooLarge(_) => error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "LIMIT_EXCEEDED",
+            err.to_string(),
+            corr_id,
+        ),
+        ObjectStoreError::Cancelled => error_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "REQUEST_TIMEOUT",
+            "content engine request timed out",
+            corr_id,
+        ),
+        ObjectStoreError::AccessDenied | ObjectStoreError::Io(_) => error_response(
+            StatusCode::BAD_GATEWAY,
+            "OBJECT_STORE_ERROR",
+            err.to_string(),
+            corr_id,
+        ),
+    }
+}
+
 async fn zip_build_handler(
+    State(state): State<AppState>,
     req_ext: axum::Extension<CorrelationId>,
     req_permit: Option<axum::Extension<RequestPermit>>,
     StrictJson(payload): StrictJson<ZipBuildRequest>,
@@ -278,14 +395,32 @@ async fn zip_build_handler(
         );
     }
 
-    if payload.entries.iter().any(|e| e.object_key.is_some()) {
-        return error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "NOT_IMPLEMENTED",
-            "objectKey storage fetch is planned for Phase 2 (Enterprise OLTP storage integration)",
-            corr_id,
-        );
-    }
+    let has_object_keys = payload.entries.iter().any(|e| e.object_key.is_some());
+    let object_store = if has_object_keys {
+        let Some(ref store) = state.object_store else {
+            return error_response(
+                StatusCode::NOT_IMPLEMENTED,
+                "NOT_IMPLEMENTED",
+                "objectKey storage fetch requires CONTENT_ENGINE_OBJECT_STORE_DIR or CONTENT_ENGINE_S3_* configuration",
+                corr_id,
+            );
+        };
+        for entry in &payload.entries {
+            if let Some(ref key) = entry.object_key {
+                if let Err(err) = validate_tenant_object_key(&payload.tenant_id, key) {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_REQUEST",
+                        err.to_string(),
+                        corr_id,
+                    );
+                }
+            }
+        }
+        Some(Arc::clone(store))
+    } else {
+        None
+    };
 
     if payload.max_total_bytes > MAX_ZIP_SERVER_UNCOMPRESSED_BYTES {
         return error_response(
@@ -301,6 +436,7 @@ async fn zip_build_handler(
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
     let blocking_permit = req_permit.map(|ext| ext.0);
+    let rt_handle = tokio::runtime::Handle::current();
 
     let build_result = tokio::task::spawn_blocking(
         move || -> Result<(Vec<u8>, files_content_engine_zip::ZipBuildSummary), ZipBuildTaskError> {
@@ -314,26 +450,69 @@ async fn zip_build_handler(
 
             let mut writer = StreamingZipWriter::new(Vec::new(), compression, limits)
                 .map_err(|err| ZipBuildTaskError::Internal(err.to_string()))?
-                .with_cancel(cancel_flag);
+                .with_cancel(Arc::clone(&cancel_flag));
+
+            let mut remaining_budget = payload.max_total_bytes;
 
             for entry in payload.entries {
-                let b64 = entry.payload_base64.ok_or_else(|| {
-                    ZipBuildTaskError::BadRequest(
-                        "missing payloadBase64 for inline zip entry".to_string(),
-                    )
-                })?;
-                let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
-                    ZipBuildTaskError::BadRequest("invalid base64 payload in entries[]".to_string())
-                })?;
-
-                writer
-                    .add_entry(
+                if let Some(key) = entry.object_key {
+                    let store = object_store.as_ref().ok_or_else(|| {
+                        ZipBuildTaskError::Internal("object store missing".to_string())
+                    })?;
+                    let max_entry_fetch = entry
+                        .size_bytes
+                        .min(remaining_budget)
+                        .saturating_add(1);
+                    let map_zip_store_err = |err: ObjectStoreError| match err {
+                        ObjectStoreError::TooLarge(_) => ZipBuildTaskError::BadRequest(format!(
+                            "entry size mismatch for '{}': stored object exceeds declared {} bytes",
+                            entry.archive_path, entry.size_bytes
+                        )),
+                        other => map_store_error_to_zip(other),
+                    };
+                    let stream = rt_handle
+                        .block_on(store.open_object_stream(
+                            &key,
+                            max_entry_fetch,
+                            Some(Arc::clone(&cancel_flag)),
+                        ))
+                        .map_err(map_zip_store_err)?;
+                    let mut reader = SyncStreamReader::new(stream);
+                    let res = writer.add_entry(
                         &entry.archive_path,
-                        Cursor::new(decoded),
+                        &mut reader,
                         Some(entry.size_bytes),
                         entry.modified_at.as_deref(),
-                    )
-                    .map_err(map_zip_error)?;
+                    );
+                    if let Err(zip_err) = res {
+                        if let Some(store_err) = reader.last_error.take() {
+                            return Err(map_zip_store_err(store_err));
+                        }
+                        return Err(map_zip_error(zip_err));
+                    }
+                    remaining_budget = remaining_budget.saturating_sub(entry.size_bytes);
+                } else {
+                    let b64 = entry.payload_base64.ok_or_else(|| {
+                        ZipBuildTaskError::BadRequest(
+                            "missing payloadBase64 for inline zip entry".to_string(),
+                        )
+                    })?;
+                    let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                        ZipBuildTaskError::BadRequest(
+                            "invalid base64 payload in entries[]".to_string(),
+                        )
+                    })?;
+
+                    writer
+                        .add_entry(
+                            &entry.archive_path,
+                            Cursor::new(decoded),
+                            Some(entry.size_bytes),
+                            entry.modified_at.as_deref(),
+                        )
+                        .map_err(map_zip_error)?;
+                    remaining_budget = remaining_budget.saturating_sub(entry.size_bytes);
+                }
             }
 
             writer.finish().map_err(map_zip_error)
@@ -345,6 +524,9 @@ async fn zip_build_handler(
         Ok(Ok(res)) => res,
         Ok(Err(ZipBuildTaskError::BadRequest(msg))) => {
             return error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg, corr_id);
+        }
+        Ok(Err(ZipBuildTaskError::NotFound(msg))) => {
+            return error_response(StatusCode::NOT_FOUND, "OBJECT_NOT_FOUND", msg, corr_id);
         }
         Ok(Err(ZipBuildTaskError::LimitExceeded(msg))) => {
             return error_response(
@@ -361,6 +543,9 @@ async fn zip_build_handler(
                 "content engine request timed out",
                 corr_id,
             );
+        }
+        Ok(Err(ZipBuildTaskError::StoreFailure(msg))) => {
+            return error_response(StatusCode::BAD_GATEWAY, "OBJECT_STORE_ERROR", msg, corr_id);
         }
         Ok(Err(ZipBuildTaskError::Internal(msg))) => {
             return error_response(
@@ -444,6 +629,7 @@ fn map_extract_error(err: ExtractError) -> ExtractTaskError {
 }
 
 async fn extract_handler(
+    State(state): State<AppState>,
     req_ext: axum::Extension<CorrelationId>,
     req_permit: Option<axum::Extension<RequestPermit>>,
     StrictJson(payload): StrictJson<ExtractTextRequest>,
@@ -459,28 +645,53 @@ async fn extract_handler(
         );
     }
 
-    if payload.object_key.is_some() {
-        return error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "NOT_IMPLEMENTED",
-            "objectKey storage fetch is planned for Phase 2 (Enterprise OLTP storage integration)",
-            corr_id,
-        );
-    }
-
     let operation_id = payload.operation_id.clone();
     let mime_type = payload.mime_type.clone();
     let file_name = payload.file_name.clone();
     let max_output_chars = payload.max_output_chars;
-    let b64 = match payload.payload_base64 {
-        Some(b) => b,
-        None => {
+    let extract_limits = ExtractLimits::default();
+
+    let fetched_bytes = if let Some(ref key) = payload.object_key {
+        let Some(ref store) = state.object_store else {
+            return error_response(
+                StatusCode::NOT_IMPLEMENTED,
+                "NOT_IMPLEMENTED",
+                "objectKey storage fetch requires CONTENT_ENGINE_OBJECT_STORE_DIR or CONTENT_ENGINE_S3_* configuration",
+                corr_id,
+            );
+        };
+        if let Err(err) = validate_tenant_object_key(&payload.tenant_id, key) {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "INVALID_REQUEST",
-                "missing payloadBase64",
+                err.to_string(),
                 corr_id,
             );
+        }
+        match store
+            .read_object(key, extract_limits.max_input_bytes as u64)
+            .await
+        {
+            Ok(obj) => Some(obj.bytes),
+            Err(err) => return map_store_error_response(err, corr_id),
+        }
+    } else {
+        None
+    };
+
+    let b64_opt = if fetched_bytes.is_some() {
+        None
+    } else {
+        match payload.payload_base64 {
+            Some(b) => Some(b),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "INVALID_REQUEST",
+                    "missing payloadBase64",
+                    corr_id,
+                );
+            }
         }
     };
 
@@ -491,16 +702,24 @@ async fn extract_handler(
     let extract_result =
         tokio::task::spawn_blocking(move || -> Result<ExtractTextResponse, ExtractTaskError> {
             let _held_permit = blocking_permit;
-            let raw_bytes = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
-                ExtractTaskError::BadRequest("invalid base64 payloadBase64".to_string())
-            })?;
+            let raw_bytes = match fetched_bytes {
+                Some(bytes) => bytes,
+                None => {
+                    let b64 = b64_opt.ok_or_else(|| {
+                        ExtractTaskError::BadRequest("missing payloadBase64".to_string())
+                    })?;
+                    BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                        ExtractTaskError::BadRequest("invalid base64 payloadBase64".to_string())
+                    })?
+                }
+            };
 
             let extracted = extract_text(
                 &raw_bytes,
                 &mime_type,
                 &file_name,
                 max_output_chars,
-                &ExtractLimits::default(),
+                &extract_limits,
                 Some(&cancel_flag),
             )
             .map_err(map_extract_error)?;
@@ -695,6 +914,7 @@ mod tests {
             max_body_bytes: 4096,
             request_timeout_ms: 100,
             max_concurrency: 2,
+            object_store: None,
         }
     }
 

@@ -5,6 +5,7 @@ members = [
   "crates/zip-engine",
   "crates/extractor",
   "crates/dlp-engine",
+  "crates/object-store",
   "crates/server",
   "crates/data-plane-gateway",
   "crates/files-sync",
