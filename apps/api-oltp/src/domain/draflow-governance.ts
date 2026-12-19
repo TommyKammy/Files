@@ -243,7 +243,15 @@ export function validateGovernanceActionPayload(
             'Each tag must match ^[a-zA-Z0-9_.:-]{1,48}$'
           );
         }
-        dedup.add(entry.trim());
+        const normalizedTag = entry.trim();
+        if (normalizedTag.toLowerCase() === 'quarantined') {
+          throw new OltpDomainError(
+            'RESERVED_TAG',
+            400,
+            'Tag "quarantined" is reserved and must be applied via the quarantine action'
+          );
+        }
+        dedup.add(normalizedTag);
       }
       return { tags: [...dedup] };
     }

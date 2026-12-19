@@ -71,6 +71,62 @@ function validateInternalToken(token: string): string {
   return token;
 }
 
+const DOCUMENT_EXTENSIONS = ['.pdf', '.docx', '.xlsx', '.pptx'];
+
+function hasBinaryOrDocumentMagicOrExt(bytes: Uint8Array, fileName: string): boolean {
+  const lowerName = fileName.trim().toLowerCase();
+  if (DOCUMENT_EXTENSIONS.some((ext) => lowerName.endsWith(ext))) {
+    return true;
+  }
+  if (bytes.byteLength >= 5) {
+    // %PDF-
+    if (
+      bytes[0] === 0x25 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x44 &&
+      bytes[3] === 0x46 &&
+      bytes[4] === 0x2d
+    ) {
+      return true;
+    }
+    // GIF87a / GIF89a
+    if (
+      bytes.byteLength >= 6 &&
+      bytes[0] === 0x47 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x38 &&
+      (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+      bytes[5] === 0x61
+    ) {
+      return true;
+    }
+  }
+  if (bytes.byteLength >= 4) {
+    // PK\x03\x04 (ZIP / OOXML)
+    if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+      return true;
+    }
+    // PNG
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+      return true;
+    }
+    // ELF
+    if (bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46) {
+      return true;
+    }
+  }
+  // JPEG
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return true;
+  }
+  // PE (MZ)
+  if (bytes.byteLength >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    return true;
+  }
+  return false;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -133,6 +189,13 @@ export function createContentEngineSyncInspector(
 
       let text: string;
       if (PLAIN_TEXT_MIMES.has(baseMime) || baseMime.startsWith('text/')) {
+        if (hasBinaryOrDocumentMagicOrExt(input.bytes, input.fileName)) {
+          return {
+            allowed: false,
+            code: 'DLP_UNSUPPORTED_FORMAT',
+            message: 'Declared text MIME mismatches binary or document payload; sync delivery refused',
+          };
+        }
         try {
           text = new TextDecoder('utf-8', { fatal: true }).decode(input.bytes);
         } catch {
@@ -143,6 +206,13 @@ export function createContentEngineSyncInspector(
           };
         }
       } else if (EXTRACTOR_SUPPORTED_MIMES.has(baseMime)) {
+        if (input.bytes.byteLength === 0) {
+          return {
+            allowed: false,
+            code: 'DLP_UNSUPPORTED_FORMAT',
+            message: 'Empty document cannot complete required DLP inspection; sync delivery refused',
+          };
+        }
         const expectedInputSha = sha256Hex(input.bytes);
         let extractBody: Record<string, unknown>;
         try {
@@ -164,14 +234,19 @@ export function createContentEngineSyncInspector(
             operationId
           );
         } catch (err) {
-          if (err instanceof ContentEngineHttpError && (err.status === 413 || err.status === 422)) {
+          if (
+            err instanceof ContentEngineHttpError &&
+            (err.status === 400 || err.status === 413 || err.status === 422)
+          ) {
             return {
               allowed: false,
               code: err.status === 413 ? 'DLP_INSPECTION_LIMIT_EXCEEDED' : 'DLP_UNSUPPORTED_FORMAT',
               message:
                 err.status === 413
                   ? 'File exceeds required content extraction size limit; sync delivery refused'
-                  : 'File could not be extracted for required DLP inspection; sync delivery refused',
+                  : err.status === 400
+                    ? 'Malformed document could not be extracted for required DLP inspection; sync delivery refused'
+                    : 'File could not be extracted for required DLP inspection; sync delivery refused',
             };
           }
           throw err;
@@ -236,15 +311,24 @@ export function createContentEngineSyncInspector(
 
       for (const rule of input.dlpRules) {
         const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
-        if (rule.pattern.trim().length === 0 || rule.pattern.length > 120) {
+        // Leave regex syntax validation authoritatively to Rust's `regex::RegexBuilder` in
+        // `/v1/dlp/scan` (which maps invalid syntax, lookarounds, backreferences, and size
+        // overflows to HTTP 400 -> `DLP_UNSUPPORTED_RULE`) so valid Rust patterns such as
+        // `(?i)secret`, `(?<s>secret)`, or `C:\\1` are never falsely rejected in JS.
+        const validBounds = rule.pattern.trim().length > 0 && rule.pattern.length <= 120;
+        if (!validBounds) {
           if (isBlocking) {
-            throw new Error(`unsupported blocking DLP rule ${rule.id}`);
+            return {
+              allowed: false,
+              code: 'DLP_UNSUPPORTED_RULE',
+              message: `Unsupported blocking DLP rule ${rule.id}`,
+            };
           }
           continue;
         }
         rules.push({
           ruleId: rule.id,
-          ruleName: rule.name,
+          ruleName: (rule.name.trim() || rule.id).slice(0, 128),
           patternType: 'custom_regex',
           customPattern: rule.pattern,
           action: isBlocking ? 'escalate_confidential' : 'alert',
@@ -281,6 +365,13 @@ export function createContentEngineSyncInspector(
               allowed: false,
               code: 'DLP_INSPECTION_LIMIT_EXCEEDED',
               message: 'File text exceeds required DLP scan limit; sync delivery refused',
+            };
+          }
+          if (err instanceof ContentEngineHttpError && err.status === 400) {
+            return {
+              allowed: false,
+              code: 'DLP_UNSUPPORTED_RULE',
+              message: 'Custom DLP rule rejected by content engine regex validator',
             };
           }
           throw err;

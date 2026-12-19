@@ -550,7 +550,12 @@ fn map_error_status(status: u16, body: &[u8]) -> SyncError {
             tenant_id: parsed.as_ref().and_then(|p| p.tenant_id.clone()),
             principal_id: parsed.as_ref().and_then(|p| p.principal_id.clone()),
         },
-        404 => SyncError::NotFound { status, message },
+        404 => SyncError::NotFound {
+            status,
+            message,
+            tenant_id: parsed.as_ref().and_then(|p| p.tenant_id.clone()),
+            principal_id: parsed.as_ref().and_then(|p| p.principal_id.clone()),
+        },
         409 => SyncError::Conflict {
             status,
             message,
@@ -642,16 +647,31 @@ fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, SyncErro
         if len == 0 {
             break;
         }
-        if pos + len + 2 > raw.len() {
+        let chunk_end = pos
+            .checked_add(len)
+            .ok_or_else(|| SyncError::Protocol("chunk size overflow".to_string()))?;
+        let next_pos = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| SyncError::Protocol("chunk framing overflow".to_string()))?;
+        if next_pos > raw.len() {
             return Err(SyncError::Protocol("truncated chunked body".to_string()));
         }
-        if out.len().saturating_add(len) > max_bytes {
+        if &raw[chunk_end..next_pos] != b"\r\n" {
+            return Err(SyncError::Protocol(
+                "malformed chunk terminator".to_string(),
+            ));
+        }
+        let next_len = out
+            .len()
+            .checked_add(len)
+            .ok_or_else(|| SyncError::Protocol("chunked body exceeds limit".to_string()))?;
+        if next_len > max_bytes {
             return Err(SyncError::Protocol(
                 "chunked body exceeds limit".to_string(),
             ));
         }
-        out.extend_from_slice(&raw[pos..pos + len]);
-        pos += len + 2;
+        out.extend_from_slice(&raw[pos..chunk_end]);
+        pos = next_pos;
     }
     Ok(out)
 }
@@ -675,3 +695,24 @@ pub fn percent_encode_path_seg(input: &str) -> String {
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_chunked_body_rejects_overflow_bad_terminator_and_limit() {
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n\r\n", 16).unwrap(),
+            b"hello"
+        );
+        // Bad chunk terminator (missing CRLF after payload)
+        assert!(decode_chunked_body(b"5\r\nhelloXX0\r\n\r\n", 16).is_err());
+        // Truncated chunk body
+        assert!(decode_chunked_body(b"5\r\nhel", 16).is_err());
+        // Overflowing chunk length
+        assert!(decode_chunked_body(b"FFFFFFFFFFFFFFFF\r\nab\r\n0\r\n\r\n", 16).is_err());
+        // Exceeds max_bytes limit
+        assert!(decode_chunked_body(b"6\r\nhello!\r\n0\r\n\r\n", 5).is_err());
+    }
+}

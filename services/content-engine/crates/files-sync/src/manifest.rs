@@ -391,12 +391,36 @@ pub async fn acquire_root_lock(
     }
 }
 
+pub const RACY_CLEAN_WINDOW_MS: i64 = 2_000;
+
+/// Returns `mtime_ms` if and only if it is positive and strictly older than
+/// `verified_before_ms` by at least `RACY_CLEAN_WINDOW_MS`; otherwise returns `0`
+/// so racy timestamps recorded near a file write are never trusted for fast-skip
+/// without a subsequent hash verification after the racy window has elapsed.
+pub fn non_racy_mtime_ms(mtime_ms: i64, verified_before_ms: i64) -> i64 {
+    if mtime_ms > 0
+        && verified_before_ms
+            .checked_sub(mtime_ms)
+            .is_some_and(|age| age >= RACY_CLEAN_WINDOW_MS)
+    {
+        mtime_ms
+    } else {
+        0
+    }
+}
+
+pub fn metadata_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 pub fn file_mtime_ms(path: &Path) -> i64 {
     fs::symlink_metadata(path)
         .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .map(|m| metadata_mtime_ms(&m))
         .unwrap_or(0)
 }
 

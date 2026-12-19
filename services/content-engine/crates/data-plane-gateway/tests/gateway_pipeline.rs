@@ -252,7 +252,8 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{t_pii}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_pii}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -278,7 +279,8 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{t_opaque}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_opaque}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -292,7 +294,8 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{t_corrupt}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_corrupt}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -306,7 +309,8 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{t_revoked}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_revoked}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -320,7 +324,8 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{t_down}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_down}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -331,15 +336,29 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
     // 7. Expired ticket -> 401
     let t_exp = make_ticket("f-clean-pdf", DeliveryIntent::Preview, -10);
     let resp = app
+        .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{t_exp}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_exp}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 8. URL path ticket route `/v1/delivery/{ticket}` is removed -> 404
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/delivery/{t_clean}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -429,7 +448,8 @@ async fn rejects_truncated_pdf_extraction_under_required_inspection() {
     let resp = app
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{ticket}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -496,7 +516,8 @@ async fn retains_concurrency_permit_until_response_body_is_released() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{ticket}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -509,7 +530,8 @@ async fn retains_concurrency_permit_until_response_body_is_released() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{ticket}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -525,11 +547,105 @@ async fn retains_concurrency_permit_until_response_body_is_released() {
     let resp3 = app
         .oneshot(
             Request::builder()
-                .uri(format!("/v1/delivery/{ticket}"))
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mime_header() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+    let spoofed_pdf = b"%PDF-1.4\n<34313131313131313131313131313131> Tj\n%%EOF\n";
+    let clean_txt = b"safe-content";
+    std::fs::write(dir.path().join("t1/spoof.pdf"), spoofed_pdf).unwrap();
+    std::fs::write(dir.path().join("t1/badmime.txt"), clean_txt).unwrap();
+
+    let mut map = HashMap::new();
+    map.insert(
+        "f-spoof".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-spoof".to_string(),
+            file_version: "1".to_string(),
+            file_name: "spoof.pdf".to_string(),
+            mime_type: "text/plain".to_string(),
+            classification: ClassificationLabel::Confidential,
+            object_key: "t1/spoof.pdf".to_string(),
+            expected_sha256: sha256_hex(spoofed_pdf),
+            expected_size_bytes: spoofed_pdf.len() as u64,
+            inspection_profile: InspectionProfile::Required,
+            dlp_rules: vec![],
+            watermark_required: false,
+            watermark_text: None,
+        }),
+    );
+    map.insert(
+        "f-badmime".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-badmime".to_string(),
+            file_version: "1".to_string(),
+            file_name: "badmime.txt".to_string(),
+            mime_type: "text/plain\r\nX-Injected: evil".to_string(),
+            classification: ClassificationLabel::Internal,
+            object_key: "t1/badmime.txt".to_string(),
+            expected_sha256: sha256_hex(clean_txt),
+            expected_size_bytes: clean_txt.len() as u64,
+            inspection_profile: InspectionProfile::NotRequired,
+            dlp_rules: vec![],
+            watermark_required: false,
+            watermark_text: None,
+        }),
+    );
+
+    let app = build_gateway_router(GatewayState {
+        ticket_secret: Arc::new(TEST_SECRET.to_vec()),
+        max_object_bytes: 1024 * 1024,
+        reauthz: Arc::new(MockReauthz {
+            responses: Mutex::new(map),
+        }),
+        object_store: Arc::new(FsObjectStore::new(dir.path()).unwrap()),
+        concurrency: Arc::new(Semaphore::new(4)),
+    });
+
+    // 1. `%PDF-` bytes labeled `text/plain` under required DLP -> 422 fail-closed
+    let t_spoof = make_ticket("f-spoof", DeliveryIntent::Download, 60);
+    let r_spoof = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_spoof}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_spoof.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2. Invalid MIME header bytes do not panic and fall back to `application/octet-stream`
+    let t_badmime = make_ticket("f-badmime", DeliveryIntent::Download, 60);
+    let r_badmime = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {t_badmime}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_badmime.status(), StatusCode::OK);
+    assert_eq!(
+        r_badmime.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
 }

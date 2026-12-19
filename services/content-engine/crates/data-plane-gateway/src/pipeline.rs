@@ -37,7 +37,7 @@ pub struct DeliveryError {
 }
 
 impl DeliveryError {
-    fn simple(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn simple(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             status,
             code: code.into(),
@@ -77,6 +77,25 @@ fn is_extractor_supported_mime(base_mime: &str) -> bool {
             | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     )
+}
+
+fn has_binary_or_document_magic_or_ext(bytes: &[u8], file_name: &str) -> bool {
+    let lower_name = file_name.trim().to_ascii_lowercase();
+    if lower_name.ends_with(".pdf")
+        || lower_name.ends_with(".docx")
+        || lower_name.ends_with(".xlsx")
+        || lower_name.ends_with(".pptx")
+    {
+        return true;
+    }
+    bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"\x89PNG")
+        || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"MZ")
 }
 
 pub struct DeliveryParams<'a> {
@@ -202,8 +221,20 @@ pub async fn deliver_authorized_object(
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_worker = Arc::clone(&cancel);
 
+            if decision.dlp_rules.len() > files_content_engine_contracts::MAX_CUSTOM_RULES {
+                return Err(DeliveryError::simple(
+                    422,
+                    "INSPECTION_REQUIRED_FAILED",
+                    "DLP rule count exceeds gateway maximum",
+                ));
+            }
             let scan_res = tokio::task::spawn_blocking(move || {
                 let text = if is_plain_text_mime(&mime_owned) {
+                    if has_binary_or_document_magic_or_ext(&bytes_for_scan, &file_name) {
+                        return Err(
+                            "declared text MIME mismatches binary or document payload".to_string()
+                        );
+                    }
                     if profile == InspectionProfile::Required {
                         std::str::from_utf8(&bytes_for_scan)
                             .map(|s| s.to_string())

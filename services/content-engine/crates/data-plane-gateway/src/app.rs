@@ -5,7 +5,7 @@ use crate::pipeline::{deliver_authorized_object, DeliveryError, DeliveryParams};
 use crate::reauthz::ReauthzClient;
 use crate::ticket::DeliveryIntent;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -211,9 +211,11 @@ async fn execute_delivery(state: GatewayState, headers: HeaderMap, raw_ticket: S
                 DeliveryIntent::Preview => "inline",
                 DeliveryIntent::Download => "attachment",
             };
-            let mut resp = Response::builder()
+            let content_type_header = HeaderValue::from_str(&delivered.mime_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            let resp_res = Response::builder()
                 .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, delivered.mime_type)
+                .header(header::CONTENT_TYPE, content_type_header)
                 .header(
                     header::CONTENT_DISPOSITION,
                     build_content_disposition(disposition_kind, &delivered.file_name),
@@ -248,10 +250,21 @@ async fn execute_delivery(state: GatewayState, headers: HeaderMap, raw_ticket: S
                         bytes: delivered.bytes,
                         _permit: permit,
                     },
-                )))
-                .expect("valid delivery response");
-            resp.headers_mut().remove(header::SERVER);
-            resp
+                )));
+            match resp_res {
+                Ok(mut resp) => {
+                    resp.headers_mut().remove(header::SERVER);
+                    resp
+                }
+                Err(_) => error_into_response(
+                    DeliveryError::simple(
+                        500,
+                        "INTERNAL_ERROR",
+                        "failed to construct delivery response",
+                    ),
+                    corr_id,
+                ),
+            }
         }
         Err(err) => error_into_response(err, corr_id),
     }
@@ -292,19 +305,10 @@ async fn handle_delivery_bearer(State(state): State<GatewayState>, headers: Head
     execute_delivery(state, headers, ticket).await
 }
 
-async fn handle_delivery_path(
-    State(state): State<GatewayState>,
-    Path(ticket): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    execute_delivery(state, headers, ticket).await
-}
-
 pub fn build_gateway_router(state: GatewayState) -> Router {
     Router::new()
         .route("/health", get(handle_health))
         .route("/v1/delivery", get(handle_delivery_bearer))
-        .route("/v1/delivery/{ticket}", get(handle_delivery_path))
         .with_state(state)
 }
 

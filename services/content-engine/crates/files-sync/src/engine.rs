@@ -4,12 +4,13 @@ use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
 use crate::config::{AuthConfig, SyncConfig, MAX_SYNC_FILE_BYTES};
 use crate::manifest::{
     acquire_root_lock, clear_manifest_and_journal, file_mtime_ms, load_manifest, load_manifest_raw,
-    remove_empty_parent_dirs, save_manifest, ManifestEntry, ManifestJournalOp,
-    ManifestJournalTracker, PendingDownload, SyncManifest,
+    non_racy_mtime_ms, remove_empty_parent_dirs, save_manifest, ManifestEntry, ManifestJournalOp,
+    ManifestJournalTracker, PendingDownload, SyncManifest, RACY_CLEAN_WINDOW_MS,
 };
 use crate::paths::{
     ensure_root_dir_real, is_reserved_name, preserve_local_conflict_copy, resolve_safe_local_path,
-    sha256_eq_ct, sha256_file_hex, validate_relative_path,
+    sha256_eq_ct, sha256_file_hex, validate_relative_path, RESERVED_JOURNAL_NAME,
+    RESERVED_MANIFEST_NAME, RESERVED_TMP_PREFIX,
 };
 use crate::transfer::{
     download_file_parallel, upload_file_parallel, DownloadParams, UploadOutcome, UploadParams,
@@ -20,7 +21,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
 #[derive(Debug, Clone, Serialize)]
@@ -163,35 +164,66 @@ fn is_root_403_bound_to_manifest(
     false
 }
 
-fn handle_root_403(
+fn handle_root_revocation_err(
     config: &SyncConfig,
     root_real: &Path,
     manifest: &mut SyncManifest,
     err: SyncError,
 ) -> SyncError {
-    if let SyncError::Unauthorized {
-        status: 403,
-        ref tenant_id,
-        ref principal_id,
-        ..
-    } = err
-    {
-        if is_root_403_bound_to_manifest(
-            config,
-            manifest,
-            tenant_id.as_deref(),
-            principal_id.as_deref(),
-        ) {
-            if let Err(purge_err) = purge_all_tracked_on_root_revocation(root_real, manifest) {
-                tracing::error!(error = %purge_err, "failed to purge local files on root revocation");
-            }
-        } else {
-            tracing::warn!(
-                "refusing destructive root purge on 403 because caller identity does not match bound manifest"
-            );
+    let (status_label, tenant_id, principal_id) = match err {
+        SyncError::Unauthorized {
+            status: 403,
+            ref tenant_id,
+            ref principal_id,
+            ..
+        } => ("403", tenant_id.as_deref(), principal_id.as_deref()),
+        SyncError::NotFound {
+            status: 404,
+            ref tenant_id,
+            ref principal_id,
+            ..
+        } => ("404", tenant_id.as_deref(), principal_id.as_deref()),
+        _ => return err,
+    };
+    if is_root_403_bound_to_manifest(config, manifest, tenant_id, principal_id) {
+        if let Err(purge_err) = purge_all_tracked_on_root_revocation(root_real, manifest) {
+            tracing::error!(error = %purge_err, status = status_label, "failed to purge local files on root revocation");
         }
+    } else {
+        tracing::warn!(
+            status = status_label,
+            "refusing destructive root purge because caller identity does not match bound manifest"
+        );
     }
     err
+}
+
+fn sweep_stale_temp_files(root_real: &Path) {
+    let Ok(entries) = fs::read_dir(root_real) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name_os = entry.file_name();
+        let Some(name) = name_os.to_str() else {
+            continue;
+        };
+        if !name.starts_with(RESERVED_TMP_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn check_shutdown(shutdown_rx: &Option<watch::Receiver<bool>>) -> Result<(), SyncError> {
@@ -450,8 +482,9 @@ async fn fetch_all_bootstrap_pages(
         .await
         {
             Ok(p) => p,
-            Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
-                return Err(handle_root_403(config, root_real, manifest, err));
+            Err(err @ SyncError::Unauthorized { status: 403, .. })
+            | Err(err @ SyncError::NotFound { status: 404, .. }) => {
+                return Err(handle_root_revocation_err(config, root_real, manifest, err));
             }
             Err(err) => return Err(err),
         };
@@ -616,6 +649,7 @@ fn purge_all_tracked_on_root_revocation(
 ) -> Result<(), SyncError> {
     let paths: Vec<String> = manifest.files.keys().cloned().collect();
     let purge = purge_tracked_paths(root_real, manifest, paths);
+    sweep_stale_temp_files(root_real);
 
     manifest.pending_downloads.clear();
     manifest.unsupported_file_ids.clear();
@@ -819,6 +853,7 @@ async fn apply_remote_upsert(
     manifest: &mut SyncManifest,
     tracked_index: &mut TrackedPathIndex,
     journal: &mut ManifestJournalTracker,
+    cached_403_bootstrap: &mut Option<(BTreeSet<String>, BTreeSet<String>)>,
     upsert: RemoteUpsert<'_>,
     summary: &mut SyncSummary,
     shutdown_rx: &mut Option<watch::Receiver<bool>>,
@@ -1017,10 +1052,28 @@ async fn apply_remote_upsert(
             summary.conflicts += 1;
             return Ok(());
         }
+        // Bind fast-skip mtime strictly to the bytes hashed above AND reject timestamps
+        // that were still within the racy-clean window when verification began.
+        let pre_hash_now_ms = now_unix_ms();
+        let pre_hash_size = fs::symlink_metadata(&local_abs).ok().map(|m| m.len());
+        let pre_hash_mtime = file_mtime_ms(&local_abs);
         let local_abs_clone = local_abs.clone();
-        let (local_sha, _) = tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
-            .await
-            .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        let (local_sha, local_size) =
+            tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
+                .await
+                .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        let post_hash_size = fs::symlink_metadata(&local_abs).ok().map(|m| m.len());
+        let post_hash_mtime = file_mtime_ms(&local_abs);
+        let bound_mtime_ms = if pre_hash_mtime > 0
+            && pre_hash_mtime == post_hash_mtime
+            && pre_hash_size == Some(local_size)
+            && post_hash_size == Some(local_size)
+            && local_size == size_bytes
+        {
+            non_racy_mtime_ms(pre_hash_mtime, pre_hash_now_ms)
+        } else {
+            0
+        };
 
         if sha256_eq_ct(&local_sha, sha256) {
             let entry = ManifestEntry {
@@ -1029,7 +1082,7 @@ async fn apply_remote_upsert(
                 version: version.to_string(),
                 sha256: sha256.to_ascii_lowercase(),
                 size_bytes,
-                mtime_ms: file_mtime_ms(&local_abs),
+                mtime_ms: bound_mtime_ms,
             };
             let entry_changed = prev_entry.as_ref() != Some(&entry);
             manifest.files.insert(safe_rel.clone(), entry.clone());
@@ -1068,7 +1121,7 @@ async fn apply_remote_upsert(
                     version: version.to_string(),
                     sha256: entry.sha256.clone(),
                     size_bytes: entry.size_bytes,
-                    mtime_ms: entry.mtime_ms,
+                    mtime_ms: 0,
                 };
                 let entry_changed = prev_entry.as_ref() != Some(&updated);
                 manifest.files.insert(safe_rel.clone(), updated.clone());
@@ -1139,11 +1192,20 @@ async fn apply_remote_upsert(
         Ok(o) => o,
         Err(SyncError::Unauthorized { status: 403, .. }) => {
             // File-level 403 (quarantine / DLP block / revoked file ACL): refresh root
-            // visibility instead of permanently terminating watch mode or purging the root.
-            let boot =
-                fetch_all_bootstrap_pages(client, config, root_real, manifest, shutdown_rx).await?;
-            let still_visible = boot.entries.iter().any(|e| e.file_id == file_id)
-                || boot.unsupported_file_ids.iter().any(|id| id == file_id);
+            // visibility at most ONCE per sync cycle to avoid N*pages bootstrap amplification.
+            let (entry_ids, unsupported_ids) = match cached_403_bootstrap.as_ref() {
+                Some(pair) => pair,
+                None => {
+                    let boot =
+                        fetch_all_bootstrap_pages(client, config, root_real, manifest, shutdown_rx)
+                            .await?;
+                    let e_ids: BTreeSet<String> =
+                        boot.entries.into_iter().map(|e| e.file_id).collect();
+                    let u_ids: BTreeSet<String> = boot.unsupported_file_ids.into_iter().collect();
+                    cached_403_bootstrap.insert((e_ids, u_ids))
+                }
+            };
+            let still_visible = entry_ids.contains(file_id) || unsupported_ids.contains(file_id);
             if !still_visible {
                 let mut had_purge_failure = false;
                 let mut removed_paths = Vec::new();
@@ -1223,7 +1285,7 @@ async fn apply_remote_upsert(
         version: version.to_string(),
         sha256: sha256.to_ascii_lowercase(),
         size_bytes,
-        mtime_ms: file_mtime_ms(&local_abs),
+        mtime_ms: dl_outcome.installed_mtime_ms,
     };
     manifest.files.insert(safe_rel.clone(), entry.clone());
     tracked_index.upsert(&safe_rel, file_id, &local_abs);
@@ -1293,13 +1355,24 @@ pub async fn run_sync_once_with_shutdown(
         Some(&origin_key),
         Some(&config.auth),
     )?;
-    // If a previous cycle crashed mid-flight leaving an uncompacted journal, checkpoint it
-    // cleanly now under the root lock before appending new records.
-    if root_real.join(crate::paths::RESERVED_JOURNAL_NAME).exists() {
+    // Under the exclusive root lock, sweep any stale temp files left by a hard crash
+    // and checkpoint an uncompacted journal before appending new records.
+    sweep_stale_temp_files(&root_real);
+    let mut manifest_dirty = !root_real.join(RESERVED_MANIFEST_NAME).exists();
+    if root_real.join(RESERVED_JOURNAL_NAME).exists() {
         save_manifest(&root_real, &mut manifest)?;
+        manifest_dirty = false;
     }
+    let initial_meta = (
+        manifest.cursor_seq,
+        manifest.authz_epoch.clone(),
+        manifest.server_origin.clone(),
+        manifest.tenant_id.clone(),
+        manifest.principal_id.clone(),
+    );
     let mut tracked_index = TrackedPathIndex::build(&root_real, &manifest);
     let mut journal = ManifestJournalTracker::new();
+    let mut cached_403_bootstrap: Option<(BTreeSet<String>, BTreeSet<String>)> = None;
 
     let mut summary = SyncSummary {
         mode: "bootstrap".to_string(),
@@ -1340,8 +1413,14 @@ pub async fn run_sync_once_with_shutdown(
             .await
             {
                 Ok(d) => d,
-                Err(err @ SyncError::Unauthorized { status: 403, .. }) => {
-                    return Err(handle_root_403(config, &root_real, &mut manifest, err));
+                Err(err @ SyncError::Unauthorized { status: 403, .. })
+                | Err(err @ SyncError::NotFound { status: 404, .. }) => {
+                    return Err(handle_root_revocation_err(
+                        config,
+                        &root_real,
+                        &mut manifest,
+                        err,
+                    ));
                 }
                 Err(err) => return Err(err),
             };
@@ -1431,6 +1510,7 @@ pub async fn run_sync_once_with_shutdown(
                             &mut manifest,
                             &mut tracked_index,
                             &mut journal,
+                            &mut cached_403_bootstrap,
                             RemoteUpsert {
                                 file_id: &file_id,
                                 relative_path: &relative_path,
@@ -1519,10 +1599,14 @@ pub async fn run_sync_once_with_shutdown(
         let unsupported_ids: BTreeSet<String> = boot.unsupported_file_ids.into_iter().collect();
         let mut visible_ids: BTreeSet<String> = remote_ids.clone();
         visible_ids.extend(unsupported_ids.iter().cloned());
-        manifest.unsupported_file_ids = unsupported_ids
+        let next_unsupported: BTreeSet<String> = unsupported_ids
             .into_iter()
             .filter(|id| !remote_ids.contains(id))
             .collect();
+        if next_unsupported != manifest.unsupported_file_ids {
+            manifest.unsupported_file_ids = next_unsupported;
+            manifest_dirty = true;
+        }
         let removed_pending_ids: Vec<String> = manifest
             .pending_downloads
             .keys()
@@ -1611,6 +1695,7 @@ pub async fn run_sync_once_with_shutdown(
                 &mut manifest,
                 &mut tracked_index,
                 &mut journal,
+                &mut cached_403_bootstrap,
                 RemoteUpsert {
                     file_id: &entry.file_id,
                     relative_path: &entry.relative_path,
@@ -1668,6 +1753,7 @@ pub async fn run_sync_once_with_shutdown(
                 &mut manifest,
                 &mut tracked_index,
                 &mut journal,
+                &mut cached_403_bootstrap,
                 RemoteUpsert {
                     file_id: &pending.file_id,
                     relative_path: &pending.relative_path,
@@ -1696,9 +1782,13 @@ pub async fn run_sync_once_with_shutdown(
             .iter()
             .map(|f| f.relative_path.as_str())
             .collect();
+        let prev_conflict_len = manifest.generated_conflict_copies.len();
         manifest.generated_conflict_copies.retain(|rel| {
             present_local.contains(rel.as_str()) && !manifest.files.contains_key(rel)
         });
+        if manifest.generated_conflict_copies.len() != prev_conflict_len {
+            manifest_dirty = true;
+        }
     }
 
     for scanned in local_files {
@@ -1739,23 +1829,64 @@ pub async fn run_sync_once_with_shutdown(
             summary.skipped += 1;
             continue;
         }
-        if fs::symlink_metadata(&scanned.abs_path)
-            .map(|m| m.len() > MAX_SYNC_FILE_BYTES)
-            .unwrap_or(false)
-        {
-            tracing::warn!(
-                relative_path = %scanned.relative_path,
-                max_bytes = MAX_SYNC_FILE_BYTES,
-                "skipping oversized local file exceeding max sync upload size; continuing remaining uploads"
-            );
-            summary.skipped += 1;
-            continue;
+        if let Ok(meta) = fs::symlink_metadata(&scanned.abs_path) {
+            if meta.len() > MAX_SYNC_FILE_BYTES {
+                tracing::warn!(
+                    relative_path = %scanned.relative_path,
+                    max_bytes = MAX_SYNC_FILE_BYTES,
+                    "skipping oversized local file exceeding max sync upload size; continuing remaining uploads"
+                );
+                summary.skipped += 1;
+                continue;
+            }
+            // Fast-skip unchanged tracked files using (size, mtime_ms) with a 2-second
+            // racy-clean guard so idle watch cycles avoid re-hashing unchanged content
+            // while rapid same-millisecond edits are always SHA-256 verified.
+            if let Some(entry) = &tracked {
+                if !manifest.unsupported_file_ids.contains(&entry.file_id)
+                    && entry.mtime_ms > 0
+                    && meta.len() == entry.size_bytes
+                {
+                    let cur_mtime = file_mtime_ms(&scanned.abs_path);
+                    if cur_mtime == entry.mtime_ms
+                        && now_unix_ms()
+                            .checked_sub(cur_mtime)
+                            .is_some_and(|age| age >= RACY_CLEAN_WINDOW_MS)
+                    {
+                        if !remote_known_paths.contains(&scanned.relative_path) {
+                            summary.skipped += 1;
+                        }
+                        continue;
+                    }
+                }
+            }
         }
+        // Capture wall clock, size, and mtime_ms around the actual content hash read so
+        // fast-skip metadata is strictly bound to verified bytes AND never caches a racy
+        // timestamp recorded within RACY_CLEAN_WINDOW_MS of verification.
+        let pre_hash_now_ms = now_unix_ms();
+        let pre_hash_size = fs::symlink_metadata(&scanned.abs_path)
+            .ok()
+            .map(|m| m.len());
+        let pre_hash_mtime = file_mtime_ms(&scanned.abs_path);
         let abs_clone = scanned.abs_path.clone();
         let (local_sha, local_size) =
             tokio::task::spawn_blocking(move || sha256_file_hex(&abs_clone))
                 .await
                 .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+        let post_hash_size = fs::symlink_metadata(&scanned.abs_path)
+            .ok()
+            .map(|m| m.len());
+        let post_hash_mtime = file_mtime_ms(&scanned.abs_path);
+        let read_bound_mtime_ms = if pre_hash_mtime > 0
+            && pre_hash_mtime == post_hash_mtime
+            && pre_hash_size == Some(local_size)
+            && post_hash_size == Some(local_size)
+        {
+            non_racy_mtime_ms(pre_hash_mtime, pre_hash_now_ms)
+        } else {
+            0
+        };
         if local_size > MAX_SYNC_FILE_BYTES {
             tracing::warn!(
                 relative_path = %scanned.relative_path,
@@ -1777,6 +1908,29 @@ pub async fn run_sync_once_with_shutdown(
                 continue;
             }
             if sha256_eq_ct(&local_sha, &entry.sha256) {
+                // Once a previously racy entry (mtime_ms == 0) has been reverified after its
+                // timestamp aged outside RACY_CLEAN_WINDOW_MS, promote the non-racy mtime so
+                // future idle cycles can safely fast-skip without re-hashing.
+                if entry.mtime_ms == 0
+                    && read_bound_mtime_ms > 0
+                    && local_size == entry.size_bytes
+                    && fs::symlink_metadata(&scanned.abs_path)
+                        .ok()
+                        .map(|m| m.len())
+                        == Some(local_size)
+                    && file_mtime_ms(&scanned.abs_path) == read_bound_mtime_ms
+                {
+                    let mut upgraded = entry.clone();
+                    upgraded.mtime_ms = read_bound_mtime_ms;
+                    manifest
+                        .files
+                        .insert(scanned.relative_path.clone(), upgraded.clone());
+                    journal.record_ops(
+                        &root_real,
+                        &mut manifest,
+                        &[ManifestJournalOp::UpsertFile { entry: upgraded }],
+                    )?;
+                }
                 if !remote_known_paths.contains(&scanned.relative_path) {
                     summary.skipped += 1;
                 }
@@ -1808,22 +1962,29 @@ pub async fn run_sync_once_with_shutdown(
                 ..
             }) => {
                 // Distinguish upload-capability denials (e.g. editor downgraded to viewer)
-                // from root-access revocation by verifying root listing via bootstrap.
-                let refreshed = fetch_all_bootstrap_pages(
-                    client,
-                    config,
-                    &root_real,
-                    &mut manifest,
-                    &mut shutdown_rx,
-                )
-                .await?;
+                // from root-access revocation by verifying root listing via bootstrap
+                // (coalesced to at most one bootstrap refresh per sync cycle).
+                let (entry_ids, unsupported_ids) = match cached_403_bootstrap.as_ref() {
+                    Some(pair) => pair,
+                    None => {
+                        let refreshed = fetch_all_bootstrap_pages(
+                            client,
+                            config,
+                            &root_real,
+                            &mut manifest,
+                            &mut shutdown_rx,
+                        )
+                        .await?;
+                        let e_ids: BTreeSet<String> =
+                            refreshed.entries.into_iter().map(|e| e.file_id).collect();
+                        let u_ids: BTreeSet<String> =
+                            refreshed.unsupported_file_ids.into_iter().collect();
+                        cached_403_bootstrap.insert((e_ids, u_ids))
+                    }
+                };
                 if let Some(entry) = &tracked {
-                    let still_visible =
-                        refreshed.entries.iter().any(|e| e.file_id == entry.file_id)
-                            || refreshed
-                                .unsupported_file_ids
-                                .iter()
-                                .any(|id| id == &entry.file_id);
+                    let still_visible = entry_ids.contains(&entry.file_id)
+                        || unsupported_ids.contains(&entry.file_id);
                     if !still_visible {
                         let purge = purge_tracked_paths(
                             &root_real,
@@ -1887,13 +2048,25 @@ pub async fn run_sync_once_with_shutdown(
                     .pending_downloads
                     .remove(&committed.file_id)
                     .is_some();
+                let cur_size = fs::symlink_metadata(&scanned.abs_path)
+                    .ok()
+                    .map(|m| m.len());
+                let cur_mtime = file_mtime_ms(&scanned.abs_path);
+                let bound_mtime_ms = if read_bound_mtime_ms > 0
+                    && cur_size == Some(local_size)
+                    && cur_mtime == read_bound_mtime_ms
+                {
+                    read_bound_mtime_ms
+                } else {
+                    0
+                };
                 let entry = ManifestEntry {
                     file_id: committed.file_id.clone(),
                     relative_path: committed.relative_path.clone(),
                     version: committed.version,
                     sha256: committed.sha256.to_ascii_lowercase(),
                     size_bytes: committed.size_bytes,
-                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                    mtime_ms: bound_mtime_ms,
                 };
                 manifest
                     .files
@@ -1921,13 +2094,25 @@ pub async fn run_sync_once_with_shutdown(
                 sha256,
             } => {
                 let removed_pending = manifest.pending_downloads.remove(&file_id).is_some();
+                let cur_size = fs::symlink_metadata(&scanned.abs_path)
+                    .ok()
+                    .map(|m| m.len());
+                let cur_mtime = file_mtime_ms(&scanned.abs_path);
+                let bound_mtime_ms = if read_bound_mtime_ms > 0
+                    && cur_size == Some(local_size)
+                    && cur_mtime == read_bound_mtime_ms
+                {
+                    read_bound_mtime_ms
+                } else {
+                    0
+                };
                 let entry = ManifestEntry {
                     file_id: file_id.clone(),
                     relative_path: scanned.relative_path.clone(),
                     version,
                     sha256: sha256.to_ascii_lowercase(),
                     size_bytes: local_size,
-                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                    mtime_ms: bound_mtime_ms,
                 };
                 manifest
                     .files
@@ -2062,7 +2247,7 @@ pub async fn run_sync_once_with_shutdown(
                                 version: remote.version.clone(),
                                 sha256: remote.sha256.to_ascii_lowercase(),
                                 size_bytes: remote.size_bytes,
-                                mtime_ms: file_mtime_ms(&scanned.abs_path),
+                                mtime_ms: dl_outcome.installed_mtime_ms,
                             };
                             manifest
                                 .files
@@ -2182,8 +2367,23 @@ pub async fn run_sync_once_with_shutdown(
         }
     }
 
-    save_manifest(&root_real, &mut manifest)?;
-    journal.reset();
+    let final_meta = (
+        manifest.cursor_seq,
+        manifest.authz_epoch.clone(),
+        manifest.server_origin.clone(),
+        manifest.tenant_id.clone(),
+        manifest.principal_id.clone(),
+    );
+    if final_meta != initial_meta {
+        manifest_dirty = true;
+    }
+    if manifest_dirty
+        || !root_real.join(RESERVED_MANIFEST_NAME).exists()
+        || root_real.join(RESERVED_JOURNAL_NAME).exists()
+    {
+        save_manifest(&root_real, &mut manifest)?;
+        journal.reset();
+    }
     summary.cursor_seq = manifest.cursor_seq;
     summary.authz_epoch = manifest.authz_epoch.unwrap_or_default();
     summary.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -2196,13 +2396,17 @@ pub async fn run_watch(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), SyncError> {
     config.validate()?;
+    let mut consecutive_errors: u32 = 0;
     loop {
         if *shutdown_rx.borrow() {
             tracing::info!("shutdown signal received; exiting watch loop cleanly");
             return Ok(());
         }
-        match run_sync_once_with_shutdown(client, config, Some(shutdown_rx.clone())).await {
+        let sleep_dur = match run_sync_once_with_shutdown(client, config, Some(shutdown_rx.clone()))
+            .await
+        {
             Ok(summary) => {
+                consecutive_errors = 0;
                 tracing::info!(
                     mode = %summary.mode,
                     downloaded = summary.downloaded,
@@ -2214,6 +2418,7 @@ pub async fn run_watch(
                     elapsed_ms = summary.elapsed_ms,
                     "sync cycle completed"
                 );
+                config.poll_interval
             }
             Err(SyncError::Cancelled) => {
                 tracing::info!(
@@ -2221,14 +2426,26 @@ pub async fn run_watch(
                 );
                 return Ok(());
             }
-            Err(err) if err.is_auth_revoked() => {
-                tracing::error!(error = %err, "authorization revoked; stopping watch loop");
+            Err(err) if err.is_auth_revoked() || err.is_root_gone() => {
+                tracing::error!(error = %err, "authorization revoked or sync root removed; stopping watch loop");
                 return Err(err);
             }
             Err(err) => {
-                tracing::warn!(error = %err, "sync cycle failed; retrying after poll interval");
+                let shift = consecutive_errors.min(6);
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                let factor = 1u32 << shift;
+                let backoff = config
+                    .poll_interval
+                    .saturating_mul(factor)
+                    .min(Duration::from_secs(30));
+                tracing::warn!(
+                    error = %err,
+                    backoff_ms = backoff.as_millis() as u64,
+                    "sync cycle failed; retrying after exponential backoff"
+                );
+                backoff
             }
-        }
+        };
 
         if *shutdown_rx.borrow() {
             tracing::info!("shutdown signal received; exiting watch loop cleanly");
@@ -2242,7 +2459,7 @@ pub async fn run_watch(
                     return Ok(());
                 }
             }
-            _ = tokio::time::sleep(config.poll_interval) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
         }
     }
 }
@@ -2257,6 +2474,8 @@ pub fn read_status(
         None => load_manifest_raw(&root_real)?.ok_or_else(|| SyncError::NotFound {
             status: 404,
             message: "no sync manifest found".to_string(),
+            tenant_id: None,
+            principal_id: None,
         })?,
     };
     Ok(SyncStatusReport {
