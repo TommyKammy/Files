@@ -66,6 +66,12 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/notes/:fileId/versions/:versionNum/restore',
   '/v1/oltp/notes/:fileId/attachments',
   '/v1/oltp/notes/:fileId/attachments/:attachmentId',
+  '/v1/oltp/sync/bootstrap',
+  '/v1/oltp/sync/delta',
+  '/v1/oltp/sync/uploads/init',
+  '/v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex',
+  '/v1/oltp/sync/uploads/:sessionId/commit',
+  '/v1/oltp/sync/files/:fileId/chunks',
 ]);
 
 export type SanitizedTelemetryValue = string | number | boolean;
@@ -217,6 +223,24 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/v1\/oltp\/notes\/[^/]+\/attachments\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/notes/:fileId/attachments/:attachmentId';
+  }
+  if (pathOnly === '/v1/oltp/sync/bootstrap') {
+    return '/v1/oltp/sync/bootstrap';
+  }
+  if (pathOnly === '/v1/oltp/sync/delta') {
+    return '/v1/oltp/sync/delta';
+  }
+  if (pathOnly === '/v1/oltp/sync/uploads/init') {
+    return '/v1/oltp/sync/uploads/init';
+  }
+  if (/^\/v1\/oltp\/sync\/uploads\/[^/]+\/chunks\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex';
+  }
+  if (/^\/v1\/oltp\/sync\/uploads\/[^/]+\/commit$/.test(pathOnly)) {
+    return '/v1/oltp/sync/uploads/:sessionId/commit';
+  }
+  if (/^\/v1\/oltp\/sync\/files\/[^/]+\/chunks$/.test(pathOnly)) {
+    return '/v1/oltp/sync/files/:fileId/chunks';
   }
 
   return 'other';

@@ -1,0 +1,44 @@
+//! Rust CLI / desktop sync agent for Files Enterprise OLTP.
+
+pub mod client;
+pub mod config;
+pub mod engine;
+pub mod manifest;
+pub mod paths;
+pub mod transfer;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("unauthorized ({status} {code}): {message}")]
+    Unauthorized {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("conflict ({status}): {message}")]
+    Conflict {
+        status: u16,
+        message: String,
+        file_id: Option<String>,
+        current_version: Option<String>,
+        current_sha256: Option<String>,
+    },
+    #[error("not found ({status}): {message}")]
+    NotFound { status: u16, message: String },
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("integrity failure: {0}")]
+    Integrity(String),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+}
+
+impl SyncError {
+    pub fn is_auth_revoked(&self) -> bool {
+        matches!(self, SyncError::Unauthorized { .. })
+    }
+}

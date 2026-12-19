@@ -1,0 +1,575 @@
+//! Sync engine orchestration: bootstrap, delta, 3-way conflict handling, revocation purge, and watch loop.
+
+use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
+use crate::config::SyncConfig;
+use crate::manifest::{
+    file_mtime_ms, load_manifest, remove_empty_parent_dirs, save_manifest, ManifestEntry,
+    SyncManifest,
+};
+use crate::paths::{
+    conflict_copy_relative_path, ensure_root_dir_real, is_conflict_copy_name, is_reserved_name,
+    resolve_safe_local_path, sha256_eq_ct, sha256_file_hex, validate_relative_path,
+};
+use crate::transfer::{
+    download_file_parallel, upload_file_parallel, DownloadParams, UploadOutcome, UploadParams,
+};
+use crate::SyncError;
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use tokio::sync::watch;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSummary {
+    pub mode: String,
+    pub reset_required: bool,
+    pub downloaded: usize,
+    pub uploaded: usize,
+    pub deleted_local: usize,
+    pub conflicts: usize,
+    pub skipped: usize,
+    pub cursor_seq: u64,
+    pub authz_epoch: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncStatusReport {
+    pub folder_id: String,
+    pub authz_epoch: Option<String>,
+    pub cursor_seq: u64,
+    pub tracked_files: usize,
+}
+
+struct ScannedFile {
+    relative_path: String,
+    abs_path: PathBuf,
+}
+
+fn scan_local_files_blocking(root_real: &Path) -> Result<Vec<ScannedFile>, SyncError> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root_real.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| SyncError::Io(format!("failed to read directory: {e}")))?;
+        for entry in entries {
+            let entry =
+                entry.map_err(|e| SyncError::Io(format!("failed to read dir entry: {e}")))?;
+            let name_os = entry.file_name();
+            let name = name_os.to_str().ok_or_else(|| {
+                SyncError::InvalidInput("non-UTF8 filename in sync root".to_string())
+            })?;
+            if is_reserved_name(name) {
+                continue;
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| SyncError::Io(format!("failed to stat local entry: {e}")))?;
+            if meta.file_type().is_symlink() {
+                return Err(SyncError::InvalidInput(format!(
+                    "symlink disallowed in sync root: {name}"
+                )));
+            }
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if meta.is_dir() {
+                validate_relative_path(&rel)?;
+                stack.push((path, rel));
+            } else if meta.is_file() {
+                if is_conflict_copy_name(name) {
+                    continue;
+                }
+                let safe_rel = validate_relative_path(&rel)?;
+                out.push(ScannedFile {
+                    relative_path: safe_rel,
+                    abs_path: path,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(out)
+}
+
+fn preserve_conflict_copy(
+    root_real: &Path,
+    relative_path: &str,
+    local_abs: &Path,
+    local_sha256: &str,
+) -> Result<String, SyncError> {
+    let conflict_rel = conflict_copy_relative_path(relative_path, local_sha256)?;
+    let conflict_abs = resolve_safe_local_path(root_real, &conflict_rel)?;
+    if !conflict_abs.exists() {
+        fs::rename(local_abs, &conflict_abs)
+            .map_err(|e| SyncError::Io(format!("failed to save conflict copy: {e}")))?;
+    } else {
+        // Avoid clobbering an existing conflict copy with the same hash prefix.
+        let _ = fs::remove_file(local_abs);
+    }
+    Ok(conflict_rel)
+}
+
+fn remove_local_tracked_file(root_real: &Path, relative_path: &str) -> Result<bool, SyncError> {
+    let abs = resolve_safe_local_path(root_real, relative_path)?;
+    if abs.exists() {
+        fs::remove_file(&abs)
+            .map_err(|e| SyncError::Io(format!("failed to purge local file: {e}")))?;
+        remove_empty_parent_dirs(root_real, &abs);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn find_manifest_key_by_file_id(manifest: &SyncManifest, file_id: &str) -> Option<String> {
+    manifest
+        .files
+        .iter()
+        .find(|(_, v)| v.file_id == file_id)
+        .map(|(k, _)| k.clone())
+}
+
+struct RemoteUpsert<'a> {
+    file_id: &'a str,
+    relative_path: &'a str,
+    version: &'a str,
+    sha256: &'a str,
+    size_bytes: u64,
+}
+
+async fn apply_remote_upsert(
+    client: &SyncClient,
+    config: &SyncConfig,
+    root_real: &Path,
+    manifest: &mut SyncManifest,
+    upsert: RemoteUpsert<'_>,
+    summary: &mut SyncSummary,
+) -> Result<(), SyncError> {
+    let RemoteUpsert {
+        file_id,
+        relative_path,
+        version,
+        sha256,
+        size_bytes,
+    } = upsert;
+    let safe_rel = validate_relative_path(relative_path)?;
+    let local_abs = resolve_safe_local_path(root_real, &safe_rel)?;
+
+    // If this file_id moved from an older path, remove the old path first.
+    if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
+        if old_rel != safe_rel {
+            if remove_local_tracked_file(root_real, &old_rel)? {
+                summary.deleted_local += 1;
+            }
+            manifest.files.remove(&old_rel);
+        }
+    }
+
+    let prev_entry = manifest.files.get(&safe_rel).cloned();
+    if local_abs.exists() {
+        let local_abs_clone = local_abs.clone();
+        let (local_sha, _) = tokio::task::spawn_blocking(move || sha256_file_hex(&local_abs_clone))
+            .await
+            .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+
+        if sha256_eq_ct(&local_sha, sha256) {
+            manifest.files.insert(
+                safe_rel.clone(),
+                ManifestEntry {
+                    file_id: file_id.to_string(),
+                    relative_path: safe_rel,
+                    version: version.to_string(),
+                    sha256: sha256.to_ascii_lowercase(),
+                    size_bytes,
+                    mtime_ms: file_mtime_ms(&local_abs),
+                },
+            );
+            summary.skipped += 1;
+            return Ok(());
+        }
+
+        // Local differs from remote: check whether local was modified relative to base manifest.
+        let locally_modified = match &prev_entry {
+            Some(entry) => !sha256_eq_ct(&local_sha, &entry.sha256),
+            None => true,
+        };
+        if locally_modified {
+            let _conflict_rel =
+                preserve_conflict_copy(root_real, &safe_rel, &local_abs, &local_sha)?;
+            summary.conflicts += 1;
+        }
+    }
+
+    download_file_parallel(
+        client,
+        DownloadParams {
+            root_real,
+            file_id,
+            relative_path: &safe_rel,
+            expected_version: version,
+            expected_sha256: sha256,
+            total_size_bytes: size_bytes,
+            chunk_size_bytes: config.chunk_size_bytes,
+            concurrency: config.concurrency,
+        },
+    )
+    .await?;
+
+    manifest.files.insert(
+        safe_rel.clone(),
+        ManifestEntry {
+            file_id: file_id.to_string(),
+            relative_path: safe_rel,
+            version: version.to_string(),
+            sha256: sha256.to_ascii_lowercase(),
+            size_bytes,
+            mtime_ms: file_mtime_ms(&local_abs),
+        },
+    );
+    summary.downloaded += 1;
+    Ok(())
+}
+
+pub async fn run_sync_once(
+    client: &SyncClient,
+    config: &SyncConfig,
+) -> Result<SyncSummary, SyncError> {
+    config.validate()?;
+    let started = Instant::now();
+    let root_real = ensure_root_dir_real(&config.local_dir)?;
+    let mut manifest = load_manifest(&root_real, &config.folder_id)?;
+
+    let mut summary = SyncSummary {
+        mode: "bootstrap".to_string(),
+        reset_required: false,
+        downloaded: 0,
+        uploaded: 0,
+        deleted_local: 0,
+        conflicts: 0,
+        skipped: 0,
+        cursor_seq: manifest.cursor_seq,
+        authz_epoch: manifest.authz_epoch.clone().unwrap_or_default(),
+        elapsed_ms: 0,
+    };
+
+    let mut need_bootstrap = manifest.cursor_seq == 0 || manifest.authz_epoch.is_none();
+    let mut remote_known_paths: BTreeSet<String> = BTreeSet::new();
+
+    if !need_bootstrap {
+        summary.mode = "delta".to_string();
+        loop {
+            let delta = client
+                .delta(
+                    &config.folder_id,
+                    manifest.cursor_seq,
+                    manifest.authz_epoch.as_deref(),
+                    200,
+                )
+                .await?;
+            if delta.reset_required {
+                need_bootstrap = true;
+                summary.reset_required = true;
+                break;
+            }
+            for change in delta.changes {
+                match change {
+                    DeltaChange::Upsert {
+                        file_id,
+                        relative_path,
+                        version,
+                        sha256,
+                        size_bytes,
+                        ..
+                    } => {
+                        remote_known_paths.insert(relative_path.clone());
+                        apply_remote_upsert(
+                            client,
+                            config,
+                            &root_real,
+                            &mut manifest,
+                            RemoteUpsert {
+                                file_id: &file_id,
+                                relative_path: &relative_path,
+                                version: &version,
+                                sha256: &sha256,
+                                size_bytes,
+                            },
+                            &mut summary,
+                        )
+                        .await?;
+                    }
+                    DeltaChange::Delete { file_id, .. } => {
+                        if let Some(old_rel) = find_manifest_key_by_file_id(&manifest, &file_id) {
+                            if remove_local_tracked_file(&root_real, &old_rel)? {
+                                summary.deleted_local += 1;
+                            }
+                            manifest.files.remove(&old_rel);
+                        }
+                    }
+                }
+            }
+            manifest.cursor_seq = delta.next_seq;
+            manifest.authz_epoch = Some(delta.authz_epoch);
+            if !delta.has_more {
+                break;
+            }
+        }
+    }
+
+    if need_bootstrap {
+        summary.mode = "bootstrap".to_string();
+        let boot = client.bootstrap(&config.folder_id).await?;
+        let remote_ids: BTreeSet<String> = boot.entries.iter().map(|e| e.file_id.clone()).collect();
+
+        // Purge any previously tracked files that are no longer visible (revoked / deleted).
+        let to_purge: Vec<String> = manifest
+            .files
+            .iter()
+            .filter(|(_, entry)| !remote_ids.contains(&entry.file_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for rel in to_purge {
+            if remove_local_tracked_file(&root_real, &rel)? {
+                summary.deleted_local += 1;
+            }
+            manifest.files.remove(&rel);
+        }
+
+        for entry in boot.entries {
+            remote_known_paths.insert(entry.relative_path.clone());
+            apply_remote_upsert(
+                client,
+                config,
+                &root_real,
+                &mut manifest,
+                RemoteUpsert {
+                    file_id: &entry.file_id,
+                    relative_path: &entry.relative_path,
+                    version: &entry.version,
+                    sha256: &entry.sha256,
+                    size_bytes: entry.size_bytes,
+                },
+                &mut summary,
+            )
+            .await?;
+        }
+        manifest.cursor_seq = boot.current_seq;
+        manifest.authz_epoch = Some(boot.authz_epoch);
+    }
+
+    // Scan local files and upload new/modified files.
+    let root_for_scan = root_real.clone();
+    let local_files =
+        tokio::task::spawn_blocking(move || scan_local_files_blocking(&root_for_scan))
+            .await
+            .map_err(|e| SyncError::Protocol(format!("scan task panicked: {e}")))??;
+
+    for scanned in local_files {
+        let abs_clone = scanned.abs_path.clone();
+        let (local_sha, local_size) =
+            tokio::task::spawn_blocking(move || sha256_file_hex(&abs_clone))
+                .await
+                .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+
+        let tracked = manifest.files.get(&scanned.relative_path).cloned();
+        if let Some(entry) = &tracked {
+            if sha256_eq_ct(&local_sha, &entry.sha256) {
+                if !remote_known_paths.contains(&scanned.relative_path) {
+                    summary.skipped += 1;
+                }
+                continue;
+            }
+        }
+
+        let outcome = upload_file_parallel(
+            client,
+            UploadParams {
+                folder_id: &config.folder_id,
+                relative_path: &scanned.relative_path,
+                local_path: &scanned.abs_path,
+                expected_version: tracked.as_ref().map(|e| e.version.as_str()),
+                expected_sha256: &local_sha,
+                total_size_bytes: local_size,
+                chunk_size_bytes: config.chunk_size_bytes,
+                concurrency: config.concurrency,
+            },
+        )
+        .await?;
+
+        match outcome {
+            UploadOutcome::Committed(committed) => {
+                manifest.files.insert(
+                    committed.relative_path.clone(),
+                    ManifestEntry {
+                        file_id: committed.file_id,
+                        relative_path: committed.relative_path,
+                        version: committed.version,
+                        sha256: committed.sha256.to_ascii_lowercase(),
+                        size_bytes: committed.size_bytes,
+                        mtime_ms: file_mtime_ms(&scanned.abs_path),
+                    },
+                );
+                if let Ok(seq_num) = committed.seq.parse::<u64>() {
+                    if seq_num > manifest.cursor_seq {
+                        manifest.cursor_seq = seq_num;
+                    }
+                }
+                summary.uploaded += 1;
+            }
+            UploadOutcome::AlreadySynced {
+                file_id,
+                version,
+                sha256,
+            } => {
+                manifest.files.insert(
+                    scanned.relative_path.clone(),
+                    ManifestEntry {
+                        file_id,
+                        relative_path: scanned.relative_path,
+                        version,
+                        sha256: sha256.to_ascii_lowercase(),
+                        size_bytes: local_size,
+                        mtime_ms: file_mtime_ms(&scanned.abs_path),
+                    },
+                );
+                summary.skipped += 1;
+            }
+            UploadOutcome::Conflict { .. } => {
+                let _conflict_rel = preserve_conflict_copy(
+                    &root_real,
+                    &scanned.relative_path,
+                    &scanned.abs_path,
+                    &local_sha,
+                )?;
+                summary.conflicts += 1;
+                // Fetch canonical server state and download the latest version.
+                let boot = client.bootstrap(&config.folder_id).await?;
+                let remote_by_path: BTreeMap<String, BootstrapEntry> = boot
+                    .entries
+                    .into_iter()
+                    .map(|e| (e.relative_path.clone(), e))
+                    .collect();
+                if let Some(remote) = remote_by_path.get(&scanned.relative_path) {
+                    download_file_parallel(
+                        client,
+                        DownloadParams {
+                            root_real: &root_real,
+                            file_id: &remote.file_id,
+                            relative_path: &remote.relative_path,
+                            expected_version: &remote.version,
+                            expected_sha256: &remote.sha256,
+                            total_size_bytes: remote.size_bytes,
+                            chunk_size_bytes: config.chunk_size_bytes,
+                            concurrency: config.concurrency,
+                        },
+                    )
+                    .await?;
+                    manifest.files.insert(
+                        remote.relative_path.clone(),
+                        ManifestEntry {
+                            file_id: remote.file_id.clone(),
+                            relative_path: remote.relative_path.clone(),
+                            version: remote.version.clone(),
+                            sha256: remote.sha256.to_ascii_lowercase(),
+                            size_bytes: remote.size_bytes,
+                            mtime_ms: file_mtime_ms(&scanned.abs_path),
+                        },
+                    );
+                    summary.downloaded += 1;
+                }
+                manifest.cursor_seq = boot.current_seq;
+                manifest.authz_epoch = Some(boot.authz_epoch);
+            }
+        }
+    }
+
+    save_manifest(&root_real, &manifest)?;
+    summary.cursor_seq = manifest.cursor_seq;
+    summary.authz_epoch = manifest.authz_epoch.unwrap_or_default();
+    summary.elapsed_ms = started.elapsed().as_millis() as u64;
+    Ok(summary)
+}
+
+pub async fn run_watch(
+    client: &SyncClient,
+    config: &SyncConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), SyncError> {
+    config.validate()?;
+    loop {
+        match run_sync_once(client, config).await {
+            Ok(summary) => {
+                tracing::info!(
+                    mode = %summary.mode,
+                    downloaded = summary.downloaded,
+                    uploaded = summary.uploaded,
+                    deleted_local = summary.deleted_local,
+                    conflicts = summary.conflicts,
+                    skipped = summary.skipped,
+                    cursor_seq = summary.cursor_seq,
+                    elapsed_ms = summary.elapsed_ms,
+                    "sync cycle completed"
+                );
+            }
+            Err(err) if err.is_auth_revoked() => {
+                tracing::error!(error = %err, "authorization revoked; stopping watch loop");
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "sync cycle failed; retrying after poll interval");
+            }
+        }
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    tracing::info!("shutdown signal received; exiting watch loop cleanly");
+                    return Ok(());
+                }
+            }
+            _ = tokio::time::sleep(config.poll_interval) => {}
+        }
+    }
+}
+
+pub fn read_status(
+    local_dir: &Path,
+    folder_id: Option<&str>,
+) -> Result<SyncStatusReport, SyncError> {
+    let root_real = ensure_root_dir_real(local_dir)?;
+    let expected = match folder_id {
+        Some(f) => f.to_string(),
+        None => {
+            let path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
+            if !path.exists() {
+                return Err(SyncError::NotFound {
+                    status: 404,
+                    message: "no sync manifest found".to_string(),
+                });
+            }
+            let bytes = fs::read(&path)
+                .map_err(|e| SyncError::Io(format!("failed to read manifest: {e}")))?;
+            let m: SyncManifest = serde_json::from_slice(&bytes)
+                .map_err(|e| SyncError::Integrity(format!("corrupt sync manifest: {e}")))?;
+            return Ok(SyncStatusReport {
+                folder_id: m.folder_id,
+                authz_epoch: m.authz_epoch,
+                cursor_seq: m.cursor_seq,
+                tracked_files: m.files.len(),
+            });
+        }
+    };
+    let m = load_manifest(&root_real, &expected)?;
+    Ok(SyncStatusReport {
+        folder_id: m.folder_id,
+        authz_epoch: m.authz_epoch,
+        cursor_seq: m.cursor_seq,
+        tracked_files: m.files.len(),
+    })
+}

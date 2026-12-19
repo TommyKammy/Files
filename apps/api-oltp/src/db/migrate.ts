@@ -14,6 +14,7 @@ import * as migration0004 from './migrations/0004_audit_observability.js';
 import * as migration0005 from './migrations/0005_files_notes.js';
 import * as migration0006 from './migrations/0006_draflow_governance_workflows.js';
 import * as migration0007 from './migrations/0007_data_plane_delivery.js';
+import * as migration0008 from './migrations/0008_sync_engine.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -27,6 +28,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0005_files_notes': migration0005,
       '0006_draflow_governance_workflows': migration0006,
       '0007_data_plane_delivery': migration0007,
+      '0008_sync_engine': migration0008,
     };
   }
 }
@@ -183,6 +185,9 @@ export async function provisionAppRuntimeRole(
   await adminPool.query(`GRANT USAGE ON SCHEMA public TO ${roleIdent}`);
   await adminPool.query(
     `GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${roleIdent}`
+  );
+  await adminPool.query(
+    `GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO ${roleIdent}`
   );
   // Keep migration history owned and readable only by migrator.
   await adminPool.query(

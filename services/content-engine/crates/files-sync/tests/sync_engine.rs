@@ -1,0 +1,655 @@
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use files_sync::client::{
+    BootstrapEntry, BootstrapResponse, CommitUploadResponse, DeltaChange, DeltaResponse,
+    InitUploadRequest, InitUploadResponse, SyncClient,
+};
+use files_sync::config::{parse_base_url, AuthConfig, SyncConfig};
+use files_sync::engine::{run_sync_once, run_watch};
+use files_sync::paths::{
+    conflict_copy_relative_path, is_conflict_copy_name, sha256_bytes_hex, validate_relative_path,
+    RESERVED_MANIFEST_NAME, RESERVED_TMP_PREFIX,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+#[derive(Clone)]
+struct RemoteFile {
+    file_id: String,
+    folder_id: String,
+    relative_path: String,
+    version: u64,
+    bytes: Vec<u8>,
+    sha256: String,
+}
+
+#[derive(Clone)]
+struct UploadSession {
+    folder_id: String,
+    relative_path: String,
+    expected_version: Option<u64>,
+    expected_sha256: String,
+    total_size: usize,
+    chunk_size: usize,
+    chunk_count: usize,
+    chunks: BTreeMap<usize, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct MockState {
+    folder_id: String,
+    authz_epoch: String,
+    seq: u64,
+    files: BTreeMap<String, RemoteFile>,
+    changes: Vec<(u64, DeltaChange)>,
+    sessions: HashMap<String, UploadSession>,
+    next_session: u64,
+    next_file_num: u64,
+    corrupt_download_chunk: bool,
+    force_401: bool,
+    force_commit_conflict: bool,
+}
+
+impl MockState {
+    fn put_file(&mut self, rel: &str, bytes: Vec<u8>) -> RemoteFile {
+        let sha = sha256_bytes_hex(&bytes);
+        let existing = self.files.get(rel).cloned();
+        let (file_id, version) = match existing {
+            Some(f) => (f.file_id, f.version + 1),
+            None => {
+                self.next_file_num += 1;
+                (format!("file-{}", self.next_file_num), 1)
+            }
+        };
+        let rec = RemoteFile {
+            file_id: file_id.clone(),
+            folder_id: self.folder_id.clone(),
+            relative_path: rel.to_string(),
+            version,
+            bytes: bytes.clone(),
+            sha256: sha.clone(),
+        };
+        self.files.insert(rel.to_string(), rec.clone());
+        self.seq += 1;
+        let seq = self.seq;
+        self.changes.push((
+            seq,
+            DeltaChange::Upsert {
+                seq,
+                file_id,
+                relative_path: rel.to_string(),
+                version: version.to_string(),
+                sha256: sha,
+                size_bytes: bytes.len() as u64,
+                mime_type: "application/octet-stream".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        ));
+        rec
+    }
+
+    fn delete_file(&mut self, rel: &str) {
+        if let Some(removed) = self.files.remove(rel) {
+            self.seq += 1;
+            let seq = self.seq;
+            self.changes.push((
+                seq,
+                DeltaChange::Delete {
+                    seq,
+                    file_id: removed.file_id,
+                    relative_path: None,
+                },
+            ));
+        }
+    }
+}
+
+type SharedState = Arc<Mutex<MockState>>;
+
+fn parse_query_map(uri: &Uri) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(q) = uri.query() {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    map
+}
+
+fn unauthorized_resp() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({ "code": "UNAUTHORIZED", "error": "revoked" })),
+    )
+        .into_response()
+}
+
+async fn handle_bootstrap(State(state): State<SharedState>, _uri: Uri) -> Response {
+    let s = state.lock().unwrap();
+    if s.force_401 {
+        return unauthorized_resp();
+    }
+    let entries = s
+        .files
+        .values()
+        .map(|f| BootstrapEntry {
+            file_id: f.file_id.clone(),
+            folder_id: f.folder_id.clone(),
+            relative_path: f.relative_path.clone(),
+            file_name: f
+                .relative_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&f.relative_path)
+                .to_string(),
+            version: f.version.to_string(),
+            sha256: f.sha256.clone(),
+            size_bytes: f.bytes.len() as u64,
+            mime_type: "application/octet-stream".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .collect();
+    Json(BootstrapResponse {
+        root_folder_id: s.folder_id.clone(),
+        authz_epoch: s.authz_epoch.clone(),
+        current_seq: s.seq,
+        purged_before_seq: 0,
+        entries,
+    })
+    .into_response()
+}
+
+async fn handle_delta(State(state): State<SharedState>, uri: Uri) -> Response {
+    let q = parse_query_map(&uri);
+    let since_seq = q
+        .get("sinceSeq")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let authz_epoch = q.get("authzEpoch").map(|s| s.as_str());
+    let s = state.lock().unwrap();
+    if s.force_401 {
+        return unauthorized_resp();
+    }
+    if authz_epoch != Some(s.authz_epoch.as_str()) {
+        return Json(DeltaResponse {
+            reset_required: true,
+            authz_epoch: s.authz_epoch.clone(),
+            current_seq: s.seq,
+            purged_before_seq: 0,
+            next_seq: s.seq,
+            has_more: false,
+            changes: vec![],
+        })
+        .into_response();
+    }
+    let changes: Vec<DeltaChange> = s
+        .changes
+        .iter()
+        .filter(|(seq, _)| *seq > since_seq)
+        .map(|(_, c)| c.clone())
+        .collect();
+    Json(DeltaResponse {
+        reset_required: false,
+        authz_epoch: s.authz_epoch.clone(),
+        current_seq: s.seq,
+        purged_before_seq: 0,
+        next_seq: s.seq,
+        has_more: false,
+        changes,
+    })
+    .into_response()
+}
+
+async fn handle_init(
+    State(state): State<SharedState>,
+    Json(req): Json<InitUploadRequest>,
+) -> Response {
+    let mut s = state.lock().unwrap();
+    if s.force_401 {
+        return unauthorized_resp();
+    }
+    if let Some(existing) = s.files.get(&req.relative_path) {
+        let exp = req
+            .expected_version
+            .as_deref()
+            .and_then(|v| v.parse::<u64>().ok());
+        if exp != Some(existing.version) {
+            return (
+                StatusCode::CONFLICT,
+                Json(InitUploadResponse::Conflict {
+                    file_id: existing.file_id.clone(),
+                    current_version: existing.version.to_string(),
+                    current_sha256: Some(existing.sha256.clone()),
+                }),
+            )
+                .into_response();
+        }
+        if existing.sha256 == req.expected_sha256 {
+            return (
+                StatusCode::OK,
+                Json(InitUploadResponse::AlreadySynced {
+                    file_id: existing.file_id.clone(),
+                    version: existing.version.to_string(),
+                    sha256: existing.sha256.clone(),
+                }),
+            )
+                .into_response();
+        }
+    }
+    s.next_session += 1;
+    let sid = format!("sess-{}", s.next_session);
+    s.sessions.insert(
+        sid.clone(),
+        UploadSession {
+            folder_id: req.folder_id,
+            relative_path: req.relative_path,
+            expected_version: req.expected_version.and_then(|v| v.parse().ok()),
+            expected_sha256: req.expected_sha256,
+            total_size: req.total_size_bytes as usize,
+            chunk_size: req.chunk_size_bytes,
+            chunk_count: req.chunk_count,
+            chunks: BTreeMap::new(),
+        },
+    );
+    (
+        StatusCode::CREATED,
+        Json(InitUploadResponse::Open {
+            session_id: sid,
+            file_id: None,
+            target_folder_id: s.folder_id.clone(),
+            chunk_size_bytes: req.chunk_size_bytes,
+            chunk_count: req.chunk_count,
+            expires_at: "2099-01-01T00:00:00Z".to_string(),
+        }),
+    )
+        .into_response()
+}
+
+async fn handle_upload_chunk(
+    State(state): State<SharedState>,
+    AxumPath((sid, idx)): AxumPath<(String, usize)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut s = state.lock().unwrap();
+    if s.force_401 {
+        return unauthorized_resp();
+    }
+    let provided = headers
+        .get("x-chunk-sha256")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let actual = sha256_bytes_hex(&body);
+    if provided != actual {
+        return (StatusCode::UNPROCESSABLE_ENTITY, "hash mismatch").into_response();
+    }
+    let sess = match s.sessions.get_mut(&sid) {
+        Some(x) => x,
+        None => return (StatusCode::NOT_FOUND, "missing session").into_response(),
+    };
+    sess.chunks.insert(idx, body.to_vec());
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()
+}
+
+async fn handle_commit(
+    State(state): State<SharedState>,
+    AxumPath(sid): AxumPath<String>,
+) -> Response {
+    let mut s = state.lock().unwrap();
+    if s.force_401 {
+        return unauthorized_resp();
+    }
+    let sess = match s.sessions.remove(&sid) {
+        Some(x) => x,
+        None => return (StatusCode::NOT_FOUND, "missing session").into_response(),
+    };
+    if s.force_commit_conflict {
+        s.force_commit_conflict = false;
+        let current = s.put_file(&sess.relative_path, b"server-raced-content".to_vec());
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "status": "conflict",
+                "fileId": current.file_id,
+                "currentVersion": current.version.to_string(),
+                "currentSha256": current.sha256,
+            })),
+        )
+            .into_response();
+    }
+    let mut assembled = Vec::with_capacity(sess.total_size);
+    for i in 0..sess.chunk_count {
+        if let Some(c) = sess.chunks.get(&i) {
+            assembled.extend_from_slice(c);
+        }
+    }
+    assert_eq!(sha256_bytes_hex(&assembled), sess.expected_sha256);
+    assert_eq!(assembled.len(), sess.total_size);
+    let _ = (sess.folder_id, sess.expected_version, sess.chunk_size);
+    let rec = s.put_file(&sess.relative_path, assembled);
+    Json(CommitUploadResponse {
+        status: "committed".to_string(),
+        file_id: rec.file_id,
+        relative_path: rec.relative_path,
+        version: rec.version.to_string(),
+        sha256: rec.sha256,
+        size_bytes: rec.bytes.len() as u64,
+        seq: s.seq.to_string(),
+    })
+    .into_response()
+}
+
+async fn handle_download_chunk(
+    State(state): State<SharedState>,
+    AxumPath(file_id): AxumPath<String>,
+    uri: Uri,
+) -> Response {
+    let q = parse_query_map(&uri);
+    let offset = q
+        .get("offset")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let length = q
+        .get("length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let s = state.lock().unwrap();
+    if s.force_401 {
+        return unauthorized_resp();
+    }
+    let f = match s.files.values().find(|x| x.file_id == file_id) {
+        Some(x) => x,
+        None => return (StatusCode::NOT_FOUND, "missing file").into_response(),
+    };
+    let end = offset.saturating_add(length).min(f.bytes.len());
+    let mut slice = f.bytes[offset..end].to_vec();
+    let chunk_sha = sha256_bytes_hex(&slice);
+    if s.corrupt_download_chunk && !slice.is_empty() {
+        slice[0] ^= 0xff;
+    }
+    let mut resp = (StatusCode::OK, slice).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        "x-files-total-size",
+        HeaderValue::from_str(&f.bytes.len().to_string()).unwrap(),
+    );
+    h.insert(
+        "x-files-version",
+        HeaderValue::from_str(&f.version.to_string()).unwrap(),
+    );
+    h.insert("x-files-sha256", HeaderValue::from_str(&f.sha256).unwrap());
+    h.insert("x-chunk-sha256", HeaderValue::from_str(&chunk_sha).unwrap());
+    resp
+}
+
+async fn spawn_mock_server(state: SharedState) -> (String, tokio::task::JoinHandle<()>) {
+    let app = Router::new()
+        .route("/v1/oltp/sync/bootstrap", get(handle_bootstrap))
+        .route("/v1/oltp/sync/delta", get(handle_delta))
+        .route("/v1/oltp/sync/uploads/init", post(handle_init))
+        .route(
+            "/v1/oltp/sync/uploads/{session_id}/chunks/{chunk_index}",
+            put(handle_upload_chunk),
+        )
+        .route(
+            "/v1/oltp/sync/uploads/{session_id}/commit",
+            post(handle_commit),
+        )
+        .route(
+            "/v1/oltp/sync/files/{file_id}/chunks",
+            get(handle_download_chunk),
+        )
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn make_config(server: &str, folder_id: &str, dir: &TempDir) -> (SyncClient, SyncConfig) {
+    let parsed = parse_base_url(server, false).unwrap();
+    let auth = AuthConfig::Bearer("tok-test-123".to_string());
+    let cfg = SyncConfig {
+        base_url: parsed.clone(),
+        folder_id: folder_id.to_string(),
+        local_dir: dir.path().to_path_buf(),
+        auth: auth.clone(),
+        chunk_size_bytes: 4096,
+        concurrency: 4,
+        request_timeout: Duration::from_secs(5),
+        poll_interval: Duration::from_millis(80),
+    };
+    let client = SyncClient::new(parsed, auth, cfg.request_timeout).unwrap();
+    (client, cfg)
+}
+
+#[test]
+fn rejects_traversal_backslash_and_reserved_paths() {
+    assert!(validate_relative_path("../secret").is_err());
+    assert!(validate_relative_path("a/../../b").is_err());
+    assert!(validate_relative_path("/abs/path").is_err());
+    assert!(validate_relative_path("a\\b").is_err());
+    assert!(validate_relative_path("a/").is_err());
+    assert!(validate_relative_path(RESERVED_MANIFEST_NAME).is_err());
+    assert!(validate_relative_path(&format!("{RESERVED_TMP_PREFIX}abc")).is_err());
+    assert!(validate_relative_path("docs/report.txt").is_ok());
+
+    let c = conflict_copy_relative_path("docs/report.txt", "0123abcd9999").unwrap();
+    assert_eq!(c, "docs/report.conflict-0123abcd.txt");
+    assert!(is_conflict_copy_name("report.conflict-0123abcd.txt"));
+    assert!(is_conflict_copy_name("README.conflict-0123abcd"));
+    assert!(!is_conflict_copy_name("report.txt"));
+}
+
+#[tokio::test]
+async fn parallel_multichunk_pull_push_and_noop_skip() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let remote_payload: Vec<u8> = (0..(4096 * 3 + 777)).map(|i| (i % 251) as u8).collect();
+    state
+        .lock()
+        .unwrap()
+        .put_file("sub/big.bin", remote_payload.clone());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let s1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s1.mode, "bootstrap");
+    assert_eq!(s1.downloaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("sub/big.bin")).unwrap(),
+        remote_payload
+    );
+
+    // No-op delta sync
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.mode, "delta");
+    assert_eq!(s2.downloaded, 0);
+    assert_eq!(s2.uploaded, 0);
+    assert_eq!(s2.skipped, 1);
+
+    // Local multi-chunk create & upload
+    let local_upload: Vec<u8> = (0..(4096 * 2 + 123))
+        .map(|i| ((i * 7) % 253) as u8)
+        .collect();
+    fs::write(dir.path().join("up.bin"), &local_upload).unwrap();
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.uploaded, 1);
+    assert_eq!(
+        state.lock().unwrap().files.get("up.bin").unwrap().bytes,
+        local_upload
+    );
+}
+
+#[tokio::test]
+async fn corrupted_chunk_fails_closed_and_cleans_temp_files() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        corrupt_download_chunk: true,
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("bad.bin", vec![42u8; 5000]);
+    let (url, _srv) = spawn_mock_server(state).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256"),
+        "unexpected error: {err}"
+    );
+    assert!(!dir.path().join("bad.bin").exists());
+    let leftovers: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(RESERVED_TMP_PREFIX)
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+}
+
+#[tokio::test]
+async fn three_way_conflict_commit_race_and_authz_epoch_purge() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("secret.txt", b"top-secret".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // 3-way conflict via remote update + local edit
+    state
+        .lock()
+        .unwrap()
+        .put_file("doc.txt", b"remote-v2".to_vec());
+    let local_edit = b"local-diverged".to_vec();
+    let local_short = &sha256_bytes_hex(&local_edit)[..8];
+    fs::write(dir.path().join("doc.txt"), &local_edit).unwrap();
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+    assert_eq!(fs::read(dir.path().join("doc.txt")).unwrap(), b"remote-v2");
+    assert_eq!(
+        fs::read(dir.path().join(format!("doc.conflict-{local_short}.txt"))).unwrap(),
+        local_edit
+    );
+
+    // 409 commit race conflict recovery
+    state.lock().unwrap().force_commit_conflict = true;
+    let race_local = b"race-local-bytes".to_vec();
+    let race_short = &sha256_bytes_hex(&race_local)[..8];
+    fs::write(dir.path().join("race.txt"), &race_local).unwrap();
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.conflicts, 1);
+    assert_eq!(
+        fs::read(dir.path().join("race.txt")).unwrap(),
+        b"server-raced-content"
+    );
+    assert_eq!(
+        fs::read(dir.path().join(format!("race.conflict-{race_short}.txt"))).unwrap(),
+        race_local
+    );
+
+    // authz_epoch reset + revocation purges secret.txt locally
+    {
+        let mut s = state.lock().unwrap();
+        s.authz_epoch = "epoch-2".to_string();
+        s.delete_file("secret.txt");
+    }
+    let s4 = run_sync_once(&client, &cfg).await.unwrap();
+    assert!(s4.reset_required);
+    assert_eq!(s4.deleted_local, 1);
+    assert!(!dir.path().join("secret.txt").exists());
+}
+
+#[tokio::test]
+async fn watch_syncs_and_exits_immediately_on_401_and_shutdown() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let (tx, rx) = watch::channel(false);
+    let task = tokio::spawn({
+        let c = client.clone();
+        let g = cfg.clone();
+        async move { run_watch(&c, &g, rx).await }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    state.lock().unwrap().force_401 = true;
+    let res = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("watch should exit on 401")
+        .unwrap();
+    assert!(res.unwrap_err().is_auth_revoked());
+    drop(tx);
+
+    // Clean shutdown path
+    state.lock().unwrap().force_401 = false;
+    let (tx2, rx2) = watch::channel(false);
+    let task2 = tokio::spawn(async move { run_watch(&client, &cfg, rx2).await });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = tx2.send(true);
+    let res2 = tokio::time::timeout(Duration::from_secs(3), task2)
+        .await
+        .expect("watch should exit on shutdown")
+        .unwrap();
+    assert!(res2.is_ok());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejects_symlink_inside_sync_root() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state).await;
+    let dir = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+    let secret = outside.path().join("outside.txt");
+    fs::write(&secret, b"escape").unwrap();
+    std::os::unix::fs::symlink(&secret, dir.path().join("link.txt")).unwrap();
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "unexpected error: {err}"
+    );
+}

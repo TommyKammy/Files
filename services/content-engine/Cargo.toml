@@ -7,6 +7,7 @@ members = [
   "crates/dlp-engine",
   "crates/server",
   "crates/data-plane-gateway",
+  "crates/files-sync",
 ]
 
 [workspace.package]

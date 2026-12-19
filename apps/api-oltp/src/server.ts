@@ -17,6 +17,7 @@ import {
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
 import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
 import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
+import { createFsSyncObjectStore } from './repositories/sync-object-store.js';
 
 function parsePositiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -235,6 +236,10 @@ export async function startServer(): Promise<void> {
   }
 
   const dataPlane = createDataPlaneConfigFromEnv();
+  const syncObjectStoreDir = process.env.SYNC_OBJECT_STORE_DIR?.trim();
+  const syncObjectStore = syncObjectStoreDir
+    ? createFsSyncObjectStore(syncObjectStoreDir)
+    : undefined;
   const app = createOltpApp({
     db: dbHandle.db,
     boss,
@@ -242,6 +247,7 @@ export async function startServer(): Promise<void> {
     retracedPublisher,
     auditCapacityPolicy,
     dataPlane,
+    syncObjectStore,
   });
   const server = serve(
     {

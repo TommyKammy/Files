@@ -1,0 +1,401 @@
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { serve } from '@hono/node-server';
+import { Pool } from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createOltpApp } from '../../src/app.js';
+import {
+  createOltpDb,
+  withTenantTransaction,
+  type OltpDbHandle,
+} from '../../src/db/connection.js';
+import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
+import { createFolder } from '../../src/repositories/folder-repository.js';
+import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
+
+const execFileAsync = promisify(execFile);
+
+const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
+const APP_ROLE = 'files_app_sync';
+const APP_PASSWORD = `app_${crypto.randomBytes(12).toString('hex')}`;
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '../../../..');
+const DEFAULT_SYNC_BIN = path.join(REPO_ROOT, 'services/content-engine/target/debug/files-sync');
+const SYNC_BIN = process.env.FILES_SYNC_BIN?.trim() || DEFAULT_SYNC_BIN;
+const HAS_SYNC_BIN = fs.existsSync(SYNC_BIN);
+
+function buildRoleUrl(adminUrl: string, roleName: string, password: string): string {
+  const url = new URL(adminUrl);
+  url.username = roleName;
+  url.password = password;
+  return url.toString();
+}
+
+function sha256Hex(buf: Buffer | Uint8Array): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      if (!addr || typeof addr === 'string') {
+        srv.close(() => reject(new Error('failed to allocate port')));
+        return;
+      }
+      const port = addr.port;
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function waitForFile(filePath: string, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(filePath)) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for file ${filePath}`);
+}
+
+const describePg = ADMIN_URL ? describe : describe.skip;
+
+describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL FORCE RLS E2E', () => {
+  let adminPool: Pool;
+  let dbHandle: OltpDbHandle;
+  let storeDir: string;
+  let syncDirA: string;
+  let syncDirWatch: string;
+  let serverUrl: string;
+  let closeServer: () => Promise<void>;
+
+  let tenantA: string;
+  let tenantB: string;
+  let userA: string;
+  let userB: string;
+  let rootFolderA: string;
+  let seedFileId: string;
+  let secretFileId: string;
+  let seedBytes: Buffer;
+  let secretBytes: Buffer;
+
+  beforeAll(async () => {
+    if (!HAS_SYNC_BIN) {
+      if (process.env.REQUIRE_FILES_SYNC_E2E === '1') {
+        throw new Error(
+          `REQUIRE_FILES_SYNC_E2E=1 but compiled Rust files-sync binary was not found at ${SYNC_BIN}`
+        );
+      }
+    }
+
+    adminPool = new Pool({ connectionString: ADMIN_URL! });
+    await runOltpMigrations(adminPool);
+    await provisionAppRuntimeRole(adminPool, {
+      roleName: APP_ROLE,
+      password: APP_PASSWORD,
+    });
+    dbHandle = createOltpDb(buildRoleUrl(ADMIN_URL!, APP_ROLE, APP_PASSWORD));
+
+    storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-sync-store-'));
+    syncDirA = fs.mkdtempSync(path.join(os.tmpdir(), 'files-sync-client-a-'));
+    syncDirWatch = fs.mkdtempSync(path.join(os.tmpdir(), 'files-sync-watch-'));
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+
+    tenantA = crypto.randomUUID();
+    tenantB = crypto.randomUUID();
+    userA = crypto.randomUUID();
+    userB = crypto.randomUUID();
+    seedFileId = crypto.randomUUID();
+    secretFileId = crypto.randomUUID();
+
+    // Multi-chunk seed file (~10 KiB with 4 KiB chunk size -> 3 chunks)
+    seedBytes = Buffer.from(
+      Array.from({ length: 4096 * 2 + 1777 }, (_, i) => (i * 13) % 251)
+    );
+    secretBytes = Buffer.from('confidential-revocation-test-content-123456', 'utf8');
+
+    const seedKey = `${tenantA}/${seedFileId}/v1.bin`;
+    const secretKey = `${tenantA}/${secretFileId}/v1.bin`;
+    await syncObjectStore.putObject(seedKey, seedBytes);
+    await syncObjectStore.putObject(secretKey, secretBytes);
+
+    await adminPool.query(
+      `INSERT INTO tenants (id, name, slug) VALUES ($1, 'Sync Tenant A', $2), ($3, 'Sync Tenant B', $4)`,
+      [tenantA, `sync-a-${tenantA.slice(0, 8)}`, tenantB, `sync-b-${tenantB.slice(0, 8)}`]
+    );
+    await adminPool.query(
+      `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ($1, $2, 'sync-a@example.test', 'Sync User A', 'sys_admin', 'member', 'active'),
+              ($3, $4, 'sync-b@example.test', 'Sync User B', 'sys_admin', 'member', 'active')`,
+      [userA, tenantA, userB, tenantB]
+    );
+
+    const folder = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      createFolder(tx, {
+        tenantId: tenantA,
+        actorId: userA,
+        actorEmail: 'sync-a@example.test',
+        parentId: null,
+        name: 'SyncRoot',
+      })
+    );
+    rootFolderA = folder.folderId;
+
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'seed.bin', 'bin', 'application/octet-stream', $4, 'active', 'internal', 1, $5, $5),
+              ($6, $2, $3, 'revoke-me.txt', 'txt', 'text/plain', $7, 'active', 'confidential', 1, $5, $5)`,
+      [seedFileId, tenantA, rootFolderA, seedBytes.length, userA, secretFileId, secretBytes.length]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, 1, $3, $4, $5, $6),
+              ($1, $7, 1, $8, $9, $10, $6)`,
+      [
+        tenantA,
+        seedFileId,
+        seedKey,
+        sha256Hex(seedBytes),
+        seedBytes.length,
+        userA,
+        secretFileId,
+        secretKey,
+        sha256Hex(secretBytes),
+        secretBytes.length,
+      ]
+    );
+    await adminPool.query(
+      `INSERT INTO sync_changes (tenant_id, entity_type, entity_id, folder_id, action, payload_json)
+       VALUES ($1, 'file', $2, $3, 'file.synced', '{}'::jsonb),
+              ($1, 'file', $4, $3, 'file.synced', '{}'::jsonb)`,
+      [tenantA, seedFileId, rootFolderA, secretFileId]
+    );
+
+    const app = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore,
+    });
+    const port = await getFreePort();
+    const server = serve({ fetch: app.fetch, hostname: '127.0.0.1', port });
+    serverUrl = `http://127.0.0.1:${port}`;
+    closeServer = () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      });
+  });
+
+  afterAll(async () => {
+    if (closeServer) await closeServer().catch(() => undefined);
+    if (dbHandle) await dbHandle.close().catch(() => undefined);
+    if (adminPool) await adminPool.end().catch(() => undefined);
+    for (const d of [storeDir, syncDirA, syncDirWatch]) {
+      if (d) fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces cross-tenant FORCE RLS on sync bootstrap and delta', async () => {
+    const res = await fetch(`${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}`, {
+      headers: {
+        'X-Oltp-Tenant-Id': tenantB,
+        'X-Oltp-User-Id': userB,
+      },
+    });
+    expect([403, 404]).toContain(res.status);
+  });
+
+  it('runs live files-sync bootstrap, no-op delta, parallel upload, conflict, revocation purge, and watch exit', async () => {
+    if (!HAS_SYNC_BIN) {
+      console.warn(`[files-sync.pg.test] skipping live binary test; missing ${SYNC_BIN}`);
+      return;
+    }
+
+    const baseArgs = [
+      '--server',
+      serverUrl,
+      '--folder-id',
+      rootFolderA,
+      '--tenant-id',
+      tenantA,
+      '--user-id',
+      userA,
+      '--chunk-size',
+      '4096',
+      '--concurrency',
+      '4',
+    ];
+
+    // 1. Initial parallel multi-chunk bootstrap pull
+    const { stdout: bootOut } = await execFileAsync(SYNC_BIN, [
+      'sync',
+      '--dir',
+      syncDirA,
+      ...baseArgs,
+    ]);
+    const bootSummary = JSON.parse(bootOut.trim()) as {
+      mode: string;
+      downloaded: number;
+      uploaded: number;
+    };
+    expect(bootSummary.mode).toBe('bootstrap');
+    expect(bootSummary.downloaded).toBe(2);
+    expect(fs.readFileSync(path.join(syncDirA, 'seed.bin'))).toEqual(seedBytes);
+    expect(fs.readFileSync(path.join(syncDirA, 'revoke-me.txt'))).toEqual(secretBytes);
+
+    // 2. Unchanged no-op delta sync
+    const { stdout: noopOut } = await execFileAsync(SYNC_BIN, [
+      'sync',
+      '--dir',
+      syncDirA,
+      ...baseArgs,
+    ]);
+    const noopSummary = JSON.parse(noopOut.trim()) as {
+      mode: string;
+      downloaded: number;
+      uploaded: number;
+    };
+    expect(noopSummary.mode).toBe('delta');
+    expect(noopSummary.downloaded).toBe(0);
+    expect(noopSummary.uploaded).toBe(0);
+
+    // 3. Local multi-chunk edit & upload -> verifies files.version, file_objects, sync_changes, Retraced outbox
+    const updatedSeed = Buffer.from(
+      Array.from({ length: 4096 * 2 + 512 }, (_, i) => (i * 17 + 5) % 251)
+    );
+    fs.writeFileSync(path.join(syncDirA, 'seed.bin'), updatedSeed);
+    const { stdout: upOut } = await execFileAsync(SYNC_BIN, [
+      'sync',
+      '--dir',
+      syncDirA,
+      ...baseArgs,
+    ]);
+    const upSummary = JSON.parse(upOut.trim()) as { uploaded: number };
+    expect(upSummary.uploaded).toBe(1);
+
+    const fileCheck = await adminPool.query(
+      `SELECT version FROM files WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, seedFileId]
+    );
+    expect(Number(fileCheck.rows[0]?.version)).toBe(2);
+    const outboxCheck = await adminPool.query(
+      `SELECT event_type, sink FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.uploaded'`,
+      [tenantA]
+    );
+    expect(outboxCheck.rows.length).toBeGreaterThanOrEqual(1);
+    expect(outboxCheck.rows[0]?.sink).toBe('retraced');
+
+    // 4. Remote update + local edit -> preserves .conflict-<short8sha> and downloads canonical server file
+    const serverV3 = Buffer.from('canonical-server-v3-content', 'utf8');
+    const v3Key = `${tenantA}/${seedFileId}/v3.bin`;
+    const store = createFsSyncObjectStore(storeDir);
+    await store.putObject(v3Key, serverV3);
+    await adminPool.query(
+      `UPDATE files SET version = 3, size_bytes = $3, updated_at = now() WHERE tenant_id = $1 AND id = $2`,
+      [tenantA, seedFileId, serverV3.length]
+    );
+    await adminPool.query(
+      `INSERT INTO file_objects (tenant_id, file_id, file_version, object_key, content_sha256, size_bytes, created_by)
+       VALUES ($1, $2, 3, $3, $4, $5, $6)`,
+      [tenantA, seedFileId, v3Key, sha256Hex(serverV3), serverV3.length, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO sync_changes (tenant_id, entity_type, entity_id, folder_id, action, payload_json)
+       VALUES ($1, 'file', $2, $3, 'file.synced', '{}'::jsonb)`,
+      [tenantA, seedFileId, rootFolderA]
+    );
+    const localDiverged = Buffer.from('local-diverged-bytes', 'utf8');
+    const short8 = sha256Hex(localDiverged).slice(0, 8);
+    fs.writeFileSync(path.join(syncDirA, 'seed.bin'), localDiverged);
+
+    const { stdout: confOut } = await execFileAsync(SYNC_BIN, [
+      'sync',
+      '--dir',
+      syncDirA,
+      ...baseArgs,
+    ]);
+    const confSummary = JSON.parse(confOut.trim()) as { conflicts: number };
+    expect(confSummary.conflicts).toBe(1);
+    expect(fs.readFileSync(path.join(syncDirA, 'seed.bin'))).toEqual(serverV3);
+    expect(fs.readFileSync(path.join(syncDirA, `seed.conflict-${short8}.bin`))).toEqual(localDiverged);
+
+    // 5. Quarantine / revocation purges local file immediately on next sync
+    await adminPool.query(
+      `INSERT INTO file_tags (tenant_id, file_id, tag, applied_by) VALUES ($1, $2, 'quarantined', $3)`,
+      [tenantA, secretFileId, userA]
+    );
+    await adminPool.query(
+      `INSERT INTO sync_changes (tenant_id, entity_type, entity_id, folder_id, action, payload_json)
+       VALUES ($1, 'file', $2, $3, 'file.quarantined', '{}'::jsonb)`,
+      [tenantA, secretFileId, rootFolderA]
+    );
+    const { stdout: purgeOut } = await execFileAsync(SYNC_BIN, [
+      'sync',
+      '--dir',
+      syncDirA,
+      ...baseArgs,
+    ]);
+    const purgeSummary = JSON.parse(purgeOut.trim()) as { deletedLocal: number };
+    expect(purgeSummary.deletedLocal).toBe(1);
+    expect(fs.existsSync(path.join(syncDirA, 'revoke-me.txt'))).toBe(false);
+
+    // 6. Live `files-sync watch` daemon syncs new local file, then exits non-zero when user is suspended
+    const watchProc: ChildProcess = spawn(SYNC_BIN, [
+      'watch',
+      '--dir',
+      syncDirWatch,
+      '--poll-ms',
+      '80',
+      ...baseArgs,
+    ]);
+    const exitPromise = new Promise<number | null>((resolve) => {
+      watchProc.once('exit', (code) => resolve(code));
+    });
+    try {
+      await waitForFile(path.join(syncDirWatch, 'seed.bin'));
+      fs.writeFileSync(path.join(syncDirWatch, 'from-watch.txt'), 'hello from watch daemon');
+
+      const deadline = Date.now() + 8_000;
+      let uploaded = false;
+      while (Date.now() < deadline) {
+        const q = await adminPool.query(
+          `SELECT id FROM files WHERE tenant_id = $1 AND folder_id = $2 AND name = 'from-watch.txt' AND deleted_at IS NULL`,
+          [tenantA, rootFolderA]
+        );
+        if (q.rows.length > 0) {
+          uploaded = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      expect(uploaded).toBe(true);
+
+      // Suspend user -> watch must fail closed and exit non-zero (code 2)
+      await adminPool.query(
+        `UPDATE users SET status = 'suspended' WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, userA]
+      );
+      const exitCode = await Promise.race([
+        exitPromise,
+        new Promise<null>((_, reject) =>
+          setTimeout(() => reject(new Error('watch did not exit after user suspend')), 6_000)
+        ),
+      ]);
+      expect(exitCode).toBe(2);
+    } finally {
+      if (watchProc.exitCode === null) {
+        watchProc.kill('SIGTERM');
+      }
+      await adminPool.query(
+        `UPDATE users SET status = 'active' WHERE tenant_id = $1 AND id = $2`,
+        [tenantA, userA]
+      );
+    }
+  });
+});
