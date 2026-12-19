@@ -204,6 +204,7 @@ async function recordAiAuditAndOutboxInTx(
   input: {
     tenantId: string;
     operationId: string;
+    outboxOperationId?: string;
     fileId: string;
     actorId: string;
     actorEmail: string;
@@ -234,11 +235,12 @@ async function recordAiAuditAndOutboxInTx(
     tx,
     {
       tenantId: input.tenantId,
-      operationId: input.operationId,
+      operationId: input.outboxOperationId ?? input.operationId,
       sink: 'retraced',
       eventType: input.action,
       scopeSnapshot: scope,
       payload: {
+        operationId: input.operationId,
         action: input.action,
         status: input.status,
         fileId: input.fileId,
@@ -355,6 +357,11 @@ export async function classifyFileWithAiGuard(
       );
     }
 
+    // Serialize concurrent requests sharing (tenant_id, operation_id) before checking replay/reservation.
+    // Always acquire `ai_op` lock before `ai_budget` lock to preserve strict lock ordering.
+    const opLockKey = `ai_op:${activeUser.tenantId}:${operationId}`;
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${opLockKey}, 0))`.execute(tx);
+
     // Idempotent replay check (`AC-32`) — after live authz check!
     const existing = await tx
       .selectFrom('ai_classification_suggestions')
@@ -386,6 +393,29 @@ export async function classifyFileWithAiGuard(
         );
       }
       return { kind: 'replay', dto: mapSuggestionRow(existing, true) };
+    }
+
+    // Reserve check against existing/in-progress ledger rows for this tenant-scoped operationId.
+    const existingLedgerRows = await tx
+      .selectFrom('ai_usage_ledger')
+      .select(['file_id', 'outcome'])
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('operation_id', '=', operationId)
+      .execute();
+
+    if (existingLedgerRows.some((row) => row.file_id !== input.fileId)) {
+      throw new OltpDomainError(
+        'OPERATION_ID_CONFLICT',
+        409,
+        'operationId is already bound to a different file'
+      );
+    }
+    if (existingLedgerRows.some((row) => row.outcome === 'pending')) {
+      throw new OltpDomainError(
+        'OPERATION_IN_PROGRESS',
+        409,
+        'AI classification for this operationId is already in progress'
+      );
     }
 
     const fileRow = await tx
@@ -425,6 +455,7 @@ export async function classifyFileWithAiGuard(
       await recordAiAuditAndOutboxInTx(tx, deps, {
         tenantId: activeUser.tenantId,
         operationId,
+        outboxOperationId: `${operationId}:disabled:${crypto.randomUUID().slice(0, 8)}`,
         fileId: fileRow.id,
         actorId: activeUser.id,
         actorEmail: activeUser.email,
@@ -474,6 +505,7 @@ export async function classifyFileWithAiGuard(
       await recordAiAuditAndOutboxInTx(tx, deps, {
         tenantId: activeUser.tenantId,
         operationId,
+        outboxOperationId: `${operationId}:budget:${crypto.randomUUID().slice(0, 8)}`,
         fileId: fileRow.id,
         actorId: activeUser.id,
         actorEmail: activeUser.email,
@@ -529,6 +561,7 @@ export async function classifyFileWithAiGuard(
       await recordAiAuditAndOutboxInTx(tx, deps, {
         tenantId: activeUser.tenantId,
         operationId,
+        outboxOperationId: `${operationId}:blocked:${ledgerId}`,
         fileId: fileRow.id,
         actorId: activeUser.id,
         actorEmail: activeUser.email,
@@ -644,6 +677,7 @@ export async function classifyFileWithAiGuard(
       await recordAiAuditAndOutboxInTx(tx, deps, {
         tenantId: phase1.activeUser.tenantId,
         operationId,
+        outboxOperationId: `${operationId}:${outcome}:${phase1.ledgerId}`,
         fileId: input.fileId,
         actorId: phase1.activeUser.id,
         actorEmail: phase1.activeUser.email,
@@ -716,6 +750,7 @@ export async function classifyFileWithAiGuard(
       await recordAiAuditAndOutboxInTx(tx, deps, {
         tenantId: activeNow.tenantId,
         operationId,
+        outboxOperationId: `${operationId}:stale:${phase1.ledgerId}`,
         fileId: input.fileId,
         actorId: activeNow.id,
         actorEmail: activeNow.email,
@@ -796,6 +831,16 @@ export async function classifyFileWithAiGuard(
       .executeTakeFirst();
 
     if (!inserted) {
+      await tx
+        .updateTable('ai_usage_ledger')
+        .set({
+          outcome: 'stale_discarded',
+          destination_zone: dispatchResult.zone,
+          route_id: dispatchResult.routeId,
+        })
+        .where('tenant_id', '=', activeNow.tenantId)
+        .where('id', '=', phase1.ledgerId)
+        .execute();
       const existing = await tx
         .selectFrom('ai_classification_suggestions')
         .select([
@@ -817,16 +862,6 @@ export async function classifyFileWithAiGuard(
         .where('operation_id', '=', operationId)
         .executeTakeFirstOrThrow();
       if (existing.file_id !== input.fileId) {
-        await tx
-          .updateTable('ai_usage_ledger')
-          .set({
-            outcome: 'stale_discarded',
-            destination_zone: dispatchResult.zone,
-            route_id: dispatchResult.routeId,
-          })
-          .where('tenant_id', '=', activeNow.tenantId)
-          .where('id', '=', phase1.ledgerId)
-          .execute();
         return {
           kind: 'denied',
           error: new OltpDomainError(
@@ -902,6 +937,7 @@ export async function classifyFileWithAiGuard(
     await recordAiAuditAndOutboxInTx(tx, deps, {
       tenantId: activeNow.tenantId,
       operationId,
+      outboxOperationId: `${operationId}:allowed:${phase1.ledgerId}`,
       fileId: fileNow.id,
       actorId: activeNow.id,
       actorEmail: activeNow.email,

@@ -987,5 +987,154 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
         { aiRuntime: makeLocalRuntime('internal', 0.6) }
       )
     ).rejects.toMatchObject({ code: 'AI_BUDGET_EXCEEDED', status: 429 });
+
+    // Restore daily budget for Round-3 Codex regression checks
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('tenant_policies')
+        .set({ ai_daily_request_budget: 1000 })
+        .where('tenant_id', '=', tenantA)
+        .execute()
+    );
+
+    // 8. Concurrent overlapping requests sharing the same operationId reserve it before inference
+    let overlapCalls = 0;
+    let releaseInference!: () => void;
+    const inferenceGate = new Promise<void>((resolve) => {
+      releaseInference = resolve;
+    });
+    let markInferenceStarted!: () => void;
+    const inferenceStarted = new Promise<void>((resolve) => {
+      markInferenceStarted = resolve;
+    });
+    const gatedRuntime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async () => {
+        overlapCalls += 1;
+        markInferenceStarted();
+        await inferenceGate;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    suggestedLabel: 'internal',
+                    confidence: 0.6,
+                    reason: 'gated ok',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch
+    );
+
+    const overlapOpId = 'op-overlap-reserve-1';
+    const firstPromise = classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: acceptFileId, operationId: overlapOpId },
+      { aiRuntime: gatedRuntime }
+    );
+    await inferenceStarted;
+
+    // Second request for SAME file while first is in-flight -> 409 OPERATION_IN_PROGRESS
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: overlapOpId },
+        { aiRuntime: gatedRuntime }
+      )
+    ).rejects.toMatchObject({ code: 'OPERATION_IN_PROGRESS', status: 409 });
+
+    // Request for DIFFERENT file while first is in-flight -> 409 OPERATION_ID_CONFLICT
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: autoApplyFileId, operationId: overlapOpId },
+        { aiRuntime: gatedRuntime }
+      )
+    ).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT', status: 409 });
+
+    releaseInference();
+    const firstRes = await firstPromise;
+    expect(firstRes.status).toBe('pending_review');
+    expect(overlapCalls).toBe(1);
+
+    const overlapLedgers = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select('outcome')
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', overlapOpId)
+        .execute()
+    );
+    expect(overlapLedgers).toEqual([{ outcome: 'allowed' }]);
+
+    // 9. Sequential retry after temporary 503 failure succeeds with distinct outbox event identities
+    let flakyAttempt = 0;
+    const flakyRuntime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async () => {
+        flakyAttempt += 1;
+        if (flakyAttempt === 1) {
+          return new Response('temporary outage', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    suggestedLabel: 'internal',
+                    confidence: 0.65,
+                    reason: 'recovered',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch
+    );
+
+    const retryOpId = 'op-retry-after-503';
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: retryOpId },
+        { aiRuntime: flakyRuntime }
+      )
+    ).rejects.toMatchObject({ status: 503 });
+
+    const retryOk = await classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: acceptFileId, operationId: retryOpId },
+      { aiRuntime: flakyRuntime }
+    );
+    expect(retryOk.status).toBe('pending_review');
+    expect(flakyAttempt).toBe(2);
+
+    const retryOutboxRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('outbox_events')
+        .select(['operation_id', 'event_type'])
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', 'like', `${retryOpId}:%`)
+        .orderBy('created_at', 'asc')
+        .execute()
+    );
+    expect(retryOutboxRows.length).toBe(2);
+    expect(retryOutboxRows[0]?.event_type).toBe('ai.classification_failed');
+    expect(retryOutboxRows[1]?.event_type).toBe('ai.classification_suggested');
+    expect(retryOutboxRows[0]?.operation_id).not.toBe(retryOutboxRows[1]?.operation_id);
   });
 });
