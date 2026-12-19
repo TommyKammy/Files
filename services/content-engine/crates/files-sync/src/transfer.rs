@@ -2,7 +2,9 @@
 
 use crate::client::{CommitUploadResponse, InitUploadRequest, InitUploadResponse, SyncClient};
 use crate::config::{effective_upload_chunk_size, MAX_SYNC_FILE_BYTES};
-use crate::manifest::{create_private_file, file_mtime_ms, metadata_mtime_ms, next_tmp_name};
+use crate::manifest::{
+    create_private_file, file_mtime_ms, metadata_mtime_ms, next_tmp_name, non_racy_mtime_ms,
+};
 use crate::paths::{
     ensure_parent_dirs_no_symlink, infer_mime_type, preserve_local_conflict_copy,
     resolve_safe_local_path, sha256_bytes_hex, sha256_eq_ct, sha256_file_hex,
@@ -11,6 +13,7 @@ use crate::SyncError;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
@@ -348,6 +351,10 @@ pub async fn download_file_parallel(
     let tmp_verify = tmp_path.clone();
     let expected_sha = params.expected_sha256.to_string();
     let verify_res = tokio::task::spawn_blocking(move || -> Result<i64, SyncError> {
+        let pre_verify_now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let (actual_sha, actual_size) = sha256_file_hex(&tmp_verify)?;
         if actual_size != total_size {
             return Err(SyncError::Integrity(format!(
@@ -363,12 +370,12 @@ pub async fn download_file_parallel(
             .map_err(|e| SyncError::Io(format!("failed to reopen temp file for fsync: {e}")))?;
         f.sync_all()
             .map_err(|e| SyncError::Io(format!("failed to fsync downloaded temp file: {e}")))?;
-        let verified_mtime_ms = f
+        let raw_mtime_ms = f
             .metadata()
             .ok()
             .map(|m| metadata_mtime_ms(&m))
             .unwrap_or(0);
-        Ok(verified_mtime_ms)
+        Ok(non_racy_mtime_ms(raw_mtime_ms, pre_verify_now_ms))
     })
     .await
     .map_err(|e| SyncError::Protocol(format!("verify task panicked: {e}")))?;

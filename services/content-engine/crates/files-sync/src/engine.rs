@@ -4,8 +4,8 @@ use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
 use crate::config::{AuthConfig, SyncConfig, MAX_SYNC_FILE_BYTES};
 use crate::manifest::{
     acquire_root_lock, clear_manifest_and_journal, file_mtime_ms, load_manifest, load_manifest_raw,
-    remove_empty_parent_dirs, save_manifest, ManifestEntry, ManifestJournalOp,
-    ManifestJournalTracker, PendingDownload, SyncManifest,
+    non_racy_mtime_ms, remove_empty_parent_dirs, save_manifest, ManifestEntry, ManifestJournalOp,
+    ManifestJournalTracker, PendingDownload, SyncManifest, RACY_CLEAN_WINDOW_MS,
 };
 use crate::paths::{
     ensure_root_dir_real, is_reserved_name, preserve_local_conflict_copy, resolve_safe_local_path,
@@ -1052,8 +1052,9 @@ async fn apply_remote_upsert(
             summary.conflicts += 1;
             return Ok(());
         }
-        // Bind fast-skip mtime strictly to the bytes hashed above; invalidate to 0 if the
-        // file mutated during the hash read or its size changed.
+        // Bind fast-skip mtime strictly to the bytes hashed above AND reject timestamps
+        // that were still within the racy-clean window when verification began.
+        let pre_hash_now_ms = now_unix_ms();
         let pre_hash_size = fs::symlink_metadata(&local_abs).ok().map(|m| m.len());
         let pre_hash_mtime = file_mtime_ms(&local_abs);
         let local_abs_clone = local_abs.clone();
@@ -1069,7 +1070,7 @@ async fn apply_remote_upsert(
             && post_hash_size == Some(local_size)
             && local_size == size_bytes
         {
-            pre_hash_mtime
+            non_racy_mtime_ms(pre_hash_mtime, pre_hash_now_ms)
         } else {
             0
         };
@@ -1848,7 +1849,9 @@ pub async fn run_sync_once_with_shutdown(
                 {
                     let cur_mtime = file_mtime_ms(&scanned.abs_path);
                     if cur_mtime == entry.mtime_ms
-                        && now_unix_ms().saturating_sub(cur_mtime) >= 2_000
+                        && now_unix_ms()
+                            .checked_sub(cur_mtime)
+                            .is_some_and(|age| age >= RACY_CLEAN_WINDOW_MS)
                     {
                         if !remote_known_paths.contains(&scanned.relative_path) {
                             summary.skipped += 1;
@@ -1858,9 +1861,10 @@ pub async fn run_sync_once_with_shutdown(
                 }
             }
         }
-        // Capture (size, mtime_ms) around the actual content hash read so fast-skip
-        // metadata is strictly bound to the bytes uploaded (invalidated to 0 if the
-        // file changes during read/upload).
+        // Capture wall clock, size, and mtime_ms around the actual content hash read so
+        // fast-skip metadata is strictly bound to verified bytes AND never caches a racy
+        // timestamp recorded within RACY_CLEAN_WINDOW_MS of verification.
+        let pre_hash_now_ms = now_unix_ms();
         let pre_hash_size = fs::symlink_metadata(&scanned.abs_path)
             .ok()
             .map(|m| m.len());
@@ -1879,7 +1883,7 @@ pub async fn run_sync_once_with_shutdown(
             && pre_hash_size == Some(local_size)
             && post_hash_size == Some(local_size)
         {
-            pre_hash_mtime
+            non_racy_mtime_ms(pre_hash_mtime, pre_hash_now_ms)
         } else {
             0
         };
@@ -1904,6 +1908,29 @@ pub async fn run_sync_once_with_shutdown(
                 continue;
             }
             if sha256_eq_ct(&local_sha, &entry.sha256) {
+                // Once a previously racy entry (mtime_ms == 0) has been reverified after its
+                // timestamp aged outside RACY_CLEAN_WINDOW_MS, promote the non-racy mtime so
+                // future idle cycles can safely fast-skip without re-hashing.
+                if entry.mtime_ms == 0
+                    && read_bound_mtime_ms > 0
+                    && local_size == entry.size_bytes
+                    && fs::symlink_metadata(&scanned.abs_path)
+                        .ok()
+                        .map(|m| m.len())
+                        == Some(local_size)
+                    && file_mtime_ms(&scanned.abs_path) == read_bound_mtime_ms
+                {
+                    let mut upgraded = entry.clone();
+                    upgraded.mtime_ms = read_bound_mtime_ms;
+                    manifest
+                        .files
+                        .insert(scanned.relative_path.clone(), upgraded.clone());
+                    journal.record_ops(
+                        &root_real,
+                        &mut manifest,
+                        &[ManifestJournalOp::UpsertFile { entry: upgraded }],
+                    )?;
+                }
                 if !remote_known_paths.contains(&scanned.relative_path) {
                     summary.skipped += 1;
                 }

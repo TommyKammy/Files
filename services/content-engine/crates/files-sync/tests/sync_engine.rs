@@ -2835,30 +2835,54 @@ async fn download_records_verified_mtime_and_local_only_edit_on_bootstrap_clears
     let local_path = dir.path().join("doc.txt");
     let (client, cfg) = make_config(&url, "folder-root", &dir);
 
-    // Initial download installs the verified temp file and binds mtimeMs to its metadata.
+    // Initial download occurs inside the 2s racy-clean window, so mtimeMs MUST be 0
+    // (ineligible for fast-skip until reverified after the racy window has elapsed).
     let s1 = run_sync_once(&client, &cfg).await.unwrap();
     assert_eq!(s1.downloaded, 1);
     let m1: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
             .unwrap();
-    let disk_mtime = files_sync::manifest::file_mtime_ms(&local_path);
-    assert_eq!(m1["files"]["doc.txt"]["mtimeMs"].as_i64(), Some(disk_mtime));
-    assert!(disk_mtime > 0);
+    assert_eq!(m1["files"]["doc.txt"]["mtimeMs"].as_i64(), Some(0));
 
-    // Simulate a same-size local edit with backdated mtime (older than 2s racy-clean window)
-    // alongside an authz_epoch bump that forces bootstrap while remote SHA stays unchanged.
+    // Simulate a same-size local edit with backdated mtime (older than 2s racy-clean window):
+    // because the racy timestamp was not cached, the next delta cycle rehashes and uploads it.
+    let old_ts = std::time::SystemTime::now() - Duration::from_secs(5);
     fs::write(&local_path, b"LOCAL--22").unwrap();
     if let Ok(f) = fs::OpenOptions::new().write(true).open(&local_path) {
-        let old = std::time::SystemTime::now() - Duration::from_secs(5);
-        let _ = f.set_modified(old);
+        let _ = f.set_modified(old_ts);
     }
-    state.lock().unwrap().authz_epoch = "epoch-2".to_string();
-
     let s2 = run_sync_once(&client, &cfg).await.unwrap();
-    assert_eq!(s2.mode, "bootstrap");
     assert_eq!(s2.uploaded, 1);
     assert_eq!(
         state.lock().unwrap().files.get("doc.txt").unwrap().bytes,
         b"LOCAL--22"
+    );
+    // Because the edited file's mtime was already older than RACY_CLEAN_WINDOW_MS before hashing,
+    // the committed manifest entry now promotes that non-racy mtime for future fast-skip.
+    let expected_old_ms = files_sync::manifest::file_mtime_ms(&local_path);
+    let m2: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert_eq!(
+        m2["files"]["doc.txt"]["mtimeMs"].as_i64(),
+        Some(expected_old_ms)
+    );
+    assert!(expected_old_ms > 0);
+
+    // Bootstrap with unchanged remote SHA and local-only edit clears cached mtimeMs to 0
+    // and uploads the new local bytes.
+    let newer_edit_ts = std::time::SystemTime::now();
+    fs::write(&local_path, b"LOCAL--33").unwrap();
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(&local_path) {
+        let _ = f.set_modified(newer_edit_ts);
+    }
+    state.lock().unwrap().authz_epoch = "epoch-2".to_string();
+
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.mode, "bootstrap");
+    assert_eq!(s3.uploaded, 1);
+    assert_eq!(
+        state.lock().unwrap().files.get("doc.txt").unwrap().bytes,
+        b"LOCAL--33"
     );
 }
