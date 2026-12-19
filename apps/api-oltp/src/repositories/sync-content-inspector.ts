@@ -4,8 +4,9 @@ import type { SyncContentInspector } from './sync-repository.js';
 const SCHEMA_VERSION = 1;
 const MIN_INTERNAL_TOKEN_BYTES = 32;
 const DEFAULT_CONTENT_ENGINE_TIMEOUT_MS = 10_000;
-const MAX_EXTRACT_OUTPUT_CHARS = 4 * 1024 * 1024;
-const MAX_DLP_RULES_PER_BATCH = 100;
+// Must stay within `files-content-engine` v1 contract limits (`contracts/src/lib.rs`).
+const MAX_EXTRACT_OUTPUT_CHARS = 1_000_000;
+const MAX_DLP_RULES_PER_BATCH = 50;
 const HEX_64_RE = /^[0-9a-f]{64}$/;
 
 const PLAIN_TEXT_MIMES = new Set([

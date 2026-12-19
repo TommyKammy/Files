@@ -3,8 +3,9 @@
 use crate::client::{BootstrapEntry, DeltaChange, SyncClient};
 use crate::config::{AuthConfig, SyncConfig};
 use crate::manifest::{
-    file_mtime_ms, load_manifest, remove_empty_parent_dirs, save_manifest, ManifestEntry,
-    PendingDownload, SyncManifest,
+    acquire_root_lock, clear_manifest_and_journal, file_mtime_ms, load_manifest, load_manifest_raw,
+    remove_empty_parent_dirs, save_manifest, ManifestEntry, ManifestJournalOp,
+    ManifestJournalTracker, PendingDownload, SyncManifest,
 };
 use crate::paths::{
     ensure_root_dir_real, is_conflict_copy_name, is_reserved_name, preserve_local_conflict_copy,
@@ -344,12 +345,19 @@ async fn fetch_all_bootstrap_pages(
     })
 }
 
+struct PurgeOutcome {
+    deleted: usize,
+    removed_paths: Vec<String>,
+    first_err: Option<SyncError>,
+}
+
 fn purge_tracked_paths(
     root_real: &Path,
     manifest: &mut SyncManifest,
     paths: Vec<String>,
-) -> (usize, Option<SyncError>) {
+) -> PurgeOutcome {
     let mut deleted = 0usize;
+    let mut removed_paths = Vec::new();
     let mut first_err: Option<SyncError> = None;
 
     for rel in paths {
@@ -381,7 +389,9 @@ fn purge_tracked_paths(
 
         match fs::symlink_metadata(&abs) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                manifest.files.remove(&rel);
+                if manifest.files.remove(&rel).is_some() {
+                    removed_paths.push(rel);
+                }
             }
             Ok(meta) if meta.is_dir() => {
                 let err = SyncError::PathCollision(format!(
@@ -398,7 +408,9 @@ fn purge_tracked_paths(
             Ok(_) => match fs::remove_file(&abs) {
                 Ok(()) => {
                     remove_empty_parent_dirs(root_real, &abs);
-                    manifest.files.remove(&rel);
+                    if manifest.files.remove(&rel).is_some() {
+                        removed_paths.push(rel);
+                    }
                     deleted += 1;
                 }
                 Err(e) => {
@@ -427,7 +439,11 @@ fn purge_tracked_paths(
         }
     }
 
-    (deleted, first_err)
+    PurgeOutcome {
+        deleted,
+        removed_paths,
+        first_err,
+    }
 }
 
 fn purge_all_tracked_on_root_revocation(
@@ -435,23 +451,21 @@ fn purge_all_tracked_on_root_revocation(
     manifest: &mut SyncManifest,
 ) -> Result<(), SyncError> {
     let paths: Vec<String> = manifest.files.keys().cloned().collect();
-    let (_deleted, first_err) = purge_tracked_paths(root_real, manifest, paths);
+    let purge = purge_tracked_paths(root_real, manifest, paths);
 
     manifest.pending_downloads.clear();
     manifest.unsupported_file_ids.clear();
     manifest.cursor_seq = 0;
     manifest.authz_epoch = None;
-    let manifest_path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
     if manifest.files.is_empty() {
-        if manifest_path.exists() {
-            fs::remove_file(&manifest_path)
-                .map_err(|e| SyncError::Io(format!("failed to clear revoked manifest: {e}")))?;
-        }
+        clear_manifest_and_journal(root_real)?;
         return Ok(());
     }
 
     save_manifest(root_real, manifest)?;
-    Err(first_err.unwrap_or_else(|| SyncError::Io("partial revocation cleanup failed".to_string())))
+    Err(purge
+        .first_err
+        .unwrap_or_else(|| SyncError::Io("partial revocation cleanup failed".to_string())))
 }
 
 fn remove_local_tracked_file(root_real: &Path, relative_path: &str) -> Result<bool, SyncError> {
@@ -481,11 +495,13 @@ struct RemoteUpsert<'a> {
     size_bytes: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_remote_upsert(
     client: &SyncClient,
     config: &SyncConfig,
     root_real: &Path,
     manifest: &mut SyncManifest,
+    journal: &mut ManifestJournalTracker,
     upsert: RemoteUpsert<'_>,
     summary: &mut SyncSummary,
     shutdown_rx: &mut Option<watch::Receiver<bool>>,
@@ -507,17 +523,21 @@ async fn apply_remote_upsert(
                 detail = %msg,
                 "local regular file blocks remote parent directory; preserving local file and queuing retry"
             );
-            manifest.pending_downloads.insert(
-                file_id.to_string(),
-                PendingDownload {
-                    file_id: file_id.to_string(),
-                    relative_path: safe_rel,
-                    version: version.to_string(),
-                    sha256: sha256.to_ascii_lowercase(),
-                    size_bytes,
-                },
-            );
-            save_manifest(root_real, manifest)?;
+            let pending = PendingDownload {
+                file_id: file_id.to_string(),
+                relative_path: safe_rel,
+                version: version.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                size_bytes,
+            };
+            manifest
+                .pending_downloads
+                .insert(file_id.to_string(), pending.clone());
+            journal.record_ops(
+                root_real,
+                manifest,
+                &[ManifestJournalOp::UpsertPending { pending }],
+            )?;
             summary.conflicts += 1;
             return Ok(());
         }
@@ -537,17 +557,21 @@ async fn apply_remote_upsert(
                         detail = %msg,
                         "old path obstructed during file relocation; preserving local entry and queuing retry"
                     );
-                    manifest.pending_downloads.insert(
-                        file_id.to_string(),
-                        PendingDownload {
-                            file_id: file_id.to_string(),
-                            relative_path: safe_rel,
-                            version: version.to_string(),
-                            sha256: sha256.to_ascii_lowercase(),
-                            size_bytes,
-                        },
-                    );
-                    save_manifest(root_real, manifest)?;
+                    let pending = PendingDownload {
+                        file_id: file_id.to_string(),
+                        relative_path: safe_rel,
+                        version: version.to_string(),
+                        sha256: sha256.to_ascii_lowercase(),
+                        size_bytes,
+                    };
+                    manifest
+                        .pending_downloads
+                        .insert(file_id.to_string(), pending.clone());
+                    journal.record_ops(
+                        root_real,
+                        manifest,
+                        &[ManifestJournalOp::UpsertPending { pending }],
+                    )?;
                     summary.conflicts += 1;
                     return Ok(());
                 }
@@ -560,17 +584,21 @@ async fn apply_remote_upsert(
                         new_path = %safe_rel,
                         "obstructing directory at old path during file relocation; preserving directory and queuing retry"
                     );
-                    manifest.pending_downloads.insert(
-                        file_id.to_string(),
-                        PendingDownload {
-                            file_id: file_id.to_string(),
-                            relative_path: safe_rel,
-                            version: version.to_string(),
-                            sha256: sha256.to_ascii_lowercase(),
-                            size_bytes,
-                        },
-                    );
-                    save_manifest(root_real, manifest)?;
+                    let pending = PendingDownload {
+                        file_id: file_id.to_string(),
+                        relative_path: safe_rel,
+                        version: version.to_string(),
+                        sha256: sha256.to_ascii_lowercase(),
+                        size_bytes,
+                    };
+                    manifest
+                        .pending_downloads
+                        .insert(file_id.to_string(), pending.clone());
+                    journal.record_ops(
+                        root_real,
+                        manifest,
+                        &[ManifestJournalOp::UpsertPending { pending }],
+                    )?;
                     summary.conflicts += 1;
                     return Ok(());
                 }
@@ -592,7 +620,15 @@ async fn apply_remote_upsert(
                     summary.deleted_local += 1;
                 }
             }
-            manifest.files.remove(&old_rel);
+            if manifest.files.remove(&old_rel).is_some() {
+                journal.record_ops(
+                    root_real,
+                    manifest,
+                    &[ManifestJournalOp::RemoveFile {
+                        relative_path: old_rel,
+                    }],
+                )?;
+            }
         }
     }
 
@@ -605,17 +641,21 @@ async fn apply_remote_upsert(
             aliased_path = %aliased_rel,
             "remote path aliases an already-tracked local file on this filesystem; preserving existing tracked file as recoverable conflict"
         );
-        manifest.pending_downloads.insert(
-            file_id.to_string(),
-            PendingDownload {
-                file_id: file_id.to_string(),
-                relative_path: safe_rel,
-                version: version.to_string(),
-                sha256: sha256.to_ascii_lowercase(),
-                size_bytes,
-            },
-        );
-        save_manifest(root_real, manifest)?;
+        let pending = PendingDownload {
+            file_id: file_id.to_string(),
+            relative_path: safe_rel,
+            version: version.to_string(),
+            sha256: sha256.to_ascii_lowercase(),
+            size_bytes,
+        };
+        manifest
+            .pending_downloads
+            .insert(file_id.to_string(), pending.clone());
+        journal.record_ops(
+            root_real,
+            manifest,
+            &[ManifestJournalOp::UpsertPending { pending }],
+        )?;
         summary.conflicts += 1;
         return Ok(());
     }
@@ -630,17 +670,21 @@ async fn apply_remote_upsert(
                 relative_path = %safe_rel,
                 "file/directory collision; preserving local directory contents and queuing retry"
             );
-            manifest.pending_downloads.insert(
-                file_id.to_string(),
-                PendingDownload {
-                    file_id: file_id.to_string(),
-                    relative_path: safe_rel,
-                    version: version.to_string(),
-                    sha256: sha256.to_ascii_lowercase(),
-                    size_bytes,
-                },
-            );
-            save_manifest(root_real, manifest)?;
+            let pending = PendingDownload {
+                file_id: file_id.to_string(),
+                relative_path: safe_rel,
+                version: version.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                size_bytes,
+            };
+            manifest
+                .pending_downloads
+                .insert(file_id.to_string(), pending.clone());
+            journal.record_ops(
+                root_real,
+                manifest,
+                &[ManifestJournalOp::UpsertPending { pending }],
+            )?;
             summary.conflicts += 1;
             return Ok(());
         }
@@ -650,20 +694,27 @@ async fn apply_remote_upsert(
             .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
 
         if sha256_eq_ct(&local_sha, sha256) {
-            manifest.files.insert(
-                safe_rel.clone(),
-                ManifestEntry {
-                    file_id: file_id.to_string(),
-                    relative_path: safe_rel,
-                    version: version.to_string(),
-                    sha256: sha256.to_ascii_lowercase(),
-                    size_bytes,
-                    mtime_ms: file_mtime_ms(&local_abs),
-                },
-            );
-            if manifest.pending_downloads.remove(file_id).is_some() {
-                save_manifest(root_real, manifest)?;
+            let entry = ManifestEntry {
+                file_id: file_id.to_string(),
+                relative_path: safe_rel.clone(),
+                version: version.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                size_bytes,
+                mtime_ms: file_mtime_ms(&local_abs),
+            };
+            let entry_changed = prev_entry.as_ref() != Some(&entry);
+            manifest.files.insert(safe_rel, entry.clone());
+            let removed_pending = manifest.pending_downloads.remove(file_id).is_some();
+            let mut ops = Vec::new();
+            if entry_changed {
+                ops.push(ManifestJournalOp::UpsertFile { entry });
             }
+            if removed_pending {
+                ops.push(ManifestJournalOp::RemovePending {
+                    file_id: file_id.to_string(),
+                });
+            }
+            journal.record_ops(root_real, manifest, &ops)?;
             summary.skipped += 1;
             return Ok(());
         }
@@ -675,20 +726,27 @@ async fn apply_remote_upsert(
                 && sha256_eq_ct(sha256, &entry.sha256)
                 && !sha256_eq_ct(&local_sha, &entry.sha256)
             {
-                manifest.files.insert(
-                    safe_rel.clone(),
-                    ManifestEntry {
-                        file_id: file_id.to_string(),
-                        relative_path: safe_rel,
-                        version: version.to_string(),
-                        sha256: entry.sha256.clone(),
-                        size_bytes: entry.size_bytes,
-                        mtime_ms: entry.mtime_ms,
-                    },
-                );
-                if manifest.pending_downloads.remove(file_id).is_some() {
-                    save_manifest(root_real, manifest)?;
+                let updated = ManifestEntry {
+                    file_id: file_id.to_string(),
+                    relative_path: safe_rel.clone(),
+                    version: version.to_string(),
+                    sha256: entry.sha256.clone(),
+                    size_bytes: entry.size_bytes,
+                    mtime_ms: entry.mtime_ms,
+                };
+                let entry_changed = prev_entry.as_ref() != Some(&updated);
+                manifest.files.insert(safe_rel, updated.clone());
+                let removed_pending = manifest.pending_downloads.remove(file_id).is_some();
+                let mut ops = Vec::new();
+                if entry_changed {
+                    ops.push(ManifestJournalOp::UpsertFile { entry: updated });
                 }
+                if removed_pending {
+                    ops.push(ManifestJournalOp::RemovePending {
+                        file_id: file_id.to_string(),
+                    });
+                }
+                journal.record_ops(root_real, manifest, &ops)?;
                 summary.skipped += 1;
                 return Ok(());
             }
@@ -735,11 +793,12 @@ async fn apply_remote_upsert(
                 || boot.unsupported_file_ids.iter().any(|id| id == file_id);
             if !still_visible {
                 let mut had_purge_failure = false;
+                let mut removed_paths = Vec::new();
                 if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
-                    let (purged_count, purge_err) =
-                        purge_tracked_paths(root_real, manifest, vec![old_rel]);
-                    summary.deleted_local += purged_count;
-                    if let Some(err) = purge_err {
+                    let purge = purge_tracked_paths(root_real, manifest, vec![old_rel]);
+                    summary.deleted_local += purge.deleted;
+                    removed_paths = purge.removed_paths;
+                    if let Some(err) = purge.first_err {
                         tracing::warn!(
                             file_id = %file_id,
                             error = %err,
@@ -754,24 +813,38 @@ async fn apply_remote_upsert(
                 if had_purge_failure {
                     manifest.cursor_seq = 0;
                     manifest.authz_epoch = None;
+                    save_manifest(root_real, manifest)?;
+                    journal.reset();
+                } else {
+                    let mut ops: Vec<ManifestJournalOp> = removed_paths
+                        .into_iter()
+                        .map(|relative_path| ManifestJournalOp::RemoveFile { relative_path })
+                        .collect();
+                    ops.push(ManifestJournalOp::RemovePending {
+                        file_id: file_id.to_string(),
+                    });
+                    journal.record_ops(root_real, manifest, &ops)?;
                 }
-                save_manifest(root_real, manifest)?;
                 return Ok(());
             }
             // Still visible in root (e.g. DLP policy blocked download): retain in persistent
             // retry set so the download is retried once the blocking rule is updated/disabled.
             tracing::warn!(file_id = %file_id, "file download denied (403); queuing for retry after visibility refresh");
-            manifest.pending_downloads.insert(
-                file_id.to_string(),
-                PendingDownload {
-                    file_id: file_id.to_string(),
-                    relative_path: safe_rel,
-                    version: version.to_string(),
-                    sha256: sha256.to_ascii_lowercase(),
-                    size_bytes,
-                },
-            );
-            save_manifest(root_real, manifest)?;
+            let pending = PendingDownload {
+                file_id: file_id.to_string(),
+                relative_path: safe_rel,
+                version: version.to_string(),
+                sha256: sha256.to_ascii_lowercase(),
+                size_bytes,
+            };
+            manifest
+                .pending_downloads
+                .insert(file_id.to_string(), pending.clone());
+            journal.record_ops(
+                root_real,
+                manifest,
+                &[ManifestJournalOp::UpsertPending { pending }],
+            )?;
             summary.skipped += 1;
             return Ok(());
         }
@@ -781,20 +854,25 @@ async fn apply_remote_upsert(
         summary.conflicts += 1;
     }
 
-    manifest.files.insert(
-        safe_rel.clone(),
-        ManifestEntry {
+    let entry = ManifestEntry {
+        file_id: file_id.to_string(),
+        relative_path: safe_rel.clone(),
+        version: version.to_string(),
+        sha256: sha256.to_ascii_lowercase(),
+        size_bytes,
+        mtime_ms: file_mtime_ms(&local_abs),
+    };
+    manifest.files.insert(safe_rel, entry.clone());
+    let removed_pending = manifest.pending_downloads.remove(file_id).is_some();
+    // Persist tracked ownership in O(1) via the append-only journal (with bounded checkpointing)
+    // before a later error can abort the cycle.
+    let mut ops = vec![ManifestJournalOp::UpsertFile { entry }];
+    if removed_pending {
+        ops.push(ManifestJournalOp::RemovePending {
             file_id: file_id.to_string(),
-            relative_path: safe_rel,
-            version: version.to_string(),
-            sha256: sha256.to_ascii_lowercase(),
-            size_bytes,
-            mtime_ms: file_mtime_ms(&local_abs),
-        },
-    );
-    manifest.pending_downloads.remove(file_id);
-    // Persist verified identity + tracked ownership incrementally before a later error can abort the cycle.
-    save_manifest(root_real, manifest)?;
+        });
+    }
+    journal.record_ops(root_real, manifest, &ops)?;
     summary.downloaded += 1;
     Ok(())
 }
@@ -830,6 +908,9 @@ pub async fn run_sync_once_with_shutdown(
     check_shutdown(&shutdown_rx)?;
     let started = Instant::now();
     let root_real = ensure_root_dir_real(&config.local_dir)?;
+    // Serialize concurrent `sync` / `watch` invocations targeting the same local root
+    // before loading the manifest so one cycle cannot overwrite another's ownership updates.
+    let _root_lock = acquire_root_lock(&root_real, &mut shutdown_rx).await?;
     let origin_key = config.base_url.origin_key();
     let mut manifest = load_manifest(
         &root_real,
@@ -837,6 +918,12 @@ pub async fn run_sync_once_with_shutdown(
         Some(&origin_key),
         Some(&config.auth),
     )?;
+    // If a previous cycle crashed mid-flight leaving an uncompacted journal, checkpoint it
+    // cleanly now under the root lock before appending new records.
+    if root_real.join(crate::paths::RESERVED_JOURNAL_NAME).exists() {
+        save_manifest(&root_real, &mut manifest)?;
+    }
+    let mut journal = ManifestJournalTracker::new();
 
     let mut summary = SyncSummary {
         mode: "bootstrap".to_string(),
@@ -918,7 +1005,15 @@ pub async fn run_sync_once_with_shutdown(
                         size_bytes,
                         ..
                     } => {
-                        manifest.unsupported_file_ids.remove(&file_id);
+                        if manifest.unsupported_file_ids.remove(&file_id) {
+                            journal.record_ops(
+                                &root_real,
+                                &mut manifest,
+                                &[ManifestJournalOp::RemoveUnsupported {
+                                    file_id: file_id.clone(),
+                                }],
+                            )?;
+                        }
                         remote_known_paths.insert(relative_path.clone());
                         handled_in_cycle.insert(file_id.clone());
                         apply_remote_upsert(
@@ -926,6 +1021,7 @@ pub async fn run_sync_once_with_shutdown(
                             config,
                             &root_real,
                             &mut manifest,
+                            &mut journal,
                             RemoteUpsert {
                                 file_id: &file_id,
                                 relative_path: &relative_path,
@@ -939,22 +1035,39 @@ pub async fn run_sync_once_with_shutdown(
                         .await?;
                     }
                     DeltaChange::Delete { file_id, .. } => {
-                        manifest.pending_downloads.remove(&file_id);
-                        manifest.unsupported_file_ids.remove(&file_id);
+                        let removed_pending = manifest.pending_downloads.remove(&file_id).is_some();
+                        let removed_unsupported = manifest.unsupported_file_ids.remove(&file_id);
+                        let mut del_ops = Vec::new();
+                        if removed_pending {
+                            del_ops.push(ManifestJournalOp::RemovePending {
+                                file_id: file_id.clone(),
+                            });
+                        }
+                        if removed_unsupported {
+                            del_ops.push(ManifestJournalOp::RemoveUnsupported {
+                                file_id: file_id.clone(),
+                            });
+                        }
                         if let Some(old_rel) = find_manifest_key_by_file_id(&manifest, &file_id) {
-                            let (purged_count, purge_err) =
+                            let purge =
                                 purge_tracked_paths(&root_real, &mut manifest, vec![old_rel]);
-                            summary.deleted_local += purged_count;
-                            if let Some(err) = purge_err {
+                            summary.deleted_local += purge.deleted;
+                            for rel in purge.removed_paths {
+                                del_ops.push(ManifestJournalOp::RemoveFile { relative_path: rel });
+                            }
+                            if let Some(err) = purge.first_err {
                                 tracing::warn!(
                                     file_id = %file_id,
                                     error = %err,
                                     "failed to purge deleted file during delta; retaining entry and scheduling bootstrap retry"
                                 );
                                 had_delta_purge_failure = true;
-                                save_manifest(&root_real, &manifest)?;
+                                save_manifest(&root_real, &mut manifest)?;
+                                journal.reset();
+                                continue;
                             }
                         }
+                        journal.record_ops(&root_real, &mut manifest, &del_ops)?;
                     }
                 }
             }
@@ -964,7 +1077,8 @@ pub async fn run_sync_once_with_shutdown(
                 manifest.server_origin = Some(origin_key.clone());
                 manifest.tenant_id = delta.tenant_id.or(manifest.tenant_id);
                 manifest.principal_id = delta.principal_id.or(manifest.principal_id);
-                save_manifest(&root_real, &manifest)?;
+                save_manifest(&root_real, &mut manifest)?;
+                journal.reset();
                 break;
             }
             manifest.cursor_seq = delta.next_seq;
@@ -997,6 +1111,12 @@ pub async fn run_sync_once_with_shutdown(
             .into_iter()
             .filter(|id| !remote_ids.contains(id))
             .collect();
+        let removed_pending_ids: Vec<String> = manifest
+            .pending_downloads
+            .keys()
+            .filter(|fid| !remote_ids.contains(*fid))
+            .cloned()
+            .collect();
         manifest
             .pending_downloads
             .retain(|fid, _| remote_ids.contains(fid));
@@ -1019,17 +1139,32 @@ pub async fn run_sync_once_with_shutdown(
             .filter(|(_, entry)| !visible_ids.contains(&entry.file_id))
             .map(|(k, _)| k.clone())
             .collect();
-        let (purged_count, purge_err) = purge_tracked_paths(&root_real, &mut manifest, to_purge);
-        summary.deleted_local += purged_count;
-        let had_purge_failure = purge_err.is_some();
-        if let Some(err) = purge_err {
+        let purge = purge_tracked_paths(&root_real, &mut manifest, to_purge);
+        summary.deleted_local += purge.deleted;
+        let had_purge_failure = purge.first_err.is_some();
+        if let Some(err) = purge.first_err {
             tracing::warn!(
                 error = %err,
                 "one or more revoked files could not be purged during bootstrap; retaining failed entries and re-running bootstrap on next cycle"
             );
             manifest.cursor_seq = 0;
             manifest.authz_epoch = None;
-            save_manifest(&root_real, &manifest)?;
+            save_manifest(&root_real, &mut manifest)?;
+            journal.reset();
+        } else {
+            let mut boot_ops = vec![ManifestJournalOp::BindIdentity {
+                folder_id: manifest.folder_id.clone(),
+                server_origin: manifest.server_origin.clone(),
+                tenant_id: manifest.tenant_id.clone(),
+                principal_id: manifest.principal_id.clone(),
+            }];
+            for fid in removed_pending_ids {
+                boot_ops.push(ManifestJournalOp::RemovePending { file_id: fid });
+            }
+            for rel in purge.removed_paths {
+                boot_ops.push(ManifestJournalOp::RemoveFile { relative_path: rel });
+            }
+            journal.record_ops(&root_real, &mut manifest, &boot_ops)?;
         }
 
         for entry in boot.entries {
@@ -1041,6 +1176,7 @@ pub async fn run_sync_once_with_shutdown(
                 config,
                 &root_real,
                 &mut manifest,
+                &mut journal,
                 RemoteUpsert {
                     file_id: &entry.file_id,
                     relative_path: &entry.relative_path,
@@ -1078,6 +1214,7 @@ pub async fn run_sync_once_with_shutdown(
                 config,
                 &root_real,
                 &mut manifest,
+                &mut journal,
                 RemoteUpsert {
                     file_id: &pending.file_id,
                     relative_path: &pending.relative_path,
@@ -1117,6 +1254,23 @@ pub async fn run_sync_once_with_shutdown(
                 .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
 
         let tracked = manifest.files.get(&scanned.relative_path).cloned();
+        if tracked.is_none()
+            && find_aliased_tracked_path(
+                &root_real,
+                &manifest,
+                "",
+                &scanned.relative_path,
+                &scanned.abs_path,
+            )
+            .is_some()
+        {
+            tracing::warn!(
+                relative_path = %scanned.relative_path,
+                "skipping upload for local path that aliases an already-tracked file"
+            );
+            summary.skipped += 1;
+            continue;
+        }
         if let Some(entry) = &tracked {
             if manifest.unsupported_file_ids.contains(&entry.file_id) {
                 tracing::warn!(
@@ -1175,18 +1329,31 @@ pub async fn run_sync_once_with_shutdown(
                                 .iter()
                                 .any(|id| id == &entry.file_id);
                     if !still_visible {
-                        let (purged_count, purge_err) = purge_tracked_paths(
+                        let purge = purge_tracked_paths(
                             &root_real,
                             &mut manifest,
                             vec![scanned.relative_path.clone()],
                         );
-                        summary.deleted_local += purged_count;
-                        if purge_err.is_some() {
+                        summary.deleted_local += purge.deleted;
+                        manifest.pending_downloads.remove(&entry.file_id);
+                        if purge.first_err.is_some() {
                             manifest.cursor_seq = 0;
                             manifest.authz_epoch = None;
+                            save_manifest(&root_real, &mut manifest)?;
+                            journal.reset();
+                        } else {
+                            let mut ops: Vec<ManifestJournalOp> = purge
+                                .removed_paths
+                                .into_iter()
+                                .map(|relative_path| ManifestJournalOp::RemoveFile {
+                                    relative_path,
+                                })
+                                .collect();
+                            ops.push(ManifestJournalOp::RemovePending {
+                                file_id: entry.file_id.clone(),
+                            });
+                            journal.record_ops(&root_real, &mut manifest, &ops)?;
                         }
-                        manifest.pending_downloads.remove(&entry.file_id);
-                        save_manifest(&root_real, &manifest)?;
                         continue;
                     }
                 }
@@ -1198,24 +1365,47 @@ pub async fn run_sync_once_with_shutdown(
                 summary.skipped += 1;
                 continue;
             }
+            Err(SyncError::Conflict {
+                status: 409,
+                file_id: None,
+                message,
+                ..
+            }) => {
+                tracing::warn!(
+                    relative_path = %scanned.relative_path,
+                    detail = %message,
+                    "non-version upload conflict (e.g. folder case conflict or unsupported note target); preserving local file and continuing sync"
+                );
+                summary.conflicts += 1;
+                continue;
+            }
             Err(err) => return Err(err),
         };
 
         match outcome {
             UploadOutcome::Committed(committed) => {
-                manifest.pending_downloads.remove(&committed.file_id);
-                manifest.files.insert(
-                    committed.relative_path.clone(),
-                    ManifestEntry {
+                let removed_pending = manifest
+                    .pending_downloads
+                    .remove(&committed.file_id)
+                    .is_some();
+                let entry = ManifestEntry {
+                    file_id: committed.file_id.clone(),
+                    relative_path: committed.relative_path.clone(),
+                    version: committed.version,
+                    sha256: committed.sha256.to_ascii_lowercase(),
+                    size_bytes: committed.size_bytes,
+                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                };
+                manifest
+                    .files
+                    .insert(committed.relative_path, entry.clone());
+                let mut ops = vec![ManifestJournalOp::UpsertFile { entry }];
+                if removed_pending {
+                    ops.push(ManifestJournalOp::RemovePending {
                         file_id: committed.file_id,
-                        relative_path: committed.relative_path,
-                        version: committed.version,
-                        sha256: committed.sha256.to_ascii_lowercase(),
-                        size_bytes: committed.size_bytes,
-                        mtime_ms: file_mtime_ms(&scanned.abs_path),
-                    },
-                );
-                save_manifest(&root_real, &manifest)?;
+                    });
+                }
+                journal.record_ops(&root_real, &mut manifest, &ops)?;
                 // Keep cursor_seq at the last fully consumed delta/bootstrap watermark so any
                 // intervening remote commits between the delta snapshot and this upload are
                 // still pulled on the next cycle.
@@ -1226,19 +1416,21 @@ pub async fn run_sync_once_with_shutdown(
                 version,
                 sha256,
             } => {
-                manifest.pending_downloads.remove(&file_id);
-                manifest.files.insert(
-                    scanned.relative_path.clone(),
-                    ManifestEntry {
-                        file_id,
-                        relative_path: scanned.relative_path,
-                        version,
-                        sha256: sha256.to_ascii_lowercase(),
-                        size_bytes: local_size,
-                        mtime_ms: file_mtime_ms(&scanned.abs_path),
-                    },
-                );
-                save_manifest(&root_real, &manifest)?;
+                let removed_pending = manifest.pending_downloads.remove(&file_id).is_some();
+                let entry = ManifestEntry {
+                    file_id: file_id.clone(),
+                    relative_path: scanned.relative_path.clone(),
+                    version,
+                    sha256: sha256.to_ascii_lowercase(),
+                    size_bytes: local_size,
+                    mtime_ms: file_mtime_ms(&scanned.abs_path),
+                };
+                manifest.files.insert(scanned.relative_path, entry.clone());
+                let mut ops = vec![ManifestJournalOp::UpsertFile { entry }];
+                if removed_pending {
+                    ops.push(ManifestJournalOp::RemovePending { file_id });
+                }
+                journal.record_ops(&root_real, &mut manifest, &ops)?;
                 summary.skipped += 1;
             }
             UploadOutcome::Conflict { .. } => {
@@ -1270,6 +1462,12 @@ pub async fn run_sync_once_with_shutdown(
                 manifest.server_origin = Some(origin_key.clone());
                 manifest.tenant_id = boot.tenant_id.clone().or(manifest.tenant_id);
                 manifest.principal_id = boot.principal_id.clone().or(manifest.principal_id);
+                let identity_op = ManifestJournalOp::BindIdentity {
+                    folder_id: manifest.folder_id.clone(),
+                    server_origin: manifest.server_origin.clone(),
+                    tenant_id: manifest.tenant_id.clone(),
+                    principal_id: manifest.principal_id.clone(),
+                };
                 let remote_by_path: BTreeMap<String, BootstrapEntry> = boot
                     .entries
                     .into_iter()
@@ -1297,21 +1495,29 @@ pub async fn run_sync_once_with_shutdown(
                             if dl_outcome.preserved_conflict {
                                 summary.conflicts += 1;
                             }
-                            manifest.files.insert(
-                                remote.relative_path.clone(),
-                                ManifestEntry {
+                            let entry = ManifestEntry {
+                                file_id: remote.file_id.clone(),
+                                relative_path: remote.relative_path.clone(),
+                                version: remote.version.clone(),
+                                sha256: remote.sha256.to_ascii_lowercase(),
+                                size_bytes: remote.size_bytes,
+                                mtime_ms: file_mtime_ms(&scanned.abs_path),
+                            };
+                            manifest
+                                .files
+                                .insert(remote.relative_path.clone(), entry.clone());
+                            let removed_pending =
+                                manifest.pending_downloads.remove(&remote.file_id).is_some();
+                            // Persist verified identity + tracked ownership incrementally in O(1)
+                            // before any subsequent upload failure can abort the cycle.
+                            let mut ops =
+                                vec![identity_op, ManifestJournalOp::UpsertFile { entry }];
+                            if removed_pending {
+                                ops.push(ManifestJournalOp::RemovePending {
                                     file_id: remote.file_id.clone(),
-                                    relative_path: remote.relative_path.clone(),
-                                    version: remote.version.clone(),
-                                    sha256: remote.sha256.to_ascii_lowercase(),
-                                    size_bytes: remote.size_bytes,
-                                    mtime_ms: file_mtime_ms(&scanned.abs_path),
-                                },
-                            );
-                            manifest.pending_downloads.remove(&remote.file_id);
-                            // Persist verified identity + tracked ownership incrementally before
-                            // any subsequent upload failure can abort the cycle (without advancing watermark).
-                            save_manifest(&root_real, &manifest)?;
+                                });
+                            }
+                            journal.record_ops(&root_real, &mut manifest, &ops)?;
                             summary.downloaded += 1;
                         }
                         Err(SyncError::Unauthorized { status: 403, .. }) => {
@@ -1333,16 +1539,18 @@ pub async fn run_sync_once_with_shutdown(
                                     .any(|id| id == &remote.file_id);
                             if !still_visible {
                                 let mut had_purge_failure = false;
+                                let mut removed_paths = Vec::new();
                                 if let Some(old_rel) =
                                     find_manifest_key_by_file_id(&manifest, &remote.file_id)
                                 {
-                                    let (purged_count, purge_err) = purge_tracked_paths(
+                                    let purge = purge_tracked_paths(
                                         &root_real,
                                         &mut manifest,
                                         vec![old_rel],
                                     );
-                                    summary.deleted_local += purged_count;
-                                    if let Some(err) = purge_err {
+                                    summary.deleted_local += purge.deleted;
+                                    removed_paths = purge.removed_paths;
+                                    if let Some(err) = purge.first_err {
                                         tracing::warn!(
                                             file_id = %remote.file_id,
                                             error = %err,
@@ -1360,24 +1568,40 @@ pub async fn run_sync_once_with_shutdown(
                                 if had_purge_failure {
                                     manifest.cursor_seq = 0;
                                     manifest.authz_epoch = None;
+                                    save_manifest(&root_real, &mut manifest)?;
+                                    journal.reset();
+                                } else {
+                                    let mut ops = vec![identity_op];
+                                    for rel in removed_paths {
+                                        ops.push(ManifestJournalOp::RemoveFile {
+                                            relative_path: rel,
+                                        });
+                                    }
+                                    ops.push(ManifestJournalOp::RemovePending {
+                                        file_id: remote.file_id.clone(),
+                                    });
+                                    journal.record_ops(&root_real, &mut manifest, &ops)?;
                                 }
-                                save_manifest(&root_real, &manifest)?;
                             } else {
                                 tracing::warn!(
                                     file_id = %remote.file_id,
                                     "conflict recovery download denied (403); queuing for retry after visibility refresh"
                                 );
-                                manifest.pending_downloads.insert(
-                                    remote.file_id.clone(),
-                                    PendingDownload {
-                                        file_id: remote.file_id.clone(),
-                                        relative_path: remote.relative_path.clone(),
-                                        version: remote.version.clone(),
-                                        sha256: remote.sha256.to_ascii_lowercase(),
-                                        size_bytes: remote.size_bytes,
-                                    },
-                                );
-                                save_manifest(&root_real, &manifest)?;
+                                let pending = PendingDownload {
+                                    file_id: remote.file_id.clone(),
+                                    relative_path: remote.relative_path.clone(),
+                                    version: remote.version.clone(),
+                                    sha256: remote.sha256.to_ascii_lowercase(),
+                                    size_bytes: remote.size_bytes,
+                                };
+                                manifest
+                                    .pending_downloads
+                                    .insert(remote.file_id.clone(), pending.clone());
+                                journal.record_ops(
+                                    &root_real,
+                                    &mut manifest,
+                                    &[identity_op, ManifestJournalOp::UpsertPending { pending }],
+                                )?;
                                 summary.skipped += 1;
                             }
                         }
@@ -1389,7 +1613,8 @@ pub async fn run_sync_once_with_shutdown(
         }
     }
 
-    save_manifest(&root_real, &manifest)?;
+    save_manifest(&root_real, &mut manifest)?;
+    journal.reset();
     summary.cursor_seq = manifest.cursor_seq;
     summary.authz_epoch = manifest.authz_epoch.unwrap_or_default();
     summary.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1458,32 +1683,13 @@ pub fn read_status(
     folder_id: Option<&str>,
 ) -> Result<SyncStatusReport, SyncError> {
     let root_real = ensure_root_dir_real(local_dir)?;
-    let expected = match folder_id {
-        Some(f) => f.to_string(),
-        None => {
-            let path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
-            if !path.exists() {
-                return Err(SyncError::NotFound {
-                    status: 404,
-                    message: "no sync manifest found".to_string(),
-                });
-            }
-            let bytes = fs::read(&path)
-                .map_err(|e| SyncError::Io(format!("failed to read manifest: {e}")))?;
-            let m: SyncManifest = serde_json::from_slice(&bytes)
-                .map_err(|e| SyncError::Integrity(format!("corrupt sync manifest: {e}")))?;
-            return Ok(SyncStatusReport {
-                folder_id: m.folder_id,
-                server_origin: m.server_origin,
-                tenant_id: m.tenant_id,
-                principal_id: m.principal_id,
-                authz_epoch: m.authz_epoch,
-                cursor_seq: m.cursor_seq,
-                tracked_files: m.files.len(),
-            });
-        }
+    let m = match folder_id {
+        Some(expected) => load_manifest(&root_real, expected, None, None)?,
+        None => load_manifest_raw(&root_real)?.ok_or_else(|| SyncError::NotFound {
+            status: 404,
+            message: "no sync manifest found".to_string(),
+        })?,
     };
-    let m = load_manifest(&root_real, &expected, None, None)?;
     Ok(SyncStatusReport {
         folder_id: m.folder_id,
         server_origin: m.server_origin,

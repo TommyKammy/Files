@@ -9,10 +9,12 @@ use files_sync::client::{
     InitUploadRequest, InitUploadResponse, SyncClient,
 };
 use files_sync::config::{effective_upload_chunk_size, parse_base_url, AuthConfig, SyncConfig};
-use files_sync::engine::{run_sync_once, run_watch};
+use files_sync::engine::{read_status, run_sync_once, run_sync_once_with_shutdown, run_watch};
+use files_sync::manifest::acquire_root_lock;
 use files_sync::paths::{
-    conflict_copy_relative_path, is_conflict_copy_name, sha256_bytes_hex, validate_relative_path,
-    RESERVED_MANIFEST_NAME, RESERVED_TMP_PREFIX,
+    conflict_copy_relative_path, ensure_root_dir_real, is_conflict_copy_name, sha256_bytes_hex,
+    validate_relative_path, RESERVED_JOURNAL_NAME, RESERVED_LOCK_NAME, RESERVED_MANIFEST_NAME,
+    RESERVED_TMP_PREFIX,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -63,9 +65,11 @@ struct MockState {
     force_commit_conflict: bool,
     download_chunk_requests: usize,
     fail_download_chunk_500: bool,
+    fail_download_file_500: Option<String>,
     upload_chunk_requests: usize,
     fail_upload_chunk_500: bool,
     force_upload_init_403: bool,
+    force_upload_init_name_conflict_prefix: Option<String>,
     download_chunk_delay_ms: u64,
     unsupported_file_ids: Vec<String>,
     inject_remote_on_first_init: Option<(String, Vec<u8>)>,
@@ -314,6 +318,18 @@ async fn handle_init(
     if s.force_401 {
         return unauthorized_resp();
     }
+    if let Some(prefix) = &s.force_upload_init_name_conflict_prefix {
+        if req.relative_path.starts_with(prefix.as_str()) {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "code": "NAME_CONFLICT",
+                    "error": "Folder case conflict: a folder with the same case-insensitive name already exists"
+                })),
+            )
+                .into_response();
+        }
+    }
     if s.force_upload_init_403 {
         return (
             StatusCode::FORBIDDEN,
@@ -553,7 +569,7 @@ async fn handle_download_chunk(
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
     let mut s = state.lock().unwrap();
-    if s.fail_download_chunk_500 {
+    if s.fail_download_chunk_500 || s.fail_download_file_500.as_deref() == Some(file_id.as_str()) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(
@@ -1908,4 +1924,231 @@ async fn watch_cancels_active_transfer_promptly_on_shutdown_and_cleans_temp_file
         .filter(|n| n.starts_with(RESERVED_TMP_PREFIX))
         .collect();
     assert!(left_tmps.is_empty(), "leftover temp files: {left_tmps:?}");
+}
+
+#[tokio::test]
+async fn concurrent_sync_cycles_on_same_root_are_serialized_without_lost_updates() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("a.txt", b"initial-a".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Queue both a slow remote download and a new local file, then launch two overlapping sync
+    // cycles targeting the exact same root directory.
+    {
+        let mut s = state.lock().unwrap();
+        s.download_chunk_delay_ms = 180;
+        s.put_file("remote-new.txt", b"from-remote".to_vec());
+    }
+    fs::write(dir.path().join("local-new.txt"), b"from-local").unwrap();
+
+    let c1 = client.clone();
+    let g1 = cfg.clone();
+    let t1 = tokio::spawn(async move { run_sync_once(&c1, &g1).await });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let c2 = client.clone();
+    let g2 = cfg.clone();
+    let t2 = tokio::spawn(async move { run_sync_once(&c2, &g2).await });
+
+    let (r1, r2) = tokio::join!(t1, t2);
+    r1.unwrap().unwrap();
+    r2.unwrap().unwrap();
+
+    // All three files must remain tracked in the manifest with no lost ownership updates.
+    assert!(dir.path().join(RESERVED_LOCK_NAME).exists());
+    assert!(!dir.path().join(RESERVED_JOURNAL_NAME).exists());
+    let status = read_status(dir.path(), Some("folder-root")).unwrap();
+    assert_eq!(status.tracked_files, 3);
+    assert_eq!(
+        fs::read(dir.path().join("remote-new.txt")).unwrap(),
+        b"from-remote"
+    );
+    assert!(state.lock().unwrap().files.contains_key("local-new.txt"));
+
+    // Cooperative shutdown cancellation while waiting on an already-held root lock.
+    let root_real = ensure_root_dir_real(dir.path()).unwrap();
+    let mut no_shutdown = None;
+    let _held = acquire_root_lock(&root_real, &mut no_shutdown)
+        .await
+        .unwrap();
+    let (tx, rx) = watch::channel(false);
+    let waiter = tokio::spawn({
+        let c = client.clone();
+        let g = cfg.clone();
+        async move { run_sync_once_with_shutdown(&c, &g, Some(rx)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = tx.send(true);
+    let cancel_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .expect("lock waiter should cancel promptly")
+        .unwrap();
+    assert!(matches!(cancel_res, Err(files_sync::SyncError::Cancelled)));
+    drop(_held);
+
+    // Root revocation purges all 3 tracked files (proving no ownership loss under concurrency).
+    state.lock().unwrap().force_403 = true;
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.is_auth_revoked());
+    assert!(!dir.path().join("a.txt").exists());
+    assert!(!dir.path().join("remote-new.txt").exists());
+    assert!(!dir.path().join("local-new.txt").exists());
+}
+
+#[tokio::test]
+async fn incremental_manifest_journal_recovers_ownership_and_checkpoints_cleanly() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    {
+        let mut s = state.lock().unwrap();
+        s.put_file("01-first.txt", b"first".to_vec());
+        s.put_file("02-second.txt", b"second".to_vec());
+        let f3 = s.put_file("03-fail.txt", b"third".to_vec());
+        s.fail_download_file_500 = Some(f3.file_id);
+    }
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.to_string().contains("500"));
+
+    // Base manifest was written once with empty files map; incremental file ownership is in the O(1) journal.
+    let base_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap())
+            .unwrap();
+    assert!(
+        base_json["files"].as_object().unwrap().is_empty(),
+        "per-file updates should append to the journal rather than rewriting the full JSON manifest"
+    );
+    let journal_path = dir.path().join(RESERVED_JOURNAL_NAME);
+    assert!(journal_path.exists());
+
+    // Simulate a torn/truncated trailing append from a hard crash.
+    let mut journal_bytes = fs::read(&journal_path).unwrap();
+    journal_bytes.extend_from_slice(br#"{"generation":1,"op":"upsert_file""#);
+    fs::write(&journal_path, journal_bytes).unwrap();
+
+    // `read_status` replays complete journal records and ignores the truncated tail.
+    let mid_status = read_status(dir.path(), None).unwrap();
+    assert_eq!(mid_status.tracked_files, 2);
+
+    // Clear the injected error and run a full cycle: startup compacts the crashed journal,
+    // completes the 3rd download, and deletes the journal on final checkpoint.
+    state.lock().unwrap().fail_download_file_500 = None;
+    let summary = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(summary.downloaded, 1);
+    assert!(!journal_path.exists());
+    let done_status = read_status(dir.path(), None).unwrap();
+    assert_eq!(done_status.tracked_files, 3);
+
+    // Stale-generation journal records left behind by a crash between rename and unlink are ignored.
+    fs::write(
+        &journal_path,
+        "{\"generation\":0,\"op\":\"remove_file\",\"relative_path\":\"01-first.txt\"}\n",
+    )
+    .unwrap();
+    let post_stale_status = read_status(dir.path(), None).unwrap();
+    assert_eq!(post_stale_status.tracked_files, 3);
+
+    // Root 403 revocation purges all tracked files and removes both manifest and journal.
+    state.lock().unwrap().force_403 = true;
+    let rev_err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(rev_err.is_auth_revoked());
+    assert!(!dir.path().join("01-first.txt").exists());
+    assert!(!dir.path().join("02-second.txt").exists());
+    assert!(!dir.path().join("03-fail.txt").exists());
+    assert!(!dir.path().join(RESERVED_MANIFEST_NAME).exists());
+    assert!(!journal_path.exists());
+}
+
+#[tokio::test]
+async fn folder_case_conflict_409_does_not_abort_remaining_uploads() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        force_upload_init_name_conflict_prefix: Some("reports/".to_string()),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join("reports")).unwrap();
+    fs::write(dir.path().join("reports/new.txt"), b"case-conflict-local").unwrap();
+    fs::write(dir.path().join("z-ok.txt"), b"should-still-upload").unwrap();
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let summary = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(summary.conflicts, 1);
+    assert_eq!(summary.uploaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("reports/new.txt")).unwrap(),
+        b"case-conflict-local"
+    );
+    let s = state.lock().unwrap();
+    assert!(!s.files.contains_key("reports/new.txt"));
+    assert_eq!(
+        s.files.get("z-ok.txt").map(|f| f.bytes.as_slice()),
+        Some(&b"should-still-upload"[..])
+    );
+}
+
+#[tokio::test]
+async fn hardlink_alias_of_tracked_file_is_not_re_uploaded() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("report.txt", b"shared-bytes".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    fs::hard_link(
+        dir.path().join("report.txt"),
+        dir.path().join("report-alias.txt"),
+    )
+    .unwrap();
+    state
+        .lock()
+        .unwrap()
+        .put_file("report-alias.txt", b"shared-bytes".to_vec());
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.conflicts, 1);
+    assert_eq!(s2.uploaded, 0);
+
+    fs::write(dir.path().join("report.txt"), b"edited-once").unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        s.delete_file("report-alias.txt");
+        s.authz_epoch = "epoch-2".to_string();
+    }
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.deleted_local, 0);
+    assert_eq!(s3.uploaded, 1);
+    let s = state.lock().unwrap();
+    assert!(!s.files.contains_key("report-alias.txt"));
+    assert_eq!(
+        s.files.get("report.txt").map(|f| f.bytes.as_slice()),
+        Some(&b"edited-once"[..])
+    );
 }

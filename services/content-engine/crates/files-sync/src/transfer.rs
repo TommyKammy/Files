@@ -261,6 +261,7 @@ pub async fn upload_file_parallel(
     match run_cancellable(&mut shutdown_rx, client.commit_upload(&session_id)).await {
         Ok(committed) => Ok(UploadOutcome::Committed(committed)),
         Err(SyncError::Conflict {
+            message,
             file_id,
             current_version,
             current_sha256,
@@ -275,7 +276,7 @@ pub async fn upload_file_parallel(
             } else {
                 Err(SyncError::Conflict {
                     status: 409,
-                    message: "upload commit conflict".to_string(),
+                    message,
                     file_id: None,
                     current_version: None,
                     current_sha256,

@@ -32,6 +32,8 @@ export const SYNC_SESSION_TTL_MS = 15 * 60 * 1000;
 const SHA256_LOWER_RE = /^[0-9a-f]{64}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const RESERVED_MANIFEST_NAME = '.files-sync-state.json';
+const RESERVED_JOURNAL_NAME = '.files-sync-state.journal.ndjson';
+const RESERVED_LOCK_NAME = '.files-sync.lock';
 const RESERVED_TMP_PREFIX = '.files-sync-tmp.';
 const FILES_NOTE_MIME_TYPE = 'application/vnd.files.nobita+json';
 
@@ -99,7 +101,12 @@ export function validateSyncRelativePath(raw: string): {
     ) {
       throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains invalid segment');
     }
-    if (seg === RESERVED_MANIFEST_NAME || seg.startsWith(RESERVED_TMP_PREFIX)) {
+    if (
+      seg === RESERVED_MANIFEST_NAME ||
+      seg === RESERVED_JOURNAL_NAME ||
+      seg === RESERVED_LOCK_NAME ||
+      seg.startsWith(RESERVED_TMP_PREFIX)
+    ) {
       throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath uses reserved sync metadata name');
     }
   }
@@ -844,18 +851,41 @@ export async function initSyncUpload(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
   }
 
-  // Traverse or create intermediate subfolders under rootFolderId.
+  // Traverse or create intermediate subfolders under rootFolderId using the DB's
+  // case-folding uniqueness contract (`uq_folders_active_name` on `lower(name)`).
   let targetFolderId = input.folderId;
   for (const seg of parsedPath.dirSegments) {
     const existingSub = await tx
       .selectFrom('folders')
-      .select(['id'])
+      .select(['id', 'name'])
       .where('tenant_id', '=', user.tenantId)
       .where('parent_id', '=', targetFolderId)
-      .where('name', '=', seg)
+      .where(sql<boolean>`lower(name) = lower(${seg})`)
       .where('deleted_at', 'is', null)
       .executeTakeFirst();
     if (existingSub) {
+      if (existingSub.name !== seg) {
+        const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+        if (
+          !parentAccess ||
+          !parentAccess.exists ||
+          parentAccess.deletedAt !== null ||
+          parentAccess.accessMode !== 'full' ||
+          !can(parentAccess.capabilities, 'item.upload_new') ||
+          !can(parentAccess.capabilities, 'item.download')
+        ) {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Forbidden: item.upload_new and item.download capabilities required for sync'
+          );
+        }
+        throw new OltpDomainError(
+          'NAME_CONFLICT',
+          409,
+          'Folder case conflict: a folder with the same case-insensitive name already exists'
+        );
+      }
       targetFolderId = existingSub.id;
     } else {
       const created = await createFolder(

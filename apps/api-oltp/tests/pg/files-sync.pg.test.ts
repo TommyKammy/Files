@@ -1148,5 +1148,115 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect(blockedByEnvInspector.status).toBe(403);
     const blockedEnvBody = (await blockedByEnvInspector.json()) as { code?: string };
     expect(blockedEnvBody.code).toBe('DLP_BLOCKED');
+
+    // 14. Content Engine sync inspector honors v1 limits: maxOutputChars <= 1_000_000 on
+    //     /v1/extract (PDF) and <= 50 rules per /v1/dlp/scan batch (3 built-ins + 55 custom = 2 batches).
+    const seenExtractMaxChars: number[] = [];
+    const seenScanBatchSizes: number[] = [];
+    const batchedInspector = createSyncContentInspectorFromEnv(
+      {
+        CONTENT_ENGINE_BASE_URL: 'http://127.0.0.1:8790',
+        CONTENT_ENGINE_INTERNAL_TOKEN: '0123456789abcdef0123456789abcdef',
+      },
+      async (url, init) => {
+        const endpoint = String(url);
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          operationId: string;
+          maxOutputChars?: number;
+          payloadBase64?: string;
+          text?: string;
+          rules?: unknown[];
+        };
+        if (endpoint.endsWith('/v1/extract')) {
+          seenExtractMaxChars.push(Number(body.maxOutputChars ?? 0));
+          const raw = Buffer.from(body.payloadBase64 ?? '', 'base64');
+          return new Response(
+            JSON.stringify({
+              schemaVersion: 1,
+              operationId: body.operationId,
+              extractor: 'pdf',
+              charCount: 11,
+              truncated: false,
+              inputSha256: sha256Hex(raw),
+              excerpt: 'clean-order',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        seenScanBatchSizes.push((body.rules ?? []).length);
+        return new Response(
+          JSON.stringify({
+            schemaVersion: 1,
+            operationId: body.operationId,
+            profile: 'required',
+            outcome: 'allow',
+            inputSha256: sha256Hex(Buffer.from(body.text ?? '', 'utf8')),
+            matched: false,
+            findings: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+    );
+    const pdfVerdict = await batchedInspector!.inspect({
+      tenantId: tenantA,
+      fileId: escalatedFileId,
+      fileVersion: '2',
+      fileName: 'sample.pdf',
+      mimeType: 'application/pdf',
+      classification: 'confidential',
+      bytes: Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8'),
+      dlpRules: Array.from({ length: 55 }, (_, idx) => ({
+        id: `rule-${idx}`,
+        name: `Rule ${idx}`,
+        pattern: `TOKEN_${idx}`,
+        action: 'block',
+      })),
+    });
+    expect(pdfVerdict.allowed).toBe(true);
+    expect(seenExtractMaxChars).toEqual([1_000_000]);
+    expect(seenScanBatchSizes).toEqual([50, 8]);
+
+    // 15. Case-different folder upload targeting existing `ConfidentialParent` returns explicit
+    //     409 NAME_CONFLICT for authorized uploaders and 403 FORBIDDEN for viewers (no name oracle).
+    const casePayload = Buffer.from('case-mismatch-upload', 'utf8');
+    const caseConflictRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'confidentialparent/new.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(casePayload),
+        totalSizeBytes: casePayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(caseConflictRes.status).toBe(409);
+    const caseConflictBody = (await caseConflictRes.json()) as { code?: string; error?: string };
+    expect(caseConflictBody.code).toBe('NAME_CONFLICT');
+    expect(caseConflictBody.error).toContain('case-insensitive');
+
+    const viewerCaseRes = await fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': scopedMember,
+      },
+      body: JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'confidentialparent/new.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(casePayload),
+        totalSizeBytes: casePayload.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(viewerCaseRes.status).toBe(403);
   });
 });
