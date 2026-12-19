@@ -713,6 +713,39 @@ describe.skipIf(!ADMIN_URL)(
           });
         }
 
+        // 8b-ii. Active blocking DLP rule with significant trailing whitespace must NOT be trimmed
+        const wsRuleId = crypto.randomUUID();
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .insertInto('dlp_rules')
+            .values({
+              id: wsRuleId,
+              tenant_id: tenantA,
+              name: 'Significant trailing space rule',
+              pattern: 'secret| ',
+              action: 'block',
+              severity: 'high',
+              enabled: true,
+              owner_id: ownerA,
+              deleted_at: null,
+            })
+            .execute();
+        });
+        try {
+          const tOwnerClean = await issueTicket(ownerA, cleanPdfId, 'download');
+          const cleanWithWsRuleResp = await fetch(tOwnerClean.gatewayUrl, {
+            headers: { Authorization: `Bearer ${tOwnerClean.ticket}` },
+          });
+          // Trailing space in 'secret| ' is preserved (valid regex, never rejected as empty-match 422)
+          // and matches spaces in cleanPdf text -> 403 DLP_BLOCKED.
+          expect(cleanWithWsRuleResp.status).toBe(403);
+          expect(await cleanWithWsRuleResp.text()).toContain('DLP_BLOCKED');
+        } finally {
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            await tx.deleteFrom('dlp_rules').where('id', '=', wsRuleId).execute();
+          });
+        }
+
         // 8c. Guest with stored sys_admin role must NOT receive quarantine-preview admin exception
         const guestAdminId = crypto.randomUUID();
         const guestPermId = crypto.randomUUID();

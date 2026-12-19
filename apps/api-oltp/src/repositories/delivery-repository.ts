@@ -570,9 +570,9 @@ export async function reauthorizeDelivery(
   if (inspectionProfile !== 'not-required') {
     dlpRules.push(...buildBuiltinDlpRules());
     for (const rule of activeDlpRows) {
-      const pattern = rule.pattern.trim();
+      const pattern = rule.pattern;
       const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
-      if (pattern.length === 0 || pattern.length > 120) {
+      if (pattern.trim().length === 0 || pattern.length > 120) {
         if (isBlocking) {
           return deny(
             422,
