@@ -385,6 +385,24 @@ struct CentralDirEntry {
     local_header_offset: u32,
 }
 
+enum ActiveEntryCompressor {
+    Store,
+    Deflate(DeflateEncoder<Vec<u8>>),
+}
+
+struct ActiveEntryState {
+    name_bytes: Vec<u8>,
+    method: u16,
+    dos_time: u16,
+    dos_date: u16,
+    local_header_offset: u32,
+    expected_size: Option<u64>,
+    crc_hasher: Crc32Hasher,
+    uncompressed: u64,
+    compressed: u64,
+    compressor: ActiveEntryCompressor,
+}
+
 pub struct StreamingZipWriter<W: Write> {
     writer: CountingSha256Writer<W>,
     mode: ZipCompressionMode,
@@ -393,6 +411,7 @@ pub struct StreamingZipWriter<W: Write> {
     entries: Vec<CentralDirEntry>,
     total_uncompressed_bytes: u64,
     cancel_flag: Option<Arc<AtomicBool>>,
+    active_entry: Option<ActiveEntryState>,
 }
 
 impl<W: Write> StreamingZipWriter<W> {
@@ -412,6 +431,7 @@ impl<W: Write> StreamingZipWriter<W> {
             entries: Vec::new(),
             total_uncompressed_bytes: 0,
             cancel_flag: None,
+            active_entry: None,
         })
     }
 
@@ -431,6 +451,170 @@ impl<W: Write> StreamingZipWriter<W> {
         Ok(())
     }
 
+    pub fn begin_entry(
+        &mut self,
+        raw_archive_path: &str,
+        expected_size: Option<u64>,
+        modified_at: Option<&str>,
+    ) -> Result<(), ZipError> {
+        self.check_cancelled()?;
+        if self.active_entry.is_some() {
+            return Err(ZipError::InvalidState("previous ZIP entry is still open"));
+        }
+
+        if self.entries.len() >= self.limits.max_entries {
+            return Err(ZipError::LimitExceeded(format!(
+                "entry count exceeds max_entries ({})",
+                self.limits.max_entries
+            )));
+        }
+
+        let normalized = validate_and_normalize_archive_path(raw_archive_path)?;
+        let deduped = dedupe_archive_path(&normalized, &mut self.used_paths_lower)?;
+        let name_bytes = deduped.into_bytes();
+        if name_bytes.len() > u16::MAX as usize {
+            return Err(ZipError::InvalidPath(
+                "UTF-8 archive path exceeds 65535 bytes".to_string(),
+            ));
+        }
+
+        let (dos_time, dos_date) = parse_iso_to_dos_time_date(modified_at)?;
+        let local_header_offset_u64 = self.writer.bytes_written;
+        if local_header_offset_u64 > PKZIP32_MAX {
+            return Err(ZipError::LimitExceeded(
+                "local header offset exceeds 32-bit PKZIP limit".to_string(),
+            ));
+        }
+        let local_header_offset = local_header_offset_u64 as u32;
+
+        let method = match self.mode {
+            ZipCompressionMode::Store => METHOD_STORE,
+            ZipCompressionMode::Deflate => METHOD_DEFLATE,
+        };
+        let flags = FLAG_DATA_DESCRIPTOR | FLAG_UTF8;
+
+        let mut lfh = [0u8; 30];
+        lfh[0..4].copy_from_slice(&LOCAL_FILE_HEADER_SIG.to_le_bytes());
+        lfh[4..6].copy_from_slice(&VERSION_NEEDED.to_le_bytes());
+        lfh[6..8].copy_from_slice(&flags.to_le_bytes());
+        lfh[8..10].copy_from_slice(&method.to_le_bytes());
+        lfh[10..12].copy_from_slice(&dos_time.to_le_bytes());
+        lfh[12..14].copy_from_slice(&dos_date.to_le_bytes());
+        lfh[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        self.writer.write_checked(&lfh)?;
+        self.writer.write_checked(&name_bytes)?;
+
+        let compressor = match self.mode {
+            ZipCompressionMode::Store => ActiveEntryCompressor::Store,
+            ZipCompressionMode::Deflate => ActiveEntryCompressor::Deflate(DeflateEncoder::new(
+                Vec::new(),
+                Compression::default(),
+            )),
+        };
+
+        self.active_entry = Some(ActiveEntryState {
+            name_bytes,
+            method,
+            dos_time,
+            dos_date,
+            local_header_offset,
+            expected_size,
+            crc_hasher: Crc32Hasher::new(),
+            uncompressed: 0,
+            compressed: 0,
+            compressor,
+        });
+        Ok(())
+    }
+
+    pub fn write_entry_chunk(&mut self, slice: &[u8]) -> Result<(), ZipError> {
+        self.check_cancelled()?;
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let Some(entry) = self.active_entry.as_mut() else {
+            return Err(ZipError::InvalidState("no active ZIP entry"));
+        };
+        entry.uncompressed = record_uncompressed_bytes(
+            &mut self.total_uncompressed_bytes,
+            &self.limits,
+            entry.uncompressed,
+            slice.len() as u64,
+        )?;
+        entry.crc_hasher.update(slice);
+        match &mut entry.compressor {
+            ActiveEntryCompressor::Store => {
+                self.writer.write_checked(slice)?;
+                entry.compressed = entry.compressed.saturating_add(slice.len() as u64);
+            }
+            ActiveEntryCompressor::Deflate(encoder) => {
+                encoder.write_all(slice).map_err(ZipError::Io)?;
+                let flushed = std::mem::take(encoder.get_mut());
+                if !flushed.is_empty() {
+                    self.writer.write_checked(&flushed)?;
+                    entry.compressed = entry.compressed.saturating_add(flushed.len() as u64);
+                }
+            }
+        }
+        if entry.compressed > PKZIP32_MAX {
+            return Err(ZipError::LimitExceeded(
+                "compressed entry exceeds 32-bit PKZIP limit".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn finish_entry(&mut self) -> Result<(), ZipError> {
+        self.check_cancelled()?;
+        let Some(mut entry) = self.active_entry.take() else {
+            return Err(ZipError::InvalidState("no active ZIP entry"));
+        };
+
+        if let ActiveEntryCompressor::Deflate(encoder) = entry.compressor {
+            let tail = encoder.finish().map_err(ZipError::Io)?;
+            if !tail.is_empty() {
+                self.writer.write_checked(&tail)?;
+                entry.compressed = entry.compressed.saturating_add(tail.len() as u64);
+            }
+        }
+
+        if entry.compressed > PKZIP32_MAX {
+            return Err(ZipError::LimitExceeded(
+                "compressed entry exceeds 32-bit PKZIP limit".to_string(),
+            ));
+        }
+
+        if let Some(expected) = entry.expected_size {
+            if entry.uncompressed != expected {
+                return Err(ZipError::SizeMismatch {
+                    path: String::from_utf8_lossy(&entry.name_bytes).to_string(),
+                    expected,
+                    actual: entry.uncompressed,
+                });
+            }
+        }
+
+        let crc = entry.crc_hasher.finalize();
+        let mut dd = [0u8; 16];
+        dd[0..4].copy_from_slice(&DATA_DESCRIPTOR_SIG.to_le_bytes());
+        dd[4..8].copy_from_slice(&crc.to_le_bytes());
+        dd[8..12].copy_from_slice(&(entry.compressed as u32).to_le_bytes());
+        dd[12..16].copy_from_slice(&(entry.uncompressed as u32).to_le_bytes());
+        self.writer.write_checked(&dd)?;
+
+        self.entries.push(CentralDirEntry {
+            name_bytes: entry.name_bytes,
+            method: entry.method,
+            dos_time: entry.dos_time,
+            dos_date: entry.dos_date,
+            crc32: crc,
+            compressed_size: entry.compressed as u32,
+            uncompressed_size: entry.uncompressed as u32,
+            local_header_offset: entry.local_header_offset,
+        });
+        Ok(())
+    }
+
     pub fn add_entry<R: Read>(
         &mut self,
         raw_archive_path: &str,
@@ -439,6 +623,9 @@ impl<W: Write> StreamingZipWriter<W> {
         modified_at: Option<&str>,
     ) -> Result<(), ZipError> {
         self.check_cancelled()?;
+        if self.active_entry.is_some() {
+            return Err(ZipError::InvalidState("previous ZIP entry is still open"));
+        }
 
         if self.entries.len() >= self.limits.max_entries {
             return Err(ZipError::LimitExceeded(format!(
@@ -642,6 +829,9 @@ fn record_uncompressed_bytes(
 impl<W: Write> StreamingZipWriter<W> {
     pub fn finish(mut self) -> Result<(W, ZipBuildSummary), ZipError> {
         self.check_cancelled()?;
+        if self.active_entry.is_some() {
+            return Err(ZipError::InvalidState("unclosed ZIP entry"));
+        }
         if self.entries.len() > u16::MAX as usize {
             return Err(ZipError::LimitExceeded(
                 "entry count exceeds 16-bit PKZIP EOCD limit".to_string(),

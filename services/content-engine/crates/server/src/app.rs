@@ -16,9 +16,9 @@ use files_content_engine_contracts::{
 use files_content_engine_dlp::{scan_dlp, DlpError, DlpLimits};
 use files_content_engine_extractor::{extract_text, ExtractError, ExtractLimits};
 use files_content_engine_zip::{StreamingZipWriter, ZipError, ZipLimits};
-use files_object_store::{validate_tenant_object_key, ObjectStore, ObjectStoreError, ObjectStream};
+use files_object_store::{validate_tenant_object_key, ObjectStore, ObjectStoreError};
 use serde::de::DeserializeOwned;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -276,59 +276,6 @@ enum ZipBuildTaskError {
     Internal(String),
 }
 
-struct SyncStreamReader {
-    stream: ObjectStream,
-    buf: Vec<u8>,
-    pos: usize,
-    last_error: Option<ObjectStoreError>,
-}
-
-impl SyncStreamReader {
-    fn new(stream: ObjectStream) -> Self {
-        Self {
-            stream,
-            buf: Vec::new(),
-            pos: 0,
-            last_error: None,
-        }
-    }
-}
-
-impl Read for SyncStreamReader {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.pos < self.buf.len() {
-                let n = out.len().min(self.buf.len() - self.pos);
-                out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-                self.pos += n;
-                if self.pos == self.buf.len() {
-                    self.buf.clear();
-                    self.pos = 0;
-                }
-                return Ok(n);
-            }
-            match self.stream.blocking_recv() {
-                Some(Ok(chunk)) => {
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    self.buf = chunk;
-                    self.pos = 0;
-                }
-                Some(Err(err)) => {
-                    let msg = err.to_string();
-                    self.last_error = Some(err);
-                    return Err(std::io::Error::other(msg));
-                }
-                None => return Ok(0),
-            }
-        }
-    }
-}
-
 fn map_store_error_to_zip(err: ObjectStoreError) -> ZipBuildTaskError {
     match err {
         ObjectStoreError::InvalidKey | ObjectStoreError::TenantMismatch => {
@@ -436,10 +383,12 @@ async fn zip_build_handler(
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
     let blocking_permit = req_permit.map(|ext| ext.0);
-    let rt_handle = tokio::runtime::Handle::current();
 
-    let build_result = tokio::task::spawn_blocking(
-        move || -> Result<(Vec<u8>, files_content_engine_zip::ZipBuildSummary), ZipBuildTaskError> {
+    let build_result: Result<
+        (Vec<u8>, files_content_engine_zip::ZipBuildSummary),
+        ZipBuildTaskError,
+    > = if !has_object_keys {
+        tokio::task::spawn_blocking(move || {
             let _held_permit = blocking_permit;
             let limits = ZipLimits {
                 max_entries: MAX_ZIP_ENTRIES_LIMIT,
@@ -450,8 +399,50 @@ async fn zip_build_handler(
 
             let mut writer = StreamingZipWriter::new(Vec::new(), compression, limits)
                 .map_err(|err| ZipBuildTaskError::Internal(err.to_string()))?
-                .with_cancel(Arc::clone(&cancel_flag));
+                .with_cancel(cancel_flag);
 
+            for entry in payload.entries {
+                let b64 = entry.payload_base64.ok_or_else(|| {
+                    ZipBuildTaskError::BadRequest(
+                        "missing payloadBase64 for inline zip entry".to_string(),
+                    )
+                })?;
+                let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                    ZipBuildTaskError::BadRequest("invalid base64 payload in entries[]".to_string())
+                })?;
+
+                writer
+                    .add_entry(
+                        &entry.archive_path,
+                        Cursor::new(decoded),
+                        Some(entry.size_bytes),
+                        entry.modified_at.as_deref(),
+                    )
+                    .map_err(map_zip_error)?;
+            }
+
+            writer.finish().map_err(map_zip_error)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(ZipBuildTaskError::Internal(
+                "zip worker execution failed".to_string(),
+            ))
+        })
+    } else {
+        // Drive object-store stream opening and chunk consumption on the async task so
+        // blocking-pool workers never wait on additional blocking-pool tasks (`FS` backend).
+        async {
+            let limits = ZipLimits {
+                max_entries: MAX_ZIP_ENTRIES_LIMIT,
+                max_total_uncompressed_bytes: payload.max_total_bytes,
+                max_entry_uncompressed_bytes: payload.max_total_bytes,
+                max_archive_bytes: MAX_ZIP_SERVER_ARCHIVE_BYTES,
+            };
+
+            let mut writer = StreamingZipWriter::new(Vec::new(), compression, limits)
+                .map_err(|err| ZipBuildTaskError::Internal(err.to_string()))?
+                .with_cancel(Arc::clone(&cancel_flag));
             let mut remaining_budget = payload.max_total_bytes;
 
             for entry in payload.entries {
@@ -459,76 +450,98 @@ async fn zip_build_handler(
                     let store = object_store.as_ref().ok_or_else(|| {
                         ZipBuildTaskError::Internal("object store missing".to_string())
                     })?;
-                    let max_entry_fetch = entry
-                        .size_bytes
-                        .min(remaining_budget)
-                        .saturating_add(1);
+                    let archive_path = entry.archive_path;
+                    let declared_size = entry.size_bytes;
+                    let modified_at = entry.modified_at;
+                    let max_entry_fetch = declared_size.min(remaining_budget).saturating_add(1);
                     let map_zip_store_err = |err: ObjectStoreError| match err {
                         ObjectStoreError::TooLarge(_) => ZipBuildTaskError::BadRequest(format!(
-                            "entry size mismatch for '{}': stored object exceeds declared {} bytes",
-                            entry.archive_path, entry.size_bytes
+                            "entry size mismatch for '{archive_path}': stored object exceeds declared {declared_size} bytes"
                         )),
                         other => map_store_error_to_zip(other),
                     };
-                    let stream = rt_handle
-                        .block_on(store.open_object_stream(
+
+                    let mut stream = store
+                        .open_object_stream(
                             &key,
                             max_entry_fetch,
                             Some(Arc::clone(&cancel_flag)),
-                        ))
+                        )
+                        .await
                         .map_err(map_zip_store_err)?;
-                    let mut reader = SyncStreamReader::new(stream);
-                    let res = writer.add_entry(
-                        &entry.archive_path,
-                        &mut reader,
-                        Some(entry.size_bytes),
-                        entry.modified_at.as_deref(),
-                    );
-                    if let Err(zip_err) = res {
-                        if let Some(store_err) = reader.last_error.take() {
-                            return Err(map_zip_store_err(store_err));
-                        }
-                        return Err(map_zip_error(zip_err));
+
+                    writer
+                        .begin_entry(&archive_path, Some(declared_size), modified_at.as_deref())
+                        .map_err(map_zip_error)?;
+
+                    while let Some(chunk_res) = stream.next_chunk().await {
+                        let chunk = chunk_res.map_err(map_zip_store_err)?;
+                        let permit_for_chunk = blocking_permit.clone();
+                        writer = tokio::task::spawn_blocking(move || {
+                            let _held = permit_for_chunk;
+                            writer.write_entry_chunk(&chunk).map_err(map_zip_error)?;
+                            Ok::<_, ZipBuildTaskError>(writer)
+                        })
+                        .await
+                        .map_err(|_| {
+                            ZipBuildTaskError::Internal("zip worker execution failed".to_string())
+                        })??;
                     }
-                    remaining_budget = remaining_budget.saturating_sub(entry.size_bytes);
+
+                    writer.finish_entry().map_err(map_zip_error)?;
+                    remaining_budget = remaining_budget.saturating_sub(declared_size);
                 } else {
                     let b64 = entry.payload_base64.ok_or_else(|| {
                         ZipBuildTaskError::BadRequest(
                             "missing payloadBase64 for inline zip entry".to_string(),
                         )
                     })?;
-                    let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
-                        ZipBuildTaskError::BadRequest(
-                            "invalid base64 payload in entries[]".to_string(),
-                        )
-                    })?;
-
-                    writer
-                        .add_entry(
-                            &entry.archive_path,
-                            Cursor::new(decoded),
-                            Some(entry.size_bytes),
-                            entry.modified_at.as_deref(),
-                        )
-                        .map_err(map_zip_error)?;
+                    let permit_for_inline = blocking_permit.clone();
+                    writer = tokio::task::spawn_blocking(move || {
+                        let _held = permit_for_inline;
+                        let decoded = BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
+                            ZipBuildTaskError::BadRequest(
+                                "invalid base64 payload in entries[]".to_string(),
+                            )
+                        })?;
+                        writer
+                            .add_entry(
+                                &entry.archive_path,
+                                Cursor::new(decoded),
+                                Some(entry.size_bytes),
+                                entry.modified_at.as_deref(),
+                            )
+                            .map_err(map_zip_error)?;
+                        Ok::<_, ZipBuildTaskError>(writer)
+                    })
+                    .await
+                    .map_err(|_| {
+                        ZipBuildTaskError::Internal("zip worker execution failed".to_string())
+                    })??;
                     remaining_budget = remaining_budget.saturating_sub(entry.size_bytes);
                 }
             }
 
-            writer.finish().map_err(map_zip_error)
-        },
-    )
-    .await;
+            let permit_for_finish = blocking_permit;
+            tokio::task::spawn_blocking(move || {
+                let _held = permit_for_finish;
+                writer.finish().map_err(map_zip_error)
+            })
+            .await
+            .map_err(|_| ZipBuildTaskError::Internal("zip worker execution failed".to_string()))?
+        }
+        .await
+    };
 
     let (archive_bytes, summary) = match build_result {
-        Ok(Ok(res)) => res,
-        Ok(Err(ZipBuildTaskError::BadRequest(msg))) => {
+        Ok(res) => res,
+        Err(ZipBuildTaskError::BadRequest(msg)) => {
             return error_response(StatusCode::BAD_REQUEST, "INVALID_REQUEST", msg, corr_id);
         }
-        Ok(Err(ZipBuildTaskError::NotFound(msg))) => {
+        Err(ZipBuildTaskError::NotFound(msg)) => {
             return error_response(StatusCode::NOT_FOUND, "OBJECT_NOT_FOUND", msg, corr_id);
         }
-        Ok(Err(ZipBuildTaskError::LimitExceeded(msg))) => {
+        Err(ZipBuildTaskError::LimitExceeded(msg)) => {
             return error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "LIMIT_EXCEEDED",
@@ -536,7 +549,7 @@ async fn zip_build_handler(
                 corr_id,
             );
         }
-        Ok(Err(ZipBuildTaskError::Cancelled)) => {
+        Err(ZipBuildTaskError::Cancelled) => {
             return error_response(
                 StatusCode::GATEWAY_TIMEOUT,
                 "REQUEST_TIMEOUT",
@@ -544,22 +557,14 @@ async fn zip_build_handler(
                 corr_id,
             );
         }
-        Ok(Err(ZipBuildTaskError::StoreFailure(msg))) => {
+        Err(ZipBuildTaskError::StoreFailure(msg)) => {
             return error_response(StatusCode::BAD_GATEWAY, "OBJECT_STORE_ERROR", msg, corr_id);
         }
-        Ok(Err(ZipBuildTaskError::Internal(msg))) => {
+        Err(ZipBuildTaskError::Internal(msg)) => {
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "ZIP_BUILD_FAILED",
                 msg,
-                corr_id,
-            );
-        }
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "ZIP_BUILD_FAILED",
-                "zip worker execution failed",
                 corr_id,
             );
         }
