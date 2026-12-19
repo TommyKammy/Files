@@ -297,6 +297,160 @@ export interface NoteAttachmentsTable {
   created_at: Generated<Date>;
 }
 
+export type GovernanceTriggerEvent =
+  | 'file.uploaded'
+  | 'dlp.scan_completed'
+  | 'file.classification_changed'
+  | 'file.share_requested';
+
+export type GovernancePurpose = 'move' | 'tag' | 'share_allow' | 'quarantine';
+
+export type GovernanceOperationStatus =
+  | 'running'
+  | 'pending_approval'
+  | 'committed'
+  | 'rejected'
+  | 'canceled'
+  | 'expired'
+  | 'refused'
+  | 'failed';
+
+export type GovernanceRunStatus =
+  | 'running'
+  | 'waiting_approval'
+  | 'waiting_command'
+  | 'succeeded'
+  | 'failed'
+  | 'canceled';
+
+export type GovernanceApprovalStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'expired'
+  | 'canceled';
+
+export type FileShareScope = 'internal_link' | 'external_partner' | 'company_read';
+
+export interface GovernanceRuleDefinitionsTable {
+  tenant_id: string;
+  rule_id: string;
+  revision: number;
+  content_digest: string;
+  definition_json: Record<string, unknown>;
+  created_by: string;
+  created_at: Generated<Date>;
+}
+
+export interface GovernanceWorkflowDefinitionsTable {
+  tenant_id: string;
+  definition_id: string;
+  revision: number;
+  name: string;
+  trigger_event: GovernanceTriggerEvent;
+  pinned_rule_id: string;
+  pinned_rule_revision: number;
+  approval_policy_id: string;
+  approval_policy_revision: number;
+  auto_commit_when_unmatched: Generated<boolean>;
+  workflow_json: Record<string, unknown>;
+  content_digest: string;
+  active: Generated<boolean>;
+  created_by: string;
+  created_at: Generated<Date>;
+}
+
+export interface GovernanceOperationsTable {
+  id: string;
+  tenant_id: string;
+  idempotency_key: string;
+  payload_hash: string;
+  trigger_event: GovernanceTriggerEvent;
+  definition_id: string;
+  definition_revision: number;
+  target_type: 'file';
+  target_id: string;
+  target_version: string;
+  requested_by: string;
+  purpose: GovernancePurpose;
+  action_payload_json: Record<string, unknown>;
+  status: GovernanceOperationStatus;
+  attempt_count: Generated<number>;
+  result_json: Record<string, unknown> | null;
+  failure_code: string | null;
+  failure_reason: string | null;
+  committed_at: Date | null;
+  canceled_at: Date | null;
+  canceled_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export interface GovernanceWorkflowRunsTable {
+  id: string;
+  tenant_id: string;
+  operation_id: string;
+  definition_id: string;
+  definition_revision: number;
+  status: GovernanceRunStatus;
+  wait_kind: string | null;
+  wait_request_json: Record<string, unknown> | null;
+  checkpoint_json: Record<string, unknown> | null;
+  rule_evidence_json: Record<string, unknown> | null;
+  run_data_json: Record<string, unknown> | null;
+  error_message: string | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export interface GovernanceApprovalRequestsTable {
+  id: string;
+  tenant_id: string;
+  operation_id: string;
+  run_id: string;
+  approval_step_id: string;
+  occurrence: Generated<number>;
+  policy_id: string;
+  policy_revision: number;
+  definition_id: string;
+  definition_revision: number;
+  target_type: 'file';
+  target_id: string;
+  target_version: string;
+  purpose: GovernancePurpose;
+  requested_by: string;
+  status: GovernanceApprovalStatus;
+  decided_by: string | null;
+  decided_at: Date | null;
+  decision_reason: string | null;
+  receipt_digest: string | null;
+  expires_at: Date;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export interface FileTagsTable {
+  tenant_id: string;
+  file_id: string;
+  tag: string;
+  applied_by: string;
+  operation_id: string | null;
+  created_at: Generated<Date>;
+}
+
+export interface FileShareGrantsTable {
+  id: string;
+  tenant_id: string;
+  file_id: string;
+  scope: FileShareScope;
+  granted_by: string;
+  approved_by: string | null;
+  operation_id: string;
+  expires_at: Date | null;
+  revoked_at: Date | null;
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -319,6 +473,13 @@ export interface OltpDatabase {
   note_documents: NoteDocumentsTable;
   note_versions: NoteVersionsTable;
   note_attachments: NoteAttachmentsTable;
+  governance_rule_definitions: GovernanceRuleDefinitionsTable;
+  governance_workflow_definitions: GovernanceWorkflowDefinitionsTable;
+  governance_operations: GovernanceOperationsTable;
+  governance_workflow_runs: GovernanceWorkflowRunsTable;
+  governance_approval_requests: GovernanceApprovalRequestsTable;
+  file_tags: FileTagsTable;
+  file_share_grants: FileShareGrantsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;

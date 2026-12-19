@@ -140,6 +140,10 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'issued':
     case 'submit':
     case 'submitted':
+    case 'publish':
+    case 'published':
+    case 'request':
+    case 'requested':
       return 'c';
     case 'read':
     case 'view':
@@ -157,6 +161,18 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'moved':
     case 'redrive':
     case 'activate':
+    case 'commit':
+    case 'committed':
+    case 'refuse':
+    case 'refused':
+    case 'reject':
+    case 'rejected':
+    case 'expire':
+    case 'expired':
+    case 'approve':
+    case 'approved':
+    case 'decide':
+    case 'decided':
       return 'u';
     case 'delete':
     case 'deleted':
@@ -164,6 +180,9 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'purged':
     case 'revoke':
     case 'revoked':
+    case 'cancel':
+    case 'canceled':
+    case 'cancelled':
       return 'd';
     default:
       return undefined;
@@ -302,7 +321,10 @@ export function buildRetracedEventPayload(
     },
     created: createdIso,
     is_anonymous: false,
-    is_failure: payloadObj.status === 'blocked' || payloadObj.status === 'failed',
+    is_failure:
+      payloadObj.status === 'blocked' ||
+      payloadObj.status === 'failed' ||
+      payloadObj.status === 'refused',
     fields,
     component: options?.component ?? 'files-api-oltp',
     ...(options?.version ? { version: options.version } : {}),
