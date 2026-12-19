@@ -1665,12 +1665,24 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       expect((err as { code?: string; status?: number }).status).toBe(400);
     }
 
-    // H-7: enforceDlpRuleUpdate rejects name > 128 and lookaround regex, and bumps authz_epoch on valid update.
+    // H-7: enforceDlpRuleUpdate requires sec_admin, rejects name > 128 and lookaround regex (409),
+    // accepts valid Rust inline-flag regex (?i)secret (200), and bumps authz_epoch atomically.
+    const secAdmin = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ($1, $2, 'sync-sec-admin@example.test', 'Sec Admin', 'sec_admin', 'member', 'active')`,
+      [secAdmin, tenantA]
+    );
+    const secAdminHeaders = {
+      'Content-Type': 'application/json',
+      'X-Oltp-Tenant-Id': tenantA,
+      'X-Oltp-User-Id': secAdmin,
+    };
     const ruleId = crypto.randomUUID();
     await adminPool.query(
       `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
        VALUES ($1, $2, 'Initial Rule', 'SAFE_TOKEN', 'block', 'high', true, $3)`,
-      [ruleId, tenantA, userA]
+      [ruleId, tenantA, secAdmin]
     );
     try {
       const epochBefore = Number(
@@ -1680,23 +1692,21 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       );
       const longNameRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
-        headers: authHeaders,
+        headers: secAdminHeaders,
         body: JSON.stringify({ name: 'a'.repeat(129) }),
       });
-      expect(longNameRes.status).toBeGreaterThanOrEqual(400);
-      expect(longNameRes.status).toBeLessThan(500);
+      expect(longNameRes.status).toBe(409);
 
       const lookaroundRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
-        headers: authHeaders,
+        headers: secAdminHeaders,
         body: JSON.stringify({ pattern: '(?=abc)def' }),
       });
-      expect(lookaroundRes.status).toBeGreaterThanOrEqual(400);
-      expect(lookaroundRes.status).toBeLessThan(500);
+      expect(lookaroundRes.status).toBe(409);
 
       const validUpdateRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
-        headers: authHeaders,
+        headers: secAdminHeaders,
         body: JSON.stringify({ name: 'Updated Rule', pattern: '(?i)secret' }),
       });
       expect(validUpdateRes.status).toBe(200);
