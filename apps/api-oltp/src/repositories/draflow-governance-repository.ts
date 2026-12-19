@@ -1002,6 +1002,39 @@ async function bumpTenantAuthzEpochInTx(
   `.execute(tx);
 }
 
+async function carryForwardFileObjectMappingInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string,
+  previousVersion: string,
+  nextVersion: string,
+  actorId: string
+): Promise<void> {
+  const prevObj = await tx
+    .selectFrom('file_objects')
+    .select(['object_key', 'content_sha256', 'size_bytes'])
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('file_version', '=', previousVersion)
+    .executeTakeFirst();
+  if (!prevObj) {
+    return;
+  }
+  await tx
+    .insertInto('file_objects')
+    .values({
+      tenant_id: tenantId,
+      file_id: fileId,
+      file_version: nextVersion,
+      object_key: prevObj.object_key,
+      content_sha256: prevObj.content_sha256,
+      size_bytes: prevObj.size_bytes,
+      created_by: actorId,
+    })
+    .onConflict((oc) => oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing())
+    .execute();
+}
+
 async function executeHostBusinessCommitInTx(
   tx: Transaction<OltpDatabase>,
   params: {
@@ -1156,6 +1189,14 @@ async function executeHostBusinessCommitInTx(
         .where('tenant_id', '=', tenantId)
         .where('id', '=', operation.target_id)
         .execute();
+      await carryForwardFileObjectMappingInTx(
+        tx,
+        tenantId,
+        operation.target_id,
+        String(fileRow.version),
+        nextVersion.toString(),
+        requester.id
+      );
       if (fileRow.folder_id !== targetFolderId) {
         await bumpTenantAuthzEpochInTx(tx, tenantId);
       }
@@ -1197,6 +1238,14 @@ async function executeHostBusinessCommitInTx(
         .where('tenant_id', '=', tenantId)
         .where('id', '=', operation.target_id)
         .execute();
+      await carryForwardFileObjectMappingInTx(
+        tx,
+        tenantId,
+        operation.target_id,
+        String(fileRow.version),
+        nextVersion.toString(),
+        requester.id
+      );
       resultData = {
         action: 'tag',
         fileId: operation.target_id,
@@ -1277,6 +1326,14 @@ async function executeHostBusinessCommitInTx(
         .where('tenant_id', '=', tenantId)
         .where('id', '=', operation.target_id)
         .execute();
+      await carryForwardFileObjectMappingInTx(
+        tx,
+        tenantId,
+        operation.target_id,
+        String(fileRow.version),
+        nextVersion.toString(),
+        requester.id
+      );
       if (targetFolderId && fileRow.folder_id !== targetFolderId) {
         await bumpTenantAuthzEpochInTx(tx, tenantId);
       }

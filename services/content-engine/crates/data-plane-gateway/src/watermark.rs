@@ -283,16 +283,17 @@ fn is_page_dict(dict: &str) -> bool {
 fn rewrite_page_dict(
     dict_inner: &str,
     font_obj_id: u32,
-    stream_obj_id: u32,
-) -> Result<String, WatermarkError> {
-    let mut out = String::with_capacity(dict_inner.len() + 128);
-    let mut i = 0usize;
+    save_stream_obj_id: u32,
+    wm_stream_obj_id: u32,
+) -> Result<Vec<u8>, WatermarkError> {
     let bytes = dict_inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() + 128);
+    let mut i = 0usize;
     let mut has_contents = false;
     let mut has_resources = false;
 
     while i < bytes.len() {
-        if dict_inner[i..].starts_with("/Contents")
+        if bytes[i..].starts_with(b"/Contents")
             && matches!(
                 bytes.get(i + 9),
                 None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[')
@@ -304,29 +305,46 @@ fn rewrite_page_dict(
                 j += 1;
             }
             if bytes.get(j) == Some(&b'[') {
-                if let Some(close_rel) = dict_inner[j..].find(']') {
-                    let existing = dict_inner[j + 1..j + close_rel].trim();
-                    out.push_str(&format!("/Contents [{existing} {stream_obj_id} 0 R]"));
+                if let Some(close_rel) = bytes[j..].iter().position(|&b| b == b']') {
+                    let existing = trim_ascii_bytes(&bytes[j + 1..j + close_rel]);
+                    out.extend_from_slice(b"/Contents [");
+                    out.extend_from_slice(format!("{save_stream_obj_id} 0 R ").as_bytes());
+                    if !existing.is_empty() {
+                        out.extend_from_slice(existing);
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(format!("{wm_stream_obj_id} 0 R]").as_bytes());
                     i = j + close_rel + 1;
                     continue;
                 }
             } else {
                 // Single indirect ref: e.g. `4 0 R`
-                let rest = &dict_inner[j..];
-                let mut tokens = rest.split_whitespace();
+                let rest = &bytes[j..];
+                let mut tokens = rest
+                    .split(|b| b.is_ascii_whitespace())
+                    .filter(|s| !s.is_empty());
                 if let (Some(n), Some(g), Some(r)) = (tokens.next(), tokens.next(), tokens.next()) {
-                    if n.chars().all(|c| c.is_ascii_digit())
-                        && g.chars().all(|c| c.is_ascii_digit())
-                        && r == "R"
+                    if !n.is_empty()
+                        && n.iter().all(|b| b.is_ascii_digit())
+                        && !g.is_empty()
+                        && g.iter().all(|b| b.is_ascii_digit())
+                        && r == b"R"
                     {
-                        let r_end = rest.find('R').map(|p| p + 1).unwrap_or(0);
-                        out.push_str(&format!("/Contents [{n} {g} R {stream_obj_id} 0 R]"));
-                        i = j + r_end;
-                        continue;
+                        if let Some(r_end) = rest.iter().position(|&b| b == b'R').map(|p| p + 1) {
+                            out.extend_from_slice(
+                                format!("/Contents [{save_stream_obj_id} 0 R ").as_bytes(),
+                            );
+                            out.extend_from_slice(n);
+                            out.push(b' ');
+                            out.extend_from_slice(g);
+                            out.extend_from_slice(format!(" R {wm_stream_obj_id} 0 R]").as_bytes());
+                            i = j + r_end;
+                            continue;
+                        }
                     }
                 }
             }
-        } else if dict_inner[i..].starts_with("/Resources")
+        } else if bytes[i..].starts_with(b"/Resources")
             && matches!(
                 bytes.get(i + 10),
                 None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'<')
@@ -339,9 +357,11 @@ fn rewrite_page_dict(
             if bytes.get(j) == Some(&b'<') && bytes.get(j + 1) == Some(&b'<') {
                 if let Some(end_pos) = find_matching_dict_end(bytes, j) {
                     has_resources = true;
-                    let res_inner = dict_inner[j + 2..end_pos].trim();
+                    let res_inner = trim_ascii_bytes(&bytes[j + 2..end_pos]);
                     let updated_res = inject_font_into_resources(res_inner, font_obj_id)?;
-                    out.push_str(&format!("/Resources << {updated_res} >>"));
+                    out.extend_from_slice(b"/Resources << ");
+                    out.extend_from_slice(&updated_res);
+                    out.extend_from_slice(b" >>");
                     i = end_pos + 2;
                     continue;
                 }
@@ -351,12 +371,14 @@ fn rewrite_page_dict(
             return Err(WatermarkError::UnsupportedPdfStructure);
         }
 
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
 
     if !has_contents {
-        out.push_str(&format!(" /Contents [{stream_obj_id} 0 R]"));
+        out.extend_from_slice(
+            format!(" /Contents [{save_stream_obj_id} 0 R {wm_stream_obj_id} 0 R]").as_bytes(),
+        );
     }
     if !has_resources {
         // Fail closed when `/Resources` is absent on the page dict (e.g. inherited
@@ -366,28 +388,53 @@ fn rewrite_page_dict(
     Ok(out)
 }
 
-fn inject_font_into_resources(res_inner: &str, font_obj_id: u32) -> Result<String, WatermarkError> {
-    let bytes = res_inner.as_bytes();
+fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn inject_font_into_resources(
+    res_inner: &[u8],
+    font_obj_id: u32,
+) -> Result<Vec<u8>, WatermarkError> {
     let mut i = 0usize;
-    let mut out = String::with_capacity(res_inner.len() + 64);
+    let mut out = Vec::with_capacity(res_inner.len() + 64);
     let mut injected = false;
 
-    while i < bytes.len() {
+    while i < res_inner.len() {
         if !injected
-            && res_inner[i..].starts_with("/Font")
+            && res_inner[i..].starts_with(b"/Font")
             && matches!(
-                bytes.get(i + 5),
+                res_inner.get(i + 5),
                 None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'<')
             )
         {
             let mut j = i + 5;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            while j < res_inner.len() && res_inner[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if bytes.get(j) == Some(&b'<') && bytes.get(j + 1) == Some(&b'<') {
-                if let Some(end_pos) = find_matching_dict_end(bytes, j) {
-                    let fonts_inner = res_inner[j + 2..end_pos].trim();
-                    out.push_str(&format!("/Font << {fonts_inner} /FWM {font_obj_id} 0 R >>"));
+            if res_inner.get(j) == Some(&b'<') && res_inner.get(j + 1) == Some(&b'<') {
+                if let Some(end_pos) = find_matching_dict_end(res_inner, j) {
+                    let fonts_inner = trim_ascii_bytes(&res_inner[j + 2..end_pos]);
+                    out.extend_from_slice(b"/Font << ");
+                    if !fonts_inner.is_empty() {
+                        out.extend_from_slice(fonts_inner);
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(format!("/FWM {font_obj_id} 0 R >>").as_bytes());
                     injected = true;
                     i = end_pos + 2;
                     continue;
@@ -397,12 +444,12 @@ fn inject_font_into_resources(res_inner: &str, font_obj_id: u32) -> Result<Strin
             // so we never duplicate `/Font` inside `/Resources`.
             return Err(WatermarkError::UnsupportedPdfStructure);
         }
-        out.push(bytes[i] as char);
+        out.push(res_inner[i]);
         i += 1;
     }
 
     if !injected {
-        out.push_str(&format!(" /Font << /FWM {font_obj_id} 0 R >>"));
+        out.extend_from_slice(format!(" /Font << /FWM {font_obj_id} 0 R >>").as_bytes());
     }
     Ok(out)
 }
@@ -427,13 +474,18 @@ fn apply_pdf_incremental_watermark(
     }
 
     let escaped = escape_pdf_ascii_string(clean_text);
+    // Isolate original page contents with leading `q` (save_stream_obj_id) and
+    // trailing `Q` so any CTM or clipping path left active by the original stream
+    // is reset before drawing the watermark.
+    let save_stream = "q\n";
     let wm_stream = format!(
-        "q 0.60 g BT /FWM 18 Tf 0.707 0.707 -0.707 0.707 72 180 Tm ({escaped}) Tj ET BT /FWM 18 Tf 0.707 0.707 -0.707 0.707 140 420 Tm ({escaped}) Tj ET Q\n"
+        "Q\nq 0.60 g BT /FWM 18 Tf 0.707 0.707 -0.707 0.707 72 180 Tm ({escaped}) Tj ET BT /FWM 18 Tf 0.707 0.707 -0.707 0.707 140 420 Tm ({escaped}) Tj ET Q\n"
     );
 
     let font_obj_id = orig_size;
-    let stream_obj_id = orig_size + 1;
-    let new_size = orig_size + 2;
+    let save_stream_obj_id = orig_size + 1;
+    let wm_stream_obj_id = orig_size + 2;
+    let new_size = orig_size + 3;
 
     let mut out = Vec::with_capacity(pdf.len() + wm_stream.len() + 1024);
     out.extend_from_slice(pdf);
@@ -442,7 +494,7 @@ fn apply_pdf_incremental_watermark(
     }
 
     // Track (obj_num, gen_num, byte_offset) for xref subsections
-    let mut entries: Vec<(u32, u32, usize)> = Vec::with_capacity(pages.len() + 2);
+    let mut entries: Vec<(u32, u32, usize)> = Vec::with_capacity(pages.len() + 3);
 
     // 1. Font object
     entries.push((font_obj_id, 0, out.len()));
@@ -451,28 +503,39 @@ fn apply_pdf_incremental_watermark(
     );
     out.extend_from_slice(font_obj.as_bytes());
 
-    // 2. Watermark content stream object
-    entries.push((stream_obj_id, 0, out.len()));
+    // 2. Leading graphics-state save stream object
+    entries.push((save_stream_obj_id, 0, out.len()));
+    let save_obj = format!(
+        "{save_stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n{save_stream}endstream\nendobj\n",
+        save_stream.len()
+    );
+    out.extend_from_slice(save_obj.as_bytes());
+
+    // 3. Watermark content stream object (starts with `Q` to restore initial state)
+    entries.push((wm_stream_obj_id, 0, out.len()));
     let stream_obj = format!(
-        "{stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n{wm_stream}endstream\nendobj\n",
+        "{wm_stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n{wm_stream}endstream\nendobj\n",
         wm_stream.len()
     );
     out.extend_from_slice(stream_obj.as_bytes());
 
-    // 3. Updated page objects (deduped by obj_num, keeping latest definition)
+    // 4. Updated page objects (deduped by obj_num, keeping latest definition)
     let mut dedup_pages: std::collections::BTreeMap<u32, &ParsedPage> =
         std::collections::BTreeMap::new();
     for page in &pages {
         dedup_pages.insert(page.obj_num, page);
     }
     for page in dedup_pages.values() {
-        let updated_inner = rewrite_page_dict(&page.dict_inner, font_obj_id, stream_obj_id)?;
+        let updated_inner = rewrite_page_dict(
+            &page.dict_inner,
+            font_obj_id,
+            save_stream_obj_id,
+            wm_stream_obj_id,
+        )?;
         entries.push((page.obj_num, page.gen_num, out.len()));
-        let page_obj = format!(
-            "{} {} obj\n<< {} >>\nendobj\n",
-            page.obj_num, page.gen_num, updated_inner
-        );
-        out.extend_from_slice(page_obj.as_bytes());
+        out.extend_from_slice(format!("{} {} obj\n<< ", page.obj_num, page.gen_num).as_bytes());
+        out.extend_from_slice(&updated_inner);
+        out.extend_from_slice(b" >>\nendobj\n");
     }
 
     // 4. Write sorted classic xref table + trailer
@@ -651,5 +714,19 @@ mod tests {
             apply_dynamic_watermark(&indirect_font_pdf, "application/pdf", "u@test"),
             Err(WatermarkError::UnsupportedPdfStructure)
         );
+    }
+
+    #[test]
+    fn handles_utf8_page_dict_and_isolates_original_graphics_state() {
+        let utf8_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /T (日本語注釈) /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /Note (透かし確認) >>",
+        );
+        let out = apply_dynamic_watermark(&utf8_pdf, "application/pdf", "viewer@corp.test")
+            .expect("must not panic on multibyte UTF-8 in page/resources dict");
+        let text = String::from_utf8_lossy(&out);
+        // Wrapped contents: [save_stream 0 R 4 0 R wm_stream 0 R]
+        assert!(text.contains("/Contents [8 0 R 4 0 R 9 0 R]"));
+        assert!(text.contains("stream\nq\nendstream"));
+        assert!(text.contains("stream\nQ\nq 0.60 g "));
     }
 }

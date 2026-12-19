@@ -541,6 +541,35 @@ describe.skipIf(!ADMIN_URL)(
       });
 
       // T1b: move, tag (unmatched auto-commit), and dlp quarantine
+      // Seed file_objects at version 1 to verify metadata-only moves/tags preserve the mapping.
+      const moveSha = 'a'.repeat(64);
+      const tagSha = 'b'.repeat(64);
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('file_objects')
+          .values([
+            {
+              tenant_id: tenantA,
+              file_id: fileMoveId,
+              file_version: '1',
+              object_key: `${tenantA}/movespec.docx`,
+              content_sha256: moveSha,
+              size_bytes: '1234',
+              created_by: editorA,
+            },
+            {
+              tenant_id: tenantA,
+              file_id: fileTagId,
+              file_version: '1',
+              object_key: `${tenantA}/tagged.xlsx`,
+              content_sha256: tagSha,
+              size_bytes: '5678',
+              created_by: editorA,
+            },
+          ])
+          .execute();
+      });
+
       const trigMove = await app.fetch(
         new Request('http://127.0.0.1/v1/oltp/governance/events', {
           method: 'POST',
@@ -575,6 +604,16 @@ describe.skipIf(!ADMIN_URL)(
           .executeTakeFirstOrThrow();
         expect(f.folder_id).toBe(destFolderId);
         expect(String(f.version)).toBe('2');
+        const carried = await tx
+          .selectFrom('file_objects')
+          .select(['object_key', 'content_sha256', 'size_bytes'])
+          .where('tenant_id', '=', tenantA)
+          .where('file_id', '=', fileMoveId)
+          .where('file_version', '=', '2')
+          .executeTakeFirstOrThrow();
+        expect(carried.object_key).toBe(`${tenantA}/movespec.docx`);
+        expect(carried.content_sha256).toBe(moveSha);
+        expect(String(carried.size_bytes)).toBe('1234');
       });
 
       // Tag with unmatched rule -> autoCommitWhenUnmatched commits immediately
@@ -606,6 +645,16 @@ describe.skipIf(!ADMIN_URL)(
           .where('file_id', '=', fileTagId)
           .execute();
         expect(tagRows.map((r) => r.tag).sort()).toEqual(['internal_ok', 'reviewed']);
+        const carriedTagObj = await tx
+          .selectFrom('file_objects')
+          .select(['object_key', 'content_sha256', 'size_bytes'])
+          .where('tenant_id', '=', tenantA)
+          .where('file_id', '=', fileTagId)
+          .where('file_version', '=', '2')
+          .executeTakeFirstOrThrow();
+        expect(carriedTagObj.object_key).toBe(`${tenantA}/tagged.xlsx`);
+        expect(carriedTagObj.content_sha256).toBe(tagSha);
+        expect(String(carriedTagObj.size_bytes)).toBe('5678');
 
         // 4985166087: Auto-commit must also project operation result into file timeline
         const tlRows = await tx
