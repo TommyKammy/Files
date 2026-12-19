@@ -9,7 +9,7 @@ import {
   type OltpDbHandle,
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
-import { createFolder } from '../../src/repositories/folder-repository.js';
+import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
 import { buildGovernanceWorkflowDefinition } from '../../src/domain/draflow-governance.js';
 import { APPROVAL_NODE_TYPE } from '@draflow/human-task';
@@ -1377,7 +1377,132 @@ describe.skipIf(!ADMIN_URL)(
         expect(concurrentTrigRes.status).toBe(201);
       }
 
-      // 4984974060: Every governance.* Retraced outbox event written to PostgreSQL must build cleanly
+      // 4985075097: Concurrent governance file move approval vs moveFolderSubtree moving dest under a confidential parent
+      for (let i = 0; i < 3; i++) {
+        let movingDestId = '';
+        let confRootId = '';
+        const raceMoveFileId = crypto.randomUUID();
+        await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+          const movingDest = await createFolder(tx, {
+            tenantId: tenant,
+            actorId: editor,
+            actorEmail: 'editor@dfr1.test',
+            parentId: null,
+            name: `MovingDest-${i}`,
+            classification: 'internal',
+          });
+          movingDestId = movingDest.folderId;
+
+          const confRoot = await createFolder(tx, {
+            tenantId: tenant,
+            actorId: editor,
+            actorEmail: 'editor@dfr1.test',
+            parentId: null,
+            name: `ConfRoot-${i}`,
+            classification: 'confidential',
+          });
+          confRootId = confRoot.folderId;
+
+          await tx
+            .insertInto('files')
+            .values({
+              id: raceMoveFileId,
+              tenant_id: tenant,
+              folder_id: srcFolderId,
+              name: `race-move-${i}.pdf`,
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '256',
+              upload_state: 'active',
+              classification: 'internal',
+              current_version_id: null,
+              version: '1',
+              created_by: editor,
+              updated_by: editor,
+              deleted_at: null,
+            })
+            .execute();
+        });
+
+        const trigRaceMove = await app.fetch(
+          new Request('http://127.0.0.1/v1/oltp/governance/events', {
+            method: 'POST',
+            headers: headersFor(tenant, editor, { 'Idempotency-Key': `r2-move-race-${i}` }),
+            body: JSON.stringify({
+              triggerEvent: 'file.uploaded',
+              targetFileId: raceMoveFileId,
+              purpose: 'move',
+              actionPayload: { targetFolderId: movingDestId },
+              eventFacts: { classification: 'internal', dlpMatchCount: 0 },
+            }),
+          })
+        );
+        expect(trigRaceMove.status).toBe(201);
+        const raceMoveBundle = (await trigRaceMove.json()) as { approval: { id: string } };
+
+        const [govMoveApproveRes] = await Promise.all([
+          app.fetch(
+            new Request(
+              `http://127.0.0.1/v1/oltp/governance/approvals/${raceMoveBundle.approval.id}/decide`,
+              {
+                method: 'POST',
+                headers: headersFor(tenant, secAdmin),
+                body: JSON.stringify({ decision: 'approved' }),
+              }
+            )
+          ),
+          withTenantTransaction(appDbHandle.db, tenant, (tx) =>
+            moveFolderSubtree(tx, {
+              tenantId: tenant,
+              actorId: editor,
+              actorEmail: 'editor@dfr1.test',
+              folderId: movingDestId,
+              targetParentId: confRootId,
+            })
+          ),
+        ]);
+        expect(govMoveApproveRes.status).toBe(200);
+
+        await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+          const f = await tx
+            .selectFrom('files')
+            .select(['folder_id', 'classification'])
+            .where('tenant_id', '=', tenant)
+            .where('id', '=', raceMoveFileId)
+            .executeTakeFirstOrThrow();
+          expect(f.folder_id).toBe(movingDestId);
+          expect(f.classification).toBe('confidential');
+        });
+      }
+
+      // Cancel one pending operation as editor so governance.operation.canceled attribution is verified too
+      const trigCancel = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'r2-cancel-actor-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: deadlockFileId,
+            purpose: 'tag',
+            actionPayload: { tags: ['cancel-me'] },
+            eventFacts: { classification: 'confidential', dlpMatchCount: 1 },
+          }),
+        })
+      );
+      expect(trigCancel.status).toBe(201);
+      const cancelBundle = (await trigCancel.json()) as { operation: { id: string } };
+      const cancelRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/operations/${cancelBundle.operation.id}/cancel`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, editor),
+          }
+        )
+      );
+      expect(cancelRes.status).toBe(200);
+
+      // 4984974060 & 4985075104: Every governance.* Retraced outbox event written to PostgreSQL must build cleanly and preserve actorId
       await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
         const rows = await tx
           .selectFrom('outbox_events')
@@ -1387,10 +1512,33 @@ describe.skipIf(!ADMIN_URL)(
           .where('event_type', 'like', 'governance.%')
           .execute();
         expect(rows.length).toBeGreaterThanOrEqual(5);
+        const expectedActors = new Set([secAdmin, secAdmin2, editor]);
+        let sawCanceled = false;
+        let sawRulePublished = false;
+        let sawWorkflowPublished = false;
         for (const row of rows) {
           const built = buildRetracedEventPayload(row);
           expect(built.ok, `failed for ${row.event_type}`).toBe(true);
+          if (built.ok) {
+            expect(built.payload.actor.id, row.event_type).not.toBe('system');
+            expect(expectedActors.has(built.payload.actor.id), row.event_type).toBe(true);
+            if (row.event_type === 'governance.rule.published') {
+              expect(built.payload.actor.id).toBe(secAdmin);
+              sawRulePublished = true;
+            }
+            if (row.event_type === 'governance.workflow.published') {
+              expect(built.payload.actor.id).toBe(secAdmin);
+              sawWorkflowPublished = true;
+            }
+            if (row.event_type === 'governance.operation.canceled') {
+              expect(built.payload.actor.id).toBe(editor);
+              sawCanceled = true;
+            }
+          }
         }
+        expect(sawRulePublished).toBe(true);
+        expect(sawWorkflowPublished).toBe(true);
+        expect(sawCanceled).toBe(true);
       });
     });
   }

@@ -59,7 +59,11 @@ import {
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
-import { lockIdempotencyKey, OltpDomainError } from './folder-repository.js';
+import {
+  lockIdempotencyKey,
+  lockTenantFolderHierarchy,
+  OltpDomainError,
+} from './folder-repository.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 
 const GOVERNANCE_ADMIN_ROLES = new Set<UserRole>(['sys_admin', 'sec_admin']);
@@ -340,22 +344,40 @@ function mapApprovalRow(row: DbApprovalRow): GovernanceApprovalRecord {
   };
 }
 
-function scopeForFile(tenantId: string, fileId: string): AuditScopeSnapshot {
+function scopeForFile(tenantId: string, fileId: string, actorId: string): AuditScopeSnapshot {
   return {
     tenantId,
     targetType: 'file',
     targetId: fileId,
+    actorId,
     capturedAt: new Date().toISOString(),
   };
 }
 
-function scopeForTenant(tenantId: string, targetType: string, targetId: string): AuditScopeSnapshot {
+function scopeForTenant(
+  tenantId: string,
+  targetType: string,
+  targetId: string,
+  actorId: string
+): AuditScopeSnapshot {
   return {
     tenantId,
     targetType,
     targetId,
+    actorId,
     capturedAt: new Date().toISOString(),
   };
+}
+
+function needsHierarchyLock(
+  purpose: GovernancePurpose,
+  actionPayload: GovernanceActionPayload
+): boolean {
+  return (
+    purpose === 'move' ||
+    (purpose === 'quarantine' &&
+      Boolean((actionPayload as { targetFolderId?: string }).targetFolderId))
+  );
 }
 
 function isPgUniqueViolation(err: unknown): boolean {
@@ -609,7 +631,7 @@ export async function publishGovernanceRule(
       targetType: 'tenant',
       targetId: user.tenantId,
       status: 'blocked',
-      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_rule', 'publish'),
+      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_rule', 'publish', user.id),
       correlationId: input.correlationId ?? null,
       metadata: { reason: 'requires_governance_admin' },
     });
@@ -651,7 +673,8 @@ export async function publishGovernanceRule(
   const scopeSnapshot = scopeForTenant(
     user.tenantId,
     'governance_rule',
-    `${definition.id}@r${definition.revision}`
+    `${definition.id}@r${definition.revision}`,
+    admin.id
   );
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
@@ -680,6 +703,7 @@ export async function publishGovernanceRule(
       sink: 'retraced',
       scopeSnapshot,
       payload: {
+        actorId: admin.id,
         ruleId: definition.id,
         revision: definition.revision,
         contentDigest,
@@ -730,7 +754,7 @@ export async function publishGovernanceWorkflow(
       targetType: 'tenant',
       targetId: user.tenantId,
       status: 'blocked',
-      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_workflow', 'publish'),
+      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_workflow', 'publish', user.id),
       correlationId: input.correlationId ?? null,
       metadata: { reason: 'requires_governance_admin' },
     });
@@ -861,7 +885,8 @@ export async function publishGovernanceWorkflow(
   const scopeSnapshot = scopeForTenant(
     user.tenantId,
     'governance_workflow',
-    `${definitionId}@r${input.revision}`
+    `${definitionId}@r${input.revision}`,
+    admin.id
   );
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
@@ -896,6 +921,7 @@ export async function publishGovernanceWorkflow(
       sink: 'retraced',
       scopeSnapshot,
       payload: {
+        actorId: admin.id,
         definitionId,
         revision: input.revision,
         triggerEvent,
@@ -1447,7 +1473,7 @@ export async function triggerGovernanceEvent(
       targetType: 'file',
       targetId: targetFileId,
       status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, targetFileId),
+      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
       correlationId: input.correlationId ?? null,
       metadata: { purpose, reason: accessCheck.reason },
     });
@@ -1457,6 +1483,12 @@ export async function triggerGovernanceEvent(
       code: accessCheck.code,
       message: accessCheck.reason,
     };
+  }
+
+  // Serialize moves/quarantine-moves with concurrent folder hierarchy changes
+  // (`moveFolderSubtree`, `createFolder`, `createFilesNote`) BEFORE acquiring file locks.
+  if (needsHierarchyLock(purpose, actionPayload)) {
+    await lockTenantFolderHierarchy(tx, user.tenantId);
   }
 
   if (purpose === 'move') {
@@ -1624,7 +1656,7 @@ export async function triggerGovernanceEvent(
       targetType: 'file',
       targetId: targetFileId,
       status: 'failed',
-      scopeSnapshot: scopeForFile(user.tenantId, targetFileId),
+      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
       correlationId: input.correlationId ?? null,
       metadata: { definitionId: workflowRow.definition_id, revision: workflowRow.revision },
     });
@@ -1692,7 +1724,7 @@ export async function triggerGovernanceEvent(
       .returningAll()
       .executeTakeFirstOrThrow()) as DbOperationRow;
 
-    const scopeSnapshot = scopeForFile(user.tenantId, targetFileId);
+    const scopeSnapshot = scopeForFile(user.tenantId, targetFileId, requester.id);
     await recordAuditLog(tx, {
       tenantId: user.tenantId,
       operationId,
@@ -1723,6 +1755,7 @@ export async function triggerGovernanceEvent(
         sink: 'retraced',
         scopeSnapshot,
         payload: {
+          actorId: requester.id,
           operationId,
           approvalId,
           targetFileId,
@@ -1833,7 +1866,7 @@ export async function triggerGovernanceEvent(
       .returningAll()
       .executeTakeFirstOrThrow()) as DbOperationRow;
 
-    const scopeSnapshot = scopeForFile(user.tenantId, targetFileId);
+    const scopeSnapshot = scopeForFile(user.tenantId, targetFileId, requester.id);
     await recordAuditLog(tx, {
       tenantId: user.tenantId,
       operationId,
@@ -1868,7 +1901,13 @@ export async function triggerGovernanceEvent(
             : 'governance.operation.refused',
         sink: 'retraced',
         scopeSnapshot,
-        payload: { operationId, purpose, targetFileId, status: opStatus },
+        payload: {
+          actorId: requester.id,
+          operationId,
+          purpose,
+          targetFileId,
+          status: opStatus,
+        },
       },
       boss,
       { capacityPolicy: input.auditCapacityPolicy }
@@ -1909,7 +1948,7 @@ export async function triggerGovernanceEvent(
     .returningAll()
     .executeTakeFirstOrThrow()) as DbOperationRow;
 
-  const scopeSnapshot = scopeForFile(user.tenantId, targetFileId);
+  const scopeSnapshot = scopeForFile(user.tenantId, targetFileId, requester.id);
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
     operationId,
@@ -1963,7 +2002,12 @@ export async function decideGovernanceApproval(
       targetType: 'governance_approval',
       targetId: input.requestId,
       status: 'blocked',
-      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_approval', input.requestId),
+      scopeSnapshot: scopeForTenant(
+        user.tenantId,
+        'governance_approval',
+        input.requestId,
+        user.id
+      ),
       correlationId: input.correlationId ?? null,
       metadata: { reason: 'requires_governance_admin' },
     });
@@ -2023,7 +2067,7 @@ export async function decideGovernanceApproval(
       targetType: 'file',
       targetId: operation.target_id,
       status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, operation.target_id),
+      scopeSnapshot: scopeForFile(user.tenantId, operation.target_id, admin.id),
       correlationId: input.correlationId ?? null,
       metadata: { approvalId: approval.id, reason: 'self_approval_forbidden' },
     });
@@ -2062,7 +2106,7 @@ export async function decideGovernanceApproval(
   const workflow = workflowRow.workflow_json as unknown as Workflow;
 
   const now = new Date();
-  const scopeSnapshot = scopeForFile(user.tenantId, operation.target_id);
+  const scopeSnapshot = scopeForFile(user.tenantId, operation.target_id, admin.id);
 
   // Expiry check: commit expired transition cleanly so HTTP returns 409 APPROVAL_EXPIRED
   if (now.getTime() > approval.expires_at.getTime()) {
@@ -2147,7 +2191,11 @@ export async function decideGovernanceApproval(
         eventType: 'governance.approval.expired',
         sink: 'retraced',
         scopeSnapshot,
-        payload: { operationId: operation.id, approvalId: approval.id },
+        payload: {
+          actorId: admin.id,
+          operationId: operation.id,
+          approvalId: approval.id,
+        },
       },
       boss,
       { capacityPolicy: input.auditCapacityPolicy }
@@ -2224,6 +2272,19 @@ export async function decideGovernanceApproval(
       definitionRevision: workflowRow.revision,
     },
   });
+
+  // Serialize approved moves/quarantine-moves with concurrent folder hierarchy changes
+  // BEFORE locking target file row so global lock order remains strictly acyclic:
+  // governance_operations -> runs -> approvals -> hierarchy -> folders -> files -> tenants -> timeline_scopes.
+  if (
+    input.decision === 'approved' &&
+    needsHierarchyLock(
+      operation.purpose,
+      operation.action_payload_json as unknown as GovernanceActionPayload
+    )
+  ) {
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+  }
 
   // Lock target file row before acquiring timeline_scopes lock so lock ordering
   // matches triggerGovernanceEvent (files -> timeline_scopes) and prevents deadlocks.
@@ -2310,6 +2371,7 @@ export async function decideGovernanceApproval(
         sink: 'retraced',
         scopeSnapshot,
         payload: {
+          actorId: admin.id,
           operationId: operation.id,
           approvalId: approval.id,
           reason: decisionReason,
@@ -2451,6 +2513,7 @@ export async function decideGovernanceApproval(
       sink: 'retraced',
       scopeSnapshot,
       payload: {
+        actorId: admin.id,
         operationId: operation.id,
         approvalId: approval.id,
         targetFileId: operation.target_id,
@@ -2531,7 +2594,7 @@ export async function cancelGovernanceOperation(
       targetType: 'file',
       targetId: operation.target_id,
       status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, operation.target_id),
+      scopeSnapshot: scopeForFile(user.tenantId, operation.target_id, caller.id),
       correlationId: input.correlationId ?? null,
       metadata: { reason: 'not_requester_or_admin' },
     });
@@ -2658,7 +2721,7 @@ export async function cancelGovernanceOperation(
     .returningAll()
     .executeTakeFirstOrThrow()) as DbOperationRow;
 
-  const scopeSnapshot = scopeForFile(user.tenantId, operation.target_id);
+  const scopeSnapshot = scopeForFile(user.tenantId, operation.target_id, caller.id);
   await recordAuditLog(tx, {
     tenantId: user.tenantId,
     operationId: operation.id,
@@ -2681,7 +2744,11 @@ export async function cancelGovernanceOperation(
       eventType: 'governance.operation.canceled',
       sink: 'retraced',
       scopeSnapshot,
-      payload: { operationId: operation.id, canceledBy: caller.id },
+      payload: {
+        actorId: caller.id,
+        operationId: operation.id,
+        canceledBy: caller.id,
+      },
     },
     boss,
     { capacityPolicy: input.auditCapacityPolicy }
