@@ -665,6 +665,37 @@ export async function classifyFileWithAiGuard(
                   503,
                   'AI classification dispatch failed'
                 );
+    if (err instanceof AiConcurrencyLimitError) {
+      // Pre-dispatch rejection: release the pending reservation so it does not consume daily budget
+      // or block retries, while retaining a durable audit + Retraced outbox event.
+      await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
+        await tx
+          .deleteFrom('ai_usage_ledger')
+          .where('tenant_id', '=', phase1.activeUser.tenantId)
+          .where('id', '=', phase1.ledgerId)
+          .where('outcome', '=', 'pending')
+          .execute();
+        await recordAiAuditAndOutboxInTx(tx, deps, {
+          tenantId: phase1.activeUser.tenantId,
+          operationId,
+          outboxOperationId: `${operationId}:concurrency:${phase1.ledgerId}`,
+          fileId: input.fileId,
+          actorId: phase1.activeUser.id,
+          actorEmail: phase1.activeUser.email,
+          actorIp: input.actorIp,
+          correlationId: input.correlationId,
+          action: 'ai.concurrency_limited',
+          status: 'blocked',
+          classification: phase1.fileClassification,
+          metadata: {
+            dataScope: phase1.dataScope,
+            errorCode: mappedError.code,
+          },
+        });
+      });
+      throw mappedError;
+    }
+
     const outcome =
       err instanceof AiExternalEgressBlockedError ? 'blocked_egress' : 'failed';
     await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {

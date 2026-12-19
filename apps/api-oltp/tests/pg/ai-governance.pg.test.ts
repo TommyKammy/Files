@@ -12,6 +12,10 @@ import {
   createAiModelRuntime,
   type AiModelRoute,
 } from '../../src/domain/ai-egress-guard.js';
+import {
+  buildRetracedEventPayload,
+  resolveRetracedCrud,
+} from '../../src/observability/retraced-publisher.js';
 import { classifyFileWithAiGuard } from '../../src/repositories/ai-governance-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 
@@ -1136,5 +1140,120 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     expect(retryOutboxRows[0]?.event_type).toBe('ai.classification_failed');
     expect(retryOutboxRows[1]?.event_type).toBe('ai.classification_suggested');
     expect(retryOutboxRows[0]?.operation_id).not.toBe(retryOutboxRows[1]?.operation_id);
+
+    // 10. Pre-dispatch concurrency limit rejection releases pending ledger reservation (no budget charge)
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('tenant_policies')
+        .set({ ai_max_concurrent_requests: 1 })
+        .where('tenant_id', '=', tenantA)
+        .execute()
+    );
+    let releaseConc!: () => void;
+    const concGate = new Promise<void>((resolve) => {
+      releaseConc = resolve;
+    });
+    let markConcStarted!: () => void;
+    const concStarted = new Promise<void>((resolve) => {
+      markConcStarted = resolve;
+    });
+    const concRuntime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async () => {
+        markConcStarted();
+        await concGate;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    suggestedLabel: 'internal',
+                    confidence: 0.6,
+                    reason: 'conc ok',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch
+    );
+    const concHold = classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: acceptFileId, operationId: 'op-conc-hold-1' },
+      { aiRuntime: concRuntime }
+    );
+    await concStarted;
+
+    const concRejectedOpId = 'op-conc-rejected-1';
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: concRejectedOpId },
+        { aiRuntime: concRuntime }
+      )
+    ).rejects.toMatchObject({ code: 'AI_CONCURRENCY_LIMIT_EXCEEDED', status: 429 });
+
+    const rejectedLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select('id')
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', concRejectedOpId)
+        .execute()
+    );
+    expect(rejectedLedger).toEqual([]);
+
+    const rejectedAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', concRejectedOpId)
+        .executeTakeFirst()
+    );
+    expect(rejectedAudit).toEqual({
+      action: 'ai.concurrency_limited',
+      status: 'blocked',
+    });
+
+    releaseConc();
+    await concHold;
+
+    // 11. All emitted Retraced outbox rows and all AI audit action names map cleanly via retraced-publisher
+    const expectedAiActions = [
+      'ai.classification_disabled',
+      'ai.budget_exceeded',
+      'ai.egress_blocked',
+      'ai.classification_failed',
+      'ai.concurrency_limited',
+      'ai.suggestion_discarded_stale',
+      'ai.classification_suggested',
+      'ai.classification_auto_applied',
+      'ai.classification_suggestion_accepted',
+      'ai.classification_suggestion_rejected',
+      'file.classification_updated',
+    ];
+    for (const action of expectedAiActions) {
+      expect(resolveRetracedCrud(action), `missing Retraced CRUD mapping for ${action}`).toBeDefined();
+    }
+
+    const retracedRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('outbox_events')
+        .selectAll()
+        .where('tenant_id', '=', tenantA)
+        .where('sink', '=', 'retraced')
+        .execute()
+    );
+    expect(retracedRows.length).toBeGreaterThanOrEqual(8);
+    for (const row of retracedRows) {
+      const built = buildRetracedEventPayload(row);
+      expect(built.ok, `failed to build Retraced payload for ${row.event_type}`).toBe(true);
+    }
   });
 });

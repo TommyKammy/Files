@@ -147,6 +147,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'upload':
     case 'uploaded':
     case 'attachment_uploaded':
+    case 'classification_suggested':
       return 'c';
     case 'read':
     case 'view':
@@ -176,6 +177,15 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'approved':
     case 'decide':
     case 'decided':
+    case 'classification_disabled':
+    case 'budget_exceeded':
+    case 'egress_blocked':
+    case 'classification_failed':
+    case 'concurrency_limited':
+    case 'classification_auto_applied':
+    case 'classification_suggestion_accepted':
+    case 'classification_suggestion_rejected':
+    case 'classification_updated':
       return 'u';
     case 'delete':
     case 'deleted':
@@ -186,6 +196,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'cancel':
     case 'canceled':
     case 'cancelled':
+    case 'suggestion_discarded_stale':
       return 'd';
     default:
       return undefined;
