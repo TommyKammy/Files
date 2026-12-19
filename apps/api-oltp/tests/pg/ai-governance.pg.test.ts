@@ -848,5 +848,144 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
       body: JSON.stringify({ decision: 'reject' }),
     });
     expect(decideDelAncestorReject.status).toBe(404);
+
+    // 5. sync_changes published for all 3 classification version-increment paths (manual, auto-apply, accept)
+    const syncRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['entity_type', 'entity_id', 'action', 'payload_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('entity_id', 'in', [unsetFileId, autoApplyFileId, acceptFileId])
+        .orderBy('seq', 'asc')
+        .execute()
+    );
+    expect(syncRows).toEqual(
+      expect.arrayContaining([
+        {
+          entity_type: 'file',
+          entity_id: unsetFileId,
+          action: 'file.updated',
+          payload_json: { version: '3', reason: 'classification', classification: 'internal' },
+        },
+        {
+          entity_type: 'file',
+          entity_id: autoApplyFileId,
+          action: 'file.updated',
+          payload_json: { version: '2', reason: 'classification', classification: 'confidential' },
+        },
+        {
+          entity_type: 'file',
+          entity_id: acceptFileId,
+          action: 'file.updated',
+          payload_json: { version: '2', reason: 'classification', classification: 'internal' },
+        },
+      ])
+    );
+
+    // 6. Classification context uses file uploader's email (created_by), not requesting editor's email
+    const editorA = `u-editor-${crypto.randomUUID().slice(0, 8)}`;
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: editorA,
+          tenant_id: tenantA,
+          email: 'editor@aigov.test',
+          display_name: 'Editor A',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-ed-${crypto.randomUUID().slice(0, 8)}`,
+          tenant_id: tenantA,
+          target_type: 'file',
+          target_id: acceptFileId,
+          grantee_type: 'user',
+          grantee_id: editorA,
+          role: 'editor',
+          granted_by: ownerA,
+        })
+        .execute();
+    });
+
+    const capturedBodies: string[] = [];
+    const capturingRuntime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async (_url: string | URL, init?: RequestInit) => {
+        capturedBodies.push(String(init?.body ?? ''));
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    suggestedLabel: 'internal',
+                    confidence: 0.6,
+                    reason: 'provenance check',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch
+    );
+
+    await classifyFileWithAiGuard(
+      dbHandle.db,
+      {
+        id: editorA,
+        tenantId: tenantA,
+        email: 'editor@aigov.test',
+        role: 'member',
+        userType: 'member',
+        status: 'active',
+      },
+      { fileId: acceptFileId, operationId: 'op-uploader-provenance-1' },
+      { aiRuntime: capturingRuntime }
+    );
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toContain('owner@aigov.test');
+    expect(capturedBodies[0]).not.toContain('editor@aigov.test');
+
+    // 7. stale_discarded ledger entries count against ai_daily_request_budget
+    const counts = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const nonStale = await tx
+        .selectFrom('ai_usage_ledger')
+        .select((eb) => eb.fn.countAll<string>().as('cnt'))
+        .where('tenant_id', '=', tenantA)
+        .where('outcome', 'in', ['pending', 'allowed', 'failed'])
+        .executeTakeFirstOrThrow();
+      const totalWithStale = await tx
+        .selectFrom('ai_usage_ledger')
+        .select((eb) => eb.fn.countAll<string>().as('cnt'))
+        .where('tenant_id', '=', tenantA)
+        .where('outcome', 'in', ['pending', 'allowed', 'failed', 'stale_discarded'])
+        .executeTakeFirstOrThrow();
+      await tx
+        .updateTable('tenant_policies')
+        .set({ ai_daily_request_budget: Number(totalWithStale.cnt) })
+        .where('tenant_id', '=', tenantA)
+        .execute();
+      return {
+        nonStale: Number(nonStale.cnt),
+        totalWithStale: Number(totalWithStale.cnt),
+      };
+    });
+    expect(counts.totalWithStale).toBeGreaterThan(counts.nonStale);
+
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: 'op-budget-includes-stale-1' },
+        { aiRuntime: makeLocalRuntime('internal', 0.6) }
+      )
+    ).rejects.toMatchObject({ code: 'AI_BUDGET_EXCEEDED', status: 429 });
   });
 });

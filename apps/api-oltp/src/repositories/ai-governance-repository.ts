@@ -34,6 +34,7 @@ import {
 } from './authorization-repository.js';
 import { carryForwardFileObjectMappingInTx } from './draflow-governance-repository.js';
 import { OltpDomainError } from './folder-repository.js';
+import { lockTenantSyncFeed } from './sync-repository.js';
 
 export interface AiGovernanceDeps {
   boss?: PgBoss;
@@ -399,6 +400,7 @@ export async function classifyFileWithAiGuard(
         'upload_state',
         'classification',
         'version',
+        'created_by',
         'deleted_at',
       ])
       .where('tenant_id', '=', activeUser.tenantId)
@@ -466,7 +468,7 @@ export async function classifyFileWithAiGuard(
       .select((eb) => eb.fn.countAll<string>().as('cnt'))
       .where('tenant_id', '=', activeUser.tenantId)
       .where('created_at', '>=', dayStart)
-      .where('outcome', 'in', ['pending', 'allowed', 'failed'])
+      .where('outcome', 'in', ['pending', 'allowed', 'failed', 'stale_discarded'])
       .executeTakeFirstOrThrow();
     if (Number(usageRes.cnt) >= tenantPolicy.dailyRequestBudget) {
       await recordAiAuditAndOutboxInTx(tx, deps, {
@@ -570,6 +572,13 @@ export async function classifyFileWithAiGuard(
       })
       .execute();
 
+    const uploaderRow = await tx
+      .selectFrom('users')
+      .select('email')
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('id', '=', fileRow.created_by)
+      .executeTakeFirst();
+
     return {
       kind: 'proceed',
       ledgerId,
@@ -585,7 +594,7 @@ export async function classifyFileWithAiGuard(
         mimeType: fileRow.mime_type,
         sizeBytes: Number(fileRow.size_bytes),
         folderPath: ancestor.folderPath,
-        uploaderEmail: activeUser.email,
+        uploaderEmail: uploaderRow?.email ?? 'unknown',
         excerpt: includesExcerpt ? input.excerpt! : null,
       },
     };
@@ -871,6 +880,23 @@ export async function classifyFileWithAiGuard(
           .where('id', '=', activeNow.tenantId)
           .execute();
       }
+
+      await lockTenantSyncFeed(tx, activeNow.tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: activeNow.tenantId,
+          entity_type: 'file',
+          entity_id: fileNow.id,
+          folder_id: fileNow.folder_id,
+          action: 'file.updated',
+          payload_json: {
+            version: updatedFile.version,
+            reason: 'classification',
+            classification: autoEval.effectiveSuggestedLabel,
+          },
+        })
+        .execute();
     }
 
     await recordAiAuditAndOutboxInTx(tx, deps, {
@@ -1038,6 +1064,23 @@ export async function decideAiClassificationSuggestion(
           .where('id', '=', activeUser.tenantId)
           .execute();
       }
+
+      await lockTenantSyncFeed(tx, activeUser.tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: activeUser.tenantId,
+          entity_type: 'file',
+          entity_id: fileRow.id,
+          folder_id: fileRow.folder_id,
+          action: 'file.updated',
+          payload_json: {
+            version: updatedFile.version,
+            reason: 'classification',
+            classification: suggestion.suggested_label,
+          },
+        })
+        .execute();
     }
 
     await tx
@@ -1182,6 +1225,23 @@ export async function manualClassifyFile(
         .where('id', '=', activeUser.tenantId)
         .execute();
     }
+
+    await lockTenantSyncFeed(tx, activeUser.tenantId);
+    await tx
+      .insertInto('sync_changes')
+      .values({
+        tenant_id: activeUser.tenantId,
+        entity_type: 'file',
+        entity_id: fileRow.id,
+        folder_id: fileRow.folder_id,
+        action: 'file.updated',
+        payload_json: {
+          version: updated.version,
+          reason: 'classification',
+          classification: updated.classification,
+        },
+      })
+      .execute();
 
     await recordAiAuditAndOutboxInTx(tx, deps, {
       tenantId: activeUser.tenantId,
