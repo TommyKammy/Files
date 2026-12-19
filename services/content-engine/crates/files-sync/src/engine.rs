@@ -428,8 +428,52 @@ async fn apply_remote_upsert(
     if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
         if old_rel != safe_rel {
             let old_entry = manifest.files.get(&old_rel).cloned();
-            let old_abs = resolve_safe_local_path(root_real, &old_rel)?;
+            let old_abs = match resolve_safe_local_path(root_real, &old_rel) {
+                Ok(p) => p,
+                Err(SyncError::PathCollision(msg)) => {
+                    tracing::warn!(
+                        old_path = %old_rel,
+                        new_path = %safe_rel,
+                        detail = %msg,
+                        "old path obstructed during file relocation; preserving local entry and queuing retry"
+                    );
+                    manifest.pending_downloads.insert(
+                        file_id.to_string(),
+                        PendingDownload {
+                            file_id: file_id.to_string(),
+                            relative_path: safe_rel,
+                            version: version.to_string(),
+                            sha256: sha256.to_ascii_lowercase(),
+                            size_bytes,
+                        },
+                    );
+                    save_manifest(root_real, manifest)?;
+                    summary.conflicts += 1;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
             if old_abs.exists() {
+                if old_abs.is_dir() {
+                    tracing::warn!(
+                        old_path = %old_rel,
+                        new_path = %safe_rel,
+                        "obstructing directory at old path during file relocation; preserving directory and queuing retry"
+                    );
+                    manifest.pending_downloads.insert(
+                        file_id.to_string(),
+                        PendingDownload {
+                            file_id: file_id.to_string(),
+                            relative_path: safe_rel,
+                            version: version.to_string(),
+                            sha256: sha256.to_ascii_lowercase(),
+                            size_bytes,
+                        },
+                    );
+                    save_manifest(root_real, manifest)?;
+                    summary.conflicts += 1;
+                    return Ok(());
+                }
                 let old_abs_clone = old_abs.clone();
                 let (old_local_sha, _) =
                     tokio::task::spawn_blocking(move || sha256_file_hex(&old_abs_clone))
@@ -563,15 +607,27 @@ async fn apply_remote_upsert(
             let boot = fetch_all_bootstrap_pages(client, config, root_real, manifest).await?;
             let still_visible = boot.entries.iter().any(|e| e.file_id == file_id);
             if !still_visible {
+                let mut had_purge_failure = false;
                 if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
-                    if remove_local_tracked_file(root_real, &old_rel)? {
-                        summary.deleted_local += 1;
+                    let (purged_count, purge_err) =
+                        purge_tracked_paths(root_real, manifest, vec![old_rel]);
+                    summary.deleted_local += purged_count;
+                    if let Some(err) = purge_err {
+                        tracing::warn!(
+                            file_id = %file_id,
+                            error = %err,
+                            "failed to purge revoked file after 403 refresh; retaining entry and scheduling bootstrap retry"
+                        );
+                        had_purge_failure = true;
                     }
-                    manifest.files.remove(&old_rel);
                 } else if remove_local_tracked_file(root_real, &safe_rel)? {
                     summary.deleted_local += 1;
                 }
                 manifest.pending_downloads.remove(file_id);
+                if had_purge_failure {
+                    manifest.cursor_seq = 0;
+                    manifest.authz_epoch = None;
+                }
                 save_manifest(root_real, manifest)?;
                 return Ok(());
             }
@@ -622,10 +678,13 @@ fn paths_collide_in_tree(a: &str, b: &str) -> bool {
 }
 
 fn has_pending_path_shape_collision(manifest: &SyncManifest, relative_path: &str) -> bool {
-    manifest
-        .pending_downloads
-        .values()
-        .any(|p| paths_collide_in_tree(&p.relative_path, relative_path))
+    manifest.pending_downloads.values().any(|p| {
+        if paths_collide_in_tree(&p.relative_path, relative_path) {
+            return true;
+        }
+        find_manifest_key_by_file_id(manifest, &p.file_id)
+            .is_some_and(|old_rel| paths_collide_in_tree(&old_rel, relative_path))
+    })
 }
 
 pub async fn run_sync_once(

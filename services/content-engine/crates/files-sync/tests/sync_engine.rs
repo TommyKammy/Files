@@ -1549,3 +1549,83 @@ async fn chunk_transfers_stop_scheduling_after_first_worker_error() {
     assert!(!up_err.to_string().is_empty());
     assert_eq!(state.lock().unwrap().upload_chunk_requests, 1);
 }
+
+#[tokio::test]
+async fn moved_file_with_obstructed_old_path_directory_preserves_dir_and_continues() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("old/doc.txt", b"original-doc".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("other.txt", b"initial-other".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // Replace local old/doc.txt with a directory containing a user file.
+    fs::remove_file(dir.path().join("old/doc.txt")).unwrap();
+    fs::create_dir_all(dir.path().join("old/doc.txt")).unwrap();
+    fs::write(dir.path().join("old/doc.txt/keep.txt"), b"preserve-old-dir").unwrap();
+
+    // Move old/doc.txt -> new/doc.txt on the server, update other.txt, and bump epoch.
+    {
+        let mut s = state.lock().unwrap();
+        let mut moved = s.files.remove("old/doc.txt").unwrap();
+        moved.relative_path = "new/doc.txt".to_string();
+        moved.version += 1;
+        s.files.insert("new/doc.txt".to_string(), moved);
+        s.put_file("other.txt", b"updated".to_vec());
+        s.authz_epoch = "epoch-2".to_string();
+    }
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert!(s2.conflicts >= 1);
+    assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"updated");
+    assert_eq!(
+        fs::read(dir.path().join("old/doc.txt/keep.txt")).unwrap(),
+        b"preserve-old-dir"
+    );
+    let manifest_bytes = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert!(manifest_json["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("old/doc.txt"));
+    assert!(manifest_json["pendingDownloads"]
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v["relativePath"] == "new/doc.txt"));
+
+    // Once the obstructing directory is removed, the next cycle completes the relocation.
+    fs::remove_dir_all(dir.path().join("old/doc.txt")).unwrap();
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.downloaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("new/doc.txt")).unwrap(),
+        b"original-doc"
+    );
+    let manifest_bytes2 = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json2: serde_json::Value = serde_json::from_slice(&manifest_bytes2).unwrap();
+    assert!(!manifest_json2["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("old/doc.txt"));
+    assert!(manifest_json2["files"]
+        .as_object()
+        .unwrap()
+        .contains_key("new/doc.txt"));
+    assert!(manifest_json2["pendingDownloads"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+}
