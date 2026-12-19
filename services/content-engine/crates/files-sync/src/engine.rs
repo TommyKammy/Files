@@ -55,8 +55,14 @@ struct ScannedFile {
     abs_path: PathBuf,
 }
 
-fn scan_local_files_blocking(root_real: &Path) -> Result<Vec<ScannedFile>, SyncError> {
+struct ScannedRoot {
+    files: Vec<ScannedFile>,
+    skipped_unsupported: usize,
+}
+
+fn scan_local_files_blocking(root_real: &Path) -> Result<ScannedRoot, SyncError> {
     let mut out = Vec::new();
+    let mut skipped_unsupported = 0usize;
     let mut stack = vec![(root_real.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let entries = fs::read_dir(&dir)
@@ -65,19 +71,25 @@ fn scan_local_files_blocking(root_real: &Path) -> Result<Vec<ScannedFile>, SyncE
             let entry =
                 entry.map_err(|e| SyncError::Io(format!("failed to read dir entry: {e}")))?;
             let name_os = entry.file_name();
-            let name = name_os.to_str().ok_or_else(|| {
-                SyncError::InvalidInput("non-UTF8 filename in sync root".to_string())
-            })?;
-            if is_reserved_name(name) {
-                continue;
-            }
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| SyncError::Io(format!("failed to stat local entry: {e}")))?;
             if meta.file_type().is_symlink() {
                 return Err(SyncError::InvalidInput(format!(
-                    "symlink disallowed in sync root: {name}"
+                    "symlink disallowed in sync root: {}",
+                    name_os.to_string_lossy()
                 )));
+            }
+            let Some(name) = name_os.to_str() else {
+                tracing::warn!(
+                    entry = %name_os.to_string_lossy(),
+                    "skipping local entry with non-UTF8 filename; continuing sync"
+                );
+                skipped_unsupported += 1;
+                continue;
+            };
+            if is_reserved_name(name) {
+                continue;
             }
             let rel = if prefix.is_empty() {
                 name.to_string()
@@ -85,19 +97,40 @@ fn scan_local_files_blocking(root_real: &Path) -> Result<Vec<ScannedFile>, SyncE
                 format!("{prefix}/{name}")
             };
             if meta.is_dir() {
-                validate_relative_path(&rel)?;
-                stack.push((path, rel));
+                match validate_relative_path(&rel) {
+                    Ok(safe_rel) => stack.push((path, safe_rel)),
+                    Err(err) => {
+                        tracing::warn!(
+                            relative_path = %rel,
+                            detail = %err,
+                            "skipping unsupported local directory subtree; continuing sync"
+                        );
+                        skipped_unsupported += 1;
+                    }
+                }
             } else if meta.is_file() {
-                let safe_rel = validate_relative_path(&rel)?;
-                out.push(ScannedFile {
-                    relative_path: safe_rel,
-                    abs_path: path,
-                });
+                match validate_relative_path(&rel) {
+                    Ok(safe_rel) => out.push(ScannedFile {
+                        relative_path: safe_rel,
+                        abs_path: path,
+                    }),
+                    Err(err) => {
+                        tracing::warn!(
+                            relative_path = %rel,
+                            detail = %err,
+                            "skipping unsupported local filename; continuing sync"
+                        );
+                        skipped_unsupported += 1;
+                    }
+                }
             }
         }
     }
     out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(out)
+    Ok(ScannedRoot {
+        files: out,
+        skipped_unsupported,
+    })
 }
 
 fn preserve_conflict_copy(
@@ -1652,10 +1685,12 @@ pub async fn run_sync_once_with_shutdown(
     check_shutdown(&shutdown_rx)?;
     // Scan local files and upload new/modified files.
     let root_for_scan = root_real.clone();
-    let local_files =
+    let scanned_root =
         tokio::task::spawn_blocking(move || scan_local_files_blocking(&root_for_scan))
             .await
             .map_err(|e| SyncError::Protocol(format!("scan task panicked: {e}")))??;
+    summary.skipped += scanned_root.skipped_unsupported;
+    let local_files = scanned_root.files;
     if !manifest.generated_conflict_copies.is_empty() {
         let present_local: HashSet<&str> = local_files
             .iter()

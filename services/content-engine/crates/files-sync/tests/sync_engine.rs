@@ -2593,3 +2593,42 @@ async fn oversized_local_file_is_skipped_without_blocking_other_uploads() {
         Some(&b"normal-upload"[..])
     );
 }
+
+#[tokio::test]
+async fn unsupported_local_paths_and_deep_subtrees_are_skipped_without_blocking_uploads() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+
+    // Create an OS-valid filename with trailing whitespace (rejected by sync protocol).
+    let trailing_space = dir.path().join("draft .txt ");
+    fs::write(&trailing_space, b"unsupported-space").unwrap();
+
+    // Create a 17-segment directory tree exceeding MAX_SYNC_PATH_DEPTH (16).
+    let mut deep_dir = dir.path().to_path_buf();
+    for i in 1..=17 {
+        deep_dir.push(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep_dir).unwrap();
+    fs::write(deep_dir.join("deep.txt"), b"too-deep").unwrap();
+
+    // Supported file must still upload cleanly.
+    fs::write(dir.path().join("ok.txt"), b"supported-upload").unwrap();
+
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+    let summary = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(summary.uploaded, 1);
+    assert!(summary.skipped >= 2);
+    assert!(trailing_space.exists());
+    assert!(deep_dir.join("deep.txt").exists());
+    let s = state.lock().unwrap();
+    assert_eq!(s.files.len(), 1);
+    assert_eq!(
+        s.files.get("ok.txt").map(|f| f.bytes.as_slice()),
+        Some(&b"supported-upload"[..])
+    );
+}
