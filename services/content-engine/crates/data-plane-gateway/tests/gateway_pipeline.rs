@@ -341,3 +341,195 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn rejects_truncated_pdf_extraction_under_required_inspection() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+
+    // Exceed DlpLimits::default().max_scan_bytes (4 MiB) so extract_text sets truncated=true
+    let chunk = "A".repeat(1000);
+    let mut stream = String::with_capacity(4_300_000);
+    stream.push_str("BT /F1 12 Tf 72 720 Td\n");
+    for _ in 0..4_250 {
+        stream.push('(');
+        stream.push_str(&chunk);
+        stream.push_str(") Tj\n");
+    }
+    stream.push_str("ET\n");
+    let objs = vec![
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+        "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+        format!(
+            "4 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
+            stream.len()
+        ),
+        "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+    ];
+    let mut big_pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for obj in &objs {
+        offsets.push(big_pdf.len());
+        big_pdf.extend_from_slice(obj.as_bytes());
+    }
+    let xref_offset = big_pdf.len();
+    big_pdf
+        .extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for off in &offsets[1..] {
+        big_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    big_pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    std::fs::write(dir.path().join("t1/big.pdf"), &big_pdf).unwrap();
+
+    let mut map = HashMap::new();
+    map.insert(
+        "f-big-pdf".to_string(),
+        Ok(ReauthzDecision {
+            allowed: true,
+            tenant_id: "tenant-1".to_string(),
+            file_id: "f-big-pdf".to_string(),
+            file_version: "1".to_string(),
+            file_name: "big.pdf".to_string(),
+            mime_type: "application/pdf".to_string(),
+            classification: ClassificationLabel::Confidential,
+            object_key: "t1/big.pdf".to_string(),
+            expected_sha256: sha256_hex(&big_pdf),
+            expected_size_bytes: big_pdf.len() as u64,
+            inspection_profile: InspectionProfile::Required,
+            dlp_rules: vec![DlpRuleSpec {
+                rule_id: "builtin-cc".to_string(),
+                rule_name: "Credit Card".to_string(),
+                pattern_type: DlpPatternType::BuiltinCreditCard,
+                custom_pattern: None,
+                action: DlpAction::EscalateConfidential,
+            }],
+            watermark_required: false,
+            watermark_text: None,
+        }),
+    );
+
+    let app = build_gateway_router(GatewayState {
+        ticket_secret: Arc::new(TEST_SECRET.to_vec()),
+        max_object_bytes: 16 * 1024 * 1024,
+        reauthz: Arc::new(MockReauthz {
+            responses: Mutex::new(map),
+        }),
+        object_store: Arc::new(FsObjectStore::new(dir.path()).unwrap()),
+        concurrency: Arc::new(Semaphore::new(4)),
+    });
+
+    let ticket = make_ticket("f-big-pdf", DeliveryIntent::Download, 60);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/delivery/{ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body_text.contains("INSPECTION_REQUIRED_FAILED"));
+}
+
+#[tokio::test]
+async fn retains_concurrency_permit_until_response_body_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("t1")).unwrap();
+    let payload = b"hello permit-held response";
+    std::fs::write(dir.path().join("t1/p.txt"), payload).unwrap();
+
+    let decision = ReauthzDecision {
+        allowed: true,
+        tenant_id: "tenant-1".to_string(),
+        file_id: "f-permit".to_string(),
+        file_version: "1".to_string(),
+        file_name: "p.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        classification: ClassificationLabel::Internal,
+        object_key: "t1/p.txt".to_string(),
+        expected_sha256: sha256_hex(payload),
+        expected_size_bytes: payload.len() as u64,
+        inspection_profile: InspectionProfile::NotRequired,
+        dlp_rules: vec![],
+        watermark_required: false,
+        watermark_text: None,
+    };
+
+    struct RepeatReauthz(ReauthzDecision);
+    impl ReauthzClient for RepeatReauthz {
+        fn reauthorize<'a>(
+            &'a self,
+            _req: &'a ReauthzRequest,
+        ) -> BoxReauthzFuture<'a, Result<ReauthzDecision, ReauthzError>> {
+            let out = self.0.clone();
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    let app = build_gateway_router(GatewayState {
+        ticket_secret: Arc::new(TEST_SECRET.to_vec()),
+        max_object_bytes: 1024 * 1024,
+        reauthz: Arc::new(RepeatReauthz(decision)),
+        object_store: Arc::new(FsObjectStore::new(dir.path()).unwrap()),
+        concurrency: Arc::new(Semaphore::new(1)),
+    });
+
+    let ticket = make_ticket("f-permit", DeliveryIntent::Download, 60);
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/delivery/{ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    // While resp1's body is still alive (not drained/dropped), permit must remain held.
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/delivery/{ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Collecting and dropping resp1 releases the underlying Bytes owner and permit.
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body1.as_ref(), payload);
+    drop(body1);
+
+    let resp3 = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/delivery/{ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+}

@@ -143,7 +143,7 @@ async fn handle_health() -> Json<GatewayHealthResponse> {
 
 async fn execute_delivery(state: GatewayState, headers: HeaderMap, raw_ticket: String) -> Response {
     let corr_id = resolve_corr_id(&headers);
-    let Ok(_permit) = state.concurrency.clone().try_acquire_owned() else {
+    let Ok(permit) = state.concurrency.clone().try_acquire_owned() else {
         return error_into_response(
             DeliveryError {
                 status: 429,
@@ -205,12 +205,28 @@ async fn execute_delivery(state: GatewayState, headers: HeaderMap, raw_ticket: S
                         "false"
                     },
                 )
-                .body(Body::from(delivered.bytes))
+                .body(Body::from(axum::body::Bytes::from_owner(
+                    PermitOwnedBytes {
+                        bytes: delivered.bytes,
+                        _permit: permit,
+                    },
+                )))
                 .expect("valid delivery response");
             resp.headers_mut().remove(header::SERVER);
             resp
         }
         Err(err) => error_into_response(err, corr_id),
+    }
+}
+
+struct PermitOwnedBytes {
+    bytes: Vec<u8>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for PermitOwnedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 

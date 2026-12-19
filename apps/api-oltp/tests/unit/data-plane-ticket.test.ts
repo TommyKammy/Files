@@ -75,8 +75,9 @@ describe('Data plane delivery ticket signing, verification & telemetry routes', 
       '/v1/oltp/internal/delivery/reauthorize'
     );
 
-    const expected: Array<[string, 'c' | 'r']> = [
+    const expected: Array<[string, 'c' | 'r' | 'u']> = [
       ['delivery.ticket.issued', 'c'],
+      ['delivery.reauthz.approved', 'u'],
       ['file.download', 'r'],
       ['file.viewed', 'r'],
     ];

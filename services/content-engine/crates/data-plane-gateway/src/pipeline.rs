@@ -221,6 +221,12 @@ pub async fn deliver_authorized_object(
                         Some(&cancel_worker),
                     )
                     .map_err(|e| format!("extract failed: {e}"))?;
+                    if profile == InspectionProfile::Required && extracted.truncated {
+                        return Err(
+                            "extracted text truncated; refusing incomplete required inspection"
+                                .to_string(),
+                        );
+                    }
                     extracted.excerpt
                 } else {
                     return Err("unsupported format for DLP inspection".to_string());

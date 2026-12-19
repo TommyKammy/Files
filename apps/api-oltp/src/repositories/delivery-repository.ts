@@ -75,7 +75,7 @@ export interface ReauthzAllowedDecision {
 
 export interface ReauthzDeniedDecision {
   allowed: false;
-  status: 403 | 404 | 409;
+  status: 403 | 404 | 409 | 422;
   code: string;
   message: string;
 }
@@ -390,7 +390,7 @@ export async function reauthorizeDelivery(
 ): Promise<ReauthzAllowedDecision | ReauthzDeniedDecision> {
   const now = new Date();
   const deny = async (
-    status: 403 | 404 | 409,
+    status: 403 | 404 | 409 | 422,
     code: string,
     message: string,
     actorEmail?: string,
@@ -573,18 +573,26 @@ export async function reauthorizeDelivery(
     dlpRules.push(...buildBuiltinDlpRules());
     for (const rule of activeDlpRows) {
       const pattern = rule.pattern.trim();
-      if (pattern.length > 0 && pattern.length <= 120) {
-        dlpRules.push({
-          ruleId: rule.id,
-          ruleName: rule.name,
-          patternType: 'custom_regex',
-          customPattern: pattern,
-          action:
-            rule.action === 'block' || rule.action === 'quarantine'
-              ? 'escalate_confidential'
-              : 'alert',
-        });
+      const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
+      if (pattern.length === 0 || pattern.length > 120) {
+        if (isBlocking) {
+          return deny(
+            422,
+            'UNSUPPORTED_DLP_RULE',
+            'Active blocking DLP rule cannot be enforced by gateway',
+            user.email,
+            fileRow.classification
+          );
+        }
+        continue;
       }
+      dlpRules.push({
+        ruleId: rule.id,
+        ruleName: rule.name,
+        patternType: 'custom_regex',
+        customPattern: pattern,
+        action: isBlocking ? 'escalate_confidential' : 'alert',
+      });
     }
   }
 
@@ -603,7 +611,7 @@ export async function reauthorizeDelivery(
     user.id,
     fileRow.classification
   );
-  const eventType = input.intent === 'download' ? 'file.download' : 'file.viewed';
+  const eventType = 'delivery.reauthz.approved';
 
   await recordAuditLog(tx, {
     tenantId: input.tenantId,
@@ -637,7 +645,8 @@ export async function reauthorizeDelivery(
         fileId: input.fileId,
         fileVersion: String(fileRow.version),
         intent: input.intent,
-        status: 'allowed',
+        stage: 'pre_delivery_reauthz',
+        status: 'approved',
       },
     },
     boss,

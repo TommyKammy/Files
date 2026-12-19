@@ -506,9 +506,16 @@ describe.skipIf(!ADMIN_URL)(
               .selectAll()
               .where('tenant_id', '=', tenantA)
               .where('sink', '=', 'retraced')
-              .where('event_type', 'in', ['delivery.ticket.issued', 'file.download', 'file.viewed'])
+              .where('event_type', 'in', [
+                'delivery.ticket.issued',
+                'delivery.reauthz.approved',
+                'file.download',
+                'file.viewed',
+              ])
               .execute();
             expect(rows.length).toBeGreaterThanOrEqual(2);
+            expect(rows.some((r) => r.event_type === 'delivery.reauthz.approved')).toBe(true);
+            expect(rows.some((r) => r.event_type === 'file.download' || r.event_type === 'file.viewed')).toBe(false);
             for (const row of rows) {
               const built = buildRetracedEventPayload(row);
               expect(built.ok, row.event_type).toBe(true);
@@ -641,16 +648,25 @@ describe.skipIf(!ADMIN_URL)(
         expect(revokedPermResp.status).toBe(403);
         expect(await revokedPermResp.text()).toContain('FORBIDDEN');
 
-        // Verify all delivery outbox events build cleanly in Retraced with actorId preserved
+        // Verify all delivery outbox events distinguish pre-delivery reauthz from completed delivery
         await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
           const rows = await tx
             .selectFrom('outbox_events')
             .selectAll()
             .where('tenant_id', '=', tenantA)
             .where('sink', '=', 'retraced')
-            .where('event_type', 'in', ['delivery.ticket.issued', 'file.download', 'file.viewed'])
+            .where('event_type', 'in', [
+              'delivery.ticket.issued',
+              'delivery.reauthz.approved',
+              'file.download',
+              'file.viewed',
+            ])
             .execute();
           expect(rows.length).toBeGreaterThanOrEqual(3);
+          expect(rows.some((r) => r.event_type === 'delivery.reauthz.approved')).toBe(true);
+          expect(
+            rows.some((r) => r.event_type === 'file.download' || r.event_type === 'file.viewed')
+          ).toBe(false);
           for (const row of rows) {
             const built = buildRetracedEventPayload(row);
             expect(built.ok, row.event_type).toBe(true);
@@ -659,6 +675,37 @@ describe.skipIf(!ADMIN_URL)(
             }
           }
         });
+
+        // 8b. Active blocking DLP rule exceeding 120-char gateway limit fails closed (422 UNSUPPORTED_DLP_RULE)
+        const overlongRuleId = crypto.randomUUID();
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .insertInto('dlp_rules')
+            .values({
+              id: overlongRuleId,
+              tenant_id: tenantA,
+              name: 'Overlong blocking pattern',
+              pattern: 'x'.repeat(150),
+              action: 'block',
+              severity: 'high',
+              enabled: true,
+              owner_id: ownerA,
+              deleted_at: null,
+            })
+            .execute();
+        });
+        try {
+          const tOwner = await issueTicket(ownerA, cleanPdfId, 'download');
+          const blockedRuleResp = await fetch(tOwner.gatewayUrl, {
+            headers: { Authorization: `Bearer ${tOwner.ticket}` },
+          });
+          expect(blockedRuleResp.status).toBe(422);
+          expect(await blockedRuleResp.text()).toContain('UNSUPPORTED_DLP_RULE');
+        } finally {
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            await tx.deleteFrom('dlp_rules').where('id', '=', overlongRuleId).execute();
+          });
+        }
 
         // 9. AC-19: Shut down Control Plane -> Rust Gateway fails closed with 503 REAUTHZ_UNAVAILABLE
         await new Promise<void>((resolve) => cpServer.close(() => resolve()));

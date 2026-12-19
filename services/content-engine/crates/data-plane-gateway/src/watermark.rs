@@ -280,7 +280,11 @@ fn is_page_dict(dict: &str) -> bool {
     false
 }
 
-fn rewrite_page_dict(dict_inner: &str, font_obj_id: u32, stream_obj_id: u32) -> String {
+fn rewrite_page_dict(
+    dict_inner: &str,
+    font_obj_id: u32,
+    stream_obj_id: u32,
+) -> Result<String, WatermarkError> {
     let mut out = String::with_capacity(dict_inner.len() + 128);
     let mut i = 0usize;
     let bytes = dict_inner.as_bytes();
@@ -336,12 +340,15 @@ fn rewrite_page_dict(dict_inner: &str, font_obj_id: u32, stream_obj_id: u32) -> 
                 if let Some(end_pos) = find_matching_dict_end(bytes, j) {
                     has_resources = true;
                     let res_inner = dict_inner[j + 2..end_pos].trim();
-                    let updated_res = inject_font_into_resources(res_inner, font_obj_id);
+                    let updated_res = inject_font_into_resources(res_inner, font_obj_id)?;
                     out.push_str(&format!("/Resources << {updated_res} >>"));
                     i = end_pos + 2;
                     continue;
                 }
             }
+            // Fail closed on indirect (`/Resources n 0 R`) or malformed resources
+            // so we never duplicate `/Resources` or drop existing page resources.
+            return Err(WatermarkError::UnsupportedPdfStructure);
         }
 
         out.push(bytes[i] as char);
@@ -352,14 +359,14 @@ fn rewrite_page_dict(dict_inner: &str, font_obj_id: u32, stream_obj_id: u32) -> 
         out.push_str(&format!(" /Contents [{stream_obj_id} 0 R]"));
     }
     if !has_resources {
-        out.push_str(&format!(
-            " /Resources << /Font << /FWM {font_obj_id} 0 R >> >>"
-        ));
+        // Fail closed when `/Resources` is absent on the page dict (e.g. inherited
+        // from a parent `/Pages` node) so existing inherited resources are not shadowed.
+        return Err(WatermarkError::UnsupportedPdfStructure);
     }
-    out
+    Ok(out)
 }
 
-fn inject_font_into_resources(res_inner: &str, font_obj_id: u32) -> String {
+fn inject_font_into_resources(res_inner: &str, font_obj_id: u32) -> Result<String, WatermarkError> {
     let bytes = res_inner.as_bytes();
     let mut i = 0usize;
     let mut out = String::with_capacity(res_inner.len() + 64);
@@ -386,6 +393,9 @@ fn inject_font_into_resources(res_inner: &str, font_obj_id: u32) -> String {
                     continue;
                 }
             }
+            // Fail closed on indirect (`/Font n 0 R`) or malformed font dictionaries
+            // so we never duplicate `/Font` inside `/Resources`.
+            return Err(WatermarkError::UnsupportedPdfStructure);
         }
         out.push(bytes[i] as char);
         i += 1;
@@ -394,7 +404,7 @@ fn inject_font_into_resources(res_inner: &str, font_obj_id: u32) -> String {
     if !injected {
         out.push_str(&format!(" /Font << /FWM {font_obj_id} 0 R >>"));
     }
-    out
+    Ok(out)
 }
 
 fn apply_pdf_incremental_watermark(
@@ -456,7 +466,7 @@ fn apply_pdf_incremental_watermark(
         dedup_pages.insert(page.obj_num, page);
     }
     for page in dedup_pages.values() {
-        let updated_inner = rewrite_page_dict(&page.dict_inner, font_obj_id, stream_obj_id);
+        let updated_inner = rewrite_page_dict(&page.dict_inner, font_obj_id, stream_obj_id)?;
         entries.push((page.obj_num, page.gen_num, out.len()));
         let page_obj = format!(
             "{} {} obj\n<< {} >>\nendobj\n",
@@ -576,6 +586,70 @@ mod tests {
         assert_eq!(
             apply_dynamic_watermark(b"\x01\x02\x03", "application/octet-stream", "u@test"),
             Err(WatermarkError::UnsupportedMediaType)
+        );
+    }
+
+    fn build_pdf_with_page_dict(page_dict_body: &str) -> Vec<u8> {
+        let stream = b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET\n";
+        let objs = vec![
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!("3 0 obj\n<< {page_dict_body} >>\nendobj\n"),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream.len(),
+                String::from_utf8_lossy(stream)
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            "6 0 obj\n<< /Font << /F1 5 0 R >> >>\nendobj\n".to_string(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for obj in &objs {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj.as_bytes());
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn rejects_indirect_and_inherited_page_resources() {
+        let indirect_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources 6 0 R",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&indirect_pdf, "application/pdf", "u@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        let inherited_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&inherited_pdf, "application/pdf", "u@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
+
+        let indirect_font_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font 7 0 R >>",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&indirect_font_pdf, "application/pdf", "u@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
         );
     }
 }
