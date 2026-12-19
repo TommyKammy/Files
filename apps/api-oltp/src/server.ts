@@ -17,6 +17,7 @@ import {
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
 import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
 import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
+import { createAiModelRuntimeFromEnv } from './domain/ai-egress-guard.js';
 import { createSyncContentInspectorFromEnv } from './repositories/sync-content-inspector.js';
 import { createOltpObjectStoresFromEnv } from './repositories/s3-object-store.js';
 
@@ -239,6 +240,7 @@ export async function startServer(): Promise<void> {
   const dataPlane = createDataPlaneConfigFromEnv();
   const objectStores = createOltpObjectStoresFromEnv();
   const syncContentInspector = createSyncContentInspectorFromEnv();
+  const aiRuntime = createAiModelRuntimeFromEnv();
   const app = createOltpApp({
     db: dbHandle.db,
     boss,
@@ -249,6 +251,7 @@ export async function startServer(): Promise<void> {
     noteAttachmentStore: objectStores?.noteAttachmentStore,
     syncObjectStore: objectStores?.syncObjectStore,
     syncContentInspector,
+    aiRuntime,
   });
   const server = serve(
     {

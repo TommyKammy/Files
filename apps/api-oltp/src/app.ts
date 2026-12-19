@@ -106,6 +106,12 @@ import {
   submitTimelineComment,
   type TimelineItemType,
 } from './repositories/timeline-repository.js';
+import type { AiModelRuntime } from './domain/ai-egress-guard.js';
+import {
+  classifyFileWithAiGuard,
+  decideAiClassificationSuggestion,
+  manualClassifyFile,
+} from './repositories/ai-governance-repository.js';
 import type { SyncObjectStore } from './repositories/sync-object-store.js';
 import {
   cleanupExpiredSyncUploadSessions,
@@ -155,6 +161,7 @@ export interface OltpAppOptions {
   };
   syncObjectStore?: SyncObjectStore;
   syncContentInspector?: SyncContentInspector;
+  aiRuntime?: AiModelRuntime;
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -306,6 +313,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     dataPlane,
     syncObjectStore,
     syncContentInspector,
+    aiRuntime,
   } = options;
 
   app.onError((err, c) => {
@@ -2703,6 +2711,148 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/files/:fileId/ai-classify', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const body = (await c.req.json().catch(() => null)) as {
+      operationId?: unknown;
+      excerpt?: unknown;
+      preferredRouteId?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const operationId =
+      typeof body.operationId === 'string' && body.operationId.trim().length > 0
+        ? body.operationId.trim()
+        : crypto.randomUUID();
+    if (body.excerpt !== undefined && body.excerpt !== null && typeof body.excerpt !== 'string') {
+      return c.json({ error: 'excerpt must be a string or null', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      body.preferredRouteId !== undefined &&
+      body.preferredRouteId !== null &&
+      typeof body.preferredRouteId !== 'string'
+    ) {
+      return c.json(
+        { error: 'preferredRouteId must be a string', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+
+    try {
+      const suggestion = await classifyFileWithAiGuard(
+        db,
+        user,
+        {
+          fileId,
+          operationId,
+          excerpt: typeof body.excerpt === 'string' ? body.excerpt : null,
+          preferredRouteId:
+            typeof body.preferredRouteId === 'string' ? body.preferredRouteId : undefined,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(suggestion, suggestion.replayed ? 200 : 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 429 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/ai/suggestions/:suggestionId/decide', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const suggestionId = c.req.param('suggestionId');
+    const body = (await c.req.json().catch(() => null)) as { decision?: unknown } | null;
+    if (!body || (body.decision !== 'accept' && body.decision !== 'reject')) {
+      return c.json(
+        { error: 'decision must be "accept" or "reject"', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    try {
+      const result = await decideAiClassificationSuggestion(
+        db,
+        user,
+        {
+          suggestionId,
+          decision: body.decision,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/v1/oltp/files/:fileId/classification', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    const body = (await c.req.json().catch(() => null)) as {
+      classification?: unknown;
+      expectedVersion?: unknown;
+    } | null;
+    if (
+      !body ||
+      typeof body.classification !== 'string' ||
+      !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+    ) {
+      return c.json(
+        {
+          error: 'classification must be unset, public, internal, or confidential',
+          code: 'INVALID_REQUEST',
+        },
+        400
+      );
+    }
+    const expectedVersion =
+      typeof body.expectedVersion === 'string' && body.expectedVersion.trim().length > 0
+        ? body.expectedVersion.trim()
+        : undefined;
+    try {
+      const updated = await manualClassifyFile(
+        db,
+        user,
+        {
+          fileId,
+          classification: body.classification as ClassificationLabel,
+          expectedVersion,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(updated, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
         );
       }
       throw err;
