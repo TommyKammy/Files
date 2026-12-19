@@ -72,9 +72,6 @@ function validateInternalToken(token: string): string {
 }
 
 const DOCUMENT_EXTENSIONS = ['.pdf', '.docx', '.xlsx', '.pptx'];
-// Reject lookaheads (`(?=`, `(?!`), lookbehinds (`(?<=`, `(?<!`), and backreferences (`\1`–`\9`)
-// while permitting Rust-supported named capture groups (`(?<name>...)`) and inline flags (`(?i)`).
-const UNSUPPORTED_RUST_REGEX_RE = /\(\?(?:[=!]|<[=!])|\\[1-9]/;
 
 function hasBinaryOrDocumentMagicOrExt(bytes: Uint8Array, fileName: string): boolean {
   const lowerName = fileName.trim().toLowerCase();
@@ -314,14 +311,12 @@ export function createContentEngineSyncInspector(
 
       for (const rule of input.dlpRules) {
         const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
-        // Validate against the Rust `regex` dialect safety guard only; do NOT reject valid
-        // Rust syntax (such as inline flags `(?i)secret`) via JavaScript's `new RegExp`.
-        // Full dialect validation happens authoritatively in Rust `/v1/dlp/scan`.
-        const validRegex =
-          rule.pattern.trim().length > 0 &&
-          rule.pattern.length <= 120 &&
-          !UNSUPPORTED_RUST_REGEX_RE.test(rule.pattern);
-        if (!validRegex) {
+        // Leave regex syntax validation authoritatively to Rust's `regex::RegexBuilder` in
+        // `/v1/dlp/scan` (which maps invalid syntax, lookarounds, backreferences, and size
+        // overflows to HTTP 400 -> `DLP_UNSUPPORTED_RULE`) so valid Rust patterns such as
+        // `(?i)secret`, `(?<s>secret)`, or `C:\\1` are never falsely rejected in JS.
+        const validBounds = rule.pattern.trim().length > 0 && rule.pattern.length <= 120;
+        if (!validBounds) {
           if (isBlocking) {
             return {
               allowed: false,

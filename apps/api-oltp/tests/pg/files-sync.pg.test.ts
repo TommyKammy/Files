@@ -1665,8 +1665,8 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       expect((err as { code?: string; status?: number }).status).toBe(400);
     }
 
-    // H-7: enforceDlpRuleUpdate requires sec_admin, rejects name > 128 and lookaround regex (409),
-    // accepts valid Rust inline-flag regex (?i)secret (200), and bumps authz_epoch atomically.
+    // H-7: enforceDlpRuleUpdate requires sec_admin, rejects name > 128 and pattern > 120 (409),
+    // accepts valid Rust regexes ((?i)secret, (?<s>secret), C:\\1) (200), and bumps authz_epoch atomically.
     const secAdmin = crypto.randomUUID();
     await adminPool.query(
       `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
@@ -1697,19 +1697,12 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       });
       expect(longNameRes.status).toBe(409);
 
-      const lookaroundRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
+      const longPatternRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: secAdminHeaders,
-        body: JSON.stringify({ pattern: '(?=abc)def' }),
+        body: JSON.stringify({ pattern: 'a'.repeat(121) }),
       });
-      expect(lookaroundRes.status).toBe(409);
-
-      const lookbehindRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
-        method: 'PATCH',
-        headers: secAdminHeaders,
-        body: JSON.stringify({ pattern: '(?<=abc)def' }),
-      });
-      expect(lookbehindRes.status).toBe(409);
+      expect(longPatternRes.status).toBe(409);
 
       const namedCaptureRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
@@ -1717,6 +1710,16 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         body: JSON.stringify({ pattern: '(?<s>secret)' }),
       });
       expect(namedCaptureRes.status).toBe(200);
+
+      const escapedBackslashRes = await fetch(
+        `${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`,
+        {
+          method: 'PATCH',
+          headers: secAdminHeaders,
+          body: JSON.stringify({ pattern: 'C:\\\\1' }),
+        }
+      );
+      expect(escapedBackslashRes.status).toBe(200);
 
       const validUpdateRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
@@ -1729,7 +1732,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
           await adminPool.query(`SELECT authz_epoch FROM tenants WHERE id = $1`, [tenantA])
         ).rows[0]?.authz_epoch
       );
-      expect(epochAfter).toBe(epochBefore + 2);
+      expect(epochAfter).toBe(epochBefore + 3);
     } finally {
       await adminPool.query(`DELETE FROM dlp_rules WHERE id = $1`, [ruleId]);
     }
@@ -1850,10 +1853,11 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       dlpRules: [
         { id: 'r-inline', name: 'Inline Flag', pattern: '(?i)secret', action: 'block' },
         { id: 'r-named', name: 'Named Capture', pattern: '(?<s>secret)', action: 'block' },
+        { id: 'r-escaped', name: 'Escaped Backslash', pattern: 'C:\\\\1', action: 'block' },
       ],
     });
     expect(inlineFlagVerdict).toEqual({ allowed: true });
-    expect(seenPatterns).toEqual(['(?i)secret', '(?<s>secret)']);
+    expect(seenPatterns).toEqual(['(?i)secret', '(?<s>secret)', 'C:\\\\1']);
 
     const badRustRegexVerdict = await rustRegexInspector.inspect({
       tenantId: tenantA,

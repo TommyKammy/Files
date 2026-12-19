@@ -858,14 +858,13 @@ export async function enforceDlpRuleUpdate(
           return { status: 'rejected' } as const;
         }
         if (changes.pattern !== undefined) {
-          // Do NOT validate with JavaScript `new RegExp` so valid Rust `regex` syntax
-          // (e.g. inline flags like `(?i)secret`) remains accepted; authoritative syntax
-          // validation runs in the Rust DLP engine.
+          // Enforce protocol length bounds only here; authoritative regex syntax
+          // validation (inline flags, named captures, escaped backslashes, lookarounds,
+          // backreferences) runs in the Rust `regex::RegexBuilder` DLP engine.
           if (
             typeof changes.pattern !== 'string' ||
             changes.pattern.trim().length === 0 ||
-            changes.pattern.length > 120 ||
-            /\(\?(?:[=!]|<[=!])|\\[1-9]/.test(changes.pattern)
+            changes.pattern.length > 120
           ) {
             return { status: 'rejected' } as const;
           }
