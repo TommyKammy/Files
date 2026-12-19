@@ -309,8 +309,14 @@ struct ParsedPage {
     dict_inner: Vec<u8>,
 }
 
-fn parse_indirect_dicts(pdf: &[u8]) -> std::collections::BTreeMap<u32, ParsedPage> {
+fn parse_indirect_dicts(
+    pdf: &[u8],
+) -> (
+    std::collections::BTreeMap<u32, ParsedPage>,
+    std::collections::BTreeSet<u32>,
+) {
     let mut dicts = std::collections::BTreeMap::new();
+    let mut stream_obj_nums = std::collections::BTreeSet::new();
     let mut cursor = 0usize;
 
     while let Some(obj_kw) = find_bytes_from(pdf, b"obj", cursor) {
@@ -351,10 +357,12 @@ fn parse_indirect_dicts(pdf: &[u8]) -> std::collections::BTreeMap<u32, ParsedPag
         let body = &pdf[body_start..endobj_pos];
         cursor = endobj_pos + 6;
 
-        // Skip stream objects; /Catalog, /Pages, and /Page objects are pure dictionaries
+        // Track stream objects so `/Contents` refs can be verified as actual streams
+        // (rejecting indirect `/Contents` arrays instead of nesting an array ref).
         if find_bytes_from(body, b"\nstream", 0).is_some()
             || find_bytes_from(body, b"\rstream", 0).is_some()
         {
+            stream_obj_nums.insert(obj_num);
             continue;
         }
         let Some(dict_start) = find_bytes_from(body, b"<<", 0) else {
@@ -374,7 +382,121 @@ fn parse_indirect_dicts(pdf: &[u8]) -> std::collections::BTreeMap<u32, ParsedPag
         );
     }
 
-    dicts
+    (dicts, stream_obj_nums)
+}
+
+fn has_trailing_pdf_comment(bytes: &[u8]) -> bool {
+    let line_start = bytes
+        .iter()
+        .rposition(|&b| b == b'\n' || b == b'\r')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let line = &bytes[line_start..];
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    while i < line.len() {
+        let b = line[i];
+        if paren_depth > 0 {
+            if b == b'\\' {
+                i = (i + 2).min(line.len());
+                continue;
+            }
+            if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+        if b == b'<' && line.get(i + 1) == Some(&b'<') {
+            i += 2;
+            continue;
+        }
+        if b == b'<' {
+            i += 1;
+            while i < line.len() && line[i] != b'>' {
+                i += 1;
+            }
+            if i < line.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'%' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_pdf_sep(out: &mut Vec<u8>) {
+    if has_trailing_pdf_comment(out) {
+        out.push(b'\n');
+    } else {
+        out.push(b' ');
+    }
+}
+
+fn contents_array_refs_are_streams(
+    existing: &[u8],
+    stream_obj_nums: &std::collections::BTreeSet<u32>,
+) -> bool {
+    let mut i = 0usize;
+    while i < existing.len() {
+        while i < existing.len() && existing[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= existing.len() {
+            break;
+        }
+        if existing[i] == b'%' {
+            while i < existing.len() && existing[i] != b'\n' && existing[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        let n_start = i;
+        while i < existing.len() && existing[i].is_ascii_digit() {
+            i += 1;
+        }
+        let n = &existing[n_start..i];
+        while i < existing.len() && existing[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let g_start = i;
+        while i < existing.len() && existing[i].is_ascii_digit() {
+            i += 1;
+        }
+        let g = &existing[g_start..i];
+        while i < existing.len() && existing[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if n.is_empty()
+            || g.is_empty()
+            || existing.get(i) != Some(&b'R')
+            || !existing.get(i + 1).is_none_or(|&b| is_pdf_delimiter(b))
+        {
+            return false;
+        }
+        let Some(obj_num) = std::str::from_utf8(n)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        if !stream_obj_nums.contains(&obj_num) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 fn parse_obj_num_from_ref(raw_ref: &str) -> Option<u32> {
@@ -536,6 +658,7 @@ fn rewrite_page_dict(
     save_stream_obj_id: u32,
     wm_stream_obj_id: u32,
     font_name: &str,
+    stream_obj_nums: &std::collections::BTreeSet<u32>,
 ) -> Result<Vec<u8>, WatermarkError> {
     let bytes = dict_inner;
     let mut out = Vec::with_capacity(bytes.len() + 128);
@@ -626,11 +749,14 @@ fn rewrite_page_dict(
             if bytes.get(j) == Some(&b'[') {
                 if let Some(close_rel) = bytes[j..].iter().position(|&b| b == b']') {
                     let existing = trim_ascii_bytes(&bytes[j + 1..j + close_rel]);
+                    if !contents_array_refs_are_streams(existing, stream_obj_nums) {
+                        return Err(WatermarkError::UnsupportedPdfStructure);
+                    }
                     out.extend_from_slice(b"/Contents [");
                     out.extend_from_slice(format!("{save_stream_obj_id} 0 R ").as_bytes());
                     if !existing.is_empty() {
                         out.extend_from_slice(existing);
-                        out.push(b' ');
+                        push_pdf_sep(&mut out);
                     }
                     out.extend_from_slice(format!("{wm_stream_obj_id} 0 R]").as_bytes());
                     i = j + close_rel + 1;
@@ -661,6 +787,14 @@ fn rewrite_page_dict(
                 && bytes.get(k) == Some(&b'R')
                 && bytes.get(k + 1).is_none_or(|&b| is_pdf_delimiter(b))
             {
+                let target_obj_num = std::str::from_utf8(n)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+                // Reject indirect `/Contents` arrays (or missing refs) rather than nesting an array ref.
+                if !stream_obj_nums.contains(&target_obj_num) {
+                    return Err(WatermarkError::UnsupportedPdfStructure);
+                }
                 out.extend_from_slice(format!("/Contents [{save_stream_obj_id} 0 R ").as_bytes());
                 out.extend_from_slice(n);
                 out.push(b' ');
@@ -691,7 +825,8 @@ fn rewrite_page_dict(
                         inject_font_into_resources(res_inner, font_obj_id, font_name)?;
                     out.extend_from_slice(b"/Resources << ");
                     out.extend_from_slice(&updated_res);
-                    out.extend_from_slice(b" >>");
+                    push_pdf_sep(&mut out);
+                    out.extend_from_slice(b">>");
                     i = end_pos + 2;
                     continue;
                 }
@@ -706,8 +841,9 @@ fn rewrite_page_dict(
     }
 
     if !has_contents {
+        push_pdf_sep(&mut out);
         out.extend_from_slice(
-            format!(" /Contents [{save_stream_obj_id} 0 R {wm_stream_obj_id} 0 R]").as_bytes(),
+            format!("/Contents [{save_stream_obj_id} 0 R {wm_stream_obj_id} 0 R]").as_bytes(),
         );
     }
     if !has_resources {
@@ -834,7 +970,7 @@ fn inject_font_into_resources(
                     out.extend_from_slice(b"/Font << ");
                     if !fonts_inner.is_empty() {
                         out.extend_from_slice(fonts_inner);
-                        out.push(b' ');
+                        push_pdf_sep(&mut out);
                     }
                     out.extend_from_slice(format!("/{font_name} {font_obj_id} 0 R >>").as_bytes());
                     injected = true;
@@ -851,7 +987,8 @@ fn inject_font_into_resources(
     }
 
     if !injected {
-        out.extend_from_slice(format!(" /Font << /{font_name} {font_obj_id} 0 R >>").as_bytes());
+        push_pdf_sep(&mut out);
+        out.extend_from_slice(format!("/Font << /{font_name} {font_obj_id} 0 R >>").as_bytes());
     }
     Ok(out)
 }
@@ -870,7 +1007,7 @@ fn apply_pdf_incremental_watermark(
 
     let orig_startxref = parse_last_startxref(pdf)?;
     let (orig_size, root_ref) = extract_trailer_dict(pdf, orig_startxref)?;
-    let dicts = parse_indirect_dicts(pdf);
+    let (dicts, stream_obj_nums) = parse_indirect_dicts(pdf);
     let dedup_pages: std::collections::BTreeMap<u32, &ParsedPage> = dicts
         .iter()
         .filter(|(_, obj)| is_page_dict(&obj.dict_inner))
@@ -961,11 +1098,13 @@ fn apply_pdf_incremental_watermark(
             save_stream_obj_id,
             wm_stream_obj_id,
             &font_name,
+            &stream_obj_nums,
         )?;
         entries.push((page.obj_num, page.gen_num, out.len()));
         out.extend_from_slice(format!("{} {} obj\n<< ", page.obj_num, page.gen_num).as_bytes());
         out.extend_from_slice(&updated_inner);
-        out.extend_from_slice(b" >>\nendobj\n");
+        push_pdf_sep(&mut out);
+        out.extend_from_slice(b">>\nendobj\n");
     }
 
     let new_size = next_obj_id;
@@ -1368,5 +1507,56 @@ mod tests {
             .expect("hex string immediately before >> must parse cleanly");
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("/LastModified <443A3230323631323139> >>\nendobj"));
+    }
+
+    #[test]
+    fn preserves_comment_newlines_and_rejects_indirect_contents_array() {
+        let comment_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R % note\n>> >> /Note (ok) % trailing\n",
+        );
+        let out = apply_dynamic_watermark(&comment_pdf, "application/pdf", "comment@test")
+            .expect("trailing PDF comments must not swallow inserted entries or >>");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/F1 5 0 R % note\n/FWM 7 0 R >>"));
+        assert!(text.contains("/Note (ok) % trailing\n>>\nendobj"));
+
+        // Indirect /Contents array (`6 0 obj [4 0 R] endobj`) must fail closed
+        let stream = b"BT /F1 12 Tf 72 720 Td (IndirectArr) Tj ET\n";
+        let objs = vec![
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n",
+                stream.len(),
+                String::from_utf8_lossy(stream)
+            ),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+            "6 0 obj\n[4 0 R]\nendobj\n".to_string(),
+        ];
+        let mut indirect_arr_pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for o in &objs {
+            offsets.push(indirect_arr_pdf.len());
+            indirect_arr_pdf.extend_from_slice(o.as_bytes());
+        }
+        let xref_offset = indirect_arr_pdf.len();
+        indirect_arr_pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            indirect_arr_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        indirect_arr_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&indirect_arr_pdf, "application/pdf", "comment@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
     }
 }
