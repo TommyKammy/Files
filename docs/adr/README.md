@@ -2,11 +2,11 @@
 
 `Files` の構造・技術選定・信頼境界・自作ツール統合に関する設計判断を記録する。テンプレートは Composable Architecture Standard v0.1（`templates/ADR.md`）に準拠する。
 
-| ADR | タイトル | 状態 | 日付 (JST) | 関連標準 / 受入 ID |
-|---|---|---|---|---|
-| [ADR-0001](0001-enterprise-oltp-control-plane.md) | Control Plane の Enterprise OLTP（Node.js LTS + PostgreSQL + Kysely）への転換 | accepted | 2026-12-16 | `DAT-01..03`, `DAT-06`, `ARC-01`, `ARC-02` / `AC-01`, `AC-02`, `AC-20..22` |
-| [ADR-0002](0002-rust-content-engine-boundary.md) | TypeScript + Rust 2 言語体制と Content Engine の Rust 独立分離 | accepted | 2026-12-16 | `ARC-02`, `SEC-10`, `SEC-12`, `OPS-01` / `AC-02`, `AC-15`, `AC-16`, `AC-18`, `AC-29` |
-| [ADR-0003](0003-composable-tools-adoption.md) | 自作 4 ツール（TimelineKit / AccessKit / Nobita / Draflow）の採用境界 | accepted | 2026-12-16 | `ARC-05`, `ARC-08`, `SEC-01`, `SEC-07`, `SEC-08`, `OBS-01`, `UI-01`, `UI-02` / `AC-03`, `AC-11`, `AC-12`, `AC-15`, `AC-26`, `AC-34..36` |
+| ADR | タイトル | 状態 | 日付 (JST) | 関連標準 / 受入 ID | 実装・検証証跡（`main: 3f864f6`） |
+|---|---|---|---|---|---|
+| [ADR-0001](0001-enterprise-oltp-control-plane.md) | Control Plane の Enterprise OLTP（Node.js LTS + PostgreSQL + Kysely）への転換 | accepted / implemented (`api-oltp`) | 2026-12-16（更新 2026-12-19） | `DAT-01..03`, `DAT-06`, `ARC-01`, `ARC-02` / `AC-01`, `AC-02`, `AC-20..22` | PR #12, #15, #16（PG + FORCE RLS + Outbox/`pg-boss` + `Retraced`/OTel）。`apps/web` カットオーバーは Phase 5 |
+| [ADR-0002](0002-rust-content-engine-boundary.md) | TypeScript + Rust 2 言語体制と Content Engine の Rust 独立分離 | accepted / implemented | 2026-12-16（更新 2026-12-19） | `ARC-02`, `SEC-10`, `SEC-12`, `OPS-01` / `AC-02`, `AC-15`, `AC-16`, `AC-18`, `AC-19`, `AC-29` | PR #7〜#11（Content Engine 5 クレート）＋ PR #20〜#22（`data-plane-gateway` / `files-sync`、計 7 クレート・132 テスト・SBOM 98 件） |
+| [ADR-0003](0003-composable-tools-adoption.md) | 自作 4 ツール（TimelineKit / AccessKit / Nobita / Draflow）の採用境界 | accepted / implemented (API/PG) | 2026-12-16（更新 2026-12-19） | `ARC-05`, `ARC-08`, `SEC-01`, `SEC-07`, `SEC-08`, `OBS-01`, `UI-01`, `UI-02` / `AC-03`, `AC-11`, `AC-12`, `AC-15`, `AC-26`, `AC-34..36` | PR #13（TimelineKit）, #14/#16（AccessKit）, #17/#19（Nobita）, #18/#19（Draflow）, #22（追補）。`apps/web` UI 統合 E2E は Phase 5 |
 
 ## 運用ルール
 
