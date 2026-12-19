@@ -10,6 +10,7 @@ import {
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
+import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
 const APP_ROLE = 'files_app_nobita';
@@ -784,6 +785,81 @@ describe.skipIf(!ADMIN_URL)(
       expect(((await putConflictB.json()) as { code?: string }).code).toBe(
         'IDEMPOTENCY_CONFLICT'
       );
+
+      // 16. Phase 3 hardening H-2: restoreNoteVersion authorizes BEFORE reading note_versions (no version oracle)
+      const strangerRestoreRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${fileId}/versions/999/restore`, {
+          method: 'POST',
+          headers: headersFor(tenantA, strangerId),
+          body: JSON.stringify({}),
+        })
+      );
+      expect(strangerRestoreRes.status).toBe(403);
+      expect(((await strangerRestoreRes.json()) as { code?: string }).code).toBe('FORBIDDEN');
+
+      // 17. Phase 3 hardening H-2: DELETE /v1/oltp/notes/:fileId refuses non-note regular files
+      const deletePlainRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${plainFileId}`, {
+          method: 'DELETE',
+          headers: headersFor(tenantA, editorId),
+        })
+      );
+      expect(deletePlainRes.status).toBe(404);
+      expect(((await deletePlainRes.json()) as { code?: string }).code).toBe('NOTE_NOT_FOUND');
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const plainRow = await tx
+          .selectFrom('files')
+          .select('deleted_at')
+          .where('tenant_id', '=', tenantA)
+          .where('id', '=', plainFileId)
+          .executeTakeFirstOrThrow();
+        expect(plainRow.deleted_at).toBeNull();
+      });
+
+      // Trigger note.delete.denied audit log via viewer attempting to delete note
+      const viewerDeleteRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${fileId}`, {
+          method: 'DELETE',
+          headers: headersFor(tenantA, viewerId),
+        })
+      );
+      expect(viewerDeleteRes.status).toBe(403);
+
+      // 18. Phase 3 hardening H-1 & M-4: every persisted note.* Retraced outbox event (including note.attachment_uploaded)
+      // builds cleanly with acting principal, and denial audits carry scopeSnapshot.actorId
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const outboxRows = await tx
+          .selectFrom('outbox_events')
+          .selectAll()
+          .where('tenant_id', '=', tenantA)
+          .where('sink', '=', 'retraced')
+          .where('event_type', 'like', 'note.%')
+          .execute();
+        expect(outboxRows.some((r) => r.event_type === 'note.attachment_uploaded')).toBe(true);
+        for (const row of outboxRows) {
+          const built = buildRetracedEventPayload(row);
+          expect(built.ok, `failed for ${row.event_type}`).toBe(true);
+          if (built.ok) {
+            expect(built.payload.actor.id, row.event_type).not.toBe('system');
+          }
+        }
+
+        const deniedAudits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'actor_id', 'scope_snapshot_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('status', '=', 'blocked')
+          .where('action', 'like', 'note.%.denied')
+          .execute();
+        const actions = new Set(deniedAudits.map((r) => r.action));
+        expect(actions.has('note.read.denied')).toBe(true);
+        expect(actions.has('note.restore.denied')).toBe(true);
+        expect(actions.has('note.delete.denied')).toBe(true);
+        for (const row of deniedAudits) {
+          const snap = row.scope_snapshot_json as { actorId?: string } | null;
+          expect(snap?.actorId, row.action).toBe(row.actor_id);
+        }
+      });
     });
   }
 );

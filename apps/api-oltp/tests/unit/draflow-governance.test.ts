@@ -8,6 +8,8 @@ import {
   canonicalJsonStringify,
   computeApprovalReceiptDigest,
   createGovernanceNodeRegistry,
+  MAX_GOVERNANCE_RULE_BYTES,
+  MAX_GOVERNANCE_WORKFLOW_NODES,
   runDraflowStep,
   toResolvedRuleDefinition,
   validateAndFreezeRuleDefinition,
@@ -380,5 +382,75 @@ describe('Draflow governance domain helpers & strict node policies', () => {
     expect(() =>
       assertGovernanceWorkflowAllowed(literalCommandOpId, registry, expectedPin)
     ).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 }));
+  });
+
+  it('extracts ruleEvidence for custom ruleEvaluate node IDs and enforces rule/workflow size and graph bounds', async () => {
+    const frozen = validateAndFreezeRuleDefinition(sampleRule());
+    const registry = createGovernanceNodeRegistry(() =>
+      toResolvedRuleDefinition(frozen.definition, frozen.contentDigest)
+    );
+    const { workflow: validWorkflow } = buildGovernanceWorkflowDefinition({
+      definitionId: 'wf-custom-rule-id',
+      revision: 1,
+      name: 'Custom Rule Node ID Workflow',
+      pinnedRuleId: frozen.definition.id,
+      pinnedRuleRevision: frozen.definition.revision,
+      pinnedRuleContentDigest: frozen.contentDigest,
+      approvalPolicyId: 'pol-1',
+      approvalPolicyRevision: 1,
+      autoCommitWhenUnmatched: false,
+    });
+
+    // L-1: Rename 'rule_eval' -> 'custom_rule_node' and verify ruleEvidence is still extracted
+    const renamedWorkflow = {
+      ...validWorkflow,
+      nodes: validWorkflow.nodes.map((n) =>
+        n.id === 'rule_eval' ? { ...n, id: 'custom_rule_node' } : n
+      ),
+      connections: validWorkflow.connections.map((c) => ({
+        ...c,
+        from: c.from.node === 'rule_eval' ? { ...c.from, node: 'custom_rule_node' } : c.from,
+        to: c.to.node === 'rule_eval' ? { ...c.to, node: 'custom_rule_node' } : c.to,
+      })),
+    };
+    const step = await runDraflowStep({
+      runId: 'run-renamed-rule',
+      workflow: renamedWorkflow,
+      resolveRule: () => toResolvedRuleDefinition(frozen.definition, frozen.contentDigest),
+      triggerPayload: { operationId: 'op-custom-1', classification: 'confidential' },
+    });
+    expect(step.ruleEvidence).not.toBeNull();
+    expect(step.ruleEvidence?.matched).toBe(true);
+    expect(step.ruleEvidence?.ruleId).toBe(frozen.definition.id);
+
+    // L-2: Oversized workflow node count rejected with 422 UNSUPPORTED_WORKFLOW_TOPOLOGY
+    const extraNoOps = Array.from(
+      { length: MAX_GOVERNANCE_WORKFLOW_NODES - validWorkflow.nodes.length + 1 },
+      (_, idx) => ({
+        id: `noop_${idx}`,
+        type: 'draflow.noOp',
+        typeVersion: 1,
+        name: `Extra NoOp ${idx}`,
+        position: { x: 1000 + idx * 10, y: 0 },
+        parameters: {},
+      })
+    );
+    expect(() =>
+      assertGovernanceWorkflowAllowed(
+        {
+          ...validWorkflow,
+          nodes: [...validWorkflow.nodes, ...extraNoOps],
+        },
+        registry
+      )
+    ).toThrow(expect.objectContaining({ code: 'UNSUPPORTED_WORKFLOW_TOPOLOGY', status: 422 }));
+
+    // L-2: Oversized rule payload rejected with 413 PAYLOAD_TOO_LARGE
+    expect(() =>
+      validateAndFreezeRuleDefinition({
+        ...sampleRule('big-rule', 1),
+        title: 'x'.repeat(MAX_GOVERNANCE_RULE_BYTES + 100),
+      })
+    ).toThrow(expect.objectContaining({ code: 'PAYLOAD_TOO_LARGE', status: 413 }));
   });
 });

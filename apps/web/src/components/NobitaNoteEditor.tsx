@@ -48,6 +48,7 @@ export function NobitaNoteEditor({
   const editSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const saveAbortRef = useRef<AbortController | null>(null);
+  const uploadAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const applyingHostDocRef = useRef(false);
   const draftDocRef = useRef<Doc | null>(null);
 
@@ -81,6 +82,10 @@ export function NobitaNoteEditor({
     loadAbortRef.current = null;
     saveAbortRef.current?.abort();
     saveAbortRef.current = null;
+    for (const controller of uploadAbortControllersRef.current) {
+      controller.abort();
+    }
+    uploadAbortControllersRef.current.clear();
     draftDocRef.current = null;
     setSaveError(null);
     setConflict(null);
@@ -157,6 +162,10 @@ export function NobitaNoteEditor({
     return () => {
       loadAbortRef.current?.abort();
       saveAbortRef.current?.abort();
+      for (const controller of uploadAbortControllersRef.current) {
+        controller.abort();
+      }
+      uploadAbortControllersRef.current.clear();
       loadGenRef.current += 1;
       saveGenRef.current += 1;
     };
@@ -317,10 +326,16 @@ export function NobitaNoteEditor({
         if (!canEditRef.current) {
           throw new Error('編集権限がないため画像をアップロードできません。');
         }
-        const res = await uploadNoteAttachment(fileId, file, {
-          signal: saveAbortRef.current?.signal,
-        });
-        return { src: res.url, alt: file.name };
+        const controller = new AbortController();
+        uploadAbortControllersRef.current.add(controller);
+        try {
+          const res = await uploadNoteAttachment(fileId, file, {
+            signal: controller.signal,
+          });
+          return { src: res.url, alt: file.name };
+        } finally {
+          uploadAbortControllersRef.current.delete(controller);
+        }
       };
 
       const initialReadonly = !initialSnapshot.permissions.canEdit;

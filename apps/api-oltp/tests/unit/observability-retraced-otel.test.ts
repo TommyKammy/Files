@@ -614,4 +614,31 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
       }
     }
   });
+
+  it('maps all Nobita note outbox event types (including note.attachment_uploaded) in resolveRetracedCrud', () => {
+    const expected: Array<[string, 'c' | 'u' | 'd']> = [
+      ['note.created', 'c'],
+      ['note.updated', 'u'],
+      ['note.deleted', 'd'],
+      ['note.attachment_uploaded', 'c'],
+    ];
+
+    for (const [eventType, crud] of expected) {
+      expect(resolveRetracedCrud(eventType), eventType).toBe(crud);
+      const row = makeOutboxRow({
+        id: `evt-${eventType}`,
+        event_type: eventType,
+        payload_json: {
+          fileId: 'file-note-1',
+          actorId: 'u-editor',
+        },
+      });
+      const built = buildRetracedEventPayload(row);
+      expect(built.ok, eventType).toBe(true);
+      if (built.ok) {
+        expect(built.payload.crud).toBe(crud);
+        expect(built.payload.actor.id).toBe('u-editor');
+      }
+    }
+  });
 });

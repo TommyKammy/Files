@@ -51,6 +51,11 @@ export const GOVERNANCE_APPROVAL_STEP_ID = 'governance_approval';
 export const GOVERNANCE_COMMIT_COMMAND_TYPE = 'files.governance.commit';
 export const GOVERNANCE_COMMIT_STEP_ID = 'commit_business_action';
 
+export const MAX_GOVERNANCE_RULE_BYTES = 64 * 1024;
+export const MAX_GOVERNANCE_WORKFLOW_BYTES = 128 * 1024;
+export const MAX_GOVERNANCE_WORKFLOW_NODES = 32;
+export const MAX_GOVERNANCE_WORKFLOW_CONNECTIONS = 64;
+
 export const GOVERNANCE_ALLOWED_NODE_TYPES = new Set([
   manualTriggerNode.type,
   noOpNode.type,
@@ -365,6 +370,13 @@ export function validateAndFreezeRuleDefinition(rawRule: unknown): {
       'Rule definition must be a plain JSON object'
     );
   }
+  if (Buffer.byteLength(JSON.stringify(rawRule), 'utf8') > MAX_GOVERNANCE_RULE_BYTES) {
+    throw new OltpDomainError(
+      'PAYLOAD_TOO_LARGE',
+      413,
+      `Rule definition exceeds maximum size (${MAX_GOVERNANCE_RULE_BYTES} bytes)`
+    );
+  }
   const candidate = rawRule as unknown as RuleDefinition;
   const contentDigest = computeCanonicalDigest(candidate);
   const checked = validateRuleDefinition(toResolvedRuleDefinition(candidate, contentDigest));
@@ -419,6 +431,27 @@ export function assertGovernanceWorkflowAllowed(
       'PIN_DATA_FORBIDDEN',
       422,
       'pinData is strictly forbidden in governance workflows'
+    );
+  }
+  if (Buffer.byteLength(JSON.stringify(workflow), 'utf8') > MAX_GOVERNANCE_WORKFLOW_BYTES) {
+    throw new OltpDomainError(
+      'PAYLOAD_TOO_LARGE',
+      413,
+      `Governance workflow exceeds maximum size (${MAX_GOVERNANCE_WORKFLOW_BYTES} bytes)`
+    );
+  }
+  if (workflow.nodes.length > MAX_GOVERNANCE_WORKFLOW_NODES) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+      422,
+      `Governance workflow supports at most ${MAX_GOVERNANCE_WORKFLOW_NODES} nodes`
+    );
+  }
+  if (workflow.connections.length > MAX_GOVERNANCE_WORKFLOW_CONNECTIONS) {
+    throw new OltpDomainError(
+      'UNSUPPORTED_WORKFLOW_TOPOLOGY',
+      422,
+      `Governance workflow supports at most ${MAX_GOVERNANCE_WORKFLOW_CONNECTIONS} connections`
     );
   }
   for (const node of workflow.nodes) {
@@ -836,8 +869,24 @@ export interface DraflowStepResult {
   ruleEvidence: Record<string, unknown> | null;
 }
 
-function extractSafeRuleEvidence(runResult: RunResult): Record<string, unknown> | null {
-  const tasks = runResult.runData?.rule_eval;
+function extractSafeRuleEvidence(
+  runResult: RunResult,
+  workflow: Workflow
+): Record<string, unknown> | null {
+  const candidateNodeIds = [
+    ...workflow.nodes
+      .filter((node) => node.type === RULE_EVALUATE_NODE_TYPE)
+      .map((node) => node.id),
+    'rule_eval',
+  ];
+  let tasks: RunResult['runData'][string] | undefined;
+  for (const nodeId of new Set(candidateNodeIds)) {
+    const found = runResult.runData?.[nodeId];
+    if (Array.isArray(found) && found.length > 0) {
+      tasks = found;
+      break;
+    }
+  }
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return null;
   }
@@ -854,19 +903,18 @@ function extractSafeRuleEvidence(runResult: RunResult): Record<string, unknown> 
     sampleItem?.json && isPlainObject(sampleItem.json.rule)
       ? (sampleItem.json.rule as Record<string, unknown>)
       : null;
+  const evidenceDef =
+    ruleOut?.evidence &&
+    isPlainObject(ruleOut.evidence) &&
+    isPlainObject(ruleOut.evidence.definition)
+      ? (ruleOut.evidence.definition as Record<string, unknown>)
+      : null;
   return {
     matched,
     status: ruleOut?.status ?? (matched ? 'matched' : 'notMatched'),
-    ruleId:
-      ruleOut?.rule && isPlainObject(ruleOut.rule) ? ruleOut.rule.id ?? null : null,
-    revision:
-      ruleOut?.rule && isPlainObject(ruleOut.rule)
-        ? ruleOut.rule.revision ?? null
-        : null,
-    contentDigest:
-      ruleOut?.rule && isPlainObject(ruleOut.rule)
-        ? ruleOut.rule.contentDigest ?? null
-        : null,
+    ruleId: evidenceDef?.id ?? null,
+    revision: evidenceDef?.revision ?? null,
+    contentDigest: evidenceDef?.contentDigest ?? null,
   };
 }
 
@@ -954,7 +1002,7 @@ export async function runDraflowStep(options: {
     waitKind,
     approvalWait,
     commandWait,
-    ruleEvidence: extractSafeRuleEvidence(runResult),
+    ruleEvidence: extractSafeRuleEvidence(runResult, options.workflow),
   };
 }
 
