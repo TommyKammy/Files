@@ -161,11 +161,29 @@ async fn apply_remote_upsert(
     let safe_rel = validate_relative_path(relative_path)?;
     let local_abs = resolve_safe_local_path(root_real, &safe_rel)?;
 
-    // If this file_id moved from an older path, remove the old path first.
+    // If this file_id moved from an older path, preserve unsynced local edits before removing it.
     if let Some(old_rel) = find_manifest_key_by_file_id(manifest, file_id) {
         if old_rel != safe_rel {
-            if remove_local_tracked_file(root_real, &old_rel)? {
-                summary.deleted_local += 1;
+            let old_entry = manifest.files.get(&old_rel).cloned();
+            let old_abs = resolve_safe_local_path(root_real, &old_rel)?;
+            if old_abs.exists() {
+                let old_abs_clone = old_abs.clone();
+                let (old_local_sha, _) =
+                    tokio::task::spawn_blocking(move || sha256_file_hex(&old_abs_clone))
+                        .await
+                        .map_err(|e| SyncError::Protocol(format!("hash task panicked: {e}")))??;
+                let old_locally_modified = match &old_entry {
+                    Some(entry) => !sha256_eq_ct(&old_local_sha, &entry.sha256),
+                    None => true,
+                };
+                if old_locally_modified {
+                    let _conflict_rel =
+                        preserve_conflict_copy(root_real, &old_rel, &old_abs, &old_local_sha)?;
+                    remove_empty_parent_dirs(root_real, &old_abs);
+                    summary.conflicts += 1;
+                } else if remove_local_tracked_file(root_real, &old_rel)? {
+                    summary.deleted_local += 1;
+                }
             }
             manifest.files.remove(&old_rel);
         }
@@ -194,7 +212,30 @@ async fn apply_remote_upsert(
             return Ok(());
         }
 
-        // Local differs from remote: check whether local was modified relative to base manifest.
+        // If remote content is unchanged since the manifest base, keep the local-only edit
+        // (e.g., after an authz_epoch forced bootstrap) so the upload phase submits it.
+        if let Some(entry) = &prev_entry {
+            if entry.file_id == file_id
+                && sha256_eq_ct(sha256, &entry.sha256)
+                && !sha256_eq_ct(&local_sha, &entry.sha256)
+            {
+                manifest.files.insert(
+                    safe_rel.clone(),
+                    ManifestEntry {
+                        file_id: file_id.to_string(),
+                        relative_path: safe_rel,
+                        version: version.to_string(),
+                        sha256: entry.sha256.clone(),
+                        size_bytes: entry.size_bytes,
+                        mtime_ms: entry.mtime_ms,
+                    },
+                );
+                summary.skipped += 1;
+                return Ok(());
+            }
+        }
+
+        // Local differs from remote and remote changed (or path is untracked): preserve conflict copy.
         let locally_modified = match &prev_entry {
             Some(entry) => !sha256_eq_ct(&local_sha, &entry.sha256),
             None => true,
@@ -415,11 +456,9 @@ pub async fn run_sync_once(
                         mtime_ms: file_mtime_ms(&scanned.abs_path),
                     },
                 );
-                if let Ok(seq_num) = committed.seq.parse::<u64>() {
-                    if seq_num > manifest.cursor_seq {
-                        manifest.cursor_seq = seq_num;
-                    }
-                }
+                // Keep cursor_seq at the last fully consumed delta/bootstrap watermark so any
+                // intervening remote commits between the delta snapshot and this upload are
+                // still pulled on the next cycle.
                 summary.uploaded += 1;
             }
             UploadOutcome::AlreadySynced {
@@ -483,8 +522,7 @@ pub async fn run_sync_once(
                     );
                     summary.downloaded += 1;
                 }
-                manifest.cursor_seq = boot.current_seq;
-                manifest.authz_epoch = Some(boot.authz_epoch);
+                // Do not advance cursor_seq or authz_epoch here; only a single entry was applied.
             }
         }
     }

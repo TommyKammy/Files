@@ -444,6 +444,8 @@ fn rejects_traversal_backslash_and_reserved_paths() {
     assert!(validate_relative_path("/abs/path").is_err());
     assert!(validate_relative_path("a\\b").is_err());
     assert!(validate_relative_path("a/").is_err());
+    assert!(validate_relative_path(" reports/a.txt").is_err());
+    assert!(validate_relative_path("reports /a.txt").is_err());
     assert!(validate_relative_path(RESERVED_MANIFEST_NAME).is_err());
     assert!(validate_relative_path(&format!("{RESERVED_TMP_PREFIX}abc")).is_err());
     assert!(validate_relative_path("docs/report.txt").is_ok());
@@ -652,4 +654,95 @@ async fn rejects_symlink_inside_sync_root() {
         err.to_string().contains("symlink"),
         "unexpected error: {err}"
     );
+}
+
+#[tokio::test]
+async fn upload_does_not_skip_intervening_remote_changes_on_cursor() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("base.txt", b"base".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    let b1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(b1.cursor_seq, 1);
+
+    // Upload mine.txt (server assigns seq 2); manifest cursor MUST stay at 1
+    // (the last fully consumed delta watermark) so intervening changes are never skipped.
+    fs::write(dir.path().join("mine.txt"), b"mine").unwrap();
+    let u1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(u1.uploaded, 1);
+    assert_eq!(
+        u1.cursor_seq, 1,
+        "upload commit must not advance download cursor"
+    );
+
+    // Next delta pulls seq 3 (other.txt) and safely skips seq 2 (mine.txt, matching sha256).
+    state
+        .lock()
+        .unwrap()
+        .put_file("other.txt", b"other".to_vec());
+    let d1 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(d1.downloaded, 1);
+    assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"other");
+    assert_eq!(d1.cursor_seq, 3);
+}
+
+#[tokio::test]
+async fn preserves_local_edits_on_remote_move_and_forced_bootstrap() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("old/doc.txt", b"v1".to_vec());
+    state.lock().unwrap().put_file("edit.txt", b"base".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+
+    // 1. Remote moves old/doc.txt -> new/doc.txt while local old/doc.txt has unsynced edits.
+    let old_local_edit = b"unsynced-move-edit".to_vec();
+    let old_short = &sha256_bytes_hex(&old_local_edit)[..8];
+    fs::write(dir.path().join("old/doc.txt"), &old_local_edit).unwrap();
+    {
+        let mut s = state.lock().unwrap();
+        let mut moved = s.files.remove("old/doc.txt").unwrap();
+        moved.relative_path = "new/doc.txt".to_string();
+        moved.version += 1;
+        s.files.insert("new/doc.txt".to_string(), moved);
+        s.authz_epoch = "epoch-2".to_string();
+    }
+
+    // 2. Simultaneously, edit.txt has local-only edit while remote content is unchanged across epoch-2.
+    let local_only_edit = b"local-only-edit-survives-bootstrap".to_vec();
+    fs::write(dir.path().join("edit.txt"), &local_only_edit).unwrap();
+
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert!(s2.reset_required);
+    assert_eq!(
+        fs::read(dir.path().join(format!("old/doc.conflict-{old_short}.txt"))).unwrap(),
+        old_local_edit
+    );
+    assert_eq!(fs::read(dir.path().join("new/doc.txt")).unwrap(), b"v1");
+    assert!(!dir.path().join("old/doc.txt").exists());
+    assert_eq!(
+        fs::read(dir.path().join("edit.txt")).unwrap(),
+        local_only_edit
+    );
+    assert_eq!(
+        state.lock().unwrap().files.get("edit.txt").unwrap().bytes,
+        local_only_edit
+    );
+    assert_eq!(s2.uploaded, 1);
+    assert_eq!(s2.conflicts, 1);
 }

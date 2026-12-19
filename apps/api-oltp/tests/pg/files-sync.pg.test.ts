@@ -211,6 +211,96 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect([403, 404]).toContain(res.status);
   });
 
+  it('serializes concurrent new-file commits at the same sync path into one success and one 409 conflict', async () => {
+    const authHeaders = {
+      'X-Oltp-Tenant-Id': tenantA,
+      'X-Oltp-User-Id': userA,
+      'Content-Type': 'application/json',
+    };
+    const payloadA = Buffer.from('concurrent-payload-alpha', 'utf8');
+    const payloadB = Buffer.from('concurrent-payload-beta', 'utf8');
+    const initBody = (bytes: Buffer) =>
+      JSON.stringify({
+        folderId: rootFolderA,
+        relativePath: 'race-create.txt',
+        mimeType: 'text/plain',
+        expectedVersion: null,
+        expectedSha256: sha256Hex(bytes),
+        totalSizeBytes: bytes.length,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      });
+
+    const [initA, initB] = await Promise.all([
+      fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: initBody(payloadA),
+      }),
+      fetch(`${serverUrl}/v1/oltp/sync/uploads/init`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: initBody(payloadB),
+      }),
+    ]);
+    expect(initA.status).toBe(201);
+    expect(initB.status).toBe(201);
+    const { sessionId: sidA } = (await initA.json()) as { sessionId: string };
+    const { sessionId: sidB } = (await initB.json()) as { sessionId: string };
+
+    const [putA, putB] = await Promise.all([
+      fetch(`${serverUrl}/v1/oltp/sync/uploads/${sidA}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+          'Content-Type': 'application/octet-stream',
+          'X-Chunk-Sha256': sha256Hex(payloadA),
+        },
+        body: payloadA,
+      }),
+      fetch(`${serverUrl}/v1/oltp/sync/uploads/${sidB}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+          'Content-Type': 'application/octet-stream',
+          'X-Chunk-Sha256': sha256Hex(payloadB),
+        },
+        body: payloadB,
+      }),
+    ]);
+    expect(putA.status).toBe(200);
+    expect(putB.status).toBe(200);
+
+    const [comA, comB] = await Promise.all([
+      fetch(`${serverUrl}/v1/oltp/sync/uploads/${sidA}/commit`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }),
+      fetch(`${serverUrl}/v1/oltp/sync/uploads/${sidB}/commit`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: '{}',
+      }),
+    ]);
+    const statuses = [comA.status, comB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 409]);
+
+    const rows = await adminPool.query(
+      `SELECT id FROM files WHERE tenant_id = $1 AND folder_id = $2 AND name = 'race-create.txt' AND deleted_at IS NULL`,
+      [tenantA, rootFolderA]
+    );
+    expect(rows.rows.length).toBe(1);
+    // Clean up so subsequent live sync test sees only the seeded files.
+    await adminPool.query(`DELETE FROM files WHERE id = $1`, [rows.rows[0].id]);
+    await adminPool.query(
+      `DELETE FROM sync_changes WHERE tenant_id = $1 AND entity_id = $2`,
+      [tenantA, rows.rows[0].id]
+    );
+  });
+
   it('runs live files-sync bootstrap, no-op delta, parallel upload, conflict, revocation purge, and watch exit', async () => {
     if (!HAS_SYNC_BIN) {
       console.warn(`[files-sync.pg.test] skipping live binary test; missing ${SYNC_BIN}`);

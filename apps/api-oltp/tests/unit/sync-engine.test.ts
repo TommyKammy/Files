@@ -21,6 +21,8 @@ describe('OLTP sync engine unit guards', () => {
       '../escape.txt',
       'a/../../escape.txt',
       'a/./b.txt',
+      ' reports/a.txt',
+      'reports /a.txt',
       '.files-sync-state.json',
       'sub/.files-sync-tmp.1234',
       'bad\u0000name.txt',

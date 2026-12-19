@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
-import type { Transaction } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import type { OltpDatabase } from '../db/types.js';
 import { can, type ClassificationLabel } from '../domain/capabilities.js';
 import {
@@ -56,7 +56,13 @@ export function validateSyncRelativePath(raw: string): {
     throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath exceeds max directory depth');
   }
   for (const seg of segments) {
-    if (!seg || seg === '.' || seg === '..' || seg.length > 255) {
+    if (
+      !seg ||
+      seg === '.' ||
+      seg === '..' ||
+      seg.length > 255 ||
+      seg !== seg.trim()
+    ) {
       throw new OltpDomainError('INVALID_SYNC_PATH', 400, 'relativePath contains invalid segment');
     }
     if (seg === RESERVED_MANIFEST_NAME || seg.startsWith(RESERVED_TMP_PREFIX)) {
@@ -983,6 +989,11 @@ export async function commitSyncUpload(
 
   const now = new Date();
   const cleanupSessionKey = `${user.tenantId}/${session.id}`;
+
+  // Serialize concurrent commits targeting the same (tenant, folder, file_name) path so
+  // two absent-row `FOR UPDATE` lookups cannot both insert duplicate active files.
+  const pathLockKey = `${user.tenantId}:${session.folder_id}:${session.file_name}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${pathLockKey}, 0))`.execute(tx);
 
   // Re-check target file with row lock to serialize concurrent sync commits.
   const currentFile = session.file_id

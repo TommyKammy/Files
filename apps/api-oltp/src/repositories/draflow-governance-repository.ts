@@ -1334,9 +1334,23 @@ async function executeHostBusinessCommitInTx(
         nextVersion.toString(),
         requester.id
       );
-      if (targetFolderId && fileRow.folder_id !== targetFolderId) {
-        await bumpTenantAuthzEpochInTx(tx, tenantId);
-      }
+      // Always invalidate sync clients (both authz_epoch and sync_changes feed),
+      // even when quarantining in place without changing the parent folder.
+      await bumpTenantAuthzEpochInTx(tx, tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: operation.target_id,
+          folder_id: targetFolderId ?? fileRow.folder_id,
+          action: 'file.quarantined',
+          payload_json: {
+            version: nextVersion.toString(),
+            reasonCode: reasonCode ?? null,
+          },
+        })
+        .execute();
       await tx
         .insertInto('file_tags')
         .values({

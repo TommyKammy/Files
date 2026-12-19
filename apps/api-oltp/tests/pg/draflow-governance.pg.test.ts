@@ -730,6 +730,14 @@ describe.skipIf(!ADMIN_URL)(
           .executeTakeFirstOrThrow();
         expect(f.classification).toBe('confidential');
         expect(f.folder_id).toBe(quarantineFolderId);
+        const syncEv = await tx
+          .selectFrom('sync_changes')
+          .select(['action', 'entity_id'])
+          .where('tenant_id', '=', tenantA)
+          .where('entity_id', '=', fileQuarantineId)
+          .where('action', '=', 'file.quarantined')
+          .executeTakeFirst();
+        expect(syncEv).toEqual({ action: 'file.quarantined', entity_id: fileQuarantineId });
       });
 
       // T2: Revision pinning — start run on rev 1, publish rev 2, resume rev 1 cleanly

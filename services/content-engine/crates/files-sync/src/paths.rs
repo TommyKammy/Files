@@ -35,7 +35,12 @@ pub fn validate_relative_path(raw: &str) -> Result<String, SyncError> {
         ));
     }
     for seg in &segments {
-        if seg.is_empty() || *seg == "." || *seg == ".." || seg.len() > MAX_SEGMENT_LEN {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.len() > MAX_SEGMENT_LEN
+            || *seg != seg.trim()
+        {
             return Err(SyncError::InvalidInput(
                 "relative path contains invalid segment".to_string(),
             ));
