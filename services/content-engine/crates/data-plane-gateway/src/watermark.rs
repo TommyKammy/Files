@@ -438,6 +438,15 @@ fn check_uncompressed_streams_q_balance(streams: &[&[u8]]) -> Result<(), Waterma
                 }
                 continue;
             }
+            // Skip PDF name tokens (e.g. `/Q` or `/q` font/resource names) so `/`
+            // acting as a delimiter does not misclassify them as `q`/`Q` operators.
+            if b == b'/' {
+                i += 1;
+                while i < stream_bytes.len() && !is_pdf_delimiter(stream_bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
             if (b == b'q' || b == b'Q')
                 && (i == 0 || is_pdf_delimiter(stream_bytes[i - 1]))
                 && stream_bytes.get(i + 1).is_none_or(|&n| is_pdf_delimiter(n))
@@ -2304,5 +2313,18 @@ mod tests {
             apply_dynamic_watermark(&unbalanced_split, "application/pdf", "split@test"),
             Err(WatermarkError::UnsupportedPdfStructure)
         );
+
+        // Resource names `/Q` and `/q` inside content streams must not be treated as q/Q operators.
+        let named_q_stream = b"BT /Q 12 Tf (hello) Tj ET\n";
+        let named_q_pdf = build_pdf(&[
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /Q 5 0 R >> >> >>\nendobj\n".to_string(),
+            format!("4 0 obj\n<< /Length {} >>\nstream\n{}endstream\nendobj\n", named_q_stream.len(), String::from_utf8_lossy(named_q_stream)),
+            "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_string(),
+        ]);
+        let named_q_wm = apply_dynamic_watermark(&named_q_pdf, "application/pdf", "fontq@test")
+            .expect("font resource named /Q must not trigger q/Q imbalance");
+        assert!(String::from_utf8_lossy(&named_q_wm).contains("fontq@test"));
     }
 }

@@ -913,6 +913,23 @@ export async function initSyncUpload(
   boss?: PgBoss
 ): Promise<InitSyncUploadResult> {
   const user = await ensureActiveUser(tx, caller);
+  // Authorize access on the sync root BEFORE validating request fields/path depth so
+  // unauthorized callers cannot probe path/depth constraints via 400 responses.
+  const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+  if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
+  }
+  if (
+    rootAccess.accessMode !== 'full' ||
+    !can(rootAccess.capabilities, 'folder.list') ||
+    !can(rootAccess.capabilities, 'item.download')
+  ) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: folder.list and item.download capabilities required on sync root'
+    );
+  }
   const parsedPath = validateSyncRelativePath(input.relativePath);
   const expectedSha256 = input.expectedSha256.trim().toLowerCase();
   if (!SHA256_LOWER_RE.test(expectedSha256)) {
@@ -972,22 +989,6 @@ export async function initSyncUpload(
       'INVALID_VERSION',
       400,
       'expectedVersion is required when expectedFileId is specified'
-    );
-  }
-
-  const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
-  if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
-    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
-  }
-  if (
-    rootAccess.accessMode !== 'full' ||
-    !can(rootAccess.capabilities, 'folder.list') ||
-    !can(rootAccess.capabilities, 'item.download')
-  ) {
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Forbidden: folder.list and item.download capabilities required on sync root'
     );
   }
 

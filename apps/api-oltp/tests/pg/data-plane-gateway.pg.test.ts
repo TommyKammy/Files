@@ -603,16 +603,6 @@ describe.skipIf(!ADMIN_URL)(
         expect(pdfResp.headers.get('x-files-delivered-sha256')).toBe(sha256Hex(pdfBuf));
         expect(pdfBuf.toString('latin1')).toContain('viewer@dpa.test');
 
-        // 1b. C-1: Confidential PDF download -> 200 watermarked (not just preview).
-        const tCleanPdfDl = await issueTicket(ownerA, cleanPdfId, 'download');
-        const pdfDlResp = await fetch(tCleanPdfDl.gatewayUrl, {
-          headers: { Authorization: `Bearer ${tCleanPdfDl.ticket}` },
-        });
-        expect(pdfDlResp.status).toBe(200);
-        expect(pdfDlResp.headers.get('x-files-watermarked')).toBe('true');
-        const pdfDlBuf = Buffer.from(await pdfDlResp.arrayBuffer());
-        expect(pdfDlBuf.toString('latin1')).toContain('owner@dpa.test');
-
         // 2. Clean internal text download -> 200 unwatermarked, attachment, exact SHA-256
         const tInternal = await issueTicket(viewerA, internalTxtId, 'download');
         const dlResp = await fetch(tInternal.gatewayUrl, {
@@ -736,6 +726,16 @@ describe.skipIf(!ADMIN_URL)(
             }
           }
         });
+
+        // 8a-ii. C-1: Confidential PDF download -> 200 watermarked (placed after viewerA-only outbox check).
+        const tCleanPdfDl = await issueTicket(ownerA, cleanPdfId, 'download');
+        const pdfDlResp = await fetch(tCleanPdfDl.gatewayUrl, {
+          headers: { Authorization: `Bearer ${tCleanPdfDl.ticket}` },
+        });
+        expect(pdfDlResp.status).toBe(200);
+        expect(pdfDlResp.headers.get('x-files-watermarked')).toBe('true');
+        const pdfDlBuf = Buffer.from(await pdfDlResp.arrayBuffer());
+        expect(pdfDlBuf.toString('latin1')).toContain('owner@dpa.test');
 
         // 8b. Active blocking DLP rule exceeding 120-char gateway limit fails closed (422 UNSUPPORTED_DLP_RULE)
         const overlongRuleId = crypto.randomUUID();
