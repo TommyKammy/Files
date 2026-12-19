@@ -34,6 +34,19 @@ const ALLOWED_AUTHZ_OUTCOMES = new Set(['allow', 'deny', 'stale', 'error', 'othe
 
 const KNOWN_ROUTE_TEMPLATES = new Set([
   '/health',
+  '/auth/login',
+  '/auth/callback',
+  '/auth/logout',
+  '/api/auth/me',
+  '/v1/oltp/auth/me',
+  '/v1/oltp/admin/scim-tokens',
+  '/v1/oltp/admin/scim-tokens/:tokenId',
+  '/v1/oltp/admin/scim-tokens/:tokenId/rotate',
+  '/scim/v2/ServiceProviderConfig',
+  '/scim/v2/Users',
+  '/scim/v2/Users/:id',
+  '/scim/v2/Groups',
+  '/scim/v2/Groups/:id',
   '/v1/oltp/authz/check',
   '/v1/oltp/folders',
   '/v1/oltp/folders/:folderId/move',
@@ -150,6 +163,23 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   const pathOnly = (rawPath.split('?')[0] ?? '/').replace(/\/+$/, '') || '/';
 
   if (pathOnly === '/health') return '/health';
+  if (pathOnly === '/auth/login') return '/auth/login';
+  if (pathOnly === '/auth/callback') return '/auth/callback';
+  if (pathOnly === '/auth/logout') return '/auth/logout';
+  if (pathOnly === '/api/auth/me') return '/api/auth/me';
+  if (pathOnly === '/v1/oltp/auth/me') return '/v1/oltp/auth/me';
+  if (pathOnly === '/v1/oltp/admin/scim-tokens') return '/v1/oltp/admin/scim-tokens';
+  if (/^\/v1\/oltp\/admin\/scim-tokens\/[^/]+\/rotate$/.test(pathOnly)) {
+    return '/v1/oltp/admin/scim-tokens/:tokenId/rotate';
+  }
+  if (/^\/v1\/oltp\/admin\/scim-tokens\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/admin/scim-tokens/:tokenId';
+  }
+  if (pathOnly === '/scim/v2/ServiceProviderConfig') return '/scim/v2/ServiceProviderConfig';
+  if (pathOnly === '/scim/v2/Users') return '/scim/v2/Users';
+  if (/^\/scim\/v2\/Users\/[^/]+$/.test(pathOnly)) return '/scim/v2/Users/:id';
+  if (pathOnly === '/scim/v2/Groups') return '/scim/v2/Groups';
+  if (/^\/scim\/v2\/Groups\/[^/]+$/.test(pathOnly)) return '/scim/v2/Groups/:id';
   if (pathOnly === '/v1/oltp/authz/check') return '/v1/oltp/authz/check';
   if (pathOnly === '/v1/oltp/folders') return '/v1/oltp/folders';
   if (/^\/v1\/oltp\/folders\/[^/]+\/move$/.test(pathOnly)) {
