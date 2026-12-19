@@ -32,6 +32,7 @@ import {
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
+import { carryForwardFileObjectMappingInTx } from './draflow-governance-repository.js';
 import { OltpDomainError } from './folder-repository.js';
 
 export interface AiGovernanceDeps {
@@ -657,7 +658,11 @@ export async function classifyFileWithAiGuard(
   }
 
   // Phase 3: Re-verify live authz + file version (`SEC-08`) and commit suggestion atomically.
-  return withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
+  type Phase3Result =
+    | { kind: 'ok'; dto: AiClassificationSuggestionDto }
+    | { kind: 'denied'; error: OltpDomainError };
+
+  const phase3 = await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx): Promise<Phase3Result> => {
     const activeNow = await ensureActiveUserInTx(tx, phase1.activeUser);
     const accessNow = await resolveTargetAccess(tx, activeNow, 'file', input.fileId);
     const fileNow = await tx
@@ -670,6 +675,9 @@ export async function classifyFileWithAiGuard(
     const quarantinedNow = fileNow
       ? await isFileQuarantinedInTx(tx, activeNow.tenantId, fileNow.id)
       : false;
+    const ancestorNow = fileNow
+      ? await resolveAncestorFloorInTx(tx, activeNow.tenantId, fileNow.folder_id)
+      : null;
 
     const authzRevoked =
       !accessNow?.exists ||
@@ -678,6 +686,9 @@ export async function classifyFileWithAiGuard(
     const fileChanged =
       !fileNow ||
       fileNow.deleted_at !== null ||
+      accessNow?.deletedAt !== null ||
+      ancestorNow === null ||
+      ancestorNow.deletedAncestor ||
       fileNow.upload_state !== 'active' ||
       quarantinedNow ||
       fileNow.version !== phase1.fileVersion;
@@ -710,20 +721,18 @@ export async function classifyFileWithAiGuard(
           routeId: dispatchResult.routeId,
         },
       });
-      throw new OltpDomainError(
-        authzRevoked ? 'FORBIDDEN' : 'STALE_CONTEXT',
-        authzRevoked ? 403 : 409,
-        authzRevoked
-          ? 'Permissions revoked during AI classification; suggestion discarded'
-          : 'File changed during AI classification; suggestion discarded'
-      );
+      return {
+        kind: 'denied',
+        error: new OltpDomainError(
+          authzRevoked ? 'FORBIDDEN' : 'STALE_CONTEXT',
+          authzRevoked ? 403 : 409,
+          authzRevoked
+            ? 'Permissions revoked during AI classification; suggestion discarded'
+            : 'File changed during AI classification; suggestion discarded'
+        ),
+      };
     }
 
-    const ancestorNow = await resolveAncestorFloorInTx(
-      tx,
-      activeNow.tenantId,
-      fileNow.folder_id
-    );
     const policyNow = await loadTenantAiPolicyInTx(tx, activeNow.tenantId);
     const autoEval = evaluateAutoApplyPolicy({
       currentClassification: fileNow.classification,
@@ -798,7 +807,27 @@ export async function classifyFileWithAiGuard(
         .where('tenant_id', '=', activeNow.tenantId)
         .where('operation_id', '=', operationId)
         .executeTakeFirstOrThrow();
-      return mapSuggestionRow(existing, true);
+      if (existing.file_id !== input.fileId) {
+        await tx
+          .updateTable('ai_usage_ledger')
+          .set({
+            outcome: 'stale_discarded',
+            destination_zone: dispatchResult.zone,
+            route_id: dispatchResult.routeId,
+          })
+          .where('tenant_id', '=', activeNow.tenantId)
+          .where('id', '=', phase1.ledgerId)
+          .execute();
+        return {
+          kind: 'denied',
+          error: new OltpDomainError(
+            'OPERATION_ID_CONFLICT',
+            409,
+            'operationId is already bound to a different file'
+          ),
+        };
+      }
+      return { kind: 'ok', dto: mapSuggestionRow(existing, true) };
     }
 
     await tx
@@ -813,7 +842,7 @@ export async function classifyFileWithAiGuard(
       .execute();
 
     if (autoEval.canAutoApply) {
-      await tx
+      const updatedFile = await tx
         .updateTable('files')
         .set({
           classification: autoEval.effectiveSuggestedLabel,
@@ -823,7 +852,17 @@ export async function classifyFileWithAiGuard(
         })
         .where('tenant_id', '=', activeNow.tenantId)
         .where('id', '=', fileNow.id)
-        .execute();
+        .returning(['version'])
+        .executeTakeFirstOrThrow();
+
+      await carryForwardFileObjectMappingInTx(
+        tx,
+        activeNow.tenantId,
+        fileNow.id,
+        fileNow.version,
+        updatedFile.version,
+        activeNow.id
+      );
 
       if (autoEval.effectiveSuggestedLabel === 'confidential') {
         await tx
@@ -860,8 +899,13 @@ export async function classifyFileWithAiGuard(
       },
     });
 
-    return mapSuggestionRow(inserted, false);
+    return { kind: 'ok', dto: mapSuggestionRow(inserted, false) };
   });
+
+  if (phase3.kind === 'denied') {
+    throw phase3.error;
+  }
+  return phase3.dto;
 }
 
 /**
@@ -929,8 +973,16 @@ export async function decideAiClassificationSuggestion(
       .forUpdate()
       .executeTakeFirst();
 
-    if (!fileRow || fileRow.deleted_at !== null) {
+    if (!fileRow || fileRow.deleted_at !== null || access.deletedAt !== null) {
       throw new OltpDomainError('NOT_FOUND', 404, 'Target file not found');
+    }
+    const ancestor = await resolveAncestorFloorInTx(
+      tx,
+      activeUser.tenantId,
+      fileRow.folder_id
+    );
+    if (ancestor.deletedAncestor) {
+      throw new OltpDomainError('NOT_FOUND', 404, 'Parent folder is deleted');
     }
     if (fileRow.version !== suggestion.file_version) {
       throw new OltpDomainError(
@@ -945,11 +997,6 @@ export async function decideAiClassificationSuggestion(
     let appliedClassification: ClassificationLabel | null = null;
 
     if (input.decision === 'accept') {
-      const ancestor = await resolveAncestorFloorInTx(
-        tx,
-        activeUser.tenantId,
-        fileRow.folder_id
-      );
       if (CLASSIFICATION_RANK[suggestion.suggested_label] < CLASSIFICATION_RANK[ancestor.floor]) {
         throw new OltpDomainError(
           'CLASSIFICATION_FLOOR_VIOLATION',
@@ -959,7 +1006,7 @@ export async function decideAiClassificationSuggestion(
       }
 
       appliedClassification = suggestion.suggested_label;
-      await tx
+      const updatedFile = await tx
         .updateTable('files')
         .set({
           classification: suggestion.suggested_label,
@@ -969,7 +1016,17 @@ export async function decideAiClassificationSuggestion(
         })
         .where('tenant_id', '=', activeUser.tenantId)
         .where('id', '=', fileRow.id)
-        .execute();
+        .returning(['version'])
+        .executeTakeFirstOrThrow();
+
+      await carryForwardFileObjectMappingInTx(
+        tx,
+        activeUser.tenantId,
+        fileRow.id,
+        fileRow.version,
+        updatedFile.version,
+        activeUser.id
+      );
 
       if (
         suggestion.suggested_label === 'confidential' ||
@@ -1062,7 +1119,7 @@ export async function manualClassifyFile(
       .forUpdate()
       .executeTakeFirst();
 
-    if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+    if (!fileRow || fileRow.deleted_at !== null || access.deletedAt !== null || fileRow.upload_state !== 'active') {
       throw new OltpDomainError('NOT_FOUND', 404, 'Active file not found');
     }
     if (input.expectedVersion !== undefined && fileRow.version !== input.expectedVersion) {
@@ -1081,6 +1138,9 @@ export async function manualClassifyFile(
     }
 
     const ancestor = await resolveAncestorFloorInTx(tx, activeUser.tenantId, fileRow.folder_id);
+    if (ancestor.deletedAncestor) {
+      throw new OltpDomainError('NOT_FOUND', 404, 'Parent folder is deleted');
+    }
     if (CLASSIFICATION_RANK[input.classification] < CLASSIFICATION_RANK[ancestor.floor]) {
       throw new OltpDomainError(
         'CLASSIFICATION_FLOOR_VIOLATION',
@@ -1102,6 +1162,15 @@ export async function manualClassifyFile(
       .where('id', '=', fileRow.id)
       .returning(['id', 'classification', 'version'])
       .executeTakeFirstOrThrow();
+
+    await carryForwardFileObjectMappingInTx(
+      tx,
+      activeUser.tenantId,
+      fileRow.id,
+      fileRow.version,
+      updated.version,
+      activeUser.id
+    );
 
     if (
       fileRow.classification !== input.classification &&

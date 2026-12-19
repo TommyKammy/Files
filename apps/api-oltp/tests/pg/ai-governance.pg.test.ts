@@ -470,6 +470,33 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
       )
     ).rejects.toMatchObject({ code: 'STALE_CONTEXT', status: 409 });
 
+    // Verify stale_discarded ledger & audit rows actually COMMITTED (not rolled back!)
+    const staleLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select(['outcome', 'destination_zone', 'route_id'])
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', 'op-stale-version-test')
+        .executeTakeFirst()
+    );
+    expect(staleLedger).toEqual({
+      outcome: 'stale_discarded',
+      destination_zone: 'local_closed',
+      route_id: LOCAL_ROUTE.id,
+    });
+    const staleAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'ai.suggestion_discarded_stale')
+        .executeTakeFirst()
+    );
+    expect(staleAudit).toEqual({
+      action: 'ai.suggestion_discarded_stale',
+      status: 'blocked',
+    });
+
     // 4. Stale suggestion cannot be accepted by human after file version changed
     const decideStaleRes = await app.request(`/v1/oltp/ai/suggestions/${s1.id}/decide`, {
       method: 'POST',
@@ -491,6 +518,22 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     });
     expect(floorViolation.status).toBe(409);
 
+    // Seed file_objects mapping for version 2 and ensure manual classification carries it forward to version 3
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('file_objects')
+        .values({
+          tenant_id: tenantA,
+          file_id: unsetFileId,
+          file_version: '2',
+          object_key: `${tenantA}/files/${unsetFileId}/v2.bin`,
+          content_sha256: 'a'.repeat(64),
+          size_bytes: '128',
+          created_by: ownerA,
+        })
+        .execute()
+    );
+
     const manualOk = await noAiApp.request(`/v1/oltp/files/${unsetFileId}/classification`, {
       method: 'PATCH',
       headers: authHeaders(tenantA, ownerA),
@@ -500,5 +543,310 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     const manualBody = (await manualOk.json()) as { classification: string; version: string };
     expect(manualBody.classification).toBe('internal');
     expect(manualBody.version).toBe('3');
+
+    const carriedManual = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select(['file_version', 'object_key', 'content_sha256', 'size_bytes'])
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', unsetFileId)
+        .where('file_version', '=', '3')
+        .executeTakeFirst()
+    );
+    expect(carriedManual).toEqual({
+      file_version: '3',
+      object_key: `${tenantA}/files/${unsetFileId}/v2.bin`,
+      content_sha256: 'a'.repeat(64),
+      size_bytes: '128',
+    });
+  });
+
+  it('PR #25 Codex regressions: carries forward file_objects on auto-apply & accept, rejects cross-file opId race, and blocks deleted-ancestor mutations', async () => {
+    const autoApplyFileId = `file-auto-${crypto.randomUUID().slice(0, 8)}`;
+    const acceptFileId = `file-acc-${crypto.randomUUID().slice(0, 8)}`;
+    const delParentFileId = `file-delp-${crypto.randomUUID().slice(0, 8)}`;
+    let delFolderId = '';
+
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const delFld = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: ownerA,
+        actorEmail: 'owner@aigov.test',
+        parentId: null,
+        name: 'ToBeDeletedFolder',
+        classification: 'unset',
+      });
+      delFolderId = delFld.folderId;
+
+      await tx
+        .updateTable('tenant_policies')
+        .set({ ai_auto_apply_threshold: 0.85 })
+        .where('tenant_id', '=', tenantA)
+        .execute();
+
+      await tx
+        .insertInto('files')
+        .values([
+          {
+            id: autoApplyFileId,
+            tenant_id: tenantA,
+            folder_id: normalFolderId,
+            name: 'auto.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '64',
+            upload_state: 'active',
+            classification: 'unset',
+            current_version_id: null,
+            version: '1',
+            created_by: ownerA,
+            updated_by: ownerA,
+            deleted_at: null,
+          },
+          {
+            id: acceptFileId,
+            tenant_id: tenantA,
+            folder_id: normalFolderId,
+            name: 'accept.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '64',
+            upload_state: 'active',
+            classification: 'unset',
+            current_version_id: null,
+            version: '1',
+            created_by: ownerA,
+            updated_by: ownerA,
+            deleted_at: null,
+          },
+          {
+            id: delParentFileId,
+            tenant_id: tenantA,
+            folder_id: delFolderId,
+            name: 'under-deleted.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '64',
+            upload_state: 'active',
+            classification: 'unset',
+            current_version_id: null,
+            version: '1',
+            created_by: ownerA,
+            updated_by: ownerA,
+            deleted_at: null,
+          },
+        ])
+        .execute();
+
+      await tx
+        .insertInto('file_objects')
+        .values([
+          {
+            tenant_id: tenantA,
+            file_id: autoApplyFileId,
+            file_version: '1',
+            object_key: `${tenantA}/files/${autoApplyFileId}/v1.bin`,
+            content_sha256: 'b'.repeat(64),
+            size_bytes: '64',
+            created_by: ownerA,
+          },
+          {
+            tenant_id: tenantA,
+            file_id: acceptFileId,
+            file_version: '1',
+            object_key: `${tenantA}/files/${acceptFileId}/v1.bin`,
+            content_sha256: 'c'.repeat(64),
+            size_bytes: '64',
+            created_by: ownerA,
+          },
+        ])
+        .execute();
+
+      // Direct owner grant on delParentFileId so resolveTargetAccess still sees direct capabilities after ancestor soft-delete
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-delp-${crypto.randomUUID().slice(0, 8)}`,
+          tenant_id: tenantA,
+          target_type: 'file',
+          target_id: delParentFileId,
+          grantee_type: 'user',
+          grantee_id: ownerA,
+          role: 'owner',
+          granted_by: ownerA,
+        })
+        .execute();
+    });
+
+    const ownerUser = {
+      id: ownerA,
+      tenantId: tenantA,
+      email: 'owner@aigov.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const makeLocalRuntime = (suggestedLabel: 'confidential' | 'internal' | 'public', confidence: number) =>
+      createAiModelRuntime(
+        { routes: [LOCAL_ROUTE] },
+        (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      suggestedLabel,
+                      confidence,
+                      reason: 'test reason',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          )) as typeof fetch
+      );
+
+    // 1. Auto-apply carries forward file_objects from v1 to v2
+    const autoRes = await classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: autoApplyFileId, operationId: 'op-auto-carry-1', excerpt: 'secret salary' },
+      { aiRuntime: makeLocalRuntime('confidential', 0.95) }
+    );
+    expect(autoRes.status).toBe('auto_applied');
+    const carriedAuto = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select(['file_version', 'object_key'])
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', autoApplyFileId)
+        .where('file_version', '=', '2')
+        .executeTakeFirst()
+    );
+    expect(carriedAuto).toEqual({
+      file_version: '2',
+      object_key: `${tenantA}/files/${autoApplyFileId}/v1.bin`,
+    });
+
+    // 2. Suggestion accept carries forward file_objects from v1 to v2
+    const pendingRes = await classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: acceptFileId, operationId: 'op-accept-carry-1', excerpt: 'internal doc' },
+      { aiRuntime: makeLocalRuntime('internal', 0.6) }
+    );
+    expect(pendingRes.status).toBe('pending_review');
+
+    const app = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+    });
+    const acceptHttp = await app.request(`/v1/oltp/ai/suggestions/${pendingRes.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(tenantA, ownerA),
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    expect(acceptHttp.status).toBe(200);
+    const carriedAccept = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select(['file_version', 'object_key'])
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', acceptFileId)
+        .where('file_version', '=', '2')
+        .executeTakeFirst()
+    );
+    expect(carriedAccept).toEqual({
+      file_version: '2',
+      object_key: `${tenantA}/files/${acceptFileId}/v1.bin`,
+    });
+
+    // 3. Concurrent duplicate operationId bound to another file MUST throw 409 OPERATION_ID_CONFLICT
+    const raceOpId = 'op-race-cross-file';
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: raceOpId, excerpt: 'my file' },
+        {
+          aiRuntime: makeLocalRuntime('internal', 0.7),
+          onBeforeFinalCommit: async () => {
+            await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+              await tx
+                .insertInto('ai_classification_suggestions')
+                .values({
+                  id: `sug-other-${crypto.randomUUID().slice(0, 8)}`,
+                  tenant_id: tenantA,
+                  operation_id: raceOpId,
+                  file_id: autoApplyFileId,
+                  file_version: '2',
+                  suggested_label: 'confidential',
+                  confidence: 0.99,
+                  reason: 'SECRET_OTHER_FILE_REASON',
+                  data_scope: 'confidential_local_only',
+                  destination_zone: 'local_closed',
+                  route_id: LOCAL_ROUTE.id,
+                  model_name: LOCAL_ROUTE.model,
+                  status: 'pending_review',
+                  requested_by: ownerA,
+                })
+                .execute();
+            });
+          },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'OPERATION_ID_CONFLICT', status: 409 });
+
+    const raceLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select('outcome')
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', raceOpId)
+        .executeTakeFirst()
+    );
+    expect(raceLedger?.outcome).toBe('stale_discarded');
+
+    // 4. Soft-deleted ancestor with direct file owner grant blocks manual classification and suggestion decision
+    const delPending = await classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: delParentFileId, operationId: 'op-del-ancestor-sug', excerpt: 'pending before delete' },
+      { aiRuntime: makeLocalRuntime('internal', 0.6) }
+    );
+    expect(delPending.status).toBe('pending_review');
+
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', delFolderId)
+        .execute()
+    );
+
+    const manualDelAncestor = await app.request(`/v1/oltp/files/${delParentFileId}/classification`, {
+      method: 'PATCH',
+      headers: authHeaders(tenantA, ownerA),
+      body: JSON.stringify({ classification: 'internal' }),
+    });
+    expect(manualDelAncestor.status).toBe(404);
+
+    const decideDelAncestorAccept = await app.request(`/v1/oltp/ai/suggestions/${delPending.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(tenantA, ownerA),
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    expect(decideDelAncestorAccept.status).toBe(404);
+
+    const decideDelAncestorReject = await app.request(`/v1/oltp/ai/suggestions/${delPending.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(tenantA, ownerA),
+      body: JSON.stringify({ decision: 'reject' }),
+    });
+    expect(decideDelAncestorReject.status).toBe(404);
   });
 });
