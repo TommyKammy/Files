@@ -23,6 +23,7 @@ import {
   type ClassificationLabel,
 } from '../domain/capabilities.js';
 import {
+  assertAuditCapacityAvailable,
   enqueueOutboxEvent,
   recordAuditLog,
   type AuditScopeSnapshot,
@@ -589,6 +590,9 @@ export async function classifyFileWithAiGuard(
       };
     }
 
+    // Pre-dispatch audit capacity guard (`OBS-01`): fail fast before reserving budget or calling LLM.
+    await assertAuditCapacityAvailable(tx, activeUser.tenantId, deps.auditCapacityPolicy, 'retraced');
+
     const ledgerId = crypto.randomUUID();
     await tx
       .insertInto('ai_usage_ledger')
@@ -736,16 +740,18 @@ export async function classifyFileWithAiGuard(
     | { kind: 'ok'; dto: AiClassificationSuggestionDto }
     | { kind: 'denied'; error: OltpDomainError };
 
-  const phase3 = await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx): Promise<Phase3Result> => {
-    const activeNow = await ensureActiveUserInTx(tx, phase1.activeUser);
-    const accessNow = await resolveTargetAccess(tx, activeNow, 'file', input.fileId);
-    const fileNow = await tx
-      .selectFrom('files')
-      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state'])
-      .where('tenant_id', '=', activeNow.tenantId)
-      .where('id', '=', input.fileId)
-      .forUpdate()
-      .executeTakeFirst();
+  let phase3: Phase3Result;
+  try {
+    phase3 = await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx): Promise<Phase3Result> => {
+      const activeNow = await ensureActiveUserInTx(tx, phase1.activeUser);
+      const fileNow = await tx
+        .selectFrom('files')
+        .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state'])
+        .where('tenant_id', '=', activeNow.tenantId)
+        .where('id', '=', input.fileId)
+        .forUpdate()
+        .executeTakeFirst();
+      const accessNow = await resolveTargetAccess(tx, activeNow, 'file', input.fileId);
     const quarantinedNow = fileNow
       ? await isFileQuarantinedInTx(tx, activeNow.tenantId, fileNow.id)
       : false;
@@ -992,8 +998,30 @@ export async function classifyFileWithAiGuard(
       },
     });
 
-    return { kind: 'ok', dto: mapSuggestionRow(inserted, false) };
-  });
+      return { kind: 'ok', dto: mapSuggestionRow(inserted, false) };
+    });
+  } catch (phase3Err) {
+    // Best-effort reservation recovery when Phase 3 rolls back (e.g. AuditCapacityExceededError or DB fault)
+    // so retries with the same operationId are not permanently stuck on OPERATION_IN_PROGRESS.
+    try {
+      await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx) => {
+        await tx
+          .updateTable('ai_usage_ledger')
+          .set({
+            outcome: 'failed',
+            destination_zone: dispatchResult.zone,
+            route_id: dispatchResult.routeId,
+          })
+          .where('tenant_id', '=', phase1.activeUser.tenantId)
+          .where('id', '=', phase1.ledgerId)
+          .where('outcome', '=', 'pending')
+          .execute();
+      });
+    } catch {
+      // Preserve the original Phase 3 error.
+    }
+    throw phase3Err;
+  }
 
   if (phase3.kind === 'denied') {
     throw phase3.error;
@@ -1041,6 +1069,14 @@ export async function decideAiClassificationSuggestion(
       throw new OltpDomainError('NOT_FOUND', 404, 'AI suggestion not found');
     }
 
+    const fileRow = await tx
+      .selectFrom('files')
+      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at'])
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('id', '=', suggestion.file_id)
+      .forUpdate()
+      .executeTakeFirst();
+
     const access = await resolveTargetAccess(tx, activeUser, 'file', suggestion.file_id);
     if (!access?.exists || !can(access.capabilities, 'classification.edit')) {
       throw new OltpDomainError(
@@ -1057,14 +1093,6 @@ export async function decideAiClassificationSuggestion(
         `Suggestion is already ${suggestion.status}`
       );
     }
-
-    const fileRow = await tx
-      .selectFrom('files')
-      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at'])
-      .where('tenant_id', '=', activeUser.tenantId)
-      .where('id', '=', suggestion.file_id)
-      .forUpdate()
-      .executeTakeFirst();
 
     if (!fileRow || fileRow.deleted_at !== null || access.deletedAt !== null) {
       throw new OltpDomainError('NOT_FOUND', 404, 'Target file not found');
@@ -1212,6 +1240,14 @@ export async function manualClassifyFile(
 }> {
   return withTenantTransaction(db, user.tenantId, async (tx) => {
     const activeUser = await ensureActiveUserInTx(tx, user);
+    const fileRow = await tx
+      .selectFrom('files')
+      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state'])
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('id', '=', input.fileId)
+      .forUpdate()
+      .executeTakeFirst();
+
     const access = await resolveTargetAccess(tx, activeUser, 'file', input.fileId);
     if (!access?.exists || !can(access.capabilities, 'classification.edit')) {
       throw new OltpDomainError(
@@ -1220,14 +1256,6 @@ export async function manualClassifyFile(
         access?.exists ? 'Insufficient permissions to update classification' : 'File not found'
       );
     }
-
-    const fileRow = await tx
-      .selectFrom('files')
-      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state'])
-      .where('tenant_id', '=', activeUser.tenantId)
-      .where('id', '=', input.fileId)
-      .forUpdate()
-      .executeTakeFirst();
 
     if (!fileRow || fileRow.deleted_at !== null || access.deletedAt !== null || fileRow.upload_state !== 'active') {
       throw new OltpDomainError('NOT_FOUND', 404, 'Active file not found');

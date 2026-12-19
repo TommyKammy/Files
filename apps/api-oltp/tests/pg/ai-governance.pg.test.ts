@@ -1255,5 +1255,121 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
       const built = buildRetracedEventPayload(row);
       expect(built.ok, `failed to build Retraced payload for ${row.event_type}`).toBe(true);
     }
+
+    // 12. Audit capacity check fails fast BEFORE inference and recovers Phase 3 rollback reservations
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('tenant_policies')
+        .set({ ai_max_concurrent_requests: 4 })
+        .where('tenant_id', '=', tenantA)
+        .execute()
+    );
+    const currentPending = retracedRows.length;
+    let capCalls = 0;
+    const capRuntime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async () => {
+        capCalls += 1;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    suggestedLabel: 'internal',
+                    confidence: 0.6,
+                    reason: 'cap ok',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch
+    );
+
+    // Pre-dispatch halt: maxPending <= currentPending -> rejected BEFORE model call, no ledger row
+    const preHaltOpId = 'op-cap-pre-halt-1';
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: preHaltOpId },
+        {
+          aiRuntime: capRuntime,
+          auditCapacityPolicy: { maxPendingCount: currentPending, enforceWriteHalt: true },
+        }
+      )
+    ).rejects.toMatchObject({ name: 'AuditCapacityExceededError' });
+    expect(capCalls).toBe(0);
+    const preHaltLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select('id')
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', preHaltOpId)
+        .execute()
+    );
+    expect(preHaltLedger).toEqual([]);
+
+    // Phase 3 rollback recovery: backlog fills during inference -> Phase 3 throws AuditCapacityExceededError,
+    // ledger row recovers from 'pending' -> 'failed', and subsequent retry succeeds cleanly!
+    const recoveryOpId = 'op-cap-phase3-recover-1';
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: acceptFileId, operationId: recoveryOpId },
+        {
+          aiRuntime: capRuntime,
+          auditCapacityPolicy: { maxPendingCount: currentPending + 1, enforceWriteHalt: true },
+          onBeforeFinalCommit: async () => {
+            await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+              tx
+                .insertInto('outbox_events')
+                .values({
+                  id: `ob-fill-${crypto.randomUUID().slice(0, 8)}`,
+                  tenant_id: tenantA,
+                  operation_id: `fill-${crypto.randomUUID().slice(0, 8)}`,
+                  sink: 'retraced',
+                  event_type: 'file.updated',
+                  payload_json: {},
+                  scope_snapshot_json: {
+                    tenantId: tenantA,
+                    targetType: 'file',
+                    targetId: acceptFileId,
+                    actorId: ownerA,
+                    classification: 'internal',
+                    capturedAt: new Date().toISOString(),
+                  },
+                  status: 'pending',
+                  attempts: 0,
+                  max_attempts: 5,
+                })
+                .execute()
+            );
+          },
+        }
+      )
+    ).rejects.toMatchObject({ name: 'AuditCapacityExceededError' });
+
+    const recoveredLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select('outcome')
+        .where('tenant_id', '=', tenantA)
+        .where('operation_id', '=', recoveryOpId)
+        .execute()
+    );
+    expect(recoveredLedger).toEqual([{ outcome: 'failed' }]);
+
+    const retryRecovered = await classifyFileWithAiGuard(
+      dbHandle.db,
+      ownerUser,
+      { fileId: acceptFileId, operationId: recoveryOpId },
+      { aiRuntime: capRuntime }
+    );
+    expect(retryRecovered.status).toBe('pending_review');
   });
 });
