@@ -1224,6 +1224,16 @@ async fn directory_target_collision_preserves_directory_and_continues_sync() {
         fs::read(dir.path().join("reports/notes.txt")).unwrap(),
         b"keep-local-dir"
     );
+
+    // Once the obstructing directory is removed, the queued remote file converges
+    // on the next sync cycle without requiring another remote delta or epoch bump.
+    fs::remove_dir_all(dir.path().join("reports")).unwrap();
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.downloaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("reports")).unwrap(),
+        b"remote-regular-file"
+    );
 }
 
 #[tokio::test]
@@ -1307,5 +1317,112 @@ async fn regular_file_blocking_parent_directory_preserves_file_and_continues_syn
     assert_eq!(
         fs::read(dir.path().join("reports")).unwrap(),
         b"blocking-local-file"
+    );
+
+    // Once the obstructing regular file is removed, the queued remote child file converges
+    // on the next sync cycle without requiring another remote delta or epoch bump.
+    fs::remove_file(dir.path().join("reports")).unwrap();
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.downloaded, 1);
+    assert_eq!(
+        fs::read(dir.path().join("reports/notes.txt")).unwrap(),
+        b"remote-child"
+    );
+}
+
+#[tokio::test]
+async fn root_403_revocation_continues_past_obstructed_directory_and_retains_failed_entry() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state
+        .lock()
+        .unwrap()
+        .put_file("a.txt", b"obstructed-after-sync".to_vec());
+    state
+        .lock()
+        .unwrap()
+        .put_file("b.txt", b"must-be-purged".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert!(dir.path().join("a.txt").exists());
+    assert!(dir.path().join("b.txt").exists());
+
+    // Replace tracked file a.txt with a directory before root access is revoked.
+    fs::remove_file(dir.path().join("a.txt")).unwrap();
+    fs::create_dir_all(dir.path().join("a.txt")).unwrap();
+    fs::write(dir.path().join("a.txt/keep.txt"), b"preserve-dir").unwrap();
+
+    state.lock().unwrap().force_403 = true;
+    let err = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err.is_auth_revoked());
+    // Unrelated file b.txt MUST be purged even though a.txt failed cleanup.
+    assert!(!dir.path().join("b.txt").exists());
+    // Obstructing directory MUST be preserved.
+    assert_eq!(
+        fs::read(dir.path().join("a.txt/keep.txt")).unwrap(),
+        b"preserve-dir"
+    );
+    // Manifest retains only the failed entry a.txt for retry.
+    let manifest_bytes = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    let files = manifest_json["files"].as_object().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files.contains_key("a.txt"));
+
+    // After removing the obstruction, retrying root 403 clears the remaining manifest cleanly.
+    fs::remove_dir_all(dir.path().join("a.txt")).unwrap();
+    let err2 = run_sync_once(&client, &cfg).await.unwrap_err();
+    assert!(err2.is_auth_revoked());
+    assert!(!dir.path().join(RESERVED_MANIFEST_NAME).exists());
+}
+
+#[tokio::test]
+async fn pending_download_cleared_when_remote_reverts_to_local_sha() {
+    let state = Arc::new(Mutex::new(MockState {
+        folder_id: "folder-root".to_string(),
+        authz_epoch: "epoch-1".to_string(),
+        ..Default::default()
+    }));
+    state.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let (url, _srv) = spawn_mock_server(state.clone()).await;
+    let dir = TempDir::new().unwrap();
+    let (client, cfg) = make_config(&url, "folder-root", &dir);
+
+    run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(fs::read(dir.path().join("doc.txt")).unwrap(), b"v1");
+
+    // Publish v2 which fails with DLP 403 while still visible -> queued in pending_downloads.
+    {
+        let mut s = state.lock().unwrap();
+        s.put_file("doc.txt", b"v2-blocked".to_vec());
+        s.force_download_403_keep_visible = Some("doc.txt".to_string());
+    }
+    let s2 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s2.skipped, 1);
+
+    // Publish v3 restoring v1's exact bytes -> upsert reconciles via SHA match and MUST clear pending v2.
+    state.lock().unwrap().put_file("doc.txt", b"v1".to_vec());
+    let s3 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s3.downloaded, 0);
+    let manifest_bytes = fs::read(dir.path().join(RESERVED_MANIFEST_NAME)).unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
+    assert!(manifest_json["pendingDownloads"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+
+    // Subsequent sync and local upload proceed cleanly without stale v2 FILE_VERSION_MISMATCH.
+    fs::write(dir.path().join("doc.txt"), b"v4-local-edit").unwrap();
+    let s4 = run_sync_once(&client, &cfg).await.unwrap();
+    assert_eq!(s4.uploaded, 1);
+    assert_eq!(
+        state.lock().unwrap().files.get("doc.txt").unwrap().bytes,
+        b"v4-local-edit"
     );
 }

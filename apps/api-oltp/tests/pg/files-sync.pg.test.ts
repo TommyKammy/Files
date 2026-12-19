@@ -719,5 +719,161 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect(
       page2.entries.every((e) => !page1.entries.some((p1) => p1.fileId === e.fileId))
     ).toBe(true);
+
+    // 7. Sync download records audit_logs (`sync.download.allowed`) + Retraced outbox event
+    //    (`sync.file.downloaded`), deduplicated across chunks of the same file version,
+    //    and fails closed with 503 AUDIT_CAPACITY_HALT when backlog capacity is exceeded.
+    const chunk1 = await fetch(
+      `${serverUrl}/v1/oltp/sync/files/${seedFileId}/chunks?offset=0&length=4`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(chunk1.status).toBe(200);
+    const dlAuditAfterChunk1 = await adminPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed'`,
+      [tenantA]
+    );
+    const dlOutboxAfterChunk1 = await adminPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.downloaded'`,
+      [tenantA]
+    );
+    expect(Number(dlAuditAfterChunk1.rows[0]?.cnt)).toBeGreaterThanOrEqual(1);
+    expect(Number(dlOutboxAfterChunk1.rows[0]?.cnt)).toBeGreaterThanOrEqual(1);
+
+    const chunk2 = await fetch(
+      `${serverUrl}/v1/oltp/sync/files/${seedFileId}/chunks?offset=4&length=4`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(chunk2.status).toBe(200);
+    const dlAuditAfterChunk2 = await adminPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed'`,
+      [tenantA]
+    );
+    const dlOutboxAfterChunk2 = await adminPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.downloaded'`,
+      [tenantA]
+    );
+    // Deduped within 60s window for the same (tenant, actor, file, fileVersion).
+    expect(Number(dlAuditAfterChunk2.rows[0]?.cnt)).toBe(
+      Number(dlAuditAfterChunk1.rows[0]?.cnt)
+    );
+    expect(Number(dlOutboxAfterChunk2.rows[0]?.cnt)).toBe(
+      Number(dlOutboxAfterChunk1.rows[0]?.cnt)
+    );
+
+    const haltApp = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: createFsSyncObjectStore(storeDir),
+      auditCapacityPolicy: {
+        maxPendingCount: 1,
+        enforceWriteHalt: true,
+      },
+    });
+    const haltRes = await haltApp.request(
+      `/v1/oltp/sync/files/${seedFileId}/chunks?offset=0&length=4`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    expect(haltRes.status).toBe(503);
+    const haltBody = (await haltRes.json()) as { code?: string };
+    expect(haltBody.code).toBe('AUDIT_CAPACITY_HALT');
+
+    // 8. Uploads/changes in an unrelated private folder B in the same tenant MUST NOT be
+    //    emitted as delete tombstones in folder A's delta feed, while in-scope deletions still are.
+    const privateFolderB = (
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: null,
+          name: 'PrivateFolderB',
+        })
+      )
+    ).folderId;
+    const privateFileId = crypto.randomUUID();
+    const privateBytes = Buffer.from('private-folder-b-secret', 'utf8');
+    await adminPool.query(
+      `INSERT INTO files (id, tenant_id, folder_id, name, extension, mime_type, size_bytes, upload_state, classification, version, created_by, updated_by)
+       VALUES ($1, $2, $3, 'private.txt', 'txt', 'text/plain', $4, 'active', 'confidential', 1, $5, $5)`,
+      [privateFileId, tenantA, privateFolderB, privateBytes.length, userA]
+    );
+    const deltaStartRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/bootstrap?folderId=${rootFolderA}&limit=10`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': userA,
+        },
+      }
+    );
+    const deltaStart = (await deltaStartRes.json()) as { currentSeq: number };
+    await adminPool.query(
+      `INSERT INTO sync_changes (tenant_id, entity_type, entity_id, folder_id, action, payload_json)
+       VALUES ($1, 'file', $2, $3, 'file.synced', '{}'::jsonb)`,
+      [tenantA, privateFileId, privateFolderB]
+    );
+    const scopedMember = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO users (id, tenant_id, email, display_name, role, user_type, status)
+       VALUES ($1, $2, 'sync-folder-a-member@example.test', 'Scoped Member', 'member', 'member', 'active')`,
+      [scopedMember, tenantA]
+    );
+    await adminPool.query(
+      `INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
+       VALUES ($1, $2, 'folder', $3, 'user', $4, 'viewer', $5)`,
+      [crypto.randomUUID(), tenantA, rootFolderA, scopedMember, userA]
+    );
+    const scopedDeltaRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=${deltaStart.currentSeq}`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': scopedMember,
+        },
+      }
+    );
+    expect(scopedDeltaRes.status).toBe(200);
+    const scopedDelta = (await scopedDeltaRes.json()) as {
+      nextSeq: number;
+      changes: Array<{ action: string; fileId: string }>;
+    };
+    expect(scopedDelta.nextSeq).toBeGreaterThan(deltaStart.currentSeq);
+    expect(scopedDelta.changes.some((c) => c.fileId === privateFileId)).toBe(false);
+
+    // An in-scope deletion in rootFolderA is still emitted as a delete tombstone.
+    await adminPool.query(
+      `INSERT INTO sync_changes (tenant_id, entity_type, entity_id, folder_id, action, payload_json)
+       VALUES ($1, 'file', $2, $3, 'file.deleted', '{}'::jsonb)`,
+      [tenantA, crypto.randomUUID(), rootFolderA]
+    );
+    const deleteDeltaRes = await fetch(
+      `${serverUrl}/v1/oltp/sync/delta?folderId=${rootFolderA}&sinceSeq=${scopedDelta.nextSeq}`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': scopedMember,
+        },
+      }
+    );
+    expect(deleteDeltaRes.status).toBe(200);
+    const deleteDelta = (await deleteDeltaRes.json()) as {
+      changes: Array<{ action: string; fileId: string }>;
+    };
+    expect(deleteDelta.changes.some((c) => c.action === 'delete')).toBe(true);
   });
 });

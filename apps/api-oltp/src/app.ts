@@ -2646,13 +2646,22 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     try {
       const chunk = await withTenantTransaction(db, user.tenantId, (tx) =>
-        downloadSyncChunk(tx, user, syncObjectStore, {
-          fileId,
-          expectedVersion,
-          offset,
-          length,
-          contentInspector: syncContentInspector,
-        })
+        downloadSyncChunk(
+          tx,
+          user,
+          syncObjectStore,
+          {
+            fileId,
+            expectedVersion,
+            offset,
+            length,
+            contentInspector: syncContentInspector,
+            correlationId: c.get('correlationId'),
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            auditCapacityPolicy,
+          },
+          boss
+        )
       );
       return new Response(Buffer.from(chunk.bytes), {
         status: 200,

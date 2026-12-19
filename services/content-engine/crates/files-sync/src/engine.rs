@@ -17,6 +17,7 @@ use crate::SyncError;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokio::sync::watch;
@@ -251,19 +252,96 @@ fn purge_all_tracked_on_root_revocation(
     manifest: &mut SyncManifest,
 ) -> Result<(), SyncError> {
     let paths: Vec<String> = manifest.files.keys().cloned().collect();
+    let mut first_err: Option<SyncError> = None;
+
     for rel in paths {
-        let _ = remove_local_tracked_file(root_real, &rel)?;
+        let abs = match resolve_safe_local_path(root_real, &rel) {
+            Ok(p) => p,
+            Err(err @ SyncError::PathCollision(_)) => {
+                tracing::warn!(
+                    relative_path = %rel,
+                    error = %err,
+                    "obstructing local entry prevented revocation purge; preserving obstruction and retaining entry for retry"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+            Err(err) => {
+                tracing::error!(
+                    relative_path = %rel,
+                    error = %err,
+                    "failed to resolve local path during revocation purge; retaining entry for retry"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
+        };
+
+        match fs::symlink_metadata(&abs) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                manifest.files.remove(&rel);
+            }
+            Ok(meta) if meta.is_dir() => {
+                let err = SyncError::PathCollision(format!(
+                    "obstructing directory prevents purging revoked file '{rel}'"
+                ));
+                tracing::warn!(
+                    relative_path = %rel,
+                    "preserving obstructing directory during revocation purge and retaining entry for retry"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            Ok(_) => match fs::remove_file(&abs) {
+                Ok(()) => {
+                    remove_empty_parent_dirs(root_real, &abs);
+                    manifest.files.remove(&rel);
+                }
+                Err(e) => {
+                    let err = SyncError::Io(format!("failed to purge local file '{rel}': {e}"));
+                    tracing::error!(
+                        relative_path = %rel,
+                        error = %err,
+                        "failed to remove revoked local file; retaining entry for retry"
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            },
+            Err(e) => {
+                let err = SyncError::Io(format!("failed to stat local file '{rel}': {e}"));
+                tracing::error!(
+                    relative_path = %rel,
+                    error = %err,
+                    "failed to inspect revoked local file; retaining entry for retry"
+                );
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
     }
-    manifest.files.clear();
+
     manifest.pending_downloads.clear();
     manifest.cursor_seq = 0;
     manifest.authz_epoch = None;
     let manifest_path = root_real.join(crate::paths::RESERVED_MANIFEST_NAME);
-    if manifest_path.exists() {
-        fs::remove_file(&manifest_path)
-            .map_err(|e| SyncError::Io(format!("failed to clear revoked manifest: {e}")))?;
+    if manifest.files.is_empty() {
+        if manifest_path.exists() {
+            fs::remove_file(&manifest_path)
+                .map_err(|e| SyncError::Io(format!("failed to clear revoked manifest: {e}")))?;
+        }
+        return Ok(());
     }
-    Ok(())
+
+    save_manifest(root_real, manifest)?;
+    Err(first_err.unwrap_or_else(|| SyncError::Io("partial revocation cleanup failed".to_string())))
 }
 
 fn remove_local_tracked_file(root_real: &Path, relative_path: &str) -> Result<bool, SyncError> {
@@ -315,8 +393,19 @@ async fn apply_remote_upsert(
             tracing::warn!(
                 relative_path = %safe_rel,
                 detail = %msg,
-                "local regular file blocks remote parent directory; preserving local file as conflict"
+                "local regular file blocks remote parent directory; preserving local file and queuing retry"
             );
+            manifest.pending_downloads.insert(
+                file_id.to_string(),
+                PendingDownload {
+                    file_id: file_id.to_string(),
+                    relative_path: safe_rel,
+                    version: version.to_string(),
+                    sha256: sha256.to_ascii_lowercase(),
+                    size_bytes,
+                },
+            );
+            save_manifest(root_real, manifest)?;
             summary.conflicts += 1;
             return Ok(());
         }
@@ -359,8 +448,19 @@ async fn apply_remote_upsert(
         if local_abs.is_dir() {
             tracing::warn!(
                 relative_path = %safe_rel,
-                "file/directory collision; preserving local directory contents as conflict"
+                "file/directory collision; preserving local directory contents and queuing retry"
             );
+            manifest.pending_downloads.insert(
+                file_id.to_string(),
+                PendingDownload {
+                    file_id: file_id.to_string(),
+                    relative_path: safe_rel,
+                    version: version.to_string(),
+                    sha256: sha256.to_ascii_lowercase(),
+                    size_bytes,
+                },
+            );
+            save_manifest(root_real, manifest)?;
             summary.conflicts += 1;
             return Ok(());
         }
@@ -381,6 +481,9 @@ async fn apply_remote_upsert(
                     mtime_ms: file_mtime_ms(&local_abs),
                 },
             );
+            if manifest.pending_downloads.remove(file_id).is_some() {
+                save_manifest(root_real, manifest)?;
+            }
             summary.skipped += 1;
             return Ok(());
         }
@@ -403,6 +506,9 @@ async fn apply_remote_upsert(
                         mtime_ms: entry.mtime_ms,
                     },
                 );
+                if manifest.pending_downloads.remove(file_id).is_some() {
+                    save_manifest(root_real, manifest)?;
+                }
                 summary.skipped += 1;
                 return Ok(());
             }
@@ -498,6 +604,18 @@ async fn apply_remote_upsert(
     Ok(())
 }
 
+fn paths_collide_in_tree(a: &str, b: &str) -> bool {
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn has_pending_path_shape_collision(manifest: &SyncManifest, relative_path: &str) -> bool {
+    manifest
+        .pending_downloads
+        .values()
+        .any(|p| paths_collide_in_tree(&p.relative_path, relative_path))
+}
+
 pub async fn run_sync_once(
     client: &SyncClient,
     config: &SyncConfig,
@@ -532,6 +650,7 @@ pub async fn run_sync_once(
         || manifest.authz_epoch.is_none()
         || manifest.principal_id.is_none();
     let mut remote_known_paths: BTreeSet<String> = BTreeSet::new();
+    let mut handled_in_cycle: BTreeSet<String> = BTreeSet::new();
 
     if !need_bootstrap {
         summary.mode = "delta".to_string();
@@ -588,6 +707,7 @@ pub async fn run_sync_once(
                         ..
                     } => {
                         remote_known_paths.insert(relative_path.clone());
+                        handled_in_cycle.insert(file_id.clone());
                         apply_remote_upsert(
                             client,
                             config,
@@ -655,6 +775,7 @@ pub async fn run_sync_once(
 
         for entry in boot.entries {
             remote_known_paths.insert(entry.relative_path.clone());
+            handled_in_cycle.insert(entry.file_id.clone());
             apply_remote_upsert(
                 client,
                 config,
@@ -682,7 +803,9 @@ pub async fn run_sync_once(
     // immediately hammering files that just returned 403 in this same cycle).
     if !initial_pending.is_empty() {
         for pending in initial_pending {
-            if !manifest.pending_downloads.contains_key(&pending.file_id) {
+            if handled_in_cycle.contains(&pending.file_id)
+                || manifest.pending_downloads.get(&pending.file_id) != Some(&pending)
+            {
                 continue;
             }
             remote_known_paths.insert(pending.relative_path.clone());
@@ -712,6 +835,14 @@ pub async fn run_sync_once(
             .map_err(|e| SyncError::Protocol(format!("scan task panicked: {e}")))??;
 
     for scanned in local_files {
+        if has_pending_path_shape_collision(&manifest, &scanned.relative_path) {
+            tracing::warn!(
+                relative_path = %scanned.relative_path,
+                "deferring local upload because its path collides with a queued remote download"
+            );
+            summary.skipped += 1;
+            continue;
+        }
         let abs_clone = scanned.abs_path.clone();
         let (local_sha, local_size) =
             tokio::task::spawn_blocking(move || sha256_file_hex(&abs_clone))
@@ -745,6 +876,7 @@ pub async fn run_sync_once(
 
         match outcome {
             UploadOutcome::Committed(committed) => {
+                manifest.pending_downloads.remove(&committed.file_id);
                 manifest.files.insert(
                     committed.relative_path.clone(),
                     ManifestEntry {
@@ -766,6 +898,7 @@ pub async fn run_sync_once(
                 version,
                 sha256,
             } => {
+                manifest.pending_downloads.remove(&file_id);
                 manifest.files.insert(
                     scanned.relative_path.clone(),
                     ManifestEntry {
@@ -836,6 +969,7 @@ pub async fn run_sync_once(
                                     mtime_ms: file_mtime_ms(&scanned.abs_path),
                                 },
                             );
+                            manifest.pending_downloads.remove(&remote.file_id);
                             summary.downloaded += 1;
                         }
                         Err(SyncError::Unauthorized { status: 403, .. }) => {
@@ -864,6 +998,7 @@ pub async fn run_sync_once(
                                 )? {
                                     summary.deleted_local += 1;
                                 }
+                                manifest.pending_downloads.remove(&remote.file_id);
                             } else {
                                 tracing::warn!(
                                     file_id = %remote.file_id,

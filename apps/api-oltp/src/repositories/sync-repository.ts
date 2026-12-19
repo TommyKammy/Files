@@ -179,7 +179,7 @@ async function buildSubtreeFolderPathMap(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   rootFolderId: string
-): Promise<Map<string, string>> {
+): Promise<{ paths: Map<string, string>; allSubtreeFolderIds: Set<string> }> {
   const rows = await tx
     .selectFrom('folder_closures as fc')
     .innerJoin('folders as f', (join) =>
@@ -224,7 +224,7 @@ async function buildSubtreeFolderPathMap(
   for (const id of byId.keys()) {
     resolveFolderPath(id, new Set());
   }
-  return paths;
+  return { paths, allSubtreeFolderIds: new Set(byId.keys()) };
 }
 
 export interface SyncBootstrapEntry {
@@ -329,7 +329,7 @@ export async function getSyncBootstrap(
 
   const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   const { currentSeq, purgedBeforeSeq } = await getSyncWatermarksInTx(tx, user.tenantId);
-  const folderPaths = await buildSubtreeFolderPathMap(tx, user.tenantId, input.folderId);
+  const { paths: folderPaths } = await buildSubtreeFolderPathMap(tx, user.tenantId, input.folderId);
   const folderIds = [...folderPaths.keys()];
   const limit = Math.min(Math.max(Math.floor(input.limit ?? 500), 1), 1000);
 
@@ -507,7 +507,7 @@ export async function getSyncDelta(
 
   const rows = await tx
     .selectFrom('sync_changes')
-    .select(['seq', 'entity_type', 'entity_id', 'action'])
+    .select(['seq', 'entity_type', 'entity_id', 'folder_id', 'action', 'payload_json'])
     .where('tenant_id', '=', user.tenantId)
     .where('seq', '>', String(sinceSeq))
     .orderBy('seq', 'asc')
@@ -516,7 +516,11 @@ export async function getSyncDelta(
 
   const hasMore = rows.length > limit;
   const pageRows = hasMore ? rows.slice(0, limit) : rows;
-  const folderPaths = await buildSubtreeFolderPathMap(tx, user.tenantId, input.folderId);
+  const { paths: folderPaths, allSubtreeFolderIds } = await buildSubtreeFolderPathMap(
+    tx,
+    user.tenantId,
+    input.folderId
+  );
   const changes: SyncDeltaChange[] = [];
   let nextSeq = sinceSeq;
 
@@ -524,6 +528,13 @@ export async function getSyncDelta(
     const seqNum = Number(row.seq);
     if (seqNum > nextSeq) nextSeq = seqNum;
     if (row.entity_type !== 'file') continue;
+
+    const payload =
+      row.payload_json && typeof row.payload_json === 'object' && !Array.isArray(row.payload_json)
+        ? (row.payload_json as Record<string, unknown>)
+        : null;
+    const previousFolderId =
+      typeof payload?.previousFolderId === 'string' ? payload.previousFolderId : null;
 
     const fileRow = await tx
       .selectFrom('files as f')
@@ -548,6 +559,17 @@ export async function getSyncDelta(
       .where('f.tenant_id', '=', user.tenantId)
       .where('f.id', '=', row.entity_id)
       .executeTakeFirst();
+
+    const rowInScope =
+      (row.folder_id !== null && allSubtreeFolderIds.has(row.folder_id)) ||
+      (previousFolderId !== null && allSubtreeFolderIds.has(previousFolderId));
+    const currentInScope =
+      fileRow !== undefined &&
+      fileRow.folder_id !== null &&
+      allSubtreeFolderIds.has(fileRow.folder_id);
+    if (!rowInScope && !currentInScope) {
+      continue;
+    }
 
     const folderRel = fileRow?.folder_id ? folderPaths.get(fileRow.folder_id) : undefined;
     const quarantined = fileRow
@@ -592,7 +614,17 @@ export async function getSyncDelta(
         mimeType: fileRow.mime_type,
         updatedAt: fileRow.updated_at.toISOString(),
       });
-    } else {
+    } else if (
+      !fileRow ||
+      fileRow.deleted_at !== null ||
+      fileRow.upload_state !== 'active' ||
+      quarantined ||
+      row.action === 'file.deleted' ||
+      row.action === 'file.quarantined' ||
+      (previousFolderId !== null && allSubtreeFolderIds.has(previousFolderId)) ||
+      !currentInScope ||
+      (relCandidate !== null && !isValidSyncRelativePath(relCandidate))
+    ) {
       changes.push({
         seq: seqNum,
         action: 'delete',
@@ -1359,7 +1391,11 @@ export async function downloadSyncChunk(
     offset: number;
     length: number;
     contentInspector?: SyncContentInspector;
-  }
+    correlationId?: string;
+    actorIp?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
 ): Promise<{
   bytes: Uint8Array;
   totalSizeBytes: number;
@@ -1506,10 +1542,80 @@ export async function downloadSyncChunk(
     bytes = slice;
   }
 
+  // Always enforce the tenant's audit backlog capacity policy before exposing sync bytes,
+  // even when chunk-level audit emission is deduplicated within the short window below.
+  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy, 'retraced');
+
+  const fileVersion = String(fileRow.version);
+  const auditDedupKey = `sync-dl-audit:${user.tenantId}:${user.id}:${fileRow.id}:${fileVersion}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${auditDedupKey}, 0))`.execute(tx);
+  const existingAudit = await sql<{ id: string }>`
+    SELECT id
+    FROM audit_logs
+    WHERE tenant_id = ${user.tenantId}
+      AND actor_id = ${user.id}
+      AND action = 'sync.download.allowed'
+      AND target_type = 'file'
+      AND target_id = ${fileRow.id}
+      AND metadata_json->>'fileVersion' = ${fileVersion}
+      AND created_at >= now() - interval '60 seconds'
+    LIMIT 1
+  `.execute(tx);
+  if (existingAudit.rows.length === 0) {
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = scopeForFile(
+      user.tenantId,
+      fileRow.id,
+      user.id,
+      fileRow.classification
+    );
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'sync.download.allowed',
+      targetType: 'file',
+      targetId: fileRow.id,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        fileVersion,
+        totalSizeBytes,
+        offset: input.offset,
+        length: bytes.byteLength,
+        sha256: objRow.content_sha256.toLowerCase(),
+        inspectionRequired: requiresInspection,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'sync.file.downloaded',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          fileId: fileRow.id,
+          fileVersion,
+          totalSizeBytes,
+          status: 'allowed',
+          stage: 'sync_download',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+  }
+
   return {
     bytes,
     totalSizeBytes,
-    fileVersion: String(fileRow.version),
+    fileVersion,
     fileSha256: objRow.content_sha256.toLowerCase(),
     chunkSha256: sha256Hex(bytes),
     mimeType: fileRow.mime_type,

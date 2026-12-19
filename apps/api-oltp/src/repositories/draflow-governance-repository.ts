@@ -1365,6 +1365,7 @@ async function executeHostBusinessCommitInTx(
           payload_json: {
             version: nextVersion.toString(),
             reasonCode: reasonCode ?? null,
+            previousFolderId: fileRow.folder_id,
           },
         })
         .execute();
