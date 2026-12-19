@@ -707,6 +707,76 @@ describe.skipIf(!ADMIN_URL)(
           });
         }
 
+        // 8c. Guest with stored sys_admin role must NOT receive quarantine-preview admin exception
+        const guestAdminId = crypto.randomUUID();
+        const guestPermId = crypto.randomUUID();
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .insertInto('users')
+            .values({
+              id: guestAdminId,
+              tenant_id: tenantA,
+              email: 'guest-admin@dpa.test',
+              display_name: 'Guest Admin',
+              role: 'sys_admin',
+              user_type: 'guest',
+            })
+            .execute();
+          await tx
+            .insertInto('permissions')
+            .values({
+              id: guestPermId,
+              tenant_id: tenantA,
+              target_type: 'folder',
+              target_id: folderId,
+              grantee_type: 'user',
+              grantee_id: guestAdminId,
+              role: 'viewer',
+              granted_by: ownerA,
+            })
+            .execute();
+        });
+        const tGuestPreQuarantine = await issueTicket(guestAdminId, cleanPdfId, 'preview');
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .insertInto('file_tags')
+            .values({
+              tenant_id: tenantA,
+              file_id: cleanPdfId,
+              tag: 'quarantined',
+              applied_by: ownerA,
+              operation_id: null,
+            })
+            .execute();
+        });
+        try {
+          const guestIssueRes = await fetch(
+            `${cpBaseUrl}/v1/oltp/files/${cleanPdfId}/delivery-ticket`,
+            {
+              method: 'POST',
+              headers: headersFor(tenantA, guestAdminId),
+              body: JSON.stringify({ intent: 'preview' }),
+            }
+          );
+          expect(guestIssueRes.status).toBe(403);
+          expect(await guestIssueRes.text()).toContain('FILE_QUARANTINED');
+
+          const guestReauthzRes = await fetch(tGuestPreQuarantine.gatewayUrl, {
+            headers: { Authorization: `Bearer ${tGuestPreQuarantine.ticket}` },
+          });
+          expect(guestReauthzRes.status).toBe(403);
+          expect(await guestReauthzRes.text()).toContain('FILE_QUARANTINED');
+        } finally {
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            await tx
+              .deleteFrom('file_tags')
+              .where('tenant_id', '=', tenantA)
+              .where('file_id', '=', cleanPdfId)
+              .where('tag', '=', 'quarantined')
+              .execute();
+          });
+        }
+
         // 9. AC-19: Shut down Control Plane -> Rust Gateway fails closed with 503 REAUTHZ_UNAVAILABLE
         await new Promise<void>((resolve) => cpServer.close(() => resolve()));
         const cpDownResp = await fetch(tPerm.gatewayUrl, {

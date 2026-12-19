@@ -209,52 +209,59 @@ fn parse_indirect_ref(dict: &str, key: &str) -> Option<String> {
 struct ParsedPage {
     obj_num: u32,
     gen_num: u32,
-    dict_inner: String,
+    dict_inner: Vec<u8>,
 }
 
 fn parse_page_objects(pdf: &[u8]) -> Vec<ParsedPage> {
-    let text = String::from_utf8_lossy(pdf);
     let mut pages = Vec::new();
     let mut cursor = 0usize;
 
-    while let Some(rel) = text[cursor..].find(" obj") {
-        let obj_kw = cursor + rel;
-        let line_start = text[..obj_kw]
-            .rfind(['\n', '\r'])
+    while let Some(obj_kw) = find_bytes_from(pdf, b" obj", cursor) {
+        let line_start = pdf[..obj_kw]
+            .iter()
+            .rposition(|&b| b == b'\n' || b == b'\r')
             .map(|p| p + 1)
             .unwrap_or(0);
-        let header = text[line_start..obj_kw].trim();
-        let mut parts = header.split_whitespace();
+        let header = trim_ascii_bytes(&pdf[line_start..obj_kw]);
+        let mut parts = header
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|s| !s.is_empty());
         let (Some(obj_s), Some(gen_s), None) = (parts.next(), parts.next(), parts.next()) else {
             cursor = obj_kw + 4;
             continue;
         };
-        let (Ok(obj_num), Ok(gen_num)) = (obj_s.parse::<u32>(), gen_s.parse::<u32>()) else {
+        let (Ok(obj_str), Ok(gen_str)) = (std::str::from_utf8(obj_s), std::str::from_utf8(gen_s))
+        else {
+            cursor = obj_kw + 4;
+            continue;
+        };
+        let (Ok(obj_num), Ok(gen_num)) = (obj_str.parse::<u32>(), gen_str.parse::<u32>()) else {
             cursor = obj_kw + 4;
             continue;
         };
 
         let body_start = obj_kw + 4;
-        let Some(endobj_rel) = text[body_start..].find("endobj") else {
+        let Some(endobj_pos) = find_bytes_from(pdf, b"endobj", body_start) else {
             break;
         };
-        let body = &text[body_start..body_start + endobj_rel];
-        cursor = body_start + endobj_rel + 6;
+        let body = &pdf[body_start..endobj_pos];
+        cursor = endobj_pos + 6;
 
         // Skip stream objects; /Page objects are pure dictionaries
-        if body.contains("\nstream") || body.contains("\rstream") {
+        if find_bytes_from(body, b"\nstream", 0).is_some()
+            || find_bytes_from(body, b"\rstream", 0).is_some()
+        {
             continue;
         }
-        let body_bytes = body.as_bytes();
-        let Some(dict_start) = find_bytes_from(body_bytes, b"<<", 0) else {
+        let Some(dict_start) = find_bytes_from(body, b"<<", 0) else {
             continue;
         };
-        let Some(dict_end) = find_matching_dict_end(body_bytes, dict_start) else {
+        let Some(dict_end) = find_matching_dict_end(body, dict_start) else {
             continue;
         };
-        let dict_str = &body[dict_start..dict_end + 2];
-        if is_page_dict(dict_str) {
-            let inner = dict_str[2..dict_str.len() - 2].trim().to_string();
+        let dict_bytes = &body[dict_start..dict_end + 2];
+        if is_page_dict(dict_bytes) {
+            let inner = trim_ascii_bytes(&dict_bytes[2..dict_bytes.len() - 2]).to_vec();
             pages.push(ParsedPage {
                 obj_num,
                 gen_num,
@@ -266,27 +273,85 @@ fn parse_page_objects(pdf: &[u8]) -> Vec<ParsedPage> {
     pages
 }
 
-fn is_page_dict(dict: &str) -> bool {
+fn is_page_dict(dict: &[u8]) -> bool {
     let mut search = 0usize;
-    while let Some(rel) = dict[search..].find("/Type") {
-        let pos = search + rel + 5;
-        let rest = dict[pos..].trim_start();
-        if let Some(after_page) = rest.strip_prefix("/Page") {
-            let next = after_page.chars().next();
-            return !matches!(next, Some(c) if c.is_ascii_alphanumeric() || c == '_');
+    while let Some(pos_rel) = find_bytes_from(dict, b"/Type", search) {
+        let mut pos = pos_rel + 5;
+        while pos < dict.len() && dict[pos].is_ascii_whitespace() {
+            pos += 1;
         }
-        search = pos;
+        if let Some(after_page) = dict[pos..].strip_prefix(b"/Page") {
+            let next = after_page.first();
+            return !matches!(next, Some(&b) if b.is_ascii_alphanumeric() || b == b'_');
+        }
+        search = pos_rel + 5;
     }
     false
 }
 
+fn parse_pdf_box(dict_inner: &[u8], key: &[u8]) -> Option<(f64, f64, f64, f64)> {
+    let mut search = 0usize;
+    while let Some(pos) = find_bytes_from(dict_inner, key, search) {
+        let after_key = dict_inner.get(pos + key.len());
+        if !matches!(after_key, None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'[')) {
+            search = pos + key.len();
+            continue;
+        }
+        let mut j = pos + key.len();
+        while j < dict_inner.len() && dict_inner[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if dict_inner.get(j) != Some(&b'[') {
+            return None;
+        }
+        let close_rel = dict_inner[j + 1..].iter().position(|&b| b == b']')?;
+        let inner = std::str::from_utf8(&dict_inner[j + 1..j + 1 + close_rel]).ok()?;
+        let nums: Vec<f64> = inner
+            .split_whitespace()
+            .filter_map(|t| t.parse::<f64>().ok())
+            .collect();
+        if nums.len() != 4 || nums.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let min_x = nums[0].min(nums[2]);
+        let min_y = nums[1].min(nums[3]);
+        let max_x = nums[0].max(nums[2]);
+        let max_y = nums[1].max(nums[3]);
+        return Some((min_x, min_y, max_x, max_y));
+    }
+    None
+}
+
+fn build_page_watermark_stream(
+    dict_inner: &[u8],
+    escaped_text: &str,
+) -> Result<String, WatermarkError> {
+    let (min_x, min_y, max_x, max_y) = parse_pdf_box(dict_inner, b"/CropBox")
+        .or_else(|| parse_pdf_box(dict_inner, b"/MediaBox"))
+        .ok_or(WatermarkError::UnsupportedPdfStructure)?;
+    let width = max_x - min_x;
+    let height = max_y - min_y;
+    if !width.is_finite() || !height.is_finite() || width <= 20.0 || height <= 20.0 {
+        return Err(WatermarkError::UnsupportedPdfStructure);
+    }
+
+    let font_size = (width.min(height) * 0.05).clamp(4.0, 18.0);
+    let x = min_x + width * 0.08;
+    let y1 = min_y + height * 0.30;
+    let y2 = min_y + height * 0.65;
+
+    Ok(format!(
+        "Q\nq 0.60 g BT /FWM {font_size:.2} Tf 1 0 0 1 {x:.2} {y1:.2} Tm ({escaped_text}) Tj ET BT /FWM {font_size:.2} Tf 1 0 0 1 {x:.2} {y2:.2} Tm ({escaped_text}) Tj ET Q\n"
+    ))
+}
+
 fn rewrite_page_dict(
-    dict_inner: &str,
+    dict_inner: &[u8],
     font_obj_id: u32,
     save_stream_obj_id: u32,
     wm_stream_obj_id: u32,
 ) -> Result<Vec<u8>, WatermarkError> {
-    let bytes = dict_inner.as_bytes();
+    let bytes = dict_inner;
     let mut out = Vec::with_capacity(bytes.len() + 128);
     let mut i = 0usize;
     let mut has_contents = false;
@@ -474,27 +539,38 @@ fn apply_pdf_incremental_watermark(
     }
 
     let escaped = escape_pdf_ascii_string(clean_text);
+    // Deduplicate page objects by obj_num, keeping latest definition.
+    let mut dedup_pages: std::collections::BTreeMap<u32, &ParsedPage> =
+        std::collections::BTreeMap::new();
+    for page in &pages {
+        dedup_pages.insert(page.obj_num, page);
+    }
+
+    // Build page-specific watermark streams anchored inside each page's visible
+    // CropBox/MediaBox BEFORE mutating the output buffer (fail closed if missing/degenerate).
+    let mut page_wm_streams: Vec<(&ParsedPage, String)> = Vec::with_capacity(dedup_pages.len());
+    for page in dedup_pages.values() {
+        let wm_stream = build_page_watermark_stream(&page.dict_inner, &escaped)?;
+        page_wm_streams.push((page, wm_stream));
+    }
+
     // Isolate original page contents with leading `q` (save_stream_obj_id) and
     // trailing `Q` so any CTM or clipping path left active by the original stream
     // is reset before drawing the watermark.
     let save_stream = "q\n";
-    let wm_stream = format!(
-        "Q\nq 0.60 g BT /FWM 18 Tf 0.707 0.707 -0.707 0.707 72 180 Tm ({escaped}) Tj ET BT /FWM 18 Tf 0.707 0.707 -0.707 0.707 140 420 Tm ({escaped}) Tj ET Q\n"
-    );
-
     let font_obj_id = orig_size;
     let save_stream_obj_id = orig_size + 1;
-    let wm_stream_obj_id = orig_size + 2;
-    let new_size = orig_size + 3;
+    let mut next_obj_id = orig_size + 2;
+    let total_wm_bytes: usize = page_wm_streams.iter().map(|(_, s)| s.len()).sum();
 
-    let mut out = Vec::with_capacity(pdf.len() + wm_stream.len() + 1024);
+    let mut out = Vec::with_capacity(pdf.len() + total_wm_bytes + 1024);
     out.extend_from_slice(pdf);
     if !out.ends_with(b"\n") {
         out.push(b'\n');
     }
 
     // Track (obj_num, gen_num, byte_offset) for xref subsections
-    let mut entries: Vec<(u32, u32, usize)> = Vec::with_capacity(pages.len() + 3);
+    let mut entries: Vec<(u32, u32, usize)> = Vec::with_capacity(page_wm_streams.len() * 2 + 2);
 
     // 1. Font object
     entries.push((font_obj_id, 0, out.len()));
@@ -511,21 +587,18 @@ fn apply_pdf_incremental_watermark(
     );
     out.extend_from_slice(save_obj.as_bytes());
 
-    // 3. Watermark content stream object (starts with `Q` to restore initial state)
-    entries.push((wm_stream_obj_id, 0, out.len()));
-    let stream_obj = format!(
-        "{wm_stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n{wm_stream}endstream\nendobj\n",
-        wm_stream.len()
-    );
-    out.extend_from_slice(stream_obj.as_bytes());
+    // 3. Per-page watermark content streams + updated page dictionaries
+    for (page, wm_stream) in page_wm_streams {
+        let wm_stream_obj_id = next_obj_id;
+        next_obj_id += 1;
 
-    // 4. Updated page objects (deduped by obj_num, keeping latest definition)
-    let mut dedup_pages: std::collections::BTreeMap<u32, &ParsedPage> =
-        std::collections::BTreeMap::new();
-    for page in &pages {
-        dedup_pages.insert(page.obj_num, page);
-    }
-    for page in dedup_pages.values() {
+        entries.push((wm_stream_obj_id, 0, out.len()));
+        let stream_obj = format!(
+            "{wm_stream_obj_id} 0 obj\n<< /Length {} >>\nstream\n{wm_stream}endstream\nendobj\n",
+            wm_stream.len()
+        );
+        out.extend_from_slice(stream_obj.as_bytes());
+
         let updated_inner = rewrite_page_dict(
             &page.dict_inner,
             font_obj_id,
@@ -537,6 +610,8 @@ fn apply_pdf_incremental_watermark(
         out.extend_from_slice(&updated_inner);
         out.extend_from_slice(b" >>\nendobj\n");
     }
+
+    let new_size = next_obj_id;
 
     // 4. Write sorted classic xref table + trailer
     entries.sort_by_key(|(num, _, _)| *num);
@@ -728,5 +803,74 @@ mod tests {
         assert!(text.contains("/Contents [8 0 R 4 0 R 9 0 R]"));
         assert!(text.contains("stream\nq\nendstream"));
         assert!(text.contains("stream\nQ\nq 0.60 g "));
+    }
+
+    #[test]
+    fn preserves_binary_utf16be_strings_and_places_watermark_inside_visible_bounds() {
+        let utf16_bytes: &[u8] = b"/T (\xfe\xff\x00H\x00i)";
+        let stream = b"BT /F1 12 Tf 10 20 Td (Small) Tj ET\n";
+        let mut page_obj = b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /CropBox [10 20 110 120] ".to_vec();
+        page_obj.extend_from_slice(utf16_bytes);
+        page_obj.extend_from_slice(
+            b" /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        );
+        let objs: Vec<Vec<u8>> = vec![
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_vec(),
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_vec(),
+            page_obj,
+            {
+                let mut o =
+                    format!("4 0 obj\n<< /Length {} >>\nstream\n", stream.len()).into_bytes();
+                o.extend_from_slice(stream);
+                o.extend_from_slice(b"endstream\nendobj\n");
+                o
+            },
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n".to_vec(),
+        ];
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![0usize];
+        for obj in &objs {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj);
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let out = apply_dynamic_watermark(&pdf, "application/pdf", "wm@test")
+            .expect("watermark small CropBox + UTF-16BE PDF");
+        // Exact raw UTF-16BE bytes must survive in the rewritten page dictionary (last occurrence).
+        let first_pos = find_bytes_from(&out, utf16_bytes, 0).expect("orig utf16");
+        let second_pos = find_bytes_from(&out, utf16_bytes, first_pos + utf16_bytes.len());
+        assert!(
+            second_pos.is_some(),
+            "rewritten page dict must preserve raw UTF-16BE bytes"
+        );
+
+        // Watermark coordinates must be computed inside CropBox [10 20 110 120] (100x100):
+        // x = 10 + 8 = 18.00, y1 = 20 + 30 = 50.00, y2 = 20 + 65 = 85.00, font = 5.00
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/FWM 5.00 Tf 1 0 0 1 18.00 50.00 Tm (wm@test) Tj"));
+        assert!(text.contains("/FWM 5.00 Tf 1 0 0 1 18.00 85.00 Tm (wm@test) Tj"));
+
+        // Degenerate/missing page box must fail closed
+        let no_box_pdf = build_pdf_with_page_dict(
+            "/Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >>",
+        );
+        assert_eq!(
+            apply_dynamic_watermark(&no_box_pdf, "application/pdf", "wm@test"),
+            Err(WatermarkError::UnsupportedPdfStructure)
+        );
     }
 }

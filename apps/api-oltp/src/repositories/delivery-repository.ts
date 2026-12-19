@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
 import type { Transaction } from 'kysely';
 import type { OltpDatabase } from '../db/types.js';
-import { can, type ClassificationLabel, type UserRole } from '../domain/capabilities.js';
+import { can, isTenantAdmin, type ClassificationLabel } from '../domain/capabilities.js';
 import {
   DEFAULT_DELIVERY_TICKET_TTL_SECONDS,
   MAX_DELIVERY_TICKET_TTL_SECONDS,
@@ -21,8 +21,6 @@ import {
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { OltpDomainError } from './folder-repository.js';
-
-const GOVERNANCE_ADMIN_ROLES = new Set<UserRole>(['sys_admin', 'sec_admin']);
 
 export type GatewayInspectionProfile = 'not-required' | 'advisory' | 'required';
 
@@ -208,7 +206,7 @@ export async function issueDeliveryTicket(
   const quarantined = await isFileQuarantinedInTx(tx, user.tenantId, input.fileId);
   if (
     quarantined &&
-    (input.intent === 'download' || input.shareGrantId || !GOVERNANCE_ADMIN_ROLES.has(user.role))
+    (input.intent === 'download' || input.shareGrantId || !isTenantAdmin(user))
   ) {
     const scopeSnapshot = scopeForFile(user.tenantId, input.fileId, user.id, access.classification);
     await recordAuditLog(tx, {
@@ -496,7 +494,7 @@ export async function reauthorizeDelivery(
   const quarantined = await isFileQuarantinedInTx(tx, input.tenantId, input.fileId);
   if (
     quarantined &&
-    (input.intent === 'download' || input.shareGrantId || !GOVERNANCE_ADMIN_ROLES.has(user.role))
+    (input.intent === 'download' || input.shareGrantId || !isTenantAdmin(user))
   ) {
     return deny(
       403,
