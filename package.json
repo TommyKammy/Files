@@ -8,6 +8,7 @@
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",
     "test:e2e": "playwright test --grep-invert @collabora",
+    "test:e2e:oltp": "playwright test -c playwright.oltp.config.ts",
     "test:e2e:collabora": "playwright test --grep @collabora",
     "test:e2e:typecheck": "tsc -p e2e/tsconfig.json --noEmit",
     "db:migrate:local": "pnpm --filter @files/api exec wrangler d1 migrations apply files-local --local",

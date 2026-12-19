@@ -380,6 +380,10 @@ export class WorkspaceRealtimeClient {
         typeof err === 'object' && err !== null && 'status' in err
           ? (err as { status?: number }).status
           : undefined;
+      if (status === 501) {
+        this.setState('disconnected');
+        return;
+      }
       if (status === 401 || status === 403) {
         this.revokedPermanently = true;
         this.setState('disconnected');

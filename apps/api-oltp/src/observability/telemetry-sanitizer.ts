@@ -34,10 +34,40 @@ const ALLOWED_AUTHZ_OUTCOMES = new Set(['allow', 'deny', 'stale', 'error', 'othe
 
 const KNOWN_ROUTE_TEMPLATES = new Set([
   '/health',
+  '/api/health',
   '/auth/login',
   '/auth/callback',
   '/auth/logout',
+  '/auth/dev-accounts',
+  '/auth/dev-login',
   '/api/auth/me',
+  '/api/auth/tos',
+  '/api/sync/bootstrap',
+  '/api/sync/delta',
+  '/api/sync/ws-ticket',
+  '/api/folders',
+  '/api/folders/roots',
+  '/api/folders/trash',
+  '/api/folders/:folderId',
+  '/api/folders/:folderId/children',
+  '/api/folders/:folderId/breadcrumbs',
+  '/api/folders/:folderId/move',
+  '/api/files/upload-init',
+  '/api/files/upload-put/:sessionId',
+  '/api/files/upload-complete',
+  '/api/files/:fileId',
+  '/api/files/:fileId/content-url',
+  '/api/files/:fileId/content',
+  '/api/search',
+  '/api/shared-items',
+  '/api/favorites',
+  '/api/collections',
+  '/api/recents/touch',
+  '/api/notifications',
+  '/api/notifications/unread-count',
+  '/api/admin/scim-tokens',
+  '/api/admin/scim-tokens/:tokenId/rotate',
+  '/api/admin/scim-tokens/:tokenId/revoke',
   '/v1/oltp/auth/me',
   '/v1/oltp/admin/scim-tokens',
   '/v1/oltp/admin/scim-tokens/:tokenId',
@@ -253,6 +283,58 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/v1\/oltp\/notes\/[^/]+\/attachments\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/notes/:fileId/attachments/:attachmentId';
+  }
+  if (pathOnly === '/api/health') return '/api/health';
+  if (pathOnly === '/auth/dev-accounts') return '/auth/dev-accounts';
+  if (pathOnly === '/auth/dev-login') return '/auth/dev-login';
+  if (pathOnly === '/api/auth/tos') return '/api/auth/tos';
+  if (pathOnly === '/api/sync/bootstrap') return '/api/sync/bootstrap';
+  if (pathOnly === '/api/sync/delta') return '/api/sync/delta';
+  if (pathOnly === '/api/sync/ws-ticket') return '/api/sync/ws-ticket';
+  if (pathOnly === '/api/folders') return '/api/folders';
+  if (pathOnly === '/api/folders/roots') return '/api/folders/roots';
+  if (pathOnly === '/api/folders/trash') return '/api/folders/trash';
+  if (/^\/api\/folders\/[^/]+\/children$/.test(pathOnly)) {
+    return '/api/folders/:folderId/children';
+  }
+  if (/^\/api\/folders\/[^/]+\/breadcrumbs$/.test(pathOnly)) {
+    return '/api/folders/:folderId/breadcrumbs';
+  }
+  if (/^\/api\/folders\/[^/]+\/move$/.test(pathOnly)) {
+    return '/api/folders/:folderId/move';
+  }
+  if (/^\/api\/folders\/[^/]+$/.test(pathOnly)) {
+    return '/api/folders/:folderId';
+  }
+  if (pathOnly === '/api/files/upload-init') return '/api/files/upload-init';
+  if (/^\/api\/files\/upload-put\/[^/]+$/.test(pathOnly)) {
+    return '/api/files/upload-put/:sessionId';
+  }
+  if (pathOnly === '/api/files/upload-complete') return '/api/files/upload-complete';
+  if (/^\/api\/files\/[^/]+\/content-url$/.test(pathOnly)) {
+    return '/api/files/:fileId/content-url';
+  }
+  if (/^\/api\/files\/[^/]+\/content$/.test(pathOnly)) {
+    return '/api/files/:fileId/content';
+  }
+  if (/^\/api\/files\/[^/]+$/.test(pathOnly)) {
+    return '/api/files/:fileId';
+  }
+  if (pathOnly === '/api/search') return '/api/search';
+  if (pathOnly === '/api/shared-items') return '/api/shared-items';
+  if (pathOnly === '/api/favorites') return '/api/favorites';
+  if (pathOnly === '/api/collections') return '/api/collections';
+  if (pathOnly === '/api/recents/touch') return '/api/recents/touch';
+  if (pathOnly === '/api/notifications') return '/api/notifications';
+  if (pathOnly === '/api/notifications/unread-count') {
+    return '/api/notifications/unread-count';
+  }
+  if (pathOnly === '/api/admin/scim-tokens') return '/api/admin/scim-tokens';
+  if (/^\/api\/admin\/scim-tokens\/[^/]+\/rotate$/.test(pathOnly)) {
+    return '/api/admin/scim-tokens/:tokenId/rotate';
+  }
+  if (/^\/api\/admin\/scim-tokens\/[^/]+\/revoke$/.test(pathOnly)) {
+    return '/api/admin/scim-tokens/:tokenId/revoke';
   }
   if (pathOnly === '/v1/oltp/sync/bootstrap') {
     return '/v1/oltp/sync/bootstrap';

@@ -175,6 +175,10 @@ import {
   decideAiClassificationSuggestion,
   manualClassifyFile,
 } from './repositories/ai-governance-repository.js';
+import {
+  registerWebBffRoutes,
+  toWebAuthUser,
+} from './web-bff-routes.js';
 import type { SyncObjectStore } from './repositories/sync-object-store.js';
 import {
   cleanupExpiredSyncUploadSessions,
@@ -226,6 +230,13 @@ export interface OltpAppOptions {
   syncContentInspector?: SyncContentInspector;
   aiRuntime?: AiModelRuntime;
   oidc?: OidcConfig;
+  /**
+   * Local-dev-only quick login routes (`/auth/dev-accounts`, `/auth/dev-login`).
+   * Disabled by default; additionally requires `oidc.allowInsecureLocalCookies` +
+   * loopback request URL + `devAuthTenantId`.
+   */
+  allowDevAuth?: boolean;
+  devAuthTenantId?: string;
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -880,7 +891,30 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!authRes.ok) {
       return c.json({ error: authRes.message, code: authRes.code }, authRes.status);
     }
-    return c.json({ user: authRes.user }, 200);
+    const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1';
+    return c.json(
+      {
+        user: toWebAuthUser(authRes.user, {
+          displayName: authRes.displayName,
+          sessionId: authRes.sessionId,
+          ipAddress,
+        }),
+      },
+      200
+    );
+  });
+
+  registerWebBffRoutes(app, {
+    db,
+    boss,
+    oidc,
+    allowDevAuth: options.allowDevAuth,
+    devAuthTenantId: options.devAuthTenantId,
+    auditCapacityPolicy,
+    syncObjectStore,
+    dataPlane,
+    readSessionCookie,
+    formatCookie,
   });
 
   // -------------------------------------------------------------------------

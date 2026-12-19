@@ -521,3 +521,49 @@ test('IntentPrefetcher.warmPdfPreviewRuntime only runs static chunk warm once an
   assert.equal(warmCalls, 1);
   assert.equal(folderLoads, 0);
 });
+
+test('WorkspaceRealtimeClient stops reconnecting on 501 without emitting security revocation', async () => {
+  const timers = new FakeTimerHub();
+  let ticketCalls = 0;
+  let socketCreated = false;
+  const signals: SyncInvalidationSignal[] = [];
+
+  const client = new WorkspaceRealtimeClient({
+    requestTicket: async () => {
+      ticketCalls += 1;
+      const err = new Error('Not Implemented') as Error & { status?: number };
+      err.status = 501;
+      throw err;
+    },
+    createSocket: () => {
+      socketCreated = true;
+      throw new Error('Should not create socket on 501');
+    },
+    onSignal: (sig) => {
+      signals.push(sig);
+    },
+    onCatchup: () => {},
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    addWindowListener: () => () => {},
+    addDocumentListener: () => () => {},
+    getVisibilityState: () => 'visible',
+    isOnline: () => true,
+  });
+
+  client.start();
+  await flushMicrotasks();
+
+  assert.equal(ticketCalls, 1);
+  assert.equal(socketCreated, false);
+  assert.equal(client.isRevoked(), false);
+  assert.equal(client.getState(), 'disconnected');
+  assert.equal(signals.length, 0);
+  assert.equal(timers.pendingCount(), 0);
+
+  timers.advanceBy(60_000);
+  await flushMicrotasks();
+  assert.equal(ticketCalls, 1);
+
+  client.stop();
+});
