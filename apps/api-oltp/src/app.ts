@@ -219,6 +219,7 @@ export interface OltpAppOptions {
   noteAttachmentStore?: {
     putObject: (objectKey: string, bytes: Uint8Array, mimeType: string) => Promise<void>;
     getObject: (objectKey: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+    deleteObject?: (objectKey: string) => Promise<void>;
   };
   dataPlane?: {
     gatewayBaseUrl: string;
@@ -913,6 +914,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     auditCapacityPolicy,
     syncObjectStore,
     syncContentInspector,
+    noteAttachmentStore,
     dataPlane,
     readSessionCookie,
     formatCookie,

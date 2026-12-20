@@ -35,6 +35,7 @@ import {
 } from './authorization-repository.js';
 import {
   lockTenantFolderHierarchy,
+  lockTenantSyncFeed,
   lookupIdempotentOperation,
   OltpDomainError,
 } from './folder-repository.js';
@@ -274,6 +275,7 @@ export async function createFilesNote(
     doc?: unknown;
     classification?: ClassificationLabel;
     idempotencyKey?: string;
+    actorDisplayName?: string;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -484,12 +486,30 @@ export async function createFilesNote(
     audience: 'participants',
     actorKind: 'user',
     actorId: user.id,
-    actorLabel: user.email,
+    actorLabel: input.actorDisplayName?.trim() || user.email,
     summary: `Files ノート「${normalizedName}」を作成しました`,
     sourceName: 'files-host',
     sourceEventId: operationId,
     occurredAt: now,
   });
+
+  await lockTenantSyncFeed(tx, user.tenantId);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: user.tenantId,
+      entity_type: 'file',
+      entity_id: fileId,
+      folder_id: input.folderId,
+      action: 'file.synced',
+      payload_json: {
+        version: '1',
+        name: normalizedName,
+        classification: effectiveClassification,
+        sizeBytes: boundValidated.sizeBytes,
+      },
+    })
+    .execute();
 
   const fileAccess = await resolveTargetAccess(tx, user, 'file', fileId);
   const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
@@ -648,6 +668,7 @@ export async function saveFilesNote(
     expectedVersion?: number;
     comment?: string;
     idempotencyKey?: string;
+    actorDisplayName?: string;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -852,7 +873,7 @@ export async function saveFilesNote(
     audience: 'participants',
     actorKind: 'user',
     actorId: user.id,
-    actorLabel: user.email,
+    actorLabel: input.actorDisplayName?.trim() || user.email,
     summary: `Files ノートを v${nextVersionNum} へ保存しました`,
     changes: [
       {
@@ -866,6 +887,25 @@ export async function saveFilesNote(
     sourceEventId: operationId,
     occurredAt: now,
   });
+
+  await lockTenantSyncFeed(tx, user.tenantId);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: user.tenantId,
+      entity_type: 'file',
+      entity_id: input.fileId,
+      folder_id: fileRow.folder_id,
+      action: 'file.updated',
+      payload_json: {
+        folderId: fileRow.folder_id,
+        name: fileRow.name,
+        classification: fileRow.classification,
+        metaVersion: nextVersionNum,
+        updatedAt: now.toISOString(),
+      },
+    })
+    .execute();
 
   const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   const snapshot: FilesNoteSnapshot = {
@@ -984,6 +1024,7 @@ export async function restoreNoteVersion(
     targetVersionNum: number;
     expectedVersion?: number;
     idempotencyKey?: string;
+    actorDisplayName?: string;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -1045,6 +1086,7 @@ export async function restoreNoteVersion(
       expectedVersion: input.expectedVersion,
       comment: `Restored from v${input.targetVersionNum}`,
       idempotencyKey: input.idempotencyKey,
+      actorDisplayName: input.actorDisplayName,
       actorIp: input.actorIp,
       correlationId: input.correlationId,
       auditCapacityPolicy: input.auditCapacityPolicy,
@@ -1058,6 +1100,7 @@ export async function softDeleteFilesNote(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
   input: {
     fileId: string;
+    actorDisplayName?: string;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -1066,7 +1109,7 @@ export async function softDeleteFilesNote(
 ): Promise<{ ok: true; fileId: string; deletedAt: string } | NoteDeniedResult> {
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'mime_type', 'classification', 'deleted_at'])
+    .select(['id', 'folder_id', 'mime_type', 'classification', 'deleted_at'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', input.fileId)
     .forUpdate()
@@ -1156,6 +1199,19 @@ export async function softDeleteFilesNote(
     boss,
     { capacityPolicy: input.auditCapacityPolicy }
   );
+
+  await lockTenantSyncFeed(tx, user.tenantId);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: user.tenantId,
+      entity_type: 'file',
+      entity_id: input.fileId,
+      folder_id: fileRow.folder_id,
+      action: 'file.deleted',
+      payload_json: {},
+    })
+    .execute();
 
   return { ok: true, fileId: input.fileId, deletedAt: now.toISOString() };
 }

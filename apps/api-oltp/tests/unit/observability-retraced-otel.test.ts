@@ -129,6 +129,20 @@ describe('Telemetry sanitization & metric cardinality guards (OBS-03 / AC-28)', 
     expect(normalizeHttpRoute('GET', '/api/principals/search?q=alice&kind=member')).toBe(
       '/api/principals/search'
     );
+    expect(normalizeHttpRoute('POST', '/api/notes')).toBe('/api/notes');
+    expect(normalizeHttpRoute('GET', '/api/notes/note-1')).toBe('/api/notes/:fileId');
+    expect(normalizeHttpRoute('GET', '/api/notes/note-1/versions')).toBe(
+      '/api/notes/:fileId/versions'
+    );
+    expect(normalizeHttpRoute('POST', '/api/notes/note-1/versions/2/restore')).toBe(
+      '/api/notes/:fileId/versions/:versionNum/restore'
+    );
+    expect(normalizeHttpRoute('POST', '/api/notes/note-1/attachments')).toBe(
+      '/api/notes/:fileId/attachments'
+    );
+    expect(normalizeHttpRoute('GET', '/api/notes/note-1/attachments/att-9')).toBe(
+      '/api/notes/:fileId/attachments/:attachmentId'
+    );
 
     const labels = sanitizeMetricLabels({
       'http.route': '/v1/oltp/audit/events',

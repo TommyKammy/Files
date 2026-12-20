@@ -103,13 +103,22 @@ export function CreateOfficeDocModal({
         <p className="mt-1 text-xs text-[#6b6f76]">
           ドキュメント名を入力してください（拡張子は自動で補完されます）。
         </p>
+        <label htmlFor="create-document-name-input" className="sr-only">
+          ドキュメント名
+        </label>
         <input
+          id="create-document-name-input"
           type="text"
           autoFocus
           value={name}
           onChange={(e) => {
             setName(e.target.value);
             setError(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
+              e.preventDefault();
+            }
           }}
           placeholder={
             kind === 'note'

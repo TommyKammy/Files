@@ -68,7 +68,24 @@ import {
   revokeScimToken,
   rotateScimToken,
 } from './repositories/scim-repository.js';
-import type { SyncObjectStore } from './repositories/sync-object-store.js';
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_NOTE_DOC_BYTES,
+  NoteValidationError,
+} from './domain/nobita-note.js';
+import {
+  createFilesNote,
+  getAuthorizedNoteAttachment,
+  getFilesNote,
+  listNoteVersions,
+  NoteVersionConflictError,
+  registerNoteAttachment,
+  restoreNoteVersion,
+  saveFilesNote,
+  softDeleteFilesNote,
+  type FilesNoteSnapshot,
+} from './repositories/note-repository.js';
+import type { NoteAttachmentStore, SyncObjectStore } from './repositories/sync-object-store.js';
 import {
   cleanupExpiredSyncUploadSessions,
   commitSyncUpload,
@@ -152,6 +169,7 @@ export interface WebBffDeps {
   auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   syncObjectStore?: SyncObjectStore;
   syncContentInspector?: SyncContentInspector;
+  noteAttachmentStore?: NoteAttachmentStore;
   dataPlane?: {
     gatewayBaseUrl: string;
     ticketSecret: string;
@@ -835,6 +853,7 @@ export function registerWebBffRoutes(
     auditCapacityPolicy,
     syncObjectStore,
     syncContentInspector,
+    noteAttachmentStore,
     dataPlane,
   } = deps;
 
@@ -4886,6 +4905,595 @@ export function registerWebBffRoutes(
     });
 
     return c.json(payload, 200);
+  });
+
+  // -------------------------------------------------------------------------
+  // Nobita Files Notes Web BFF Routes (`AC-34`, `AC-35`, `AC-40`)
+  // -------------------------------------------------------------------------
+  const recordWebNoteDenial = async (
+    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+    user: OltpAuthUser,
+    ipAddress: string,
+    denied: {
+      action: string;
+      targetType: 'folder' | 'file';
+      targetId: string;
+      reason: string;
+      message: string;
+    }
+  ) => {
+    try {
+      await withTenantTransaction(db, user.tenantId, (tx) =>
+        recordAuditLog(tx, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          action: denied.action,
+          targetType: denied.targetType,
+          targetId: denied.targetId,
+          status: 'blocked',
+          correlationId: c.get('correlationId'),
+          metadata: { reason: denied.reason },
+        })
+      );
+    } catch {
+      // Never convert authorization denial into a 500
+    }
+    return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
+  };
+
+  const resolveNoteWatermark = async (
+    tx: Transaction<OltpDatabase>,
+    user: OltpAuthUser,
+    snapshot: FilesNoteSnapshot
+  ): Promise<{ requireWatermark: boolean; watermarkText: string | null }> => {
+    const previewOnly = !can(snapshot.permissions.capabilities, 'item.download');
+    let requireConfidentialWm = false;
+    if (snapshot.file.classification === 'confidential') {
+      const policy = await tx
+        .selectFrom('tenant_policies')
+        .select('require_watermark_confidential')
+        .where('tenant_id', '=', user.tenantId)
+        .executeTakeFirst();
+      requireConfidentialWm = policy?.require_watermark_confidential ?? true;
+    }
+    const requireWatermark = previewOnly || requireConfidentialWm;
+    return {
+      requireWatermark,
+      watermarkText: requireWatermark
+        ? `${user.email} • ${snapshot.file.classification.toUpperCase()} • ${new Date().toISOString().slice(0, 10)}`
+        : null,
+    };
+  };
+
+  const toWebNoteResponse = (
+    snapshot: FilesNoteSnapshot,
+    watermark: { requireWatermark: boolean; watermarkText: string | null }
+  ) => ({
+    file: {
+      id: snapshot.file.id,
+      folder_id: snapshot.file.folderId,
+      name: snapshot.file.name,
+      extension: 'nobita.json',
+      mime_type: snapshot.file.mimeType,
+      size_bytes: snapshot.file.sizeBytes,
+      current_version_num: snapshot.file.currentVersionNum,
+      meta_version: Number(snapshot.file.version),
+      classification: snapshot.file.classification,
+      ai_suggested_label: null,
+      ai_confidence: null,
+      ai_reason: null,
+      updated_at: snapshot.file.updatedAt,
+      effectiveRole: snapshot.permissions.effectiveRole ?? undefined,
+      capabilities: snapshot.permissions.capabilities,
+    },
+    note: {
+      ...snapshot.note,
+      rawBytesPreserved: snapshot.note.unsupportedVersion,
+    },
+    permissions: snapshot.permissions,
+    accessVersion: snapshot.accessVersion,
+    requireWatermark: watermark.requireWatermark,
+    watermarkText: watermark.watermarkText,
+    ...(snapshot.replayed ? { replayed: true } : {}),
+  });
+
+  app.post('/api/notes', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, displayName, ipAddress } = auth.session;
+
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_NOTE_DOC_BYTES + 16_384) {
+      return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
+    }
+    let body: {
+      folderId?: unknown;
+      name?: unknown;
+      doc?: unknown;
+      classification?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+    try {
+      body = JSON.parse(rawText) as {
+        folderId?: unknown;
+        name?: unknown;
+        doc?: unknown;
+        classification?: unknown;
+        idempotencyKey?: unknown;
+      } | null;
+    } catch {
+      body = null;
+    }
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body) ||
+      typeof body.folderId !== 'string' ||
+      !body.folderId.trim() ||
+      typeof body.name !== 'string'
+    ) {
+      return c.json({ error: 'folderId and name are required', code: 'INVALID_REQUEST' }, 400);
+    }
+    let classification: ClassificationLabel | undefined;
+    if (body.classification !== undefined) {
+      if (
+        typeof body.classification !== 'string' ||
+        !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+      ) {
+        return c.json({ error: 'Invalid classification', code: 'INVALID_REQUEST' }, 400);
+      }
+      classification = body.classification as ClassificationLabel;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const res = await createFilesNote(
+          tx,
+          user,
+          {
+            folderId: body.folderId as string,
+            name: body.name as string,
+            doc: body.doc,
+            classification,
+            idempotencyKey,
+            actorDisplayName: displayName,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        if ('denied' in res) return res;
+        const watermark = await resolveNoteWatermark(tx, user, res);
+        return { response: toWebNoteResponse(res, watermark), replayed: Boolean(res.replayed) };
+      });
+      if ('denied' in outcome) {
+        return recordWebNoteDenial(c, user, ipAddress, outcome.denied);
+      }
+      return c.json(outcome.response, outcome.replayed ? 200 : 201);
+    } catch (err) {
+      if (err instanceof NoteValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/notes/:fileId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const snapshot = await getFilesNote(tx, user, fileId);
+        if ('denied' in snapshot) return snapshot;
+        const watermark = await resolveNoteWatermark(tx, user, snapshot);
+        return { response: toWebNoteResponse(snapshot, watermark) };
+      });
+      if ('denied' in outcome) {
+        return recordWebNoteDenial(c, user, ipAddress, outcome.denied);
+      }
+      return c.json(outcome.response, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.put('/api/notes/:fileId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, displayName, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_NOTE_DOC_BYTES + 16_384) {
+      return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
+    }
+    let body: {
+      doc?: unknown;
+      expectedVersion?: unknown;
+      comment?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+    try {
+      body = JSON.parse(rawText) as {
+        doc?: unknown;
+        expectedVersion?: unknown;
+        comment?: unknown;
+        idempotencyKey?: unknown;
+      } | null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.doc === undefined) {
+      return c.json({ error: 'doc payload is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    let expectedVersion: number | undefined;
+    if (body.expectedVersion !== undefined) {
+      if (
+        typeof body.expectedVersion !== 'number' ||
+        !Number.isSafeInteger(body.expectedVersion) ||
+        body.expectedVersion < 1
+      ) {
+        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      }
+      expectedVersion = body.expectedVersion;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const res = await saveFilesNote(
+          tx,
+          user,
+          {
+            fileId,
+            doc: body.doc,
+            expectedVersion,
+            comment: typeof body.comment === 'string' ? body.comment : undefined,
+            idempotencyKey,
+            actorDisplayName: displayName,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        if ('denied' in res) return res;
+        const watermark = await resolveNoteWatermark(tx, user, res);
+        return { response: toWebNoteResponse(res, watermark) };
+      });
+      if ('denied' in outcome) {
+        return recordWebNoteDenial(c, user, ipAddress, outcome.denied);
+      }
+      return c.json(outcome.response, 200);
+    } catch (err) {
+      if (err instanceof NoteVersionConflictError) {
+        return c.json({ error: err.message, code: err.code, ...err.details }, 409);
+      }
+      if (err instanceof NoteValidationError) {
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 415 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/notes/:fileId/versions', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+
+    try {
+      const versions = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listNoteVersions(tx, user, fileId)
+      );
+      if ('denied' in versions) {
+        return recordWebNoteDenial(c, user, ipAddress, versions.denied);
+      }
+      return c.json({ versions }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/notes/:fileId/versions/:versionNum/restore', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, displayName, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const rawVersionNum = c.req.param('versionNum');
+    if (!/^[1-9][0-9]*$/.test(rawVersionNum)) {
+      return c.json({ error: 'Invalid version number', code: 'INVALID_REQUEST' }, 400);
+    }
+    const targetVersionNum = Number.parseInt(rawVersionNum, 10);
+    if (!Number.isSafeInteger(targetVersionNum) || targetVersionNum < 1) {
+      return c.json({ error: 'Invalid version number', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const rawBody = (await c.req.json().catch(() => ({}))) as {
+      expectedVersion?: unknown;
+      idempotencyKey?: unknown;
+    } | null;
+    let expectedVersion: number | undefined;
+    if (rawBody && rawBody.expectedVersion !== undefined) {
+      if (
+        typeof rawBody.expectedVersion !== 'number' ||
+        !Number.isSafeInteger(rawBody.expectedVersion) ||
+        rawBody.expectedVersion < 1
+      ) {
+        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      }
+      expectedVersion = rawBody.expectedVersion;
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() ||
+      (rawBody && typeof rawBody.idempotencyKey === 'string'
+        ? rawBody.idempotencyKey.trim()
+        : undefined);
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const res = await restoreNoteVersion(
+          tx,
+          user,
+          {
+            fileId,
+            targetVersionNum,
+            expectedVersion,
+            idempotencyKey,
+            actorDisplayName: displayName,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        if ('denied' in res) return res;
+        const watermark = await resolveNoteWatermark(tx, user, res);
+        return { response: toWebNoteResponse(res, watermark) };
+      });
+      if ('denied' in outcome) {
+        return recordWebNoteDenial(c, user, ipAddress, outcome.denied);
+      }
+      return c.json(outcome.response, 200);
+    } catch (err) {
+      if (err instanceof NoteVersionConflictError) {
+        return c.json({ error: err.message, code: err.code, ...err.details }, 409);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/notes/:fileId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, displayName, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, (tx) =>
+        softDeleteFilesNote(
+          tx,
+          user,
+          {
+            fileId,
+            actorDisplayName: displayName,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in res) {
+        return recordWebNoteDenial(c, user, ipAddress, res.denied);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/notes/:fileId/attachments', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    if (!noteAttachmentStore) {
+      return c.json(
+        {
+          error: 'Note attachment storage is not configured',
+          code: 'ATTACHMENT_STORE_UNCONFIGURED',
+        },
+        503
+      );
+    }
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const contentType = c.req.header('content-type')?.toLowerCase() ?? '';
+    let declaredMimeType = '';
+    let fileName = c.req.header('x-file-name')?.trim() || 'image';
+    let bytes: Uint8Array;
+
+    if (contentType.startsWith('multipart/form-data')) {
+      const form = await c.req.formData().catch(() => null);
+      const uploaded = form?.get('file');
+      if (!uploaded || typeof uploaded === 'string') {
+        return c.json({ error: 'Multipart file field is required', code: 'INVALID_REQUEST' }, 400);
+      }
+      declaredMimeType = uploaded.type || '';
+      fileName = uploaded.name || fileName;
+      if (uploaded.size > MAX_ATTACHMENT_BYTES) {
+        return c.json(
+          { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      bytes = new Uint8Array(await uploaded.arrayBuffer());
+    } else {
+      declaredMimeType = contentType;
+      const buf = await c.req.arrayBuffer();
+      if (buf.byteLength > MAX_ATTACHMENT_BYTES) {
+        return c.json(
+          { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      bytes = new Uint8Array(buf);
+    }
+
+    let writtenObjectKey: string | undefined;
+    try {
+      const record = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const created = await registerNoteAttachment(
+          tx,
+          user,
+          {
+            fileId,
+            fileName,
+            declaredMimeType,
+            bytes,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        if ('denied' in created) {
+          return created;
+        }
+        await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
+        writtenObjectKey = created.objectKey;
+        return created;
+      });
+      if ('denied' in record) {
+        return recordWebNoteDenial(c, user, ipAddress, record.denied);
+      }
+      return c.json(
+        {
+          id: record.id,
+          attachmentId: record.id,
+          fileId: record.fileId,
+          fileName: record.fileName,
+          mimeType: record.mimeType,
+          sizeBytes: record.sizeBytes,
+          contentSha256: record.contentSha256,
+          url: `/api/notes/${encodeURIComponent(record.fileId)}/attachments/${record.id}`,
+          createdAt: record.createdAt,
+        },
+        201
+      );
+    } catch (err) {
+      if (writtenObjectKey) {
+        await noteAttachmentStore.deleteObject?.(writtenObjectKey).catch(() => undefined);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 415 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/notes/:fileId/attachments/:attachmentId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    if (!noteAttachmentStore) {
+      return c.json(
+        {
+          error: 'Note attachment storage is not configured',
+          code: 'ATTACHMENT_STORE_UNCONFIGURED',
+        },
+        503
+      );
+    }
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const attachmentId = c.req.param('attachmentId');
+
+    try {
+      const record = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getAuthorizedNoteAttachment(tx, user, fileId, attachmentId)
+      );
+      if ('denied' in record) {
+        return recordWebNoteDenial(c, user, ipAddress, record.denied);
+      }
+      const stored = await noteAttachmentStore.getObject(record.objectKey);
+      if (!stored) {
+        return c.json({ error: 'Attachment payload missing', code: 'NOT_FOUND' }, 404);
+      }
+      return new Response(Buffer.from(stored.bytes), {
+        status: 200,
+        headers: {
+          'Content-Type': record.mimeType,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cache-Control': 'private, no-store',
+        },
+      });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
   });
 
   // -------------------------------------------------------------------------

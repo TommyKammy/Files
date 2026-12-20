@@ -27,6 +27,12 @@ export interface SyncObjectStore {
   ): Promise<Uint8Array | null>;
 }
 
+export interface NoteAttachmentStore {
+  putObject: (objectKey: string, bytes: Uint8Array, mimeType: string) => Promise<void>;
+  getObject: (objectKey: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
+  deleteObject?: (objectKey: string) => Promise<void>;
+}
+
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 export function validateObjectKey(raw: string): string {
@@ -229,6 +235,109 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
         throw err;
       } finally {
         await handle?.close().catch(() => undefined);
+      }
+    },
+  };
+}
+
+/**
+ * Local filesystem `NoteAttachmentStore` for dev/E2E/FS-backend deployments.
+ * Reuses strict `validateObjectKey`, symlink/escape guards, and atomic writes (`0o600`).
+ */
+export function createFsNoteAttachmentStore(rootDir: string): NoteAttachmentStore {
+  const resolvedRoot = path.resolve(rootDir);
+  let rootRealPromise: Promise<string> | null = null;
+
+  const ensureRootReal = (): Promise<string> => {
+    if (!rootRealPromise) {
+      rootRealPromise = (async () => {
+        await fs.mkdir(resolvedRoot, { recursive: true });
+        return fs.realpath(resolvedRoot);
+      })();
+    }
+    return rootRealPromise;
+  };
+
+  const resolveSafeTarget = async (key: string): Promise<{ rootReal: string; absPath: string }> => {
+    const safeKey = validateObjectKey(key);
+    const rootReal = await ensureRootReal();
+    const absPath = path.resolve(rootReal, ...safeKey.split('/'));
+    const rootPrefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+    if (!absPath.startsWith(rootPrefix)) {
+      throw new Error('Target path escapes note attachment store root');
+    }
+    await assertWithinRoot(rootReal, absPath);
+    return { rootReal, absPath };
+  };
+
+  const writeAtomic = async (absPath: string, rootReal: string, bytes: Uint8Array): Promise<void> => {
+    const dir = path.dirname(absPath);
+    await fs.mkdir(dir, { recursive: true });
+    await assertWithinRoot(rootReal, dir);
+    const tmpPath = path.join(dir, `.note-att-tmp-${crypto.randomUUID()}`);
+    await fs.writeFile(tmpPath, bytes, { mode: 0o600 });
+    try {
+      await fs.rename(tmpPath, absPath);
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => undefined);
+      throw err;
+    }
+  };
+
+  return {
+    async putObject(objectKey: string, bytes: Uint8Array, mimeType: string): Promise<void> {
+      const { rootReal, absPath } = await resolveSafeTarget(objectKey);
+      const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
+      await writeAtomic(absPath, rootReal, bytes);
+      const metaBytes = Buffer.from(JSON.stringify({ mimeType }), 'utf8');
+      await writeAtomic(metaPath, rootReal, metaBytes);
+    },
+
+    async getObject(objectKey: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+      const { absPath } = await resolveSafeTarget(objectKey);
+      const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
+      try {
+        const lst = await fs.lstat(absPath);
+        if (!lst.isFile() || lst.isSymbolicLink()) {
+          return null;
+        }
+        const bytes = new Uint8Array(await fs.readFile(absPath));
+        let mimeType = 'application/octet-stream';
+        try {
+          const metaLst = await fs.lstat(metaPath);
+          if (metaLst.isFile() && !metaLst.isSymbolicLink()) {
+            const parsed = JSON.parse(await fs.readFile(metaPath, 'utf8')) as {
+              mimeType?: unknown;
+            };
+            if (typeof parsed.mimeType === 'string' && parsed.mimeType.trim()) {
+              mimeType = parsed.mimeType.trim();
+            }
+          }
+        } catch (metaErr) {
+          if ((metaErr as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw metaErr;
+          }
+        }
+        return { bytes, mimeType };
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return null;
+        }
+        throw err;
+      }
+    },
+
+    async deleteObject(objectKey: string): Promise<void> {
+      const { absPath } = await resolveSafeTarget(objectKey);
+      const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
+      for (const target of [absPath, metaPath]) {
+        try {
+          await fs.unlink(target);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+            throw err;
+          }
+        }
       }
     },
   };
