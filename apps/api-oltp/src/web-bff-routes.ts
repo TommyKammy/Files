@@ -6,6 +6,7 @@ import { withTenantTransaction } from './db/connection.js';
 import type { OltpDatabase } from './db/types.js';
 import {
   can,
+  capabilitiesForRole,
   isAdvancedResourceRole,
   isResourceRole,
   isTenantAdmin,
@@ -4162,6 +4163,52 @@ export function registerWebBffRoutes(
       .execute();
   };
 
+  const computeGrantableRolesForCaller = (input: {
+    targetType: 'folder' | 'file';
+    callerCapabilities: Capability[];
+    callerRole: ResourceRole | null;
+    isAdmin: boolean;
+    canInvite: boolean;
+    advancedRolesEnabled: boolean;
+  }): ResourceRole[] => {
+    if (!input.canInvite) return [];
+    const candidates: ResourceRole[] =
+      input.targetType === 'file'
+        ? ['owner', 'co_owner', 'editor', 'viewer', 'previewer']
+        : [
+            'owner',
+            'co_owner',
+            'editor',
+            'viewer_uploader',
+            'previewer_uploader',
+            'viewer',
+            'previewer',
+            'uploader',
+          ];
+    const callerCapSet = new Set(input.callerCapabilities);
+    return candidates.filter((role) => {
+      if (isAdvancedResourceRole(role) && !input.advancedRolesEnabled) {
+        return false;
+      }
+      if (role === 'owner' && input.callerRole !== 'owner' && !input.isAdmin) {
+        return false;
+      }
+      return capabilitiesForRole(role).every((cap) => callerCapSet.has(cap));
+    });
+  };
+
+  const loadAdvancedRolesEnabled = async (
+    tx: Transaction<OltpDatabase>,
+    tenantId: string
+  ): Promise<boolean> => {
+    const policy = await tx
+      .selectFrom('tenant_policies')
+      .select('advanced_roles_enabled')
+      .where('tenant_id', '=', tenantId)
+      .executeTakeFirst();
+    return Boolean(policy?.advanced_roles_enabled);
+  };
+
   app.get('/api/permissions', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const auth = await requireWebSession(c);
@@ -4180,46 +4227,138 @@ export function registerWebBffRoutes(
         if (!access || !access.exists || access.deletedAt !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
         }
-        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
+        const canManage = can(access.capabilities, 'permission.manage');
+        const canInvite = can(access.capabilities, 'permission.invite');
+        const canView = can(access.capabilities, 'permission.view');
+        if (access.accessMode !== 'full' || (!canView && !canInvite)) {
           throw new OltpDomainError(
-            'MANAGE_PERMISSION_REQUIRED',
+            'FORBIDDEN',
             403,
-            'Only co_owner or owner can view permissions'
+            'Forbidden: permission.view required'
           );
         }
 
-        const directRows = await tx
-          .selectFrom('permissions as p')
-          .leftJoin('users as u', (join) =>
-            join
-              .on('p.grantee_type', '=', 'user')
-              .onRef('u.tenant_id', '=', 'p.tenant_id')
-              .onRef('u.id', '=', 'p.grantee_id')
-          )
-          .leftJoin('groups as g', (join) =>
-            join
-              .on('p.grantee_type', '=', 'group')
-              .onRef('g.tenant_id', '=', 'p.tenant_id')
-              .onRef('g.id', '=', 'p.grantee_id')
-          )
-          .select([
-            'p.id',
-            'p.target_type',
-            'p.target_id',
-            'p.grantee_type',
-            'p.grantee_id',
-            'p.role',
-            'p.granted_by',
-            'p.created_at',
-            'u.display_name as user_display_name',
-            'u.email as user_email',
-            'g.name as group_name',
-          ])
-          .where('p.tenant_id', '=', user.tenantId)
-          .where('p.target_type', '=', targetType)
-          .where('p.target_id', '=', targetId)
-          .orderBy('p.created_at', 'asc')
-          .execute();
+        const advancedRolesEnabled = await loadAdvancedRolesEnabled(tx, user.tenantId);
+
+        const rows =
+          targetType === 'folder'
+            ? await sql<{
+                id: string;
+                target_type: 'folder' | 'file';
+                target_id: string;
+                grantee_type: 'user' | 'group';
+                grantee_id: string;
+                role: ResourceRole;
+                granted_by: string;
+                created_at: Date;
+                user_display_name: string | null;
+                user_email: string | null;
+                group_name: string | null;
+                source_name: string | null;
+                is_inherited: boolean;
+              }>`
+                SELECT p.id,
+                       p.target_type,
+                       p.target_id,
+                       p.grantee_type,
+                       p.grantee_id,
+                       p.role,
+                       p.granted_by,
+                       p.created_at,
+                       u.display_name AS user_display_name,
+                       u.email AS user_email,
+                       g.name AS group_name,
+                       anc.name AS source_name,
+                       (p.target_id <> ${targetId}) AS is_inherited
+                  FROM folder_closures fc
+                  JOIN folders anc
+                    ON anc.tenant_id = fc.tenant_id
+                   AND anc.id = fc.ancestor_id
+                   AND anc.deleted_at IS NULL
+                  JOIN permissions p
+                    ON p.tenant_id = fc.tenant_id
+                   AND p.target_type = 'folder'
+                   AND p.target_id = fc.ancestor_id
+                  LEFT JOIN users u
+                    ON p.grantee_type = 'user'
+                   AND u.tenant_id = p.tenant_id
+                   AND u.id = p.grantee_id
+                  LEFT JOIN groups g
+                    ON p.grantee_type = 'group'
+                   AND g.tenant_id = p.tenant_id
+                   AND g.id = p.grantee_id
+                 WHERE fc.tenant_id = ${user.tenantId}
+                   AND fc.descendant_id = ${targetId}
+                 ORDER BY is_inherited ASC, p.created_at ASC
+              `.execute(tx)
+            : await sql<{
+                id: string;
+                target_type: 'folder' | 'file';
+                target_id: string;
+                grantee_type: 'user' | 'group';
+                grantee_id: string;
+                role: ResourceRole;
+                granted_by: string;
+                created_at: Date;
+                user_display_name: string | null;
+                user_email: string | null;
+                group_name: string | null;
+                source_name: string | null;
+                is_inherited: boolean;
+              }>`
+                SELECT p.id,
+                       p.target_type,
+                       p.target_id,
+                       p.grantee_type,
+                       p.grantee_id,
+                       p.role,
+                       p.granted_by,
+                       p.created_at,
+                       u.display_name AS user_display_name,
+                       u.email AS user_email,
+                       g.name AS group_name,
+                       CASE WHEN p.target_type = 'file' THEN NULL ELSE anc.name END AS source_name,
+                       (p.target_type <> 'file') AS is_inherited
+                  FROM permissions p
+                  LEFT JOIN folders anc
+                    ON p.target_type = 'folder'
+                   AND anc.tenant_id = p.tenant_id
+                   AND anc.id = p.target_id
+                   AND anc.deleted_at IS NULL
+                  LEFT JOIN users u
+                    ON p.grantee_type = 'user'
+                   AND u.tenant_id = p.tenant_id
+                   AND u.id = p.grantee_id
+                  LEFT JOIN groups g
+                    ON p.grantee_type = 'group'
+                   AND g.tenant_id = p.tenant_id
+                   AND g.id = p.grantee_id
+                 WHERE p.tenant_id = ${user.tenantId}
+                   AND (
+                     (p.target_type = 'file' AND p.target_id = ${targetId})
+                     OR (
+                       p.target_type = 'folder'
+                       AND ${access.folderId}::text IS NOT NULL
+                       AND anc.id IS NOT NULL
+                       AND p.target_id IN (
+                         SELECT fc.ancestor_id
+                           FROM folder_closures fc
+                          WHERE fc.tenant_id = ${user.tenantId}
+                            AND fc.descendant_id = ${access.folderId ?? ''}
+                       )
+                     )
+                   )
+                 ORDER BY is_inherited ASC, p.created_at ASC
+              `.execute(tx);
+
+        const grantableRoles = computeGrantableRolesForCaller({
+          targetType,
+          callerCapabilities: access.capabilities,
+          callerRole: access.effectiveRole,
+          isAdmin: isTenantAdmin(user),
+          canInvite,
+          advancedRolesEnabled,
+        });
 
         return {
           targetType,
@@ -4228,10 +4367,12 @@ export function registerWebBffRoutes(
           effectiveRole: access.effectiveRole,
           capabilities: access.capabilities,
           grantedRoles: access.effectiveRole ? [access.effectiveRole] : [],
-          advancedRolesEnabled: true,
-          canManage: true,
+          advancedRolesEnabled,
+          canManage,
+          canInvite,
+          grantableRoles,
           effectiveBreakdown: [],
-          permissions: directRows.map((row) => ({
+          permissions: rows.rows.map((row) => ({
             id: row.id,
             targetType: row.target_type,
             targetId: row.target_id,
@@ -4243,10 +4384,10 @@ export function registerWebBffRoutes(
                 : row.group_name ?? row.grantee_id,
             granteeEmail: row.grantee_type === 'user' ? row.user_email ?? null : null,
             role: row.role,
-            inherited: false,
-            sourceName: null,
+            inherited: Boolean(row.is_inherited),
+            sourceName: row.source_name ?? null,
             grantedBy: row.granted_by,
-            createdAt: row.created_at.toISOString(),
+            createdAt: new Date(row.created_at).toISOString(),
           })),
         };
       });
@@ -4316,6 +4457,17 @@ export function registerWebBffRoutes(
             403,
             'Only co_owner or owner can manage permissions'
           );
+        }
+
+        if (isAdvancedResourceRole(requestedRole)) {
+          const advancedRolesEnabled = await loadAdvancedRolesEnabled(tx, user.tenantId);
+          if (!advancedRolesEnabled) {
+            throw new OltpDomainError(
+              'ADVANCED_ROLES_DISABLED',
+              403,
+              'Advanced roles are disabled for this tenant'
+            );
+          }
         }
 
         if (granteeType === 'user') {

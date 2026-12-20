@@ -3097,11 +3097,35 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       { headers: { Cookie: adminCookie } }
     );
     expect(listAdminPerms.status).toBe(200);
-    const adminPermId = (
-      (await listAdminPerms.json()) as {
-        permissions: Array<{ id: string; granteeId: string; role: string }>;
-      }
-    ).permissions.find((p) => p.granteeId === adminId && p.role === 'owner')!.id;
+    const listAdminBody = (await listAdminPerms.json()) as {
+      advancedRolesEnabled: boolean;
+      canManage: boolean;
+      canInvite: boolean;
+      grantableRoles: string[];
+      permissions: Array<{ id: string; granteeId: string; role: string; inherited: boolean }>;
+    };
+    expect(listAdminBody.advancedRolesEnabled).toBe(false);
+    expect(listAdminBody.canManage).toBe(true);
+    expect(listAdminBody.canInvite).toBe(true);
+    expect(listAdminBody.grantableRoles).toEqual(['owner', 'co_owner', 'editor', 'viewer', 'previewer']);
+    const adminPermId = listAdminBody.permissions.find(
+      (p) => p.granteeId === adminId && p.role === 'owner'
+    )!.id;
+
+    // Advanced folder role rejected when tenant_policies.advanced_roles_enabled = false
+    const advDisabledRes = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: folderId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'uploader',
+      }),
+    });
+    expect(advDisabledRes.status).toBe(403);
+    expect(((await advDisabledRes.json()) as { code: string }).code).toBe('ADVANCED_ROLES_DISABLED');
 
     const lastOwnerDel = await app.request(
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(adminPermId)}`,
@@ -3184,6 +3208,27 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const viewerReloadText = await viewerReloadRes.text();
     expect(viewerReloadText).not.toContain('極秘内部メモ');
     expect(viewerReloadText).toContain('更新後の公開コメント');
+
+    // Viewer can list file permissions read-only (permission.view) and sees inherited folder grants
+    const viewerFilePermsRes = await app.request(
+      `${API_ORIGIN}/api/permissions?targetType=file&targetId=${encodeURIComponent(fileId)}`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(viewerFilePermsRes.status).toBe(200);
+    const viewerFilePerms = (await viewerFilePermsRes.json()) as {
+      canManage: boolean;
+      canInvite: boolean;
+      grantableRoles: string[];
+      permissions: Array<{ granteeId: string; role: string; inherited: boolean; sourceName: string | null }>;
+    };
+    expect(viewerFilePerms.canManage).toBe(false);
+    expect(viewerFilePerms.canInvite).toBe(false);
+    expect(viewerFilePerms.grantableRoles).toEqual([]);
+    const inheritedMember = viewerFilePerms.permissions.find(
+      (p) => p.granteeId === memberId && p.role === 'viewer'
+    );
+    expect(inheritedMember?.inherited).toBe(true);
+    expect(inheritedMember?.sourceName).toBe(`TL1c1-${suffix}`);
 
     // Revoke permission => 403/404 on timeline read and comment submit
     const revokeRes = await app.request(
