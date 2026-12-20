@@ -2846,4 +2846,384 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(nativeFileEvent?.action).toBe('file.update');
     expect(nativeFileEvent?.payload.metaVersion).toBe(7);
   });
+
+  it('[Phase 5 1c-1] Web BFF TimelineKit routes, OBS-01 file activity projection, VIEW_CHANGED downgrade, and Permissions guardrails', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      syncContentInspector: {
+        inspect: async () => ({ allowed: true }),
+      },
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const loginAs = async (userId: string): Promise<string> => {
+      const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(loginRes.status).toBe(200);
+      return `files_session_local=${encodeURIComponent(extractCookie(loginRes, 'files_session_local')!)}`;
+    };
+
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+
+    // Create isolated folder owned by admin
+    const folderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `TL1c1-${suffix}`, classification: 'internal' }),
+    });
+    expect(folderRes.status).toBe(201);
+    const folderId = ((await folderRes.json()) as { folder: { id: string } }).folder.id;
+
+    // Upload a file via Web BFF (should emit OBS-01 file.uploaded activity)
+    const fileName = `tl1c1-${suffix}.txt`;
+    const fileBytes = Buffer.from('timelinekit-oltp-payload', 'utf8');
+    const initRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folderId,
+        fileName,
+        mimeType: 'text/plain',
+        sizeBytes: fileBytes.byteLength,
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as {
+      fileId: string;
+      versionId: string;
+      uploadUrl: string;
+    };
+
+    const putRes = await app.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: fileBytes,
+    });
+    expect(putRes.status).toBe(200);
+
+    const completeRes = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId: initBody.fileId, versionId: initBody.versionId }),
+    });
+    expect(completeRes.status).toBe(201);
+    const fileId = ((await completeRes.json()) as { file: { id: string } }).file.id;
+
+    // Rename file (should emit OBS-01 file.renamed activity)
+    const renamedName = `tl1c1-renamed-${suffix}.txt`;
+    const renameRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(fileId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: renamedName }),
+    });
+    expect(renameRes.status).toBe(200);
+
+    // OBS-01: projected activity includes upload + rename and does NOT expose raw audit_logs fields
+    const activityRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=10&eventType=file.uploaded&eventType=file.renamed`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(activityRes.status).toBe(200);
+    const activityText = await activityRes.text();
+    const activityPage = JSON.parse(activityText) as {
+      entries: Array<{ eventType: string; summary: string; actor: { label: string } }>;
+    };
+    expect(activityPage.entries.map((e) => e.eventType)).toEqual(
+      expect.arrayContaining(['file.uploaded', 'file.renamed'])
+    );
+    expect(activityPage.entries.some((e) => e.summary.includes(fileName))).toBe(true);
+    expect(activityPage.entries.some((e) => e.summary.includes(renamedName))).toBe(true);
+    expect(activityPage.entries[0]?.actor.label).toBe('BFF Admin');
+    expect(activityText).not.toContain('actor_ip');
+    expect(activityText).not.toContain('admin@bff.test');
+
+    // CSRF Origin check on comment POST
+    const csrfRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Origin: 'https://evil.example',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          submissionId: `sub-csrf-${suffix}`,
+          audience: 'participants',
+          body: { format: 'plain', text: 'blocked' },
+        }),
+      }
+    );
+    expect(csrfRes.status).toBe(403);
+
+    // Strict unknown-property rejection (422)
+    const unknownPropRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: `sub-unk-${suffix}`,
+          audience: 'participants',
+          body: { format: 'plain', text: 'ok' },
+          unexpected: true,
+        }),
+      }
+    );
+    expect(unknownPropRes.status).toBe(422);
+    expect(((await unknownPropRes.json()) as { code: string }).code).toBe('UNKNOWN_PROPERTY');
+
+    // Submit public comment + idempotent replay + conflict
+    const pubSubId = `sub-pub-${suffix}`;
+    const post1 = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: pubSubId,
+          audience: 'participants',
+          body: { format: 'plain', text: '公開コメント本文' },
+        }),
+      }
+    );
+    expect(post1.status).toBe(200);
+    const receipt1 = (await post1.json()) as {
+      status: string;
+      receipt: { entryId: string; submissionId: string };
+    };
+    expect(receipt1.status).toBe('committed');
+    const pubEntryId = receipt1.receipt.entryId;
+
+    const postReplay = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: pubSubId,
+          audience: 'participants',
+          body: { format: 'plain', text: '公開コメント本文' },
+        }),
+      }
+    );
+    expect(postReplay.status).toBe(200);
+    expect(((await postReplay.json()) as { receipt: { entryId: string } }).receipt.entryId).toBe(
+      pubEntryId
+    );
+
+    const postConflict = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: pubSubId,
+          audience: 'participants',
+          body: { format: 'plain', text: '改変された本文' },
+        }),
+      }
+    );
+    expect(postConflict.status).toBe(409);
+    expect(((await postConflict.json()) as { code: string }).code).toBe('IDEMPOTENCY_CONFLICT');
+
+    // Submission status endpoint
+    const subStatusRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/submissions/${encodeURIComponent(pubSubId)}`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(subStatusRes.status).toBe(200);
+    expect(((await subStatusRes.json()) as { status: string }).status).toBe('committed');
+
+    // Edit & verify unknown property rejection on PATCH
+    const patchUnk = await app.request(`${API_ORIGIN}/api/comments/${encodeURIComponent(pubEntryId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: 'x', extra: 1 }),
+    });
+    expect(patchUnk.status).toBe(422);
+
+    const patchOk = await app.request(`${API_ORIGIN}/api/comments/${encodeURIComponent(pubEntryId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '更新後の公開コメント' }),
+    });
+    expect(patchOk.status).toBe(200);
+    expect(((await patchOk.json()) as { ok: boolean }).ok).toBe(true);
+
+    // Permissions guardrails: uploader role on file rejected (400), member without access rejected (403)
+    const badFileRole = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'file',
+        targetId: fileId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'uploader',
+      }),
+    });
+    expect(badFileRole.status).toBe(400);
+
+    const memberForbiddenGrant = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: folderId,
+        granteeType: 'user',
+        granteeId: uploaderId,
+        role: 'viewer',
+      }),
+    });
+    expect([403, 404]).toContain(memberForbiddenGrant.status);
+
+    // Last-owner lockout protection (409)
+    const listAdminPerms = await app.request(
+      `${API_ORIGIN}/api/permissions?targetType=folder&targetId=${encodeURIComponent(folderId)}`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(listAdminPerms.status).toBe(200);
+    const adminPermId = (
+      (await listAdminPerms.json()) as {
+        permissions: Array<{ id: string; granteeId: string; role: string }>;
+      }
+    ).permissions.find((p) => p.granteeId === adminId && p.role === 'owner')!.id;
+
+    const lastOwnerDel = await app.request(
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(adminPermId)}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
+    expect(lastOwnerDel.status).toBe(409);
+    expect(((await lastOwnerDel.json()) as { code: string }).code).toBe('LAST_OWNER_LOCKOUT');
+
+    // Grant member co_owner, post internal note, paginate limit=1, downgrade -> viewer => 409 VIEW_CHANGED
+    const grantRes = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: folderId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'co_owner',
+      }),
+    });
+    expect(grantRes.status).toBe(201);
+    const memberPermId = ((await grantRes.json()) as { id: string }).id;
+
+    const internalRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: `sub-int-${suffix}`,
+          audience: 'internal',
+          body: { format: 'plain', text: '極秘内部メモ' },
+        }),
+      }
+    );
+    expect(internalRes.status).toBe(200);
+
+    const page1Res = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=1&eventType=comment.created`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      entries: Array<{ audience: string; content?: { body?: { text?: string } } }>;
+      nextCursor: string | null;
+    };
+    expect(page1.entries[0]?.audience).toBe('internal');
+    expect(page1.nextCursor).toBeTruthy();
+
+    // Downgrade member co_owner -> viewer via UPSERT
+    const downgradeRes = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: folderId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'viewer',
+      }),
+    });
+    expect(downgradeRes.status).toBe(200);
+    expect(((await downgradeRes.json()) as { id: string }).id).toBe(memberPermId);
+
+    const staleCursorRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=1&eventType=comment.created&cursor=${encodeURIComponent(page1.nextCursor!)}`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(staleCursorRes.status).toBe(409);
+    expect(((await staleCursorRes.json()) as { code: string }).code).toBe('VIEW_CHANGED');
+
+    const viewerReloadRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=10&eventType=comment.created`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(viewerReloadRes.status).toBe(200);
+    const viewerReloadText = await viewerReloadRes.text();
+    expect(viewerReloadText).not.toContain('極秘内部メモ');
+    expect(viewerReloadText).toContain('更新後の公開コメント');
+
+    // Revoke permission => 403/404 on timeline read and comment submit
+    const revokeRes = await app.request(
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const afterRevokeRead = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=10`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect([403, 404]).toContain(afterRevokeRead.status);
+
+    const afterRevokePost = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
+      {
+        method: 'POST',
+        headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          submissionId: `sub-after-${suffix}`,
+          audience: 'participants',
+          body: { format: 'plain', text: 'should fail' },
+        }),
+      }
+    );
+    expect([403, 404]).toContain(afterRevokePost.status);
+
+    // Delete comment via BFF
+    const delCommentRes = await app.request(
+      `${API_ORIGIN}/api/comments/${encodeURIComponent(pubEntryId)}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
+    expect(delCommentRes.status).toBe(200);
+    expect(((await delCommentRes.json()) as { ok: boolean }).ok).toBe(true);
+  });
 });

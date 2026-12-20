@@ -19,7 +19,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { ClassificationBadge } from '@/components/ClassificationBadge';
 import {
   InspectorActivityPanel,
@@ -172,6 +172,10 @@ export function WorkspaceInspectorDrawer({
     canEditContent,
   });
 
+  const tabsBaseId = useId();
+  const tabId = (id: InspectorTab) => `${tabsBaseId}-tab-${id}`;
+  const panelId = (id: InspectorTab) => `${tabsBaseId}-panel-${id}`;
+
   return (
     <aside
       aria-label="詳細インスペクタ"
@@ -225,9 +229,11 @@ export function WorkspaceInspectorDrawer({
           return (
             <button
               key={tab.id}
+              id={tabId(tab.id)}
               type="button"
               role="tab"
               aria-selected={selected}
+              aria-controls={panelId(tab.id)}
               data-testid={`inspector-tab-${tab.id}`}
               onClick={() => setActiveTab(tab.id)}
               className={`inline-flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 font-medium transition-colors ${
@@ -243,6 +249,12 @@ export function WorkspaceInspectorDrawer({
         })}
       </div>
 
+      <div
+        id={panelId(activeTab)}
+        role="tabpanel"
+        aria-labelledby={tabId(activeTab)}
+        className="space-y-3"
+      >
       {activeTab === 'comments' && (
         <InspectorCommentsPanel
           itemType={itemType}
@@ -519,6 +531,7 @@ export function WorkspaceInspectorDrawer({
       </section>
         </>
       )}
+      </div>
     </aside>
   );
 }

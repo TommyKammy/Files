@@ -6,6 +6,8 @@ import { withTenantTransaction } from './db/connection.js';
 import type { OltpDatabase } from './db/types.js';
 import {
   can,
+  isAdvancedResourceRole,
+  isResourceRole,
   isTenantAdmin,
   type Capability,
   type ClassificationLabel,
@@ -32,6 +34,7 @@ import {
   listDevAuthAccounts,
 } from './repositories/auth-session-repository.js';
 import {
+  countEffectiveOwners,
   decodeKeysetCursor,
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
@@ -72,6 +75,15 @@ import {
   MAX_SYNC_CHUNK_BYTES,
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
+import {
+  deleteTimelineComment,
+  editTimelineComment,
+  getTimelineSubmissionStatus,
+  ingestSourceActivityEvent,
+  listTimelinePage,
+  submitTimelineComment,
+  type TimelineItemType,
+} from './repositories/timeline-repository.js';
 
 const MAX_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
 const DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
@@ -84,6 +96,14 @@ const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
   'confidential',
   'internal',
   'public',
+]);
+const TIMELINE_COMMENT_KEYS = new Set(['submissionId', 'audience', 'body']);
+const TIMELINE_PLAIN_BODY_KEYS = new Set(['format', 'text']);
+const TIMELINE_COMMENT_EDIT_KEYS = new Set(['body']);
+const FILE_FORBIDDEN_ROLES = new Set<ResourceRole>([
+  'uploader',
+  'viewer_uploader',
+  'previewer_uploader',
 ]);
 const CLASSIFICATION_RANK: Record<ClassificationLabel, number> = {
   unset: 0,
@@ -2802,6 +2822,7 @@ export function registerWebBffRoutes(
       const committed = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const outcome = await commitSyncUpload(tx, user, syncObjectStore, boss, {
           sessionId,
+          actorDisplayName: auth.session.displayName,
           correlationId: c.get('correlationId'),
           actorIp: ipAddress,
           auditCapacityPolicy,
@@ -3421,6 +3442,20 @@ export function registerWebBffRoutes(
           status: 'allowed',
           metadata: { changedFields: ['name'] },
         });
+        await ingestSourceActivityEvent(tx, {
+          tenantId: user.tenantId,
+          itemType: 'file',
+          itemId: row.id,
+          family: 'activity',
+          eventType: 'file.renamed',
+          audience: 'participants',
+          actorKind: 'user',
+          actorId: user.id,
+          actorLabel: auth.session.displayName?.trim() || user.email,
+          summary: `ファイル名を「${row.name}」に変更しました`,
+          sourceName: 'files-oltp',
+          sourceEventId: `file-rename:${row.id}:v${row.version}`,
+        });
         return {
           file: toFileItem(row, {
             effectiveRole: access.effectiveRole,
@@ -3824,6 +3859,771 @@ export function registerWebBffRoutes(
     );
 
     return c.json(payload, 200);
+  });
+
+  // -------------------------------------------------------------------------
+  // TimelineKit Web BFF Routes (`OBS-01`, `AC-34`, `AC-35`)
+  // -------------------------------------------------------------------------
+  app.get('/api/items/:itemType/:itemId/timeline', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const itemType = c.req.param('itemType');
+    const itemId = c.req.param('itemId')?.trim();
+    if ((itemType !== 'file' && itemType !== 'folder') || !itemId) {
+      return c.json({ error: 'Valid itemType and itemId are required', code: 'INVALID_ITEM_TYPE' }, 400);
+    }
+
+    const cursor = c.req.query('cursor') || undefined;
+    const rawLimit = c.req.query('limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      if (!/^[1-9][0-9]*$/.test(rawLimit.trim())) {
+        return c.json({ error: 'Invalid limit parameter', code: 'INVALID_LIMIT' }, 400);
+      }
+      limit = Number.parseInt(rawLimit.trim(), 10);
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        return c.json({ error: 'Invalid limit parameter', code: 'INVALID_LIMIT' }, 400);
+      }
+    }
+
+    const eventTypes = (c.req.queries('eventType') ?? [])
+      .map((v) => v.trim())
+      .filter((v) => v.length > 0);
+
+    try {
+      const page = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listTimelinePage(tx, user, {
+          itemType: itemType as TimelineItemType,
+          itemId,
+          cursor,
+          limit,
+          filter: eventTypes.length > 0 ? { eventTypes } : undefined,
+        })
+      );
+      return c.json(page, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/items/:itemType/:itemId/timeline/comments', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, displayName, ipAddress } = auth.session;
+
+    const itemType = c.req.param('itemType');
+    const itemId = c.req.param('itemId')?.trim();
+    if ((itemType !== 'file' && itemType !== 'folder') || !itemId) {
+      return c.json({ error: 'Valid itemType and itemId are required', code: 'INVALID_ITEM_TYPE' }, 400);
+    }
+
+    const rawBody = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    for (const key of Object.keys(rawBody)) {
+      if (!TIMELINE_COMMENT_KEYS.has(key)) {
+        return c.json(
+          { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
+          422
+        );
+      }
+    }
+
+    const { submissionId, audience, body } = rawBody;
+    if (
+      typeof submissionId !== 'string' ||
+      submissionId.trim().length === 0 ||
+      (audience !== 'participants' && audience !== 'internal')
+    ) {
+      return c.json({ error: 'Invalid timeline comment payload', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'body must be a PlainBody object', code: 'INVALID_REQUEST' }, 400);
+    }
+    const bodyObj = body as Record<string, unknown>;
+    for (const key of Object.keys(bodyObj)) {
+      if (!TIMELINE_PLAIN_BODY_KEYS.has(key)) {
+        return c.json(
+          { error: `Unknown property "body.${key}"`, code: 'UNKNOWN_PROPERTY' },
+          422
+        );
+      }
+    }
+    if (bodyObj.format !== 'plain' || typeof bodyObj.text !== 'string') {
+      return c.json(
+        { error: 'body must be { format: "plain", text: string }', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+
+    try {
+      const status = await withTenantTransaction(db, user.tenantId, (tx) =>
+        submitTimelineComment(
+          tx,
+          user,
+          {
+            itemType: itemType as TimelineItemType,
+            itemId,
+            submissionId,
+            audience,
+            bodyText: bodyObj.text,
+            actorDisplayName: displayName,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json(status, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/items/:itemType/:itemId/timeline/submissions/:submissionId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const itemType = c.req.param('itemType');
+    const itemId = c.req.param('itemId')?.trim();
+    const submissionId = c.req.param('submissionId');
+    if ((itemType !== 'file' && itemType !== 'folder') || !itemId || !submissionId) {
+      return c.json({ error: 'Valid itemType, itemId, and submissionId are required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const status = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getTimelineSubmissionStatus(tx, user, {
+          itemType: itemType as TimelineItemType,
+          itemId,
+          submissionId,
+        })
+      );
+      return c.json(status, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/comments/:commentId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const commentId = c.req.param('commentId');
+
+    const rawBody = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    for (const key of Object.keys(rawBody)) {
+      if (!TIMELINE_COMMENT_EDIT_KEYS.has(key)) {
+        return c.json(
+          { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
+          422
+        );
+      }
+    }
+    if (typeof rawBody.body !== 'string') {
+      return c.json({ error: 'body string is required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const updated = await withTenantTransaction(db, user.tenantId, (tx) =>
+        editTimelineComment(
+          tx,
+          user,
+          {
+            entryId: commentId,
+            bodyText: rawBody.body,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json({ ok: true, id: commentId, ...updated }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/comments/:commentId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const commentId = c.req.param('commentId');
+
+    try {
+      const deleted = await withTenantTransaction(db, user.tenantId, (tx) =>
+        deleteTimelineComment(
+          tx,
+          user,
+          {
+            entryId: commentId,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json({ id: commentId, ...deleted }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Permissions Web BFF Routes (host-authorized RBAC mutations + epoch bumps)
+  // -------------------------------------------------------------------------
+  const bumpAffectedPermissionEpochs = async (
+    tx: Transaction<OltpDatabase>,
+    tenantId: string,
+    granteeType: 'user' | 'group',
+    granteeId: string,
+    now: Date
+  ): Promise<void> => {
+    // Deterministic lock ordering: `users` sorted by `id ASC` before `tenants`.
+    const userIds: string[] = [];
+    if (granteeType === 'user') {
+      userIds.push(granteeId);
+    } else {
+      const memberRows = await tx
+        .selectFrom('group_members')
+        .select('user_id')
+        .where('tenant_id', '=', tenantId)
+        .where('group_id', '=', granteeId)
+        .orderBy('user_id', 'asc')
+        .execute();
+      for (const m of memberRows) {
+        userIds.push(m.user_id);
+      }
+    }
+    const sortedUserIds = [...new Set(userIds)].sort((a, b) => a.localeCompare(b));
+    for (const uid of sortedUserIds) {
+      await tx
+        .updateTable('users')
+        .set({
+          permission_epoch: sql<string>`permission_epoch + 1`,
+          updated_at: now,
+        })
+        .where('tenant_id', '=', tenantId)
+        .where('id', '=', uid)
+        .execute();
+    }
+    await tx
+      .updateTable('tenants')
+      .set({
+        authz_epoch: sql<string>`authz_epoch + 1`,
+        updated_at: now,
+      })
+      .where('id', '=', tenantId)
+      .execute();
+  };
+
+  app.get('/api/permissions', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const targetType = c.req.query('targetType');
+    const targetId = c.req.query('targetId')?.trim();
+    if ((targetType !== 'folder' && targetType !== 'file') || !targetId) {
+      return c.json({ error: 'targetType and targetId are required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const access = await resolveTargetAccess(tx, user, targetType, targetId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
+        }
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
+          throw new OltpDomainError(
+            'MANAGE_PERMISSION_REQUIRED',
+            403,
+            'Only co_owner or owner can view permissions'
+          );
+        }
+
+        const directRows = await tx
+          .selectFrom('permissions as p')
+          .leftJoin('users as u', (join) =>
+            join
+              .on('p.grantee_type', '=', 'user')
+              .onRef('u.tenant_id', '=', 'p.tenant_id')
+              .onRef('u.id', '=', 'p.grantee_id')
+          )
+          .leftJoin('groups as g', (join) =>
+            join
+              .on('p.grantee_type', '=', 'group')
+              .onRef('g.tenant_id', '=', 'p.tenant_id')
+              .onRef('g.id', '=', 'p.grantee_id')
+          )
+          .select([
+            'p.id',
+            'p.target_type',
+            'p.target_id',
+            'p.grantee_type',
+            'p.grantee_id',
+            'p.role',
+            'p.granted_by',
+            'p.created_at',
+            'u.display_name as user_display_name',
+            'u.email as user_email',
+            'g.name as group_name',
+          ])
+          .where('p.tenant_id', '=', user.tenantId)
+          .where('p.target_type', '=', targetType)
+          .where('p.target_id', '=', targetId)
+          .orderBy('p.created_at', 'asc')
+          .execute();
+
+        return {
+          targetType,
+          targetId,
+          accessMode: access.accessMode,
+          effectiveRole: access.effectiveRole,
+          capabilities: access.capabilities,
+          grantedRoles: access.effectiveRole ? [access.effectiveRole] : [],
+          advancedRolesEnabled: true,
+          canManage: true,
+          effectiveBreakdown: [],
+          permissions: directRows.map((row) => ({
+            id: row.id,
+            targetType: row.target_type,
+            targetId: row.target_id,
+            granteeType: row.grantee_type,
+            granteeId: row.grantee_id,
+            granteeName:
+              row.grantee_type === 'user'
+                ? row.user_display_name ?? row.grantee_id
+                : row.group_name ?? row.grantee_id,
+            granteeEmail: row.grantee_type === 'user' ? row.user_email ?? null : null,
+            role: row.role,
+            inherited: false,
+            sourceName: null,
+            grantedBy: row.granted_by,
+            createdAt: row.created_at.toISOString(),
+          })),
+        };
+      });
+      return c.json(payload, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/permissions', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+
+    const body = (await c.req.json().catch(() => null)) as {
+      targetType?: unknown;
+      targetId?: unknown;
+      granteeType?: unknown;
+      granteeId?: unknown;
+      role?: unknown;
+    } | null;
+
+    if (
+      !body ||
+      (body.targetType !== 'folder' && body.targetType !== 'file') ||
+      typeof body.targetId !== 'string' ||
+      !body.targetId.trim() ||
+      (body.granteeType !== 'user' && body.granteeType !== 'group') ||
+      typeof body.granteeId !== 'string' ||
+      !body.granteeId.trim() ||
+      !isResourceRole(body.role)
+    ) {
+      return c.json({ error: 'Invalid permission payload', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const targetType = body.targetType;
+    const targetId = body.targetId.trim();
+    const granteeType = body.granteeType;
+    const granteeId = body.granteeId.trim();
+    const requestedRole = body.role;
+
+    if (targetType === 'file' && FILE_FORBIDDEN_ROLES.has(requestedRole)) {
+      return c.json(
+        { error: 'Uploader roles cannot be granted on files', code: 'INVALID_ROLE' },
+        400
+      );
+    }
+
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+
+        const access = await resolveTargetAccess(tx, user, targetType, targetId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
+        }
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
+          throw new OltpDomainError(
+            'MANAGE_PERMISSION_REQUIRED',
+            403,
+            'Only co_owner or owner can manage permissions'
+          );
+        }
+
+        if (granteeType === 'user') {
+          const granteeUser = await tx
+            .selectFrom('users')
+            .select(['id', 'status', 'user_type'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', granteeId)
+            .executeTakeFirst();
+          if (!granteeUser) {
+            throw new OltpDomainError('NOT_FOUND', 404, 'Target user not found in tenant');
+          }
+          if (granteeUser.status !== 'active') {
+            throw new OltpDomainError(
+              'SUSPENDED_USER_BLOCKED',
+              400,
+              'Cannot grant permissions to a suspended user'
+            );
+          }
+          if (
+            granteeUser.user_type === 'guest' &&
+            (requestedRole === 'owner' || requestedRole === 'co_owner' || isAdvancedResourceRole(requestedRole))
+          ) {
+            throw new OltpDomainError(
+              'GUEST_ROLE_RESTRICTED',
+              403,
+              'Requested role is not allowed for guest accounts'
+            );
+          }
+        } else {
+          const granteeGroup = await tx
+            .selectFrom('groups')
+            .select('id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', granteeId)
+            .executeTakeFirst();
+          if (!granteeGroup) {
+            throw new OltpDomainError('NOT_FOUND', 404, 'Target group not found in tenant');
+          }
+        }
+
+        const existing = await tx
+          .selectFrom('permissions')
+          .select(['id', 'role'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('target_type', '=', targetType)
+          .where('target_id', '=', targetId)
+          .where('grantee_type', '=', granteeType)
+          .where('grantee_id', '=', granteeId)
+          .forUpdate()
+          .executeTakeFirst();
+
+        const isOwnerChange = requestedRole === 'owner' || existing?.role === 'owner';
+        if (isOwnerChange && access.effectiveRole !== 'owner' && !isTenantAdmin(user)) {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Only owner can grant or modify owner permissions'
+          );
+        }
+        if (existing?.role === 'owner' && requestedRole !== 'owner') {
+          const ownerCount = await countEffectiveOwners(
+            tx,
+            user.tenantId,
+            targetType,
+            targetId,
+            access.folderId
+          );
+          if (ownerCount <= 1) {
+            throw new OltpDomainError(
+              'LAST_OWNER_LOCKOUT',
+              409,
+              'Cannot remove the last owner of this resource'
+            );
+          }
+        }
+
+        const now = new Date();
+        const permissionId = existing?.id ?? crypto.randomUUID();
+        if (existing) {
+          await tx
+            .updateTable('permissions')
+            .set({
+              role: requestedRole,
+              granted_by: user.id,
+              updated_at: now,
+            })
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', existing.id)
+            .execute();
+        } else {
+          await tx
+            .insertInto('permissions')
+            .values({
+              id: permissionId,
+              tenant_id: user.tenantId,
+              target_type: targetType,
+              target_id: targetId,
+              grantee_type: granteeType,
+              grantee_id: granteeId,
+              role: requestedRole,
+              granted_by: user.id,
+              created_at: now,
+              updated_at: now,
+            })
+            .execute();
+        }
+
+        await bumpAffectedPermissionEpochs(tx, user.tenantId, granteeType, granteeId, now);
+
+        const syncFolderId = targetType === 'folder' ? targetId : access.folderId;
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'permission',
+            entity_id: permissionId,
+            folder_id: syncFolderId,
+            action: existing && existing.role !== requestedRole ? 'permission.revoke' : 'permission.grant',
+            payload_json: {
+              permissionId,
+              targetType,
+              targetId,
+              granteeType,
+              granteeId,
+              role: requestedRole,
+              previousRole: existing?.role ?? null,
+            },
+          })
+          .execute();
+
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: existing ? 'permission.updated' : 'permission.granted',
+          targetType,
+          targetId,
+          classification: access.classification,
+          status: 'allowed',
+          metadata: {
+            permissionId,
+            granteeType,
+            granteeId,
+            role: requestedRole,
+            previousRole: existing?.role ?? null,
+          },
+        });
+
+        return {
+          created: !existing,
+          permissionId,
+        };
+      });
+
+      return c.json(
+        {
+          ok: true,
+          id: outcome.permissionId,
+          permission: {
+            id: outcome.permissionId,
+            targetType,
+            targetId,
+            granteeType,
+            granteeId,
+            role: requestedRole,
+          },
+        },
+        outcome.created ? 201 : 200
+      );
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/permissions/:permissionId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const permissionId = c.req.param('permissionId');
+
+    try {
+      await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+
+        const perm = await tx
+          .selectFrom('permissions')
+          .select(['id', 'target_type', 'target_id', 'grantee_type', 'grantee_id', 'role'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', permissionId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!perm) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+        }
+
+        const access = await resolveTargetAccess(tx, user, perm.target_type, perm.target_id);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
+        }
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
+          throw new OltpDomainError(
+            'MANAGE_PERMISSION_REQUIRED',
+            403,
+            'Only co_owner or owner can revoke permissions'
+          );
+        }
+
+        if (perm.role === 'owner') {
+          if (access.effectiveRole !== 'owner' && !isTenantAdmin(user)) {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Only owner can revoke an owner permission'
+            );
+          }
+          const ownerCount = await countEffectiveOwners(
+            tx,
+            user.tenantId,
+            perm.target_type,
+            perm.target_id,
+            access.folderId
+          );
+          if (ownerCount <= 1) {
+            throw new OltpDomainError(
+              'LAST_OWNER_LOCKOUT',
+              409,
+              'Cannot remove the last owner of this resource'
+            );
+          }
+        }
+
+        const now = new Date();
+        await tx
+          .deleteFrom('permissions')
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', permissionId)
+          .execute();
+
+        await bumpAffectedPermissionEpochs(
+          tx,
+          user.tenantId,
+          perm.grantee_type,
+          perm.grantee_id,
+          now
+        );
+
+        const syncFolderId = perm.target_type === 'folder' ? perm.target_id : access.folderId;
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'permission',
+            entity_id: permissionId,
+            folder_id: syncFolderId,
+            action: 'permission.revoke',
+            payload_json: {
+              permissionId,
+              targetType: perm.target_type,
+              targetId: perm.target_id,
+              granteeType: perm.grantee_type,
+              granteeId: perm.grantee_id,
+              revokedRole: perm.role,
+            },
+          })
+          .execute();
+
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: 'permission.revoked',
+          targetType: perm.target_type,
+          targetId: perm.target_id,
+          classification: access.classification,
+          status: 'allowed',
+          metadata: {
+            permissionId,
+            granteeType: perm.grantee_type,
+            granteeId: perm.grantee_id,
+            revokedRole: perm.role,
+          },
+        });
+      });
+
+      return c.json({ ok: true, id: permissionId }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
   });
 
   // -------------------------------------------------------------------------
