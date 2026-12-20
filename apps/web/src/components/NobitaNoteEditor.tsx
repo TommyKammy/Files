@@ -380,7 +380,7 @@ export function NobitaNoteEditor({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {
-        if (!canEditRef.current) return;
+        if (event.isComposing || event.keyCode === 229 || !canEditRef.current) return;
         event.preventDefault();
         void handleSave();
       }
@@ -435,6 +435,8 @@ export function NobitaNoteEditor({
 
         <div className="flex items-center gap-2.5">
           <span
+            role="status"
+            aria-live="polite"
             data-testid="note-status-badge"
             className="inline-flex items-center gap-1.5 rounded-full border border-[#e7e7ea] bg-[#f9f9fa] px-2.5 py-1 text-[0.6875rem] font-medium text-[#55565a]"
           >

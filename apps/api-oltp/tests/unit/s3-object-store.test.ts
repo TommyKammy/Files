@@ -1,10 +1,16 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   createOltpObjectStoresFromEnv,
   createS3ObjectStore,
   signS3Request,
 } from '../../src/repositories/s3-object-store.js';
-import { ObjectStorePreconditionError } from '../../src/repositories/sync-object-store.js';
+import {
+  createFsNoteAttachmentStore,
+  ObjectStorePreconditionError,
+} from '../../src/repositories/sync-object-store.js';
 import {
   startSigV4S3TestServer,
   type S3TestServerHandle,
@@ -197,5 +203,35 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
     });
     expect(ok?.backend).toBe('s3');
     expect(ok?.noteAttachmentStore).toBeDefined();
+  });
+
+  it('supports filesystem NoteAttachmentStore put/get/delete with path-traversal guards', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'files-fs-note-att-'));
+    try {
+      const resolved = createOltpObjectStoresFromEnv({
+        OLTP_OBJECT_STORE_BACKEND: 'fs',
+        SYNC_OBJECT_STORE_DIR: tmpDir,
+      });
+      expect(resolved?.backend).toBe('fs');
+      expect(resolved?.noteAttachmentStore).toBeDefined();
+
+      const store = createFsNoteAttachmentStore(path.join(tmpDir, 'note-attachments'));
+      const key = 'tenant-1/note-1/att-1.png';
+      const bytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+      await store.putObject(key, bytes, 'image/png');
+      const loaded = await store.getObject(key);
+      expect(loaded).not.toBeNull();
+      expect(loaded?.mimeType).toBe('image/png');
+      expect(Array.from(loaded?.bytes ?? [])).toEqual(Array.from(bytes));
+
+      await expect(store.putObject('../escape.png', bytes, 'image/png')).rejects.toThrow();
+      await expect(store.getObject('../escape.png')).rejects.toThrow();
+
+      await store.deleteObject?.(key);
+      expect(await store.getObject(key)).toBeNull();
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

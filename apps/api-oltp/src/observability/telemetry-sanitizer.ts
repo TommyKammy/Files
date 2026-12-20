@@ -62,6 +62,12 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/items/:itemType/:itemId/timeline/comments',
   '/api/items/:itemType/:itemId/timeline/submissions/:submissionId',
   '/api/comments/:commentId',
+  '/api/notes',
+  '/api/notes/:fileId',
+  '/api/notes/:fileId/versions',
+  '/api/notes/:fileId/versions/:versionNum/restore',
+  '/api/notes/:fileId/attachments',
+  '/api/notes/:fileId/attachments/:attachmentId',
   '/api/permissions',
   '/api/permissions/:permissionId',
   '/api/principals/search',
@@ -343,6 +349,22 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/api\/comments\/[^/]+$/.test(pathOnly)) {
     return '/api/comments/:commentId';
   }
+  if (/^\/api\/notes\/[^/]+\/versions\/[^/]+\/restore$/.test(pathOnly)) {
+    return '/api/notes/:fileId/versions/:versionNum/restore';
+  }
+  if (/^\/api\/notes\/[^/]+\/versions$/.test(pathOnly)) {
+    return '/api/notes/:fileId/versions';
+  }
+  if (/^\/api\/notes\/[^/]+\/attachments\/[^/]+$/.test(pathOnly)) {
+    return '/api/notes/:fileId/attachments/:attachmentId';
+  }
+  if (/^\/api\/notes\/[^/]+\/attachments$/.test(pathOnly)) {
+    return '/api/notes/:fileId/attachments';
+  }
+  if (/^\/api\/notes\/[^/]+$/.test(pathOnly)) {
+    return '/api/notes/:fileId';
+  }
+  if (pathOnly === '/api/notes') return '/api/notes';
   if (pathOnly === '/api/permissions') return '/api/permissions';
   if (/^\/api\/permissions\/[^/]+$/.test(pathOnly)) {
     return '/api/permissions/:permissionId';

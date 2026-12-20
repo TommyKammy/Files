@@ -11,7 +11,10 @@ import { createOltpDb, withTenantTransaction, type OltpDbHandle } from '../../sr
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
-import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
+import {
+  createFsNoteAttachmentStore,
+  createFsSyncObjectStore,
+} from '../../src/repositories/sync-object-store.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
 const APP_ORIGIN = 'http://localhost:13001';
@@ -3289,5 +3292,390 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(delCommentRes.status).toBe(200);
     expect(((await delCommentRes.json()) as { ok: boolean }).ok).toBe(true);
+  });
+
+  it('[Phase 5 1c-2] Web BFF Nobita Notes lifecycle, FS attachments, conflict handling, watermark, and sync_changes', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const noteAttachmentStore = createFsNoteAttachmentStore(path.join(storeDir, 'note-att-test'));
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      noteAttachmentStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const loginAs = async (userId: string): Promise<string> => {
+      const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(loginRes.status).toBe(200);
+      return `files_session_local=${encodeURIComponent(extractCookie(loginRes, 'files_session_local')!)}`;
+    };
+
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+
+    const folderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `NB1c2-${suffix}`, classification: 'confidential' }),
+    });
+    expect(folderRes.status).toBe(201);
+    const folderId = ((await folderRes.json()) as { folder: { id: string } }).folder.id;
+
+    // Grant viewer to member
+    const grantRes = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: folderId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'viewer',
+      }),
+    });
+    expect(grantRes.status).toBe(201);
+
+    // CSRF Origin check on note creation
+    const csrfRes = await app.request(`${API_ORIGIN}/api/notes`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ folderId, name: `csrf-${suffix}` }),
+    });
+    expect(csrfRes.status).toBe(403);
+
+    // Create note (201) + idempotent replay (200)
+    const idemKey = `nb-create-${suffix}`;
+    const createRes = await app.request(`${API_ORIGIN}/api/notes`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idemKey,
+      },
+      body: JSON.stringify({ folderId, name: `設計メモ-${suffix}` }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      file: { id: string; mime_type: string; extension: string; current_version_num: number; meta_version: number };
+      note: { doc: { id: string; version: number; title: string; blocks: unknown[] }; currentVersionNum: number; rawBytesPreserved: boolean };
+      requireWatermark: boolean;
+    };
+    expect(created.file.mime_type).toBe('application/vnd.files.nobita+json');
+    expect(created.file.extension).toBe('nobita.json');
+    expect(created.file.current_version_num).toBe(1);
+    expect(created.note.rawBytesPreserved).toBe(false);
+    expect(created.requireWatermark).toBe(true);
+    const fileId = created.file.id;
+
+    const replayRes = await app.request(`${API_ORIGIN}/api/notes`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idemKey,
+      },
+      body: JSON.stringify({ folderId, name: `設計メモ-${suffix}` }),
+    });
+    expect(replayRes.status).toBe(200);
+    expect(((await replayRes.json()) as { file: { id: string } }).file.id).toBe(fileId);
+
+    // sync_changes emitted for file.synced on creation
+    const syncCreateRows = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['action', 'folder_id'])
+        .where('tenant_id', '=', tenantId)
+        .where('entity_type', '=', 'file')
+        .where('entity_id', '=', fileId)
+        .execute()
+    );
+    expect(syncCreateRows.some((r) => r.action === 'file.synced' && r.folder_id === folderId)).toBe(
+      true
+    );
+
+    // Activity projection uses displayName rather than email
+    const timelineRes = await app.request(
+      `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=10`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(timelineRes.status).toBe(200);
+    const timelineText = await timelineRes.text();
+    expect(timelineText).toContain('BFF Admin');
+    expect(timelineText).not.toContain('admin@bff.test');
+
+    // Viewer gets readonly snapshot + watermark; PUT denied (403)
+    const viewerGet = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(viewerGet.status).toBe(200);
+    const viewerSnap = (await viewerGet.json()) as {
+      permissions: { canEdit: boolean };
+      requireWatermark: boolean;
+    };
+    expect(viewerSnap.permissions.canEdit).toBe(false);
+    expect(viewerSnap.requireWatermark).toBe(true);
+
+    const viewerPut = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'PUT',
+      headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion: 1, doc: created.note.doc }),
+    });
+    expect(viewerPut.status).toBe(403);
+
+    // Unsafe external image URL rejected (422)
+    const unsafeDoc = {
+      ...created.note.doc,
+      blocks: [
+        {
+          id: 'blk-unsafe',
+          type: 'image',
+          props: { src: 'https://evil.example.com/xss.png', alt: 'bad' },
+        },
+      ],
+    };
+    const unsafePut = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion: 1, doc: unsafeDoc }),
+    });
+    expect([400, 422]).toContain(unsafePut.status);
+
+    // Save v2, then stale expectedVersion=1 returns 409 VERSION_CONFLICT
+    const v2Doc = { ...created.note.doc, title: `UpdatedTitle-${suffix}` };
+    const saveV2 = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion: 1, doc: v2Doc }),
+    });
+    expect(saveV2.status).toBe(200);
+    expect(((await saveV2.json()) as { note: { currentVersionNum: number } }).note.currentVersionNum).toBe(
+      2
+    );
+
+    const conflictPut = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion: 1, doc: created.note.doc }),
+    });
+    expect(conflictPut.status).toBe(409);
+    const conflictBody = (await conflictPut.json()) as {
+      code: string;
+      currentVersionNum: number;
+      currentDoc: Record<string, unknown>;
+    };
+    expect(conflictBody.code).toBe('VERSION_CONFLICT');
+    expect(conflictBody.currentVersionNum).toBe(2);
+    expect(conflictBody.currentDoc).toBeTruthy();
+
+    // Versions list & restore v1 -> v3
+    const versionsRes = await app.request(
+      `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/versions`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(versionsRes.status).toBe(200);
+    const versionsBody = (await versionsRes.json()) as {
+      versions: Array<{ versionNum: number }>;
+    };
+    expect(versionsBody.versions.map((v) => v.versionNum)).toEqual([2, 1]);
+
+    const restoreRes = await app.request(
+      `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/versions/1/restore`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: 2 }),
+      }
+    );
+    expect(restoreRes.status).toBe(200);
+    expect(
+      ((await restoreRes.json()) as { note: { currentVersionNum: number } }).note.currentVersionNum
+    ).toBe(3);
+
+    // Regression (Codex 4995612568): renaming a note bumps files.version without bumping
+    // note_documents.current_version_num; subsequent save must emit files.version as metaVersion.
+    const renamedNoteName = `設計メモ改-${suffix}.nobita.json`;
+    const renameNoteRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(fileId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: renamedNoteName, expectedVersion: 3 }),
+    });
+    expect(renameNoteRes.status).toBe(200);
+    expect(((await renameNoteRes.json()) as { file: { meta_version: number } }).file.meta_version).toBe(
+      4
+    );
+
+    const saveAfterRename = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion: 3, doc: { ...v2Doc, title: `PostRename-${suffix}` } }),
+    });
+    expect(saveAfterRename.status).toBe(200);
+    const afterRenameBody = (await saveAfterRename.json()) as {
+      file: { meta_version: number };
+      note: { currentVersionNum: number };
+    };
+    expect(afterRenameBody.note.currentVersionNum).toBe(4);
+    expect(afterRenameBody.file.meta_version).toBe(5);
+
+    const latestNoteSync = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['seq', 'action', 'payload_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('entity_type', '=', 'file')
+        .where('entity_id', '=', fileId)
+        .where('action', '=', 'file.version_finalized')
+        .orderBy('seq', 'desc')
+        .limit(1)
+        .executeTakeFirstOrThrow()
+    );
+    const latestPayload = latestNoteSync.payload_json as {
+      currentVersionNum?: number;
+      metaVersion?: number;
+      sizeBytes?: number;
+      mimeType?: string;
+    };
+    expect(latestPayload.currentVersionNum).toBe(4);
+    expect(latestPayload.metaVersion).toBe(5);
+    expect(typeof latestPayload.sizeBytes).toBe('number');
+    expect(latestPayload.mimeType).toBe('application/vnd.files.nobita+json');
+
+    // Verify GET /api/sync/delta projects the content-version event cleanly for Web clients
+    const sinceBeforeLatest = Math.max(0, Number(latestNoteSync.seq) - 1);
+    const deltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceBeforeLatest}&limit=20`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(deltaRes.status).toBe(200);
+    const deltaChanges = (
+      (await deltaRes.json()) as {
+        changes: Array<{ entityId: string; action: string; payload: Record<string, unknown> }>;
+      }
+    ).changes;
+    const projectedSave = deltaChanges.find(
+      (ch) => ch.entityId === fileId && ch.action === 'file.version_finalized'
+    );
+    expect(projectedSave).toBeDefined();
+    expect(projectedSave?.payload.currentVersionNum).toBe(4);
+    expect(projectedSave?.payload.metaVersion).toBe(5);
+    expect(projectedSave?.payload.mimeType).toBe('application/vnd.files.nobita+json');
+    expect(typeof projectedSave?.payload.sizeBytes).toBe('number');
+
+    // Attachment upload: spoofed magic bytes rejected (415)
+    const spoofedRes = await app.request(
+      `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/attachments`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'image/png',
+          'X-File-Name': 'fake.png',
+        },
+        body: Buffer.from('<script>alert(1)</script>', 'utf8'),
+      }
+    );
+    expect(spoofedRes.status).toBe(415);
+
+    // Attachment upload: valid PNG (raw binary) & GET security headers
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const rawUpload = await app.request(
+      `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/attachments`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'image/png',
+          'X-File-Name': 'diagram.png',
+        },
+        body: pngBytes,
+      }
+    );
+    expect(rawUpload.status).toBe(201);
+    const attMeta = (await rawUpload.json()) as {
+      id: string;
+      attachmentId: string;
+      url: string;
+      mimeType: string;
+    };
+    expect(attMeta.attachmentId).toBe(attMeta.id);
+    expect(attMeta.url).toBe(`/api/notes/${encodeURIComponent(fileId)}/attachments/${attMeta.id}`);
+    expect(attMeta.mimeType).toBe('image/png');
+
+    // Multipart upload also supported
+    const form = new FormData();
+    form.append('file', new File([pngBytes], 'multi.png', { type: 'image/png' }));
+    const multiUpload = await app.request(
+      `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/attachments`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+        body: form,
+      }
+    );
+    expect(multiUpload.status).toBe(201);
+
+    // Viewer can read attachment with strict headers; uploader (no access) denied
+    const attGet = await app.request(`${API_ORIGIN}${attMeta.url}`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(attGet.status).toBe(200);
+    expect(attGet.headers.get('content-type')).toBe('image/png');
+    expect(attGet.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(attGet.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+    expect(attGet.headers.get('cache-control')).toBe('private, no-store');
+
+    const uploaderCookie = await loginAs(uploaderId);
+    const unauthAttGet = await app.request(`${API_ORIGIN}${attMeta.url}`, {
+      headers: { Cookie: uploaderCookie },
+    });
+    expect([403, 404]).toContain(unauthAttGet.status);
+
+    // Soft delete note + verify 404 afterwards + sync_changes file.deleted
+    const delRes = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+    });
+    expect(delRes.status).toBe(200);
+    expect(((await delRes.json()) as { ok: boolean }).ok).toBe(true);
+
+    const afterDelGet = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(afterDelGet.status).toBe(404);
+
+    const syncAllRows = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select('action')
+        .where('tenant_id', '=', tenantId)
+        .where('entity_type', '=', 'file')
+        .where('entity_id', '=', fileId)
+        .execute()
+    );
+    expect(syncAllRows.map((r) => r.action)).toEqual(
+      expect.arrayContaining(['file.synced', 'file.version_finalized', 'file.deleted'])
+    );
   });
 });

@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
+import path from 'node:path';
 import {
+  createFsNoteAttachmentStore,
   createFsSyncObjectStore,
   ObjectStorePreconditionError,
   validateObjectKey,
+  type NoteAttachmentStore,
   type ObjectSliceOptions,
   type SyncObjectStore,
 } from './sync-object-store.js';
+
+export type { NoteAttachmentStore };
 
 const EMPTY_PAYLOAD_SHA256 =
   'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
@@ -16,11 +21,6 @@ const DELETE_CONCURRENCY = 4;
 const MAX_LIST_PAGES = 1000;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const BUCKET_NAME_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
-
-export interface NoteAttachmentStore {
-  putObject: (objectKey: string, bytes: Uint8Array, mimeType: string) => Promise<void>;
-  getObject: (objectKey: string) => Promise<{ bytes: Uint8Array; mimeType: string } | null>;
-}
 
 export interface S3ObjectStoreConfig {
   endpoint: string;
@@ -575,6 +575,9 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     async getObject(objectKey: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
       return getObjectInternal(objectKey);
     },
+    async deleteObject(objectKey: string): Promise<void> {
+      await deleteObjectInternal(objectKey);
+    },
   };
 
   return {
@@ -656,6 +659,7 @@ export function createOltpObjectStoresFromEnv(
     return {
       backend: 'fs',
       syncObjectStore: createFsSyncObjectStore(fsDir),
+      noteAttachmentStore: createFsNoteAttachmentStore(path.join(fsDir, 'note-attachments')),
     };
   }
 

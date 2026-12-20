@@ -348,7 +348,7 @@ async function main() {
   const { provisionAppRuntimeRole, runOltpMigrations } = await import(
     pathToFileURL(path.join(apiOltpDist, 'db', 'migrate.js')).href
   );
-  const { createFsSyncObjectStore } = await import(
+  const { createFsNoteAttachmentStore, createFsSyncObjectStore } = await import(
     pathToFileURL(path.join(apiOltpDist, 'repositories', 'sync-object-store.js')).href
   );
 
@@ -426,6 +426,9 @@ async function main() {
 
   const objectStoreDir = await fs.mkdtemp(path.join(os.tmpdir(), 'files-oltp-e2e-store-'));
   const syncObjectStore = createFsSyncObjectStore(objectStoreDir);
+  const noteAttachmentStore = createFsNoteAttachmentStore(
+    path.join(objectStoreDir, 'note-attachments')
+  );
 
   const rsaPair = await crypto.webcrypto.subtle.generateKey(
     {
@@ -450,6 +453,7 @@ async function main() {
   const app = createOltpApp({
     db: dbHandle.db,
     syncObjectStore,
+    noteAttachmentStore,
     allowDevAuth: true,
     devAuthTenantId: TENANT_ID,
     oidc: {
