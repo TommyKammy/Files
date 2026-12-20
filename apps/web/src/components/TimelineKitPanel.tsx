@@ -371,6 +371,24 @@ export function TimelineKitPanel({
                 prev ? { ...prev, body: e.target.value } : null
               )
             }
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                return;
+              }
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                if (!savingEdit && editingEntry.body.trim()) {
+                  void handleSaveEdit();
+                }
+                return;
+              }
+              if (e.key === 'Escape' && !savingEdit) {
+                e.preventDefault();
+                generationRef.current += 1;
+                setEditingEntry(null);
+                setSavingEdit(false);
+              }
+            }}
             rows={3}
             aria-label={`コメントを編集（上限 ${MAX_TIMELINE_COMMENT_BYTES} バイト）`}
             data-testid="timeline-comment-edit-input"

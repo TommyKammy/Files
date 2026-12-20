@@ -30,6 +30,7 @@ import {
   ContentInspectorIntegrityError,
   ContentInspectorObjectNotFoundError,
 } from './sync-content-inspector.js';
+import { ingestSourceActivityEvent } from './timeline-repository.js';
 
 const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
   'application/pdf',
@@ -1382,6 +1383,7 @@ export async function commitSyncUpload(
   boss: PgBoss | undefined,
   input: {
     sessionId: string;
+    actorDisplayName?: string;
     correlationId?: string;
     actorIp?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -1743,6 +1745,24 @@ export async function commitSyncUpload(
       boss,
       { capacityPolicy: input.auditCapacityPolicy }
     );
+
+    const isNewFile = !currentFile;
+    await ingestSourceActivityEvent(tx, {
+      tenantId: user.tenantId,
+      itemType: 'file',
+      itemId: fileId,
+      family: 'activity',
+      eventType: isNewFile ? 'file.uploaded' : 'file.version_uploaded',
+      audience: 'participants',
+      actorKind: 'user',
+      actorId: user.id,
+      actorLabel: input.actorDisplayName?.trim() || user.email,
+      summary: isNewFile
+        ? `ファイル「${session.file_name}」をアップロードしました`
+        : `ファイル「${session.file_name}」の新しい版 (v${nextVersion}) をアップロードしました`,
+      sourceName: 'files-oltp',
+      sourceEventId: operationId,
+    });
 
     return {
       result: {

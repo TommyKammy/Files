@@ -146,6 +146,8 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'requested':
     case 'upload':
     case 'uploaded':
+    case 'grant':
+    case 'granted':
     case 'attachment_uploaded':
     case 'classification_suggested':
     case 'jit_provision':
@@ -168,6 +170,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
       return 'r';
     case 'update':
     case 'updated':
+    case 'renamed':
     case 'edit':
     case 'edited':
     case 'move':

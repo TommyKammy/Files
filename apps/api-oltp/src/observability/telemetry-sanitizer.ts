@@ -58,6 +58,13 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/files/:fileId',
   '/api/files/:fileId/content-url',
   '/api/files/:fileId/content',
+  '/api/items/:itemType/:itemId/timeline',
+  '/api/items/:itemType/:itemId/timeline/comments',
+  '/api/items/:itemType/:itemId/timeline/submissions/:submissionId',
+  '/api/comments/:commentId',
+  '/api/permissions',
+  '/api/permissions/:permissionId',
+  '/api/principals/search',
   '/api/search',
   '/api/shared-items',
   '/api/favorites',
@@ -320,6 +327,27 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/api\/files\/[^/]+$/.test(pathOnly)) {
     return '/api/files/:fileId';
   }
+  if (
+    /^\/api\/items\/(?:file|folder)\/[^/]+\/timeline\/submissions\/[^/]+$/.test(
+      pathOnly
+    )
+  ) {
+    return '/api/items/:itemType/:itemId/timeline/submissions/:submissionId';
+  }
+  if (/^\/api\/items\/(?:file|folder)\/[^/]+\/timeline\/comments$/.test(pathOnly)) {
+    return '/api/items/:itemType/:itemId/timeline/comments';
+  }
+  if (/^\/api\/items\/(?:file|folder)\/[^/]+\/timeline$/.test(pathOnly)) {
+    return '/api/items/:itemType/:itemId/timeline';
+  }
+  if (/^\/api\/comments\/[^/]+$/.test(pathOnly)) {
+    return '/api/comments/:commentId';
+  }
+  if (pathOnly === '/api/permissions') return '/api/permissions';
+  if (/^\/api\/permissions\/[^/]+$/.test(pathOnly)) {
+    return '/api/permissions/:permissionId';
+  }
+  if (pathOnly === '/api/principals/search') return '/api/principals/search';
   if (pathOnly === '/api/search') return '/api/search';
   if (pathOnly === '/api/shared-items') return '/api/shared-items';
   if (pathOnly === '/api/favorites') return '/api/favorites';

@@ -112,6 +112,23 @@ describe('Telemetry sanitization & metric cardinality guards (OBS-03 / AC-28)', 
     );
     expect(normalizeHttpRoute('GET', '/v1/oltp/audit/events')).toBe('/v1/oltp/audit/events');
     expect(normalizeHttpRoute('GET', '/v1/oltp/unknown/999')).toBe('other');
+    expect(normalizeHttpRoute('GET', '/api/items/file/file-123/timeline?limit=20')).toBe(
+      '/api/items/:itemType/:itemId/timeline'
+    );
+    expect(normalizeHttpRoute('POST', '/api/items/folder/fld-123/timeline/comments')).toBe(
+      '/api/items/:itemType/:itemId/timeline/comments'
+    );
+    expect(
+      normalizeHttpRoute('GET', '/api/items/file/file-123/timeline/submissions/sub-999')
+    ).toBe('/api/items/:itemType/:itemId/timeline/submissions/:submissionId');
+    expect(normalizeHttpRoute('PATCH', '/api/comments/cmt-42')).toBe('/api/comments/:commentId');
+    expect(normalizeHttpRoute('POST', '/api/permissions')).toBe('/api/permissions');
+    expect(normalizeHttpRoute('DELETE', '/api/permissions/perm-42')).toBe(
+      '/api/permissions/:permissionId'
+    );
+    expect(normalizeHttpRoute('GET', '/api/principals/search?q=alice&kind=member')).toBe(
+      '/api/principals/search'
+    );
 
     const labels = sanitizeMetricLabels({
       'http.route': '/v1/oltp/audit/events',
@@ -185,6 +202,8 @@ describe('Retraced event builder & publisher HTTP contract (OBS-02 / AC-27 / AC-
     ).toBe('org%2Fa%251/folder/fld%2F100');
 
     expect(resolveRetracedCrud('folder.created')).toBe('c');
+    expect(resolveRetracedCrud('permission.granted')).toBe('c');
+    expect(resolveRetracedCrud('file.renamed')).toBe('u');
     expect(resolveRetracedCrud('audit.viewer_token.issue')).toBe('c');
     expect(resolveRetracedCrud('governance.dlp_rule.update')).toBe('u');
     expect(resolveRetracedCrud('comment.deleted')).toBe('d');
