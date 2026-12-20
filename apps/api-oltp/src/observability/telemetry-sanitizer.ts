@@ -64,6 +64,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/comments/:commentId',
   '/api/permissions',
   '/api/permissions/:permissionId',
+  '/api/principals/search',
   '/api/search',
   '/api/shared-items',
   '/api/favorites',
@@ -346,6 +347,7 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/api\/permissions\/[^/]+$/.test(pathOnly)) {
     return '/api/permissions/:permissionId';
   }
+  if (pathOnly === '/api/principals/search') return '/api/principals/search';
   if (pathOnly === '/api/search') return '/api/search';
   if (pathOnly === '/api/shared-items') return '/api/shared-items';
   if (pathOnly === '/api/favorites') return '/api/favorites';

@@ -3230,6 +3230,25 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(inheritedMember?.inherited).toBe(true);
     expect(inheritedMember?.sourceName).toBe(`TL1c1-${suffix}`);
 
+    // Principal search works for members within tenant and rejects invalid kind (400)
+    const principalSearchRes = await app.request(
+      `${API_ORIGIN}/api/principals/search?q=BFF%20Member&kind=member`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(principalSearchRes.status).toBe(200);
+    const principalSearchBody = (await principalSearchRes.json()) as {
+      principals: Array<{ type: string; id: string; displayName: string }>;
+    };
+    expect(principalSearchBody.principals.some((p) => p.type === 'user' && p.id === memberId)).toBe(
+      true
+    );
+
+    const badKindRes = await app.request(
+      `${API_ORIGIN}/api/principals/search?q=x&kind=invalid`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(badKindRes.status).toBe(400);
+
     // Revoke permission => 403/404 on timeline read and comment submit
     const revokeRes = await app.request(
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}`,

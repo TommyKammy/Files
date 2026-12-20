@@ -4779,6 +4779,116 @@ export function registerWebBffRoutes(
   });
 
   // -------------------------------------------------------------------------
+  // Principal Directory Search (`GET /api/principals/search`, member only)
+  // -------------------------------------------------------------------------
+  app.get('/api/principals/search', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    if (user.userType === 'guest') {
+      return c.json(
+        { error: 'External guests cannot enumerate tenant principals', code: 'FORBIDDEN' },
+        403
+      );
+    }
+
+    const rawQuery = (c.req.query('q') ?? '').trim();
+    const rawKind = (c.req.query('kind') ?? 'all').trim();
+    if (rawKind !== 'all' && rawKind !== 'member' && rawKind !== 'guest') {
+      return c.json(
+        { error: 'kind must be one of all, member, guest', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const includeMembers = rawKind === 'all' || rawKind === 'member';
+    const includeGuests = rawKind === 'all' || rawKind === 'guest';
+    const pattern = `%${rawQuery.replace(/[%_\\]/g, '\\$&')}%`;
+
+    const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const userTypeFilter =
+        rawKind === 'member'
+          ? sql`AND u.user_type = 'member'`
+          : rawKind === 'guest'
+            ? sql`AND u.user_type = 'guest'`
+            : sql``;
+
+      const usersRes = await sql<{
+        id: string;
+        display_name: string;
+        email: string;
+        department: string | null;
+        user_type: 'member' | 'guest';
+      }>`
+        SELECT u.id, u.display_name, u.email, u.department, u.user_type
+          FROM users u
+         WHERE u.tenant_id = ${user.tenantId}
+           AND u.status = 'active'
+           ${userTypeFilter}
+           AND (
+             u.display_name ILIKE ${pattern} ESCAPE '\\'
+             OR u.email ILIKE ${pattern} ESCAPE '\\'
+           )
+         ORDER BY u.user_type ASC, u.display_name ASC
+         LIMIT 15
+      `.execute(tx);
+
+      const groupsRes = includeMembers
+        ? await sql<{ id: string; name: string }>`
+            SELECT id, name
+              FROM groups
+             WHERE tenant_id = ${user.tenantId}
+               AND name ILIKE ${pattern} ESCAPE '\\'
+             ORDER BY name ASC
+             LIMIT 10
+          `.execute(tx)
+        : { rows: [] as Array<{ id: string; name: string }> };
+
+      return {
+        principals: [
+          ...usersRes.rows
+            .filter(
+              (u) =>
+                (u.user_type === 'member' && includeMembers) ||
+                (u.user_type === 'guest' && includeGuests)
+            )
+            .map((u) => ({
+              type: 'user' as const,
+              id: u.id,
+              displayName: u.display_name,
+              email: u.email,
+              department: u.department,
+              userType: u.user_type,
+              externalOrg: null,
+              expiresAt: null,
+              lastLoginAt: null,
+              invitedBy: null,
+              invitationStatus: null,
+            })),
+          ...(includeMembers
+            ? groupsRes.rows.map((g) => ({
+                type: 'group' as const,
+                id: g.id,
+                displayName: g.name,
+                email: null,
+                department: null,
+                userType: 'member' as const,
+                externalOrg: null,
+                expiresAt: null,
+                lastLoginAt: null,
+                invitedBy: null,
+                invitationStatus: null,
+              }))
+            : []),
+        ],
+      };
+    });
+
+    return c.json(payload, 200);
+  });
+
+  // -------------------------------------------------------------------------
   // Auxiliary workspace stubs (non-blocking UI preloads)
   // -------------------------------------------------------------------------
   app.get('/api/favorites', async (c) => {

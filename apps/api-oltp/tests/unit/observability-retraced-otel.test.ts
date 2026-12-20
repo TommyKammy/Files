@@ -126,6 +126,9 @@ describe('Telemetry sanitization & metric cardinality guards (OBS-03 / AC-28)', 
     expect(normalizeHttpRoute('DELETE', '/api/permissions/perm-42')).toBe(
       '/api/permissions/:permissionId'
     );
+    expect(normalizeHttpRoute('GET', '/api/principals/search?q=alice&kind=member')).toBe(
+      '/api/principals/search'
+    );
 
     const labels = sanitizeMetricLabels({
       'http.route': '/v1/oltp/audit/events',
