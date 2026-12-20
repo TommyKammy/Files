@@ -901,7 +901,7 @@ export async function saveFilesNote(
         folderId: fileRow.folder_id,
         name: fileRow.name,
         classification: fileRow.classification,
-        metaVersion: nextVersionNum,
+        metaVersion: Number(nextFileVersion),
         updatedAt: now.toISOString(),
       },
     })

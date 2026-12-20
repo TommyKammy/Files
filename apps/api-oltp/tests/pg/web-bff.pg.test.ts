@@ -3508,6 +3508,46 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       ((await restoreRes.json()) as { note: { currentVersionNum: number } }).note.currentVersionNum
     ).toBe(3);
 
+    // Regression (Codex 4995612568): renaming a note bumps files.version without bumping
+    // note_documents.current_version_num; subsequent save must emit files.version as metaVersion.
+    const renamedNoteName = `設計メモ改-${suffix}.nobita.json`;
+    const renameNoteRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(fileId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: renamedNoteName, expectedVersion: 3 }),
+    });
+    expect(renameNoteRes.status).toBe(200);
+    expect(((await renameNoteRes.json()) as { file: { meta_version: number } }).file.meta_version).toBe(
+      4
+    );
+
+    const saveAfterRename = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion: 3, doc: { ...v2Doc, title: `PostRename-${suffix}` } }),
+    });
+    expect(saveAfterRename.status).toBe(200);
+    const afterRenameBody = (await saveAfterRename.json()) as {
+      file: { meta_version: number };
+      note: { currentVersionNum: number };
+    };
+    expect(afterRenameBody.note.currentVersionNum).toBe(4);
+    expect(afterRenameBody.file.meta_version).toBe(5);
+
+    const latestNoteSync = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['action', 'payload_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('entity_type', '=', 'file')
+        .where('entity_id', '=', fileId)
+        .where('action', '=', 'file.updated')
+        .orderBy('seq', 'desc')
+        .limit(1)
+        .executeTakeFirstOrThrow()
+    );
+    expect((latestNoteSync.payload_json as { metaVersion?: number }).metaVersion).toBe(5);
+
     // Attachment upload: spoofed magic bytes rejected (415)
     const spoofedRes = await app.request(
       `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/attachments`,
