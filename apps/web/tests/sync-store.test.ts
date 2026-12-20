@@ -1384,3 +1384,99 @@ test('[4990542899] retries failed authzEpoch rebootstrap on next syncDelta after
   );
   assert.deepEqual(dirReloads, ['root-1']);
 });
+
+test('[4990603462] emits permission.revoke when bootstrap detects authzEpoch change without duplicating delta revocations', async () => {
+  const userA = makeUser();
+  const root1 = makeFolder('root-1');
+  const root2 = makeFolder('root-2');
+  const root3 = makeFolder('root-3');
+  const revocations: Array<{ kind: string; scopeFolderIds: string[]; seq: number | null }> = [];
+  let bootstrapCalls = 0;
+
+  const store = new WorkspaceSyncStore({
+    persistence: new MemorySyncPersistence(),
+    fetchBootstrap: async (): Promise<BootstrapResponse> => {
+      bootstrapCalls += 1;
+      if (bootstrapCalls === 1) {
+        return {
+          user: userA,
+          policy: makePolicy(),
+          rootFolders: [root1],
+          pinnedFolders: [],
+          currentSeq: 10,
+          purgedBeforeSeq: 0,
+          authzEpoch: '1:1',
+        };
+      }
+      if (bootstrapCalls === 2) {
+        return {
+          user: userA,
+          policy: makePolicy(),
+          rootFolders: [root2],
+          pinnedFolders: [],
+          currentSeq: 25,
+          purgedBeforeSeq: 0,
+          authzEpoch: '2:2',
+        };
+      }
+      return {
+        user: userA,
+        policy: makePolicy(),
+        rootFolders: [root3],
+        pinnedFolders: [],
+        currentSeq: 30,
+        purgedBeforeSeq: 0,
+        authzEpoch: '3:3',
+      };
+    },
+    fetchDelta: async (): Promise<SyncDeltaResponse> => ({
+      resetRequired: false,
+      currentSeq: 30,
+      purgedBeforeSeq: 0,
+      nextSeq: 30,
+      hasMore: false,
+      changes: [],
+      authzEpoch: '3:3',
+    }),
+    fetchFolderChildren: async (folderId): Promise<FolderChildrenResponse> => ({
+      folder: makeFolder(folderId),
+      effectiveRole: 'viewer',
+      accessMode: 'full',
+      folders: [],
+      files: [],
+      breadcrumbs: [],
+      nextCursor: null,
+    }),
+    fetchRootFolders: async () => ({ folders: [root3], nextCursor: null }),
+    enableRealtime: false,
+  });
+
+  store.subscribeSecurityRevocations((ev) => {
+    revocations.push({
+      kind: ev.kind,
+      scopeFolderIds: [...ev.scopeFolderIds],
+      seq: ev.seq,
+    });
+  });
+
+  await store.bootstrap();
+  assert.deepEqual(revocations, []);
+  assert.equal(store.getSnapshot().authzEpoch, '1:1');
+
+  await store.bootstrap({ force: true });
+  assert.deepEqual(revocations, [
+    { kind: 'permission.revoke', scopeFolderIds: [], seq: 25 },
+  ]);
+  assert.equal(store.getSnapshot().authzEpoch, '2:2');
+  assert.equal(store.getSnapshot().syncSeq, 25);
+
+  // Delta observes 3:3 and triggers forced bootstrap returning 3:3 -> exactly one more revocation
+  await store.syncDelta();
+  assert.equal(revocations.length, 2);
+  assert.deepEqual(revocations[1], {
+    kind: 'permission.revoke',
+    scopeFolderIds: [],
+    seq: 30,
+  });
+  assert.equal(store.getSnapshot().authzEpoch, '3:3');
+});

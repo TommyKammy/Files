@@ -2462,4 +2462,164 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(adminFileActions).toContain('file.update');
     expect(adminFileActions).toContain('file.soft_delete');
   });
+
+  it('[Round 11] upload-complete compensates finalized object on rollback, preserves chunks for retry, and cleans up after commit', async () => {
+    const baseStore = createFsSyncObjectStore(storeDir);
+    const writtenObjectKeys: string[] = [];
+    const deletedObjectKeys: string[] = [];
+    const deletedSessionKeys: string[] = [];
+    const wrappedStore = {
+      putChunk: (sessionKey: string, chunkIndex: number, bytes: Uint8Array) =>
+        baseStore.putChunk(sessionKey, chunkIndex, bytes),
+      getChunk: (chunkKey: string) => baseStore.getChunk(chunkKey),
+      deleteSessionChunks: async (sessionKey: string) => {
+        deletedSessionKeys.push(sessionKey);
+        await baseStore.deleteSessionChunks(sessionKey);
+      },
+      putObject: async (objectKey: string, bytes: Uint8Array) => {
+        writtenObjectKeys.push(objectKey);
+        await baseStore.putObject(objectKey, bytes);
+      },
+      deleteObject: async (objectKey: string) => {
+        deletedObjectKeys.push(objectKey);
+        await baseStore.deleteObject(objectKey);
+      },
+      getObjectSlice: (
+        objectKey: string,
+        offset: number,
+        length: number,
+        options?: { ifMatchEtag?: string }
+      ) => baseStore.getObjectSlice(objectKey, offset, length, options),
+    };
+
+    let failNextCommit = false;
+    const dbProxy = new Proxy(dbHandle.db, {
+      get(target, prop) {
+        if (prop === 'transaction') {
+          return () => {
+            const builder = target.transaction();
+            const wrapBuilder = (b: typeof builder): typeof builder =>
+              new Proxy(b, {
+                get(bTarget, bProp) {
+                  if (bProp === 'setIsolationLevel' || bProp === 'setAccessMode') {
+                    return (...args: unknown[]) =>
+                      wrapBuilder(
+                        (Reflect.get(bTarget, bProp, bTarget) as (...a: unknown[]) => typeof builder).apply(
+                          bTarget,
+                          args
+                        )
+                      );
+                  }
+                  if (bProp === 'execute') {
+                    return (fn: (trx: unknown) => Promise<unknown>) =>
+                      bTarget.execute(async (trx) => {
+                        const result = await fn(trx);
+                        if (failNextCommit && writtenObjectKeys.length > 0) {
+                          failNextCommit = false;
+                          throw new Error('simulated COMMIT failure');
+                        }
+                        return result;
+                      });
+                  }
+                  const bVal = Reflect.get(bTarget, bProp, bTarget);
+                  return typeof bVal === 'function' ? bVal.bind(bTarget) : bVal;
+                },
+              });
+            return wrapBuilder(builder);
+          };
+        }
+        const val = Reflect.get(target, prop, target);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+
+    const app = createOltpApp({
+      db: dbProxy,
+      syncObjectStore: wrappedStore,
+      syncContentInspector: {
+        inspect: async () => ({ allowed: true }),
+      },
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: adminId }),
+    });
+    expect(loginRes.status).toBe(200);
+    const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(loginRes, 'files_session_local')!)}`;
+
+    const r11FolderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `R11Retry-${suffix}` }),
+    });
+    expect(r11FolderRes.status).toBe(201);
+    const r11FolderId = ((await r11FolderRes.json()) as { folder: { id: string } }).folder.id;
+
+    const payload = Buffer.from('retryable-payload', 'utf8');
+    const initRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folderId: r11FolderId,
+        fileName: `r11-retry-${suffix}.txt`,
+        mimeType: 'text/plain',
+        sizeBytes: payload.byteLength,
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as {
+      fileId: string;
+      versionId: string;
+      uploadUrl: string;
+    };
+
+    const putRes = await app.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: payload,
+    });
+    expect(putRes.status).toBe(200);
+
+    // [4990603465] Force rollback after commitSyncUpload wrote the finalized object
+    failNextCommit = true;
+    const failedComplete = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId: initBody.fileId, versionId: initBody.versionId }),
+    });
+    expect(failedComplete.status).toBe(500);
+    expect(writtenObjectKeys).toHaveLength(1);
+    const rolledBackKey = writtenObjectKeys[0]!;
+    expect(deletedObjectKeys).toContain(rolledBackKey);
+    expect(deletedSessionKeys).toEqual([]);
+    const orphanSlice = await baseStore.getObjectSlice(rolledBackKey, 0, 16);
+    expect(orphanSlice).toBeNull();
+
+    // Retry succeeds because session chunks were preserved on rollback, then chunks are cleaned up
+    const retryComplete = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileId: initBody.fileId, versionId: initBody.versionId }),
+    });
+    expect(retryComplete.status).toBe(201);
+    const committedFile = ((await retryComplete.json()) as { file: { id: string } }).file;
+    expect(deletedSessionKeys).toHaveLength(1);
+
+    const dlRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(committedFile.id)}/content?intent=download`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(dlRes.status).toBe(200);
+    expect(await dlRes.text()).toBe('retryable-payload');
+  });
 });

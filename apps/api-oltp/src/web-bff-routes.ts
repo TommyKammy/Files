@@ -61,6 +61,7 @@ import {
 } from './repositories/scim-repository.js';
 import type { SyncObjectStore } from './repositories/sync-object-store.js';
 import {
+  cleanupExpiredSyncUploadSessions,
   commitSyncUpload,
   lockTenantSyncFeed,
   MAX_SYNC_CHUNK_BYTES,
@@ -2714,7 +2715,7 @@ export function registerWebBffRoutes(
       return c.json({ error: 'versionId is required', code: 'INVALID_REQUEST' }, 400);
     }
 
-    let cleanupSessionKey: string | null = null;
+    let writtenObjectKey: string | undefined;
     try {
       const committed = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const outcome = await commitSyncUpload(tx, user, syncObjectStore, boss, {
@@ -2724,13 +2725,12 @@ export function registerWebBffRoutes(
           auditCapacityPolicy,
           requireDownloadCapability: false,
         });
-        cleanupSessionKey = outcome.cleanupSessionKey;
+        writtenObjectKey = outcome.writtenObjectKey;
         if (outcome.result.status !== 'committed') {
-          throw new OltpDomainError(
-            'FILE_CONFLICT',
-            409,
-            'File upload conflicted with an existing version'
-          );
+          return {
+            status: 'conflict' as const,
+            cleanupSessionKey: outcome.cleanupSessionKey,
+          };
         }
         const fileRow = await tx
           .selectFrom('files')
@@ -2751,23 +2751,41 @@ export function registerWebBffRoutes(
           .executeTakeFirstOrThrow();
         const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
         return {
-          file: toFileItem(
-            fileRow,
-            access
-              ? { effectiveRole: access.effectiveRole, capabilities: access.capabilities }
-              : undefined
-          ),
+          status: 'committed' as const,
+          cleanupSessionKey: outcome.cleanupSessionKey,
+          payload: {
+            file: toFileItem(
+              fileRow,
+              access
+                ? { effectiveRole: access.effectiveRole, capabilities: access.capabilities }
+                : undefined
+            ),
+          },
         };
       });
-      if (cleanupSessionKey) {
-        await syncObjectStore.deleteSessionChunks(cleanupSessionKey).catch(() => undefined);
+      if (committed.cleanupSessionKey) {
+        await syncObjectStore.deleteSessionChunks(committed.cleanupSessionKey).catch(() => undefined);
       }
-      return c.json(committed, 201);
+      if (committed.status !== 'committed') {
+        return c.json(
+          { error: 'File upload conflicted with an existing version', code: 'FILE_CONFLICT' },
+          409
+        );
+      }
+      return c.json(committed.payload, 201);
     } catch (err) {
-      if (cleanupSessionKey) {
-        await syncObjectStore.deleteSessionChunks(cleanupSessionKey).catch(() => undefined);
+      if (writtenObjectKey) {
+        await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
       }
       if (err instanceof OltpDomainError) {
+        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
+          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
+            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
+          ).catch(() => [] as string[]);
+          for (const key of reclaimed) {
+            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
+          }
+        }
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 403 | 404 | 409 | 422

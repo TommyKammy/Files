@@ -182,6 +182,11 @@ function isUnauthorizedError(err: unknown): boolean {
         // If authz generation changed or client sync cursor predates Cron purge horizon,
         // drop cached directories/items immediately.
         if (authzEpochChanged) {
+          ctx.emitSecurityRevocation({
+            kind: 'permission.revoke',
+            scopeFolderIds: [],
+            seq: res.currentSeq,
+          });
           ctx.cacheGeneration += 1;
           ctx.inFlightDirs.clear();
           ctx.inFlightLoadMore.clear();
