@@ -48,10 +48,15 @@ import {
 import { issueDeliveryTicket } from './repositories/delivery-repository.js';
 import { carryForwardFileObjectMappingInTx } from './repositories/draflow-governance-repository.js';
 import {
+  buildCreateFolderPayloadHash,
+  buildMoveFolderPayloadHash,
   createFolder,
   lockTenantFolderHierarchy,
+  lookupIdempotentOperation,
   moveFolderSubtree,
   OltpDomainError,
+  type CreateFolderResult,
+  type MoveFolderResult,
 } from './repositories/folder-repository.js';
 import {
   createScimToken,
@@ -753,12 +758,17 @@ async function projectSyncDeltaEventForWeb(
       }
     } else if (row.action === 'file.updated' || row.action === 'file.update') {
       action = 'file.update';
+      const rawMetaVersion = p.metaVersion ?? p.version;
       payload = {
         folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
         ...(typeof p.name === 'string' ? { name: p.name } : {}),
         ...(p.extension !== undefined ? { extension: p.extension } : {}),
         ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
-        ...(p.metaVersion !== undefined ? { metaVersion: Number(p.metaVersion) } : {}),
+        ...(rawMetaVersion !== undefined &&
+        rawMetaVersion !== null &&
+        Number.isFinite(Number(rawMetaVersion))
+          ? { metaVersion: Number(rawMetaVersion) }
+          : {}),
         updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
       };
     } else if (row.action === 'file.deleted' || row.action === 'file.soft_delete') {
@@ -1709,6 +1719,37 @@ export function registerWebBffRoutes(
 
     try {
       const created = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const replayed = await lookupIdempotentOperation<CreateFolderResult>(tx, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          idempotencyKey,
+          action: 'folder.create',
+          payloadHash: buildCreateFolderPayloadHash({
+            parentId,
+            name: folderName,
+            classification,
+          }),
+        });
+        if (replayed) {
+          const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId);
+          return {
+            replayed: true,
+            body: {
+              folder: {
+                id: replayed.replay.folderId,
+                parent_id: replayed.replay.parentId,
+                name: replayed.replay.name,
+                classification: replayed.replay.classification,
+                is_pinned: 0,
+                version: Number(replayed.replay.version),
+                updated_at: new Date().toISOString(),
+                effectiveRole: access?.effectiveRole ?? 'owner',
+                capabilities: access?.capabilities ?? [],
+                accessMode: access?.accessMode ?? 'full',
+              },
+            },
+          };
+        }
         await lockTenantFolderHierarchy(tx, user.tenantId);
         if (parentId === null) {
           if (!isTenantAdmin(user)) {
@@ -1744,35 +1785,26 @@ export function registerWebBffRoutes(
           boss
         );
         const nowIso = new Date().toISOString();
-        await lockTenantSyncFeed(tx, user.tenantId);
-        await tx
-          .insertInto('sync_changes')
-          .values({
-            tenant_id: user.tenantId,
-            entity_type: 'folder',
-            entity_id: res.folderId,
-            folder_id: res.parentId,
-            action: 'folder.created',
-            payload_json: { name: res.name, classification: res.classification },
-          })
-          .execute();
         const access = await resolveTargetAccess(tx, user, 'folder', res.folderId);
         return {
-          folder: {
-            id: res.folderId,
-            parent_id: res.parentId,
-            name: res.name,
-            classification: res.classification,
-            is_pinned: 0,
-            version: Number(res.version),
-            updated_at: nowIso,
-            effectiveRole: access?.effectiveRole ?? 'owner',
-            capabilities: access?.capabilities ?? [],
-            accessMode: access?.accessMode ?? 'full',
+          replayed: Boolean(res.replayed),
+          body: {
+            folder: {
+              id: res.folderId,
+              parent_id: res.parentId,
+              name: res.name,
+              classification: res.classification,
+              is_pinned: 0,
+              version: Number(res.version),
+              updated_at: nowIso,
+              effectiveRole: access?.effectiveRole ?? 'owner',
+              capabilities: access?.capabilities ?? [],
+              accessMode: access?.accessMode ?? 'full',
+            },
           },
         };
       });
-      return c.json(created, 201);
+      return c.json(created.body, created.replayed ? 200 : 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
@@ -2137,6 +2169,56 @@ export function registerWebBffRoutes(
 
     try {
       const moved = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const replayed = await lookupIdempotentOperation<MoveFolderResult>(tx, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          idempotencyKey,
+          action: 'folder.move',
+          payloadHash: buildMoveFolderPayloadHash({
+            folderId,
+            targetParentId,
+            expectedVersion: parsedVersion.value,
+          }),
+        });
+        if (replayed) {
+          const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId);
+          if (access && access.exists && access.deletedAt === null && access.accessMode !== null) {
+            const liveRow = await tx
+              .selectFrom('folders')
+              .select([
+                'id',
+                'parent_id',
+                'name',
+                'classification',
+                'is_pinned',
+                'version',
+                'updated_at',
+              ])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', replayed.replay.folderId)
+              .executeTakeFirst();
+            if (liveRow) {
+              return {
+                folder: {
+                  id: liveRow.id,
+                  parent_id: liveRow.parent_id,
+                  name: liveRow.name,
+                  classification: liveRow.classification,
+                  is_pinned: liveRow.is_pinned ? 1 : 0,
+                  version: Number(liveRow.version),
+                  updated_at: liveRow.updated_at.toISOString(),
+                },
+              };
+            }
+          }
+          return {
+            folder: {
+              id: replayed.replay.folderId,
+              parent_id: replayed.replay.parentId,
+              version: Number(replayed.replay.version),
+            },
+          };
+        }
         await lockTenantFolderHierarchy(tx, user.tenantId);
         const before = await tx
           .selectFrom('folders')

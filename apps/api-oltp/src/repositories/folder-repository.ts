@@ -147,6 +147,18 @@ export async function lockTenantFolderHierarchy(
   `.execute(tx);
 }
 
+/**
+ * Serializes `sync_changes` sequence allocation per tenant through transaction commit
+ * so concurrent commits cannot expose `BIGSERIAL` sequence values out of commit order.
+ */
+export async function lockTenantSyncFeed(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  const key = `sync_feed:${tenantId}`;
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`.execute(tx);
+}
+
 export interface CreateFolderInput {
   tenantId: string;
   actorId: string;
@@ -354,6 +366,22 @@ export async function createFolder(
     sourceName: 'files-oltp',
     sourceEventId: operationId,
   });
+
+  await lockTenantSyncFeed(tx, input.tenantId);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: input.tenantId,
+      entity_type: 'folder',
+      entity_id: folderId,
+      folder_id: input.parentId,
+      action: 'folder.created',
+      payload_json: {
+        name: trimmedName,
+        classification: effectiveClass,
+      },
+    })
+    .execute();
 
   const result: CreateFolderResult = {
     folderId,

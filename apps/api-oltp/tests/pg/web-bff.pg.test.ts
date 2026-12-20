@@ -10,6 +10,7 @@ import { createOltpApp } from '../../src/app.js';
 import { createOltpDb, withTenantTransaction, type OltpDbHandle } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
+import { createFolder } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
@@ -2621,5 +2622,228 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(dlRes.status).toBe(200);
     expect(await dlRes.text()).toBe('retryable-payload');
+  });
+
+  it('[Follow-up P2] idempotency-before-hierarchy replay, native file.updated version->metaVersion projection, and shared createFolder sync_changes', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      syncContentInspector: {
+        inspect: async () => ({ allowed: true }),
+      },
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: adminId }),
+    });
+    expect(loginRes.status).toBe(200);
+    const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(loginRes, 'files_session_local')!)}`;
+
+    // [4990668616] POST /api/folders idempotent replay returns 200 without duplicate sync_changes
+    const createKey = `p2-create-${suffix}`;
+    const create1 = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': createKey,
+      },
+      body: JSON.stringify({ parentId: null, name: `P2RootA-${suffix}` }),
+    });
+    expect(create1.status).toBe(201);
+    const folderA = ((await create1.json()) as { folder: { id: string; name: string } }).folder;
+
+    const create2 = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': createKey,
+      },
+      body: JSON.stringify({ parentId: null, name: `P2RootA-${suffix}` }),
+    });
+    expect(create2.status).toBe(200);
+    const folderAReplay = ((await create2.json()) as { folder: { id: string } }).folder;
+    expect(folderAReplay.id).toBe(folderA.id);
+
+    const createConflict = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': createKey,
+      },
+      body: JSON.stringify({ parentId: null, name: `P2RootConflict-${suffix}` }),
+    });
+    expect(createConflict.status).toBe(409);
+    expect(((await createConflict.json()) as { code?: string }).code).toBe('IDEMPOTENCY_CONFLICT');
+
+    const createdSyncRows = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['seq', 'action'])
+        .where('tenant_id', '=', tenantId)
+        .where('entity_type', '=', 'folder')
+        .where('entity_id', '=', folderA.id)
+        .where('action', '=', 'folder.created')
+        .execute()
+    );
+    expect(createdSyncRows).toHaveLength(1);
+
+    // [4990668616] POST /api/folders/:id/move idempotent replay returns 200 without duplicate folder.moved
+    const dstRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `P2Dst-${suffix}` }),
+    });
+    expect(dstRes.status).toBe(201);
+    const dstFolder = ((await dstRes.json()) as { folder: { id: string } }).folder;
+
+    const moveKey = `p2-move-${suffix}`;
+    const move1 = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(folderA.id)}/move`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': moveKey,
+        },
+        body: JSON.stringify({ targetParentId: dstFolder.id, expectedVersion: 1 }),
+      }
+    );
+    expect(move1.status).toBe(200);
+    const moved1 = ((await move1.json()) as { folder: { id: string; parent_id: string | null } })
+      .folder;
+    expect(moved1.id).toBe(folderA.id);
+    expect(moved1.parent_id).toBe(dstFolder.id);
+
+    const move2 = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(folderA.id)}/move`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': moveKey,
+        },
+        body: JSON.stringify({ targetParentId: dstFolder.id, expectedVersion: 1 }),
+      }
+    );
+    expect(move2.status).toBe(200);
+    const moved2 = ((await move2.json()) as { folder: { id: string; parent_id: string | null } })
+      .folder;
+    expect(moved2.id).toBe(folderA.id);
+    expect(moved2.parent_id).toBe(dstFolder.id);
+
+    const movedSyncRows = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['seq', 'action'])
+        .where('tenant_id', '=', tenantId)
+        .where('entity_type', '=', 'folder')
+        .where('entity_id', '=', folderA.id)
+        .where('action', '=', 'folder.moved')
+        .execute()
+    );
+    expect(movedSyncRows).toHaveLength(1);
+
+    // [4990668623] Shared createFolder() emits folder.created sync_changes for non-BFF callers
+    const bootBeforeShared = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(bootBeforeShared.status).toBe(200);
+    const sinceSeq = ((await bootBeforeShared.json()) as { currentSeq: number }).currentSeq;
+
+    const sharedCreated = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      createFolder(tx, {
+        tenantId,
+        actorId: adminId,
+        actorEmail: 'admin@example.test',
+        parentId: parentFolderId,
+        name: `P2SharedSub-${suffix}`,
+        idempotencyKey: `p2-shared-${suffix}`,
+      })
+    );
+
+    // [4990668619] Native file.updated event with payload_json.version projects into payload.metaVersion
+    const nativeFileId = `p2-native-file-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('files')
+        .values({
+          id: nativeFileId,
+          tenant_id: tenantId,
+          folder_id: parentFolderId,
+          name: `p2-native-${suffix}.txt`,
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '4',
+          upload_state: 'active',
+          classification: 'internal',
+          version: '7',
+          created_by: adminId,
+          updated_by: adminId,
+        })
+        .execute();
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: tenantId,
+          entity_type: 'file',
+          entity_id: nativeFileId,
+          folder_id: parentFolderId,
+          action: 'file.updated',
+          payload_json: {
+            classification: 'internal',
+            version: 7,
+          },
+        })
+        .execute();
+    });
+
+    const deltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&limit=200`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(deltaRes.status).toBe(200);
+    const deltaChanges = ((await deltaRes.json()) as {
+      changes: Array<{
+        entityType: string;
+        entityId: string;
+        folderId: string | null;
+        action: string;
+        payload: Record<string, unknown>;
+      }>;
+    }).changes;
+
+    const sharedFolderEvent = deltaChanges.find(
+      (ch) => ch.entityType === 'folder' && ch.entityId === sharedCreated.folderId
+    );
+    expect(sharedFolderEvent).toBeDefined();
+    expect(sharedFolderEvent?.action).toBe('folder.create');
+    expect(sharedFolderEvent?.folderId).toBe(parentFolderId);
+
+    const nativeFileEvent = deltaChanges.find(
+      (ch) => ch.entityType === 'file' && ch.entityId === nativeFileId
+    );
+    expect(nativeFileEvent).toBeDefined();
+    expect(nativeFileEvent?.action).toBe('file.update');
+    expect(nativeFileEvent?.payload.metaVersion).toBe(7);
   });
 });
