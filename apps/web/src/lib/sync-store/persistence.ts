@@ -33,6 +33,7 @@ export interface PersistenceContext {
   pinnedFolderIds: string[];
   getOutboxItems: () => OutboxMutationRecord[];
   bootstrapDone: boolean;
+  pendingRebootstrap: boolean;
   hydratedScopeKey: string | null;
   activeDirectoryNotice: string | null;
   activeDirKey: string;
@@ -60,6 +61,7 @@ export function resetMemoryOnly(ctx: PersistenceContext): void {
   ctx.rootNextCursor = null;
   ctx.pinnedFolderIds = [];
   ctx.bootstrapDone = false;
+  ctx.pendingRebootstrap = false;
   ctx.hydratedScopeKey = null;
   ctx.activeDirectoryNotice = null;
 }

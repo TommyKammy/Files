@@ -2226,4 +2226,240 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       BigInt(epochBeforeRename.authz_epoch)
     );
   });
+
+  it('[Round 10] deleted-ancestor direct file grants return 404 and uploader delta isolates file events', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      syncContentInspector: {
+        inspect: async () => ({ allowed: true }),
+      },
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const loginAs = async (userId: string): Promise<string> => {
+      const res = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(res.status).toBe(200);
+      const token = extractCookie(res, 'files_session_local');
+      return `files_session_local=${encodeURIComponent(token!)}`;
+    };
+    const uploadViaBff = async (
+      cookie: string,
+      folderId: string,
+      fileName: string,
+      content: string
+    ) => {
+      const bytes = Buffer.from(content, 'utf8');
+      const initRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          fileName,
+          mimeType: 'text/plain',
+          sizeBytes: bytes.byteLength,
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const initBody = (await initRes.json()) as {
+        fileId: string;
+        versionId: string;
+        uploadUrl: string;
+      };
+      const putRes = await app.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
+        method: 'PUT',
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'text/plain',
+        },
+        body: bytes,
+      });
+      expect(putRes.status).toBe(200);
+      const completeRes = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fileId: initBody.fileId, versionId: initBody.versionId }),
+      });
+      expect(completeRes.status).toBe(201);
+      return ((await completeRes.json()) as { file: { id: string; name: string; version: number } })
+        .file;
+    };
+
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+    const uploaderCookie = await loginAs(uploaderId);
+
+    // [4990542898] Direct file & subfolder owner grants beneath a soft-deleted ancestor must return 404
+    const ancFolderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `R10Anc-${suffix}` }),
+    });
+    expect(ancFolderRes.status).toBe(201);
+    const ancFolder = ((await ancFolderRes.json()) as { folder: { id: string; version: number } })
+      .folder;
+
+    const subFolderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: ancFolder.id, name: `R10Sub-${suffix}` }),
+    });
+    expect(subFolderRes.status).toBe(201);
+    const subFolder = ((await subFolderRes.json()) as { folder: { id: string } }).folder;
+
+    const secretFile = await uploadViaBff(
+      adminCookie,
+      ancFolder.id,
+      `r10-secret-${suffix}.txt`,
+      'top-secret-r10'
+    );
+
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: `perm-r10-file-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'file',
+            target_id: secretFile.id,
+            grantee_type: 'user',
+            grantee_id: memberId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+          {
+            id: `perm-r10-sub-${suffix}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: subFolder.id,
+            grantee_type: 'user',
+            grantee_id: memberId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+        ])
+        .execute()
+    );
+
+    // Before ancestor soft-delete, direct file grant allows metadata, content-url, and download
+    const beforeMeta = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(beforeMeta.status).toBe(200);
+    const beforeUrl = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content-url?intent=download`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(beforeUrl.status).toBe(200);
+    const beforeDl = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content?intent=download`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(beforeDl.status).toBe(200);
+    expect(await beforeDl.text()).toBe('top-secret-r10');
+
+    // Soft-delete ancestor folder (leaves descendant files.deleted_at NULL)
+    const delAncRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(ancFolder.id)}?expectedVersion=${ancFolder.version}`,
+      { method: 'DELETE', headers: { Cookie: adminCookie, Origin: APP_ORIGIN } }
+    );
+    expect(delAncRes.status).toBe(200);
+
+    // After ancestor soft-delete, all three file endpoints and child DELETE must return 404
+    const afterMeta = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(afterMeta.status).toBe(404);
+    const afterUrl = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content-url?intent=download`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(afterUrl.status).toBe(404);
+    const afterDl = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}/content?intent=download`,
+      { headers: { Cookie: memberCookie } }
+    );
+    expect(afterDl.status).toBe(404);
+    const afterSubDel = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(subFolder.id)}`,
+      { method: 'DELETE', headers: { Cookie: memberCookie, Origin: APP_ORIGIN } }
+    );
+    expect(afterSubDel.status).toBe(404);
+
+    // [4990542904] Uploader-only role must NOT receive other users' file events in /api/sync/delta
+    const bootRes = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(bootRes.status).toBe(200);
+    const sinceSeq = ((await bootRes.json()) as { currentSeq: number }).currentSeq;
+
+    const otherFile = await uploadViaBff(
+      adminCookie,
+      uploaderFolderId,
+      `other-user-secret-${suffix}.txt`,
+      'admin-only-content'
+    );
+    const renameOtherRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(otherFile.id)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `other-user-renamed-${suffix}.txt`, expectedVersion: 1 }),
+      }
+    );
+    expect(renameOtherRes.status).toBe(200);
+    const delOtherRes = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(otherFile.id)}?expectedVersion=2`,
+      { method: 'DELETE', headers: { Cookie: adminCookie, Origin: APP_ORIGIN } }
+    );
+    expect(delOtherRes.status).toBe(200);
+
+    const uploaderDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&limit=200`,
+      { headers: { Cookie: uploaderCookie } }
+    );
+    expect(uploaderDeltaRes.status).toBe(200);
+    const uploaderDeltaBody = (await uploaderDeltaRes.json()) as {
+      changes: Array<{ entityId: string; action: string }>;
+    };
+    expect(uploaderDeltaBody.changes.filter((c) => c.entityId === otherFile.id)).toEqual([]);
+
+    const adminDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&limit=200`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(adminDeltaRes.status).toBe(200);
+    const adminDeltaBody = (await adminDeltaRes.json()) as {
+      changes: Array<{ entityId: string; action: string }>;
+    };
+    const adminFileActions = adminDeltaBody.changes
+      .filter((c) => c.entityId === otherFile.id)
+      .map((c) => c.action);
+    expect(adminFileActions).toContain('file.version_finalized');
+    expect(adminFileActions).toContain('file.update');
+    expect(adminFileActions).toContain('file.soft_delete');
+  });
 });

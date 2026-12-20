@@ -152,6 +152,7 @@ export interface SyncStoreMutableState {
   rootNextCursor: string | null;
   pinnedFolderIds: string[];
   bootstrapDone: boolean;
+  pendingRebootstrap: boolean;
   revalidatingCount: number;
   activeDirKey: string;
   activeDirectoryNotice: string | null;
@@ -252,6 +253,7 @@ export function createInitialSyncStoreState(): SyncStoreMutableState {
     rootNextCursor: null,
     pinnedFolderIds: [],
     bootstrapDone: false,
+    pendingRebootstrap: false,
     revalidatingCount: 0,
     activeDirKey: ROOT_DIR_KEY,
     activeDirectoryNotice: null,

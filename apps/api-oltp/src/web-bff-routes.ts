@@ -668,7 +668,7 @@ async function projectSyncDeltaEventForWeb(
         .executeTakeFirst();
       if (folderRow && folderRow.deleted_at === null) {
         const access = await resolveTargetAccess(tx, user, 'folder', folderRow.id);
-        if (access && access.accessMode) {
+        if (access && access.exists && access.deletedAt === null && access.accessMode) {
           payload = {
             folder: {
               id: folderRow.id,
@@ -1261,7 +1261,27 @@ export function registerWebBffRoutes(
             row.action.endsWith('.move')
           ) {
             visible = false;
-            if (row.folder_id) {
+            if (row.entity_type === 'file') {
+              if (row.folder_id) {
+                const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
+                visible = Boolean(
+                  parentAccess &&
+                    parentAccess.accessMode === 'full' &&
+                    (can(parentAccess.capabilities, 'item.preview') ||
+                      can(parentAccess.capabilities, 'item.download'))
+                );
+              }
+              if (!visible) {
+                const fileAccess = await resolveTargetAccess(tx, user, 'file', row.entity_id);
+                visible = Boolean(
+                  fileAccess &&
+                    fileAccess.exists &&
+                    fileAccess.accessMode === 'full' &&
+                    (can(fileAccess.capabilities, 'item.preview') ||
+                      can(fileAccess.capabilities, 'item.download'))
+                );
+              }
+            } else if (row.folder_id) {
               const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
               visible = Boolean(parentAccess && parentAccess.accessMode !== null);
             } else if (
@@ -1308,7 +1328,17 @@ export function registerWebBffRoutes(
             }
           } else {
             const access = await resolveTargetAccess(tx, user, row.entity_type, row.entity_id);
-            visible = Boolean(access && access.accessMode !== null);
+            if (row.entity_type === 'file') {
+              visible = Boolean(
+                access &&
+                  access.exists &&
+                  access.accessMode === 'full' &&
+                  (can(access.capabilities, 'item.preview') ||
+                    can(access.capabilities, 'item.download'))
+              );
+            } else {
+              visible = Boolean(access && access.exists && access.accessMode !== null);
+            }
           }
         }
         if (!visible) continue;
@@ -2254,8 +2284,11 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
         const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (!access || !access.exists || access.deletedAt !== null || access.accessMode === null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+        }
         const requiredCap = row.parent_id === null ? 'folder.delete_root' : 'folder.delete';
-        if (!access || access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+        if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
           throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
         }
         if (
@@ -2763,8 +2796,11 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
         const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
         const requiredCap = intent === 'download' ? 'item.download' : 'item.preview';
-        if (!access || access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+        if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
           throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
         }
         if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
@@ -2933,8 +2969,11 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
         const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
         const requiredCap = intent === 'download' ? 'item.download' : 'item.preview';
-        if (!access || access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+        if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
           throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
         }
         if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
@@ -3120,6 +3159,8 @@ export function registerWebBffRoutes(
       const access = await resolveTargetAccess(tx, user, 'file', fileId);
       if (
         !access ||
+        !access.exists ||
+        access.deletedAt !== null ||
         access.accessMode !== 'full' ||
         (!can(access.capabilities, 'item.preview') &&
           !can(access.capabilities, 'item.download'))

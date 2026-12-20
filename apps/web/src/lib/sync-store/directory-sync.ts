@@ -61,6 +61,7 @@ export interface DirectorySyncContext {
   authzEpoch: string | null;
   cacheGeneration: number;
   bootstrapDone: boolean;
+  pendingRebootstrap: boolean;
   syncSeq: number;
   rootFolderIds: string[];
   rootNextCursor: string | null;
@@ -170,6 +171,7 @@ function isUnauthorizedError(err: unknown): boolean {
         ctx.purgedBeforeSeq = res.purgedBeforeSeq;
         ctx.authzEpoch = res.authzEpoch ?? null;
         ctx.bootstrapDone = true;
+        ctx.pendingRebootstrap = false;
 
         const authzEpochChanged = Boolean(
           previousAuthzEpoch &&
@@ -276,10 +278,10 @@ function isUnauthorizedError(err: unknown): boolean {
 
     const promise = (async () => {
       let rounds = 0;
-      let shouldReloadActive = false;
-      let shouldRebootstrap = false;
+      let shouldReloadActive = ctx.pendingRebootstrap;
+      let shouldRebootstrap = ctx.pendingRebootstrap;
 
-      while (rounds < MAX_DELTA_PAGES_PER_SYNC) {
+      while (!shouldRebootstrap && rounds < MAX_DELTA_PAGES_PER_SYNC) {
         rounds += 1;
         const pageGen = ctx.cacheGeneration;
         const delta = await ctx.fetchDeltaFn(ctx.syncSeq, 200, undefined, ctx.authzEpoch);
@@ -307,7 +309,10 @@ function isUnauthorizedError(err: unknown): boolean {
           ctx.foldersById.clear();
           ctx.filesById.clear();
           ctx.rootFolderIds = [];
+          ctx.rootNextCursor = null;
           ctx.pinnedFolderIds = [];
+          ctx.bootstrapDone = false;
+          ctx.pendingRebootstrap = true;
           ctx.syncSeq = delta.currentSeq;
           shouldRebootstrap = true;
           shouldReloadActive = true;
@@ -370,9 +375,12 @@ function isUnauthorizedError(err: unknown): boolean {
       ctx.emit();
 
       if (shouldRebootstrap) {
-        await bootstrap(ctx, { force: true, skipDelta: true });
-        if (ctx.activeDirKey !== ROOT_DIR_KEY) {
-          await ctx.ensureDirectoryLoaded(ctx.activeDirKey, { force: true });
+        const bootRes = await bootstrap(ctx, { force: true, skipDelta: true });
+        if (bootRes) {
+          ctx.pendingRebootstrap = false;
+          if (ctx.activeDirKey !== ROOT_DIR_KEY) {
+            await ctx.ensureDirectoryLoaded(ctx.activeDirKey, { force: true });
+          }
         }
       } else if (shouldReloadActive) {
         const folderId = ctx.activeDirKey === ROOT_DIR_KEY ? null : ctx.activeDirKey;

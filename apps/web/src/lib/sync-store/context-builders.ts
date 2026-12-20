@@ -275,6 +275,12 @@ export function buildDirectorySyncContext(
     set bootstrapDone(value) {
       host.state.bootstrapDone = value;
     },
+    get pendingRebootstrap() {
+      return host.state.pendingRebootstrap;
+    },
+    set pendingRebootstrap(value) {
+      host.state.pendingRebootstrap = value;
+    },
     get syncSeq() {
       return host.state.syncSeq;
     },
@@ -654,6 +660,12 @@ export function buildPersistenceContext(
     },
     set bootstrapDone(value) {
       host.state.bootstrapDone = value;
+    },
+    get pendingRebootstrap() {
+      return host.state.pendingRebootstrap;
+    },
+    set pendingRebootstrap(value) {
+      host.state.pendingRebootstrap = value;
     },
     get hydratedScopeKey() {
       return host.state.hydratedScopeKey;

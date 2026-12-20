@@ -1291,3 +1291,96 @@ test('WorkspaceSyncStore discards stale bootstrap responses captured before an a
   );
   assert.deepEqual(store.getPinnedFolders(), []);
 });
+
+test('[4990542899] retries failed authzEpoch rebootstrap on next syncDelta after transient failure', async () => {
+  const userA = makeUser();
+  const rootOld = makeFolder('root-1');
+  const rootNew = makeFolder('root-2');
+  const childNew = makeFolder('child-2', { parent_id: 'root-1' });
+  let bootstrapCalls = 0;
+  let deltaCalls = 0;
+  let dirReloads: string[] = [];
+
+  const store = new WorkspaceSyncStore({
+    persistence: new MemorySyncPersistence(),
+    fetchBootstrap: async (): Promise<BootstrapResponse> => {
+      bootstrapCalls += 1;
+      if (bootstrapCalls === 1) {
+        return {
+          user: userA,
+          policy: makePolicy(),
+          rootFolders: [rootOld],
+          pinnedFolders: [],
+          currentSeq: 10,
+          purgedBeforeSeq: 0,
+          authzEpoch: '1:1',
+        };
+      }
+      if (bootstrapCalls === 2) {
+        throw new Error('503 Service Unavailable');
+      }
+      return {
+        user: userA,
+        policy: makePolicy(),
+        rootFolders: [rootNew],
+        pinnedFolders: [],
+        currentSeq: 20,
+        purgedBeforeSeq: 0,
+        authzEpoch: '2:2',
+      };
+    },
+    fetchDelta: async (): Promise<SyncDeltaResponse> => {
+      deltaCalls += 1;
+      return {
+        resetRequired: false,
+        currentSeq: 20,
+        purgedBeforeSeq: 0,
+        nextSeq: 20,
+        hasMore: false,
+        changes: [],
+        authzEpoch: '2:2',
+      };
+    },
+    fetchFolderChildren: async (folderId): Promise<FolderChildrenResponse> => {
+      dirReloads.push(folderId);
+      return {
+        folder: makeFolder(folderId),
+        effectiveRole: 'viewer',
+        accessMode: 'full',
+        folders: [childNew],
+        files: [],
+        breadcrumbs: [],
+        nextCursor: null,
+      };
+    },
+    fetchRootFolders: async () => ({ folders: [rootNew], nextCursor: null }),
+    enableRealtime: false,
+  });
+
+  await store.bootstrap();
+  store.setActiveFolder('root-1');
+  await store.ensureDirectoryLoaded('root-1');
+  assert.equal(store.getSnapshot().authzEpoch, '1:1');
+  assert.equal(store.getSnapshot().bootstrapDone, true);
+  dirReloads = [];
+
+  // First delta observes epoch 2:2, clears cache, and forced bootstrap fails transiently
+  await store.syncDelta();
+  assert.equal(deltaCalls, 1);
+  assert.equal(bootstrapCalls, 2);
+  assert.equal(store.getSnapshot().bootstrapDone, false);
+  assert.equal(store.getSnapshot().authzEpoch, '2:2');
+  assert.deepEqual(store.getDirectoryView(null).folders, []);
+  assert.deepEqual(dirReloads, []);
+
+  // Next syncDelta short-circuits straight to bootstrap retry and reloads active directory
+  await store.syncDelta();
+  assert.equal(deltaCalls, 1);
+  assert.equal(bootstrapCalls, 3);
+  assert.equal(store.getSnapshot().bootstrapDone, true);
+  assert.deepEqual(
+    store.getDirectoryView(null).folders.map((f) => f.id),
+    ['root-2']
+  );
+  assert.deepEqual(dirReloads, ['root-1']);
+});
