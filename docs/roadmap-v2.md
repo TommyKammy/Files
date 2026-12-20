@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜4 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `3f864f6`, `2026-12-19`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `4e5e043`, `2026-12-20`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,12 +110,28 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（未着手バックログ）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#28 完了）
 
-Phase 0〜4 のバックエンド・Rust コンポーネントは完了・CI 検証済みだが、以下は未実装／未検証として残っている：
+### 完了済み（PR #24〜#28）
 
-- [ ] **Control Plane カットオーバー & `apps/web` 統合**: 既存 Edge（`apps/api`）から `apps/api-oltp` への切替（OIDC/SCIM 移植含む）および `<timeline-kit>` / `<nobita-editor>` / Draflow 承認 UI の実ブラウザ E2E（IME・A11y・viewer 切替破棄）。
-- [ ] **実 S3 互換 / R2 オブジェクトストア接続**: `apps/api-oltp` / `data-plane-gateway` / Content Engine `objectKey` 直接ストリーミング対応（現行 `sync-object-store` のローカル FS ストアからの本番移行）。
+- [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
+  - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
+  - Node `@files/api-oltp` にゼロ依存 SigV4 S3/R2 アダプタ（`apps/api-oltp/src/repositories/s3-object-store.ts`）を追加し、`inputSha256` 検証付き `objectKey` 検査委譲へ接続。CycloneDX 1.5 SBOM **98 → 99 コンポーネント**、CI `REQUIRE_S3_STREAMING_E2E=1` を有効化。
+  - **検証**: Rust **8 クレート / 23 スイート / 144 テスト**、PG 18 + SigV4 S3 + 実 3 バイナリ E2E（`s3-object-streaming.pg.test.ts`）。実リモート HTTPS R2/S3 環境接続は運用検証残課題（Rust `S3ObjectStore` は TLS 非依存 `http://` 設計のためリモート HTTPS 時はローカル TLS プロキシ併用）。
+- [x] **Item 3 — AI ガバナンス（`AI-01`〜`AI-03`）外部モデル送信禁止ガード（PR #25 / `c487be7`）**
+  - `apps/api-oltp/src/domain/ai-egress-guard.ts`（モデルレジストリ検証・`local_closed -> external_cloud` フォールバック禁止・`confidential` 外部送信 fail-closed・`'public'` 自動適用禁止）、`0009_ai_governance.ts`（`ai_classification_suggestions` / `ai_usage_ledger`、`FORCE RLS`）、3 フェーズ HTTP ルート（`POST /v1/oltp/files/:fileId/ai-classify`, `POST /v1/oltp/ai/suggestions/:suggestionId/decide`, `PATCH /v1/oltp/files/:fileId/classification`）を実装。
+  - **検証**: `AC-17`, `AC-30`, `AC-31`, `AC-32`（`ai-egress-guard.test.ts`、`ai-governance.pg.test.ts`）。実外部 LLM / ローカル Ollama 実接続は合成モック検証のみ。
+- [x] **Item 1a — OIDC PKCE 認証・サーバーセッション・SCIM 2.0 プロビジョニング（PR #26 / `e005a80`）**
+  - `0010_oidc_scim_sessions.ts`（`sessions`, `scim_tokens` を含む **`FORCE RLS` 計 36 テーブル**、`files_auth_lookup_owner` による 3 種 `SECURITY DEFINER` 前段ルックアップ）を追加。
+  - PKCE S256・AES-256-GCM state cookie・RS256/ES256 検証・CSRF `Origin` 強制・ゲスト非昇格・SCIM 2.0 `/scim/v2/*`（即時セッション失効 + `permission_epoch`/`authz_epoch` 更新 + `sync_changes` `user.suspended`）を実装。
+  - **検証**: `AC-14`, `AC-19`, `AC-20`, `AC-21`, `AC-27`（`oidc-scim.test.ts`、`oidc-scim.pg.test.ts`）。実 Okta/Entra ID 接続は RS256 ローカルモック IdP 検証のみ。
+- [x] **Item 1b — `apps/web` → `apps/api-oltp` 接続切替 ＆ Chromium Playwright E2E（PR #27 / `3eb25fc`）＋ P2 追補（PR #28 / `4e5e043`）**
+  - `apps/api-oltp/src/web-bff-routes.ts`（`/api/*` Web BFF・dev-auth loopback ガード・Closure ACL / 8-role capability・削除済み祖先 404・`uploader` delta 隔離・`upload-complete` ロールバック補償・cursor-bound sort・`REPEATABLE READ`・`is:<classification>` 検索）、Next.js `/v1/oltp/:path*` rewrite、Web `sync-store`（`authzEpoch` / `cacheGeneration` / `pendingRebootstrap` / bootstrap 失効通知・WS `501` フォールバック）を実装。
+  - PR #28 で PR #27 残存 P2×3 件（BFF フォルダ作成/移動の `lookupIdempotentOperation` → `lockTenantFolderHierarchy` ロック順序統一、`file.updated` の `version` → `metaVersion` フォールバック投影、共有 `createFolder()` からの `folder.created` 原子的 `sync_changes` 発行）を解消。
+  - **検証**: `@files/api-oltp` 単体 **11 ファイル / 47 テスト**、実 PG 18 統合 **12 ファイル / 45 テスト**、`@files/web` 単体 **353 テスト**、実ブラウザ Chromium Playwright E2E（`pnpm test:e2e:oltp`）**3/3 PASS**。
+
+### 未完了バックログ（残課題）
+
+- [ ] **`<timeline-kit>` / `<nobita-editor>` / Draflow 承認 UI の `apps/web` 実ブラウザ統合 ＆ E2E**（`UI-01` / `UI-02`, `AC-34` / `AC-35`: IME・A11y・viewer 切替破棄）。
 - [ ] **任意 Issue 2.5 — Tenant-Scoped CAS（`(tenant_id, sha256)` 重複排除）**: `storage_blobs` テーブルと GC（Legal Hold / Retention 連動）。
-- [ ] **AI ガバナンス（`AI-01`〜`AI-03`）**: `confidential` データの外部クラウド LLM 送信・fallback 禁止ガードの `api-oltp` 側明文化と負の試験。
-- [ ] **大規模性能実測・運用訓練（`AC-25`）**: PostgreSQL 1M ファイルシードでの検索/ACL ベンチ、`files-sync` 帯域・ピークメモリ実測、バックアップ/PITR 復元訓練。
+- [ ] **大規模性能実測・運用訓練 ＆ 実外部サービス接続検証（`AC-25`）**: PostgreSQL 1M ファイルシードでの検索/ACL ベンチ、`files-sync` 帯域・ピークメモリ実測、バックアップ/PITR 復元訓練、実 R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認。
