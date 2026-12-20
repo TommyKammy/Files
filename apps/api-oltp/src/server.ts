@@ -243,6 +243,13 @@ export async function startServer(): Promise<void> {
   const syncContentInspector = createSyncContentInspectorFromEnv();
   const aiRuntime = createAiModelRuntimeFromEnv();
   const oidc = createOidcConfigFromEnv();
+  const allowDevAuth =
+    process.env.ALLOW_DEV_AUTH === 'true' &&
+    process.env.OLTP_ALLOW_INSECURE_LOCAL_COOKIES === 'true';
+  const devAuthTenantId =
+    process.env.DEFAULT_TENANT_ID?.trim() ||
+    process.env.OIDC_DEFAULT_TENANT_ID?.trim() ||
+    undefined;
   const app = createOltpApp({
     db: dbHandle.db,
     boss,
@@ -255,6 +262,8 @@ export async function startServer(): Promise<void> {
     syncContentInspector,
     aiRuntime,
     oidc,
+    allowDevAuth,
+    devAuthTenantId,
   });
   const server = serve(
     {

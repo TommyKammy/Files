@@ -72,10 +72,26 @@ export class StaleCursorError extends Error {
   }
 }
 
+export type DirectorySortBy = 'name' | 'updated_at' | 'size_bytes' | 'classification';
+export type DirectorySortDir = 'asc' | 'desc';
+
+const VALID_DIRECTORY_SORT_BY = new Set<DirectorySortBy>([
+  'name',
+  'updated_at',
+  'size_bytes',
+  'classification',
+]);
+const VALID_DIRECTORY_SORT_DIR = new Set<DirectorySortDir>(['asc', 'desc']);
+const CLASSIFICATION_SORT_RE = /^[0-3]$/;
+const SIZE_SORT_RE = /^[0-9]+$/;
+const UPDATED_AT_SORT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+
 export interface KeysetCursor {
   sortVal: string;
   id: string;
   authzEpoch: string;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
 }
 
 export function encodeKeysetCursor(cursor: KeysetCursor): string {
@@ -95,7 +111,31 @@ export function decodeKeysetCursor(raw: string | undefined | null): KeysetCursor
     ) {
       return null;
     }
-    return { sortVal: parsed.sortVal, id: parsed.id, authzEpoch: parsed.authzEpoch };
+    if (parsed.sortBy !== undefined && !VALID_DIRECTORY_SORT_BY.has(parsed.sortBy)) {
+      return null;
+    }
+    if (parsed.sortDir !== undefined && !VALID_DIRECTORY_SORT_DIR.has(parsed.sortDir)) {
+      return null;
+    }
+    if (parsed.sortBy === 'classification' && !CLASSIFICATION_SORT_RE.test(parsed.sortVal)) {
+      return null;
+    }
+    if (parsed.sortBy === 'size_bytes' && !SIZE_SORT_RE.test(parsed.sortVal)) {
+      return null;
+    }
+    if (
+      parsed.sortBy === 'updated_at' &&
+      (!UPDATED_AT_SORT_RE.test(parsed.sortVal) || Number.isNaN(Date.parse(parsed.sortVal)))
+    ) {
+      return null;
+    }
+    return {
+      sortVal: parsed.sortVal,
+      id: parsed.id,
+      authzEpoch: parsed.authzEpoch,
+      ...(parsed.sortBy ? { sortBy: parsed.sortBy } : {}),
+      ...(parsed.sortDir ? { sortDir: parsed.sortDir } : {}),
+    };
   } catch {
     return null;
   }
@@ -464,8 +504,17 @@ export async function listAuthorizedFolders(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   options?: {
     parentId?: string | null;
+    subtreeAncestorId?: string;
+    classification?: ClassificationLabel;
+    query?: string;
+    queryTerms?: string[];
+    updatedFrom?: string;
+    updatedTo?: string;
+    fullAccessOnly?: boolean;
     limit?: number;
     cursor?: KeysetCursor | null;
+    sortBy?: DirectorySortBy;
+    sortDir?: DirectorySortDir;
   }
 ): Promise<{
   items: AuthorizedFolderItem[];
@@ -477,9 +526,23 @@ export async function listAuthorizedFolders(
   }
 
   const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const requestedSortBy: DirectorySortBy = options?.sortBy ?? 'name';
+  const requestedSortDir: DirectorySortDir = options?.sortDir ?? 'asc';
+  const effectiveSortBy: Exclude<DirectorySortBy, 'size_bytes'> =
+    requestedSortBy === 'size_bytes' ? 'name' : requestedSortBy;
+  const effectiveSortDir: DirectorySortDir =
+    requestedSortBy === 'size_bytes' ? 'asc' : requestedSortDir;
+
   const cursor = options?.cursor ?? null;
   if (cursor && cursor.authzEpoch !== currentAuthzEpoch) {
     throw new StaleCursorError();
+  }
+  if (
+    cursor &&
+    ((cursor.sortBy ?? 'name') !== effectiveSortBy ||
+      (cursor.sortDir ?? 'asc') !== effectiveSortDir)
+  ) {
+    throw new StaleCursorError('Pagination cursor sort order does not match request');
   }
 
   const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
@@ -489,25 +552,58 @@ export async function listAuthorizedFolders(
       : options.parentId === null
         ? sql`f.parent_id IS NULL`
         : sql`f.parent_id = ${options.parentId}`;
+  const subtreeFilter = options?.subtreeAncestorId
+    ? sql`f.id IN (
+        SELECT fc.descendant_id
+          FROM folder_closures fc
+         WHERE fc.tenant_id = f.tenant_id
+           AND fc.ancestor_id = ${options.subtreeAncestorId}
+      )`
+    : sql`TRUE`;
+  const classFilter = options?.classification
+    ? sql`f.classification = ${options.classification}`
+    : sql`TRUE`;
+  const trimmedQuery = options?.query?.trim() ?? '';
+  const cleanFolderTerms = (options?.queryTerms ?? [])
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  const queryFilter =
+    cleanFolderTerms.length > 0
+      ? sql.join(
+          cleanFolderTerms.map(
+            (term) => sql`f.name ILIKE ${`%${escapeLikePattern(term)}%`} ESCAPE ${'\\'}`
+          ),
+          sql` AND `
+        )
+      : trimmedQuery
+        ? sql`f.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+        : sql`TRUE`;
+  const updatedFromFilter = options?.updatedFrom
+    ? sql`f.updated_at >= ${options.updatedFrom}::timestamptz`
+    : sql`TRUE`;
+  const updatedToFilter = options?.updatedTo
+    ? sql`f.updated_at <= ${options.updatedTo}::timestamptz`
+    : sql`TRUE`;
 
-  const visibilityPredicate = sql<boolean>`(
-    EXISTS (
-      SELECT 1
-        FROM folder_closures fc
-        JOIN folders anc
-          ON anc.tenant_id = fc.tenant_id
-         AND anc.id = fc.ancestor_id
-         AND anc.deleted_at IS NULL
-        JOIN permissions p
-          ON p.tenant_id = fc.tenant_id
-         AND p.target_type = 'folder'
-         AND p.target_id = fc.ancestor_id
-       WHERE fc.tenant_id = f.tenant_id
-         AND fc.descendant_id = f.id
-         AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
-    )
-    OR ${folderHasReachableDescendantSql('f', user.id)}
+  const directOrInheritedGrantSql = sql<boolean>`EXISTS (
+    SELECT 1
+      FROM folder_closures fc
+      JOIN folders anc
+        ON anc.tenant_id = fc.tenant_id
+       AND anc.id = fc.ancestor_id
+       AND anc.deleted_at IS NULL
+      JOIN permissions p
+        ON p.tenant_id = fc.tenant_id
+       AND p.target_type = 'folder'
+       AND p.target_id = fc.ancestor_id
+     WHERE fc.tenant_id = f.tenant_id
+       AND fc.descendant_id = f.id
+       AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
   )`;
+
+  const visibilityPredicate = options?.fullAccessOnly
+    ? directOrInheritedGrantSql
+    : sql<boolean>`(${directOrInheritedGrantSql} OR ${folderHasReachableDescendantSql('f', user.id)})`;
 
   const noDeletedAncestor = folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true);
 
@@ -518,12 +614,39 @@ export async function listAuthorizedFolders(
        AND f.deleted_at IS NULL
        AND ${noDeletedAncestor}
        AND ${parentFilter}
+       AND ${subtreeFilter}
+       AND ${classFilter}
+       AND ${queryFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
        AND ${visibilityPredicate}
   `.execute(tx);
   const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
 
+  const dirSql = effectiveSortDir === 'desc' ? sql.raw('DESC') : sql.raw('ASC');
+  const opSql = effectiveSortDir === 'desc' ? sql.raw('<') : sql.raw('>');
+  const folderClassExpr = sql`CASE f.classification WHEN 'confidential' THEN 3 WHEN 'internal' THEN 2 WHEN 'public' THEN 1 ELSE 0 END`;
+
+  const sortKeyExpr =
+    effectiveSortBy === 'updated_at'
+      ? sql`to_char(f.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+      : effectiveSortBy === 'classification'
+        ? sql`(${folderClassExpr})::text`
+        : sql`lower(f.name)`;
+
+  const orderBySql =
+    effectiveSortBy === 'updated_at'
+      ? sql`ORDER BY f.updated_at ${dirSql}, f.id COLLATE "C" ${dirSql}`
+      : effectiveSortBy === 'classification'
+        ? sql`ORDER BY (${folderClassExpr}) ${dirSql}, f.id COLLATE "C" ${dirSql}`
+        : sql`ORDER BY lower(f.name) COLLATE "C" ${dirSql}, f.id COLLATE "C" ${dirSql}`;
+
   const cursorSql = cursor
-    ? sql`AND ((lower(f.name) COLLATE "C", f.id COLLATE "C") > (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
+    ? effectiveSortBy === 'updated_at'
+      ? sql`AND ((f.updated_at, f.id COLLATE "C") ${opSql} (${cursor.sortVal}::timestamptz, ${cursor.id}::text COLLATE "C"))`
+      : effectiveSortBy === 'classification'
+        ? sql`AND (((${folderClassExpr}), f.id COLLATE "C") ${opSql} (${Number.parseInt(cursor.sortVal, 10)}::int, ${cursor.id}::text COLLATE "C"))`
+        : sql`AND ((lower(f.name) COLLATE "C", f.id COLLATE "C") ${opSql} (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
     : sql``;
 
   const listRes = await sql<{
@@ -540,7 +663,7 @@ export async function listAuthorizedFolders(
     SELECT f.id,
            f.parent_id,
            f.name,
-           lower(f.name) AS sort_key,
+           ${sortKeyExpr} AS sort_key,
            f.depth,
            f.version::text AS version,
            f.is_pinned,
@@ -565,9 +688,14 @@ export async function listAuthorizedFolders(
        AND f.deleted_at IS NULL
        AND ${noDeletedAncestor}
        AND ${parentFilter}
+       AND ${subtreeFilter}
+       AND ${classFilter}
+       AND ${queryFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
        AND ${visibilityPredicate}
        ${cursorSql}
-     ORDER BY lower(f.name) COLLATE "C" ASC, f.id COLLATE "C" ASC
+     ${orderBySql}
      LIMIT ${limit + 1}
   `.execute(tx);
 
@@ -612,6 +740,8 @@ export async function listAuthorizedFolders(
           sortVal: lastRow.sort_key,
           id: lastRow.id,
           authzEpoch: currentAuthzEpoch,
+          sortBy: effectiveSortBy,
+          sortDir: effectiveSortDir,
         })
       : null;
 
@@ -631,10 +761,19 @@ export async function listAndSearchAuthorizedFiles(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
   options?: {
     folderId?: string | null;
+    subtreeAncestorId?: string;
     classification?: ClassificationLabel;
     query?: string;
+    queryTerms?: string[];
+    extension?: string;
+    updatedFrom?: string;
+    updatedTo?: string;
+    minSize?: number;
+    maxSize?: number;
     limit?: number;
     cursor?: KeysetCursor | null;
+    sortBy?: DirectorySortBy;
+    sortDir?: DirectorySortDir;
   }
 ): Promise<{
   items: AuthorizedFileItem[];
@@ -646,9 +785,17 @@ export async function listAndSearchAuthorizedFiles(
   }
 
   const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const sortBy: DirectorySortBy = options?.sortBy ?? 'name';
+  const sortDir: DirectorySortDir = options?.sortDir ?? 'asc';
   const cursor = options?.cursor ?? null;
   if (cursor && cursor.authzEpoch !== currentAuthzEpoch) {
     throw new StaleCursorError();
+  }
+  if (
+    cursor &&
+    ((cursor.sortBy ?? 'name') !== sortBy || (cursor.sortDir ?? 'asc') !== sortDir)
+  ) {
+    throw new StaleCursorError('Pagination cursor sort order does not match request');
   }
 
   const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
@@ -658,13 +805,49 @@ export async function listAndSearchAuthorizedFiles(
       : options.folderId === null
         ? sql`fl.folder_id IS NULL`
         : sql`fl.folder_id = ${options.folderId}`;
+  const subtreeFilter = options?.subtreeAncestorId
+    ? sql`fl.folder_id IN (
+        SELECT fc.descendant_id
+          FROM folder_closures fc
+         WHERE fc.tenant_id = fl.tenant_id
+           AND fc.ancestor_id = ${options.subtreeAncestorId}
+      )`
+    : sql`TRUE`;
   const classFilter = options?.classification
     ? sql`fl.classification = ${options.classification}`
     : sql`TRUE`;
   const trimmedQuery = options?.query?.trim() ?? '';
-  const queryFilter = trimmedQuery
-    ? sql`fl.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+  const cleanFileTerms = (options?.queryTerms ?? [])
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
+  const queryFilter =
+    cleanFileTerms.length > 0
+      ? sql.join(
+          cleanFileTerms.map(
+            (term) => sql`fl.name ILIKE ${`%${escapeLikePattern(term)}%`} ESCAPE ${'\\'}`
+          ),
+          sql` AND `
+        )
+      : trimmedQuery
+        ? sql`fl.name ILIKE ${`%${escapeLikePattern(trimmedQuery)}%`} ESCAPE ${'\\'}`
+        : sql`TRUE`;
+  const extFilter = options?.extension
+    ? sql`lower(fl.extension) = ${options.extension}`
     : sql`TRUE`;
+  const updatedFromFilter = options?.updatedFrom
+    ? sql`fl.updated_at >= ${options.updatedFrom}::timestamptz`
+    : sql`TRUE`;
+  const updatedToFilter = options?.updatedTo
+    ? sql`fl.updated_at <= ${options.updatedTo}::timestamptz`
+    : sql`TRUE`;
+  const minSizeFilter =
+    options?.minSize !== undefined
+      ? sql`fl.size_bytes >= ${String(options.minSize)}::bigint`
+      : sql`TRUE`;
+  const maxSizeFilter =
+    options?.maxSize !== undefined
+      ? sql`fl.size_bytes <= ${String(options.maxSize)}::bigint`
+      : sql`TRUE`;
 
   const authSql = filePreviewAuthorizedSql('fl', user.id);
 
@@ -675,14 +858,48 @@ export async function listAndSearchAuthorizedFiles(
        AND fl.deleted_at IS NULL
        AND fl.upload_state = 'active'
        AND ${folderFilter}
+       AND ${subtreeFilter}
        AND ${classFilter}
        AND ${queryFilter}
+       AND ${extFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
+       AND ${minSizeFilter}
+       AND ${maxSizeFilter}
        AND ${authSql}
   `.execute(tx);
   const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
 
+  const dirSql = sortDir === 'desc' ? sql.raw('DESC') : sql.raw('ASC');
+  const opSql = sortDir === 'desc' ? sql.raw('<') : sql.raw('>');
+  const fileClassExpr = sql`CASE fl.classification WHEN 'confidential' THEN 3 WHEN 'internal' THEN 2 WHEN 'public' THEN 1 ELSE 0 END`;
+
+  const sortKeyExpr =
+    sortBy === 'updated_at'
+      ? sql`to_char(fl.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+      : sortBy === 'size_bytes'
+        ? sql`fl.size_bytes::text`
+        : sortBy === 'classification'
+          ? sql`(${fileClassExpr})::text`
+          : sql`lower(fl.name)`;
+
+  const orderBySql =
+    sortBy === 'updated_at'
+      ? sql`ORDER BY fl.updated_at ${dirSql}, fl.id COLLATE "C" ${dirSql}`
+      : sortBy === 'size_bytes'
+        ? sql`ORDER BY fl.size_bytes ${dirSql}, fl.id COLLATE "C" ${dirSql}`
+        : sortBy === 'classification'
+          ? sql`ORDER BY (${fileClassExpr}) ${dirSql}, fl.id COLLATE "C" ${dirSql}`
+          : sql`ORDER BY lower(fl.name) COLLATE "C" ${dirSql}, fl.id COLLATE "C" ${dirSql}`;
+
   const cursorSql = cursor
-    ? sql`AND ((lower(fl.name) COLLATE "C", fl.id COLLATE "C") > (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
+    ? sortBy === 'updated_at'
+      ? sql`AND ((fl.updated_at, fl.id COLLATE "C") ${opSql} (${cursor.sortVal}::timestamptz, ${cursor.id}::text COLLATE "C"))`
+      : sortBy === 'size_bytes'
+        ? sql`AND ((fl.size_bytes, fl.id COLLATE "C") ${opSql} (${cursor.sortVal}::bigint, ${cursor.id}::text COLLATE "C"))`
+        : sortBy === 'classification'
+          ? sql`AND (((${fileClassExpr}), fl.id COLLATE "C") ${opSql} (${Number.parseInt(cursor.sortVal, 10)}::int, ${cursor.id}::text COLLATE "C"))`
+          : sql`AND ((lower(fl.name) COLLATE "C", fl.id COLLATE "C") ${opSql} (${cursor.sortVal}::text COLLATE "C", ${cursor.id}::text COLLATE "C"))`
     : sql``;
 
   const listRes = await sql<{
@@ -700,7 +917,7 @@ export async function listAndSearchAuthorizedFiles(
     SELECT fl.id,
            fl.folder_id,
            fl.name,
-           lower(fl.name) AS sort_key,
+           ${sortKeyExpr} AS sort_key,
            fl.extension,
            fl.mime_type,
            fl.size_bytes::text AS size_bytes,
@@ -735,11 +952,17 @@ export async function listAndSearchAuthorizedFiles(
        AND fl.deleted_at IS NULL
        AND fl.upload_state = 'active'
        AND ${folderFilter}
+       AND ${subtreeFilter}
        AND ${classFilter}
        AND ${queryFilter}
+       AND ${extFilter}
+       AND ${updatedFromFilter}
+       AND ${updatedToFilter}
+       AND ${minSizeFilter}
+       AND ${maxSizeFilter}
        AND ${authSql}
        ${cursorSql}
-     ORDER BY lower(fl.name) COLLATE "C" ASC, fl.id COLLATE "C" ASC
+     ${orderBySql}
      LIMIT ${limit + 1}
   `.execute(tx);
 
@@ -776,6 +999,8 @@ export async function listAndSearchAuthorizedFiles(
           sortVal: last.sort_key,
           id: last.id,
           authzEpoch: currentAuthzEpoch,
+          sortBy,
+          sortDir,
         })
       : null;
 

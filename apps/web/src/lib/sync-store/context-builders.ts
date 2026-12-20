@@ -257,11 +257,29 @@ export function buildDirectorySyncContext(
     set purgedBeforeSeq(value) {
       host.state.purgedBeforeSeq = value;
     },
+    get authzEpoch() {
+      return host.state.authzEpoch;
+    },
+    set authzEpoch(value) {
+      host.state.authzEpoch = value;
+    },
+    get cacheGeneration() {
+      return host.state.cacheGeneration;
+    },
+    set cacheGeneration(value) {
+      host.state.cacheGeneration = value;
+    },
     get bootstrapDone() {
       return host.state.bootstrapDone;
     },
     set bootstrapDone(value) {
       host.state.bootstrapDone = value;
+    },
+    get pendingRebootstrap() {
+      return host.state.pendingRebootstrap;
+    },
+    set pendingRebootstrap(value) {
+      host.state.pendingRebootstrap = value;
     },
     get syncSeq() {
       return host.state.syncSeq;
@@ -606,6 +624,18 @@ export function buildPersistenceContext(
     set purgedBeforeSeq(value) {
       host.state.purgedBeforeSeq = value;
     },
+    get authzEpoch() {
+      return host.state.authzEpoch;
+    },
+    set authzEpoch(value) {
+      host.state.authzEpoch = value;
+    },
+    get cacheGeneration() {
+      return host.state.cacheGeneration;
+    },
+    set cacheGeneration(value) {
+      host.state.cacheGeneration = value;
+    },
     get rootFolderIds() {
       return host.state.rootFolderIds;
     },
@@ -630,6 +660,12 @@ export function buildPersistenceContext(
     },
     set bootstrapDone(value) {
       host.state.bootstrapDone = value;
+    },
+    get pendingRebootstrap() {
+      return host.state.pendingRebootstrap;
+    },
+    set pendingRebootstrap(value) {
+      host.state.pendingRebootstrap = value;
     },
     get hydratedScopeKey() {
       return host.state.hydratedScopeKey;

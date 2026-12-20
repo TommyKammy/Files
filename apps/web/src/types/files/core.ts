@@ -371,8 +371,10 @@ export interface BootstrapResponse {
   invitePolicy?: InvitePolicy;
   rootFolders: FolderSummary[];
   pinnedFolders: FolderSummary[];
+  rootNextCursor?: string | null;
   currentSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch?: string | null;
   tosStatus?: TosStatus | null;
 }
 
@@ -402,6 +404,7 @@ export interface SyncDeltaResponse {
   nextSeq: number;
   hasMore: boolean;
   changes: SyncDeltaItem[];
+  authzEpoch?: string | null;
 }
 
 export interface BreadcrumbItem {

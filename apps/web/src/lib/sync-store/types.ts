@@ -73,6 +73,7 @@ export interface SyncStoreSnapshot {
   tosStatus: TosStatus | null;
   syncSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch: string | null;
   bootstrapDone: boolean;
   revalidating: boolean;
   realtimeState: RealtimeConnectionState;
@@ -91,7 +92,8 @@ export interface SyncStoreDeps {
   fetchDelta?: (
     sinceSeq: number,
     limit?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authzEpoch?: string | null
   ) => Promise<SyncDeltaResponse>;
   fetchFolderChildren?: (
     folderId: string,
@@ -144,10 +146,13 @@ export interface SyncStoreMutableState {
   tosStatus: TosStatus | null;
   syncSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch: string | null;
+  cacheGeneration: number;
   rootFolderIds: string[];
   rootNextCursor: string | null;
   pinnedFolderIds: string[];
   bootstrapDone: boolean;
+  pendingRebootstrap: boolean;
   revalidatingCount: number;
   activeDirKey: string;
   activeDirectoryNotice: string | null;
@@ -194,7 +199,8 @@ export interface SyncStoreRuntimeFns {
   readonly fetchDeltaFn: (
     sinceSeq: number,
     limit?: number,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    authzEpoch?: string | null
   ) => Promise<SyncDeltaResponse>;
   readonly fetchFolderChildrenFn: (
     folderId: string,
@@ -241,10 +247,13 @@ export function createInitialSyncStoreState(): SyncStoreMutableState {
     tosStatus: null,
     syncSeq: 0,
     purgedBeforeSeq: 0,
+    authzEpoch: null,
+    cacheGeneration: 0,
     rootFolderIds: [],
     rootNextCursor: null,
     pinnedFolderIds: [],
     bootstrapDone: false,
+    pendingRebootstrap: false,
     revalidatingCount: 0,
     activeDirKey: ROOT_DIR_KEY,
     activeDirectoryNotice: null,

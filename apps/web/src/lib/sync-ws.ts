@@ -34,6 +34,7 @@ export interface WorkspaceRealtimeClientDeps {
   baseReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
   heartbeatIntervalMs?: number;
+  pollIntervalMs?: number;
   now?: () => number;
   random?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -47,6 +48,7 @@ export interface WorkspaceRealtimeClientDeps {
 const DEFAULT_BASE_RECONNECT_MS = 1000;
 const DEFAULT_MAX_RECONNECT_MS = 30_000;
 const DEFAULT_HEARTBEAT_MS = 25_000;
+const DEFAULT_POLL_INTERVAL_MS = 15_000;
 const WS_OPEN_READY_STATE = 1;
 const WS_CLOSED_SESSION_REVOKED = 4001;
 
@@ -170,6 +172,7 @@ export class WorkspaceRealtimeClient {
   private readonly baseReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
   private readonly heartbeatIntervalMs: number;
+  private readonly pollIntervalMs: number;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -182,6 +185,7 @@ export class WorkspaceRealtimeClient {
   private state: RealtimeConnectionState = 'disconnected';
   private started = false;
   private revokedPermanently = false;
+  private pollingOnly = false;
   private wasEverConnected = false;
   private reconnectAttempt = 0;
   private lastDeliveredSeq = 0;
@@ -190,6 +194,7 @@ export class WorkspaceRealtimeClient {
   private socket: RealtimeSocketLike | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private detachListeners: Array<() => void> = [];
 
   constructor(deps: WorkspaceRealtimeClientDeps) {
@@ -205,6 +210,7 @@ export class WorkspaceRealtimeClient {
     this.maxReconnectDelayMs =
       deps.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS;
     this.heartbeatIntervalMs = deps.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
+    this.pollIntervalMs = deps.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.now = deps.now ?? (() => Date.now());
     this.random = deps.random ?? (() => Math.random());
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -237,17 +243,21 @@ export class WorkspaceRealtimeClient {
     if (this.started && !this.revokedPermanently) return;
     this.started = true;
     this.revokedPermanently = false;
+    this.pollingOnly = false;
     this.reconnectAttempt = 0;
     this.lastDeliveredSeq = 0;
+    this.clearPollTimer();
     this.attachEnvironmentListeners();
     void this.connectNow();
   }
 
   stop(): void {
     this.started = false;
+    this.pollingOnly = false;
     this.generation += 1;
     this.clearReconnectTimer();
     this.clearHeartbeatTimer();
+    this.clearPollTimer();
     this.detachEnvironmentListeners();
     this.closeActiveSocket(1000, 'client_stop');
     this.setState('disconnected');
@@ -266,7 +276,7 @@ export class WorkspaceRealtimeClient {
       if (!this.started || this.revokedPermanently) return;
       if (this.getVisibilityState() !== 'visible') return;
       void this.onCatchup();
-      if (this.state === 'disconnected' && this.isOnline()) {
+      if (!this.pollingOnly && this.state === 'disconnected' && this.isOnline()) {
         this.clearReconnectTimer();
         this.reconnectAttempt = 0;
         void this.connectNow();
@@ -276,7 +286,7 @@ export class WorkspaceRealtimeClient {
     const handleOnline = () => {
       if (!this.started || this.revokedPermanently) return;
       void this.onCatchup();
-      if (this.state === 'disconnected') {
+      if (!this.pollingOnly && this.state === 'disconnected') {
         this.clearReconnectTimer();
         this.reconnectAttempt = 0;
         void this.connectNow();
@@ -308,6 +318,40 @@ export class WorkspaceRealtimeClient {
       this.clearTimer(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+  }
+
+  private clearPollTimer(): void {
+    if (this.pollTimer !== null) {
+      this.clearTimer(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  private schedulePoll(gen: number): void {
+    if (
+      !this.started ||
+      this.revokedPermanently ||
+      !this.pollingOnly ||
+      this.generation !== gen
+    ) {
+      return;
+    }
+    this.clearPollTimer();
+    this.pollTimer = this.setTimer(() => {
+      this.pollTimer = null;
+      if (
+        !this.started ||
+        this.revokedPermanently ||
+        !this.pollingOnly ||
+        this.generation !== gen
+      ) {
+        return;
+      }
+      if (this.isOnline() && this.getVisibilityState() === 'visible') {
+        void this.onCatchup();
+      }
+      this.schedulePoll(gen);
+    }, this.pollIntervalMs);
   }
 
   private scheduleHeartbeat(socket: RealtimeSocketLike, gen: number): void {
@@ -380,6 +424,12 @@ export class WorkspaceRealtimeClient {
         typeof err === 'object' && err !== null && 'status' in err
           ? (err as { status?: number }).status
           : undefined;
+      if (status === 501) {
+        this.pollingOnly = true;
+        this.setState('disconnected');
+        this.schedulePoll(gen);
+        return;
+      }
       if (status === 401 || status === 403) {
         this.revokedPermanently = true;
         this.setState('disconnected');

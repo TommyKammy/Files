@@ -106,6 +106,7 @@ export type SessionAuthResult =
   | {
       ok: true;
       user: OltpAuthUser;
+      displayName: string;
       sessionId: string;
     }
   | {
@@ -161,6 +162,7 @@ export async function authenticateSessionToken(
         'u.id',
         'u.tenant_id',
         'u.email',
+        'u.display_name',
         'u.role',
         'u.user_type',
         'u.status',
@@ -189,6 +191,7 @@ export async function authenticateSessionToken(
     return {
       ok: true,
       sessionId: row.session_id,
+      displayName: row.display_name,
       user: {
         id: row.id,
         tenantId: row.tenant_id,
@@ -664,5 +667,147 @@ export async function recordOidcFailureAudit(
       status: 'blocked',
       metadata: input.metadata,
     });
+  });
+}
+
+export interface DevAuthAccountDto {
+  id: string;
+  tenantId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+}
+
+const DEV_ROLE_ORDER: Record<UserRole, number> = {
+  sys_admin: 0,
+  sec_admin: 1,
+  member: 2,
+};
+
+/**
+ * Local-dev-only account listing. Callers MUST gate behind explicit
+ * `allowDevAuth` + `allowInsecureLocalCookies` + loopback request verification.
+ */
+export async function listDevAuthAccounts(
+  db: Kysely<OltpDatabase>,
+  tenantId: string
+): Promise<DevAuthAccountDto[]> {
+  return withTenantTransaction(db, tenantId, async (tx) => {
+    const rows = await tx
+      .selectFrom('users')
+      .select(['id', 'tenant_id', 'email', 'display_name', 'role'])
+      .where('tenant_id', '=', tenantId)
+      .where('user_type', '=', 'member')
+      .where('status', '=', 'active')
+      .execute();
+    return rows
+      .sort((a, b) => {
+        const rankDiff = (DEV_ROLE_ORDER[a.role] ?? 9) - (DEV_ROLE_ORDER[b.role] ?? 9);
+        if (rankDiff !== 0) return rankDiff;
+        return a.email.localeCompare(b.email);
+      })
+      .map((r) => ({
+        id: r.id,
+        tenantId: r.tenant_id,
+        email: r.email,
+        displayName: r.display_name,
+        role: r.role,
+      }));
+  });
+}
+
+/**
+ * Local-dev-only session issuance creating a real SHA-256 hashed PostgreSQL `sessions`
+ * row and atomic audit/outbox event. Never callable unless explicitly enabled on loopback.
+ */
+export async function createDevAuthSession(
+  db: Kysely<OltpDatabase>,
+  input: {
+    tenantId: string;
+    userId?: string;
+    role?: UserRole;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+    correlationId?: string;
+    sessionTtlSeconds?: number;
+  },
+  deps: AuthRepositoryDeps = {}
+): Promise<{
+  rawSessionToken: string;
+  sessionId: string;
+  expiresAt: Date;
+  user: OltpAuthUser;
+  displayName: string;
+} | null> {
+  const now = new Date();
+  const ttlSeconds = Math.min(
+    Math.max(Math.floor(input.sessionTtlSeconds ?? DEFAULT_SESSION_TTL_SECONDS), 300),
+    7 * 24 * 60 * 60
+  );
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000);
+  const rawSessionToken = generateRandomToken(32);
+  const tokenHash = await sha256Hex(rawSessionToken);
+
+  return withTenantTransaction(db, input.tenantId, async (tx) => {
+    let query = tx
+      .selectFrom('users')
+      .select(['id', 'tenant_id', 'email', 'display_name', 'role', 'user_type', 'status'])
+      .where('tenant_id', '=', input.tenantId)
+      .where('user_type', '=', 'member')
+      .where('status', '=', 'active');
+    if (input.userId) {
+      query = query.where('id', '=', input.userId);
+    } else if (input.role) {
+      query = query.where('role', '=', input.role);
+    } else {
+      return null;
+    }
+
+    const row = await query.orderBy('id', 'asc').executeTakeFirst();
+    if (!row) return null;
+
+    const sessionId = crypto.randomUUID();
+    await tx
+      .insertInto('sessions')
+      .values({
+        id: sessionId,
+        tenant_id: row.tenant_id,
+        user_id: row.id,
+        token_hash: tokenHash,
+        ip_address: input.ipAddress ?? null,
+        user_agent: input.userAgent ? input.userAgent.slice(0, 512) : null,
+        expires_at: expiresAt,
+      })
+      .execute();
+
+    await recordAuthAuditAndOutboxInTx(tx, deps, {
+      tenantId: row.tenant_id,
+      actorId: row.id,
+      actorEmail: row.email,
+      actorIp: input.ipAddress,
+      correlationId: input.correlationId,
+      action: 'auth.dev_login',
+      targetType: 'session',
+      targetId: sessionId,
+      status: 'allowed',
+      metadata: {
+        role: row.role,
+      },
+    });
+
+    return {
+      rawSessionToken,
+      sessionId,
+      expiresAt,
+      displayName: row.display_name,
+      user: {
+        id: row.id,
+        tenantId: row.tenant_id,
+        email: row.email,
+        role: row.role,
+        userType: row.user_type,
+        status: row.status,
+      },
+    };
   });
 }

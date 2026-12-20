@@ -63,6 +63,10 @@ const nextConfig: NextConfig = {
         source: '/wopi/:path*',
         destination: `${apiOrigin}/wopi/:path*`,
       },
+      {
+        source: '/v1/oltp/:path*',
+        destination: `${apiOrigin}/v1/oltp/:path*`,
+      },
     ];
   },
 };

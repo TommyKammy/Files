@@ -1395,6 +1395,7 @@ export async function commitSyncUpload(
     correlationId?: string;
     actorIp?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    requireDownloadCapability?: boolean;
   }
 ): Promise<{
   result: CommitSyncUploadResult;
@@ -1445,12 +1446,19 @@ export async function commitSyncUpload(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
   }
   const requiredCommitFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
+  const requireDownload = input.requireDownloadCapability !== false;
   if (
     folderAccess.accessMode !== 'full' ||
     !can(folderAccess.capabilities, requiredCommitFolderCap) ||
-    !can(folderAccess.capabilities, 'item.download')
+    (requireDownload && !can(folderAccess.capabilities, 'item.download'))
   ) {
-    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCommitFolderCap} and item.download capabilities revoked`);
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      requireDownload
+        ? `Forbidden: ${requiredCommitFolderCap} and item.download capabilities revoked`
+        : `Forbidden: ${requiredCommitFolderCap} capability revoked`
+    );
   }
 
   const chunksMap = session.uploaded_chunks_json ?? {};
@@ -1778,6 +1786,7 @@ export async function downloadSyncChunk(
     correlationId?: string;
     actorIp?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    requireDownloadCapability?: boolean;
   },
   boss?: PgBoss
 ): Promise<{

@@ -38,12 +38,16 @@ export function acceptTosVersion(version: number): Promise<
 export function fetchSyncDelta(
   sinceSeq: number,
   limit = 200,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  authzEpoch?: string | null
 ): Promise<SyncDeltaResponse> {
   const params = new URLSearchParams({
     sinceSeq: String(Math.max(0, Math.floor(sinceSeq))),
     limit: String(Math.min(Math.max(1, Math.floor(limit)), 200)),
   });
+  if (authzEpoch && authzEpoch.trim().length > 0) {
+    params.set('authzEpoch', authzEpoch.trim());
+  }
   return apiFetch<SyncDeltaResponse>(`/api/sync/delta?${params.toString()}`, { signal });
 }
 

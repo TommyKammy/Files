@@ -521,3 +521,75 @@ test('IntentPrefetcher.warmPdfPreviewRuntime only runs static chunk warm once an
   assert.equal(warmCalls, 1);
   assert.equal(folderLoads, 0);
 });
+
+test('WorkspaceRealtimeClient falls back to periodic polling on 501 without reconnecting WS or emitting security revocation', async () => {
+  const timers = new FakeTimerHub();
+  let ticketCalls = 0;
+  let socketCreated = false;
+  let catchupCalls = 0;
+  let visibility = 'visible';
+  let online = true;
+  const signals: SyncInvalidationSignal[] = [];
+
+  const client = new WorkspaceRealtimeClient({
+    requestTicket: async () => {
+      ticketCalls += 1;
+      const err = new Error('Not Implemented') as Error & { status?: number };
+      err.status = 501;
+      throw err;
+    },
+    createSocket: () => {
+      socketCreated = true;
+      throw new Error('Should not create socket on 501');
+    },
+    onSignal: (sig) => {
+      signals.push(sig);
+    },
+    onCatchup: () => {
+      catchupCalls += 1;
+    },
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    addWindowListener: () => () => {},
+    addDocumentListener: () => () => {},
+    getVisibilityState: () => visibility,
+    isOnline: () => online,
+  });
+
+  client.start();
+  await flushMicrotasks();
+
+  assert.equal(ticketCalls, 1);
+  assert.equal(socketCreated, false);
+  assert.equal(client.isRevoked(), false);
+  assert.equal(client.getState(), 'disconnected');
+  assert.equal(signals.length, 0);
+  assert.equal(catchupCalls, 0);
+  assert.equal(timers.pendingCount(), 1);
+
+  timers.advanceBy(15_000);
+  await flushMicrotasks();
+  assert.equal(ticketCalls, 1);
+  assert.equal(catchupCalls, 1);
+  assert.equal(timers.pendingCount(), 1);
+
+  visibility = 'hidden';
+  timers.advanceBy(15_000);
+  await flushMicrotasks();
+  assert.equal(catchupCalls, 1);
+
+  visibility = 'visible';
+  online = false;
+  timers.advanceBy(15_000);
+  await flushMicrotasks();
+  assert.equal(catchupCalls, 1);
+
+  online = true;
+  timers.advanceBy(15_000);
+  await flushMicrotasks();
+  assert.equal(catchupCalls, 2);
+  assert.equal(ticketCalls, 1);
+
+  client.stop();
+  assert.equal(timers.pendingCount(), 0);
+});

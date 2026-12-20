@@ -26,11 +26,14 @@ export interface PersistenceContext {
   policy: TenantPolicyRow | null;
   syncSeq: number;
   purgedBeforeSeq: number;
+  authzEpoch: string | null;
+  cacheGeneration: number;
   rootFolderIds: string[];
   rootNextCursor: string | null;
   pinnedFolderIds: string[];
   getOutboxItems: () => OutboxMutationRecord[];
   bootstrapDone: boolean;
+  pendingRebootstrap: boolean;
   hydratedScopeKey: string | null;
   activeDirectoryNotice: string | null;
   activeDirKey: string;
@@ -52,10 +55,13 @@ export function resetMemoryOnly(ctx: PersistenceContext): void {
   ctx.policy = null;
   ctx.syncSeq = 0;
   ctx.purgedBeforeSeq = 0;
+  ctx.authzEpoch = null;
+  ctx.cacheGeneration += 1;
   ctx.rootFolderIds = [];
   ctx.rootNextCursor = null;
   ctx.pinnedFolderIds = [];
   ctx.bootstrapDone = false;
+  ctx.pendingRebootstrap = false;
   ctx.hydratedScopeKey = null;
   ctx.activeDirectoryNotice = null;
 }
@@ -114,6 +120,7 @@ async function persistNow(ctx: PersistenceContext): Promise<void> {
     policy: ctx.policy,
     syncSeq: ctx.syncSeq,
     purgedBeforeSeq: ctx.purgedBeforeSeq,
+    authzEpoch: ctx.authzEpoch,
     rootFolderIds: ctx.rootFolderIds,
     rootNextCursor: ctx.rootNextCursor,
     pinnedFolderIds: ctx.pinnedFolderIds,

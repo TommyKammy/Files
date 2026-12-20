@@ -150,6 +150,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'classification_suggested':
     case 'jit_provision':
     case 'oidc_login':
+    case 'dev_login':
     case 'token_created':
     case 'user_created':
     case 'group_created':
@@ -161,6 +162,9 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'export':
     case 'exported':
     case 'download':
+    case 'downloaded':
+    case 'preview':
+    case 'previewed':
       return 'r';
     case 'update':
     case 'updated':

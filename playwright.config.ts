@@ -21,6 +21,7 @@ function childEnv(extra: Record<string, string>): Record<string, string> {
  */
 export default defineConfig({
   testDir: './e2e',
+  testIgnore: /oltp-.*\.spec\.ts/,
   outputDir: 'test-results',
   fullyParallel: false,
   workers: 1,

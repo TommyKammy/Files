@@ -1,0 +1,3870 @@
+import crypto from 'node:crypto';
+import type { Context, Hono } from 'hono';
+import { sql, type Kysely, type Transaction } from 'kysely';
+import type { PgBoss } from 'pg-boss';
+import { withTenantTransaction } from './db/connection.js';
+import type { OltpDatabase } from './db/types.js';
+import {
+  can,
+  isTenantAdmin,
+  type Capability,
+  type ClassificationLabel,
+  type ResourceRole,
+  type UserRole,
+} from './domain/capabilities.js';
+import {
+  LOCAL_DEV_SESSION_COOKIE,
+  SESSION_COOKIE,
+  getSessionCookieName,
+  shouldUseSecureHostCookie,
+  verifyCsrfOrigin,
+  type OidcConfig,
+} from './domain/oidc.js';
+import {
+  enqueueOutboxEvent,
+  recordAuditLog,
+  type AuditScopeSnapshot,
+  type OutboxCapacityPolicy,
+} from './outbox/outbox-service.js';
+import {
+  authenticateSessionToken,
+  createDevAuthSession,
+  listDevAuthAccounts,
+} from './repositories/auth-session-repository.js';
+import {
+  decodeKeysetCursor,
+  listAndSearchAuthorizedFiles,
+  listAuthorizedFolders,
+  resolveAuthzEpoch,
+  resolveTargetAccess,
+  StaleCursorError,
+  type AuthorizedFileItem,
+  type AuthorizedFolderItem,
+  type DirectorySortBy,
+  type DirectorySortDir,
+  type KeysetCursor,
+  type OltpAuthUser,
+} from './repositories/authorization-repository.js';
+import { issueDeliveryTicket } from './repositories/delivery-repository.js';
+import { carryForwardFileObjectMappingInTx } from './repositories/draflow-governance-repository.js';
+import {
+  createFolder,
+  lockTenantFolderHierarchy,
+  moveFolderSubtree,
+  OltpDomainError,
+} from './repositories/folder-repository.js';
+import {
+  createScimToken,
+  listScimTokens,
+  revokeScimToken,
+  rotateScimToken,
+} from './repositories/scim-repository.js';
+import type { SyncObjectStore } from './repositories/sync-object-store.js';
+import {
+  cleanupExpiredSyncUploadSessions,
+  commitSyncUpload,
+  lockTenantSyncFeed,
+  MAX_SYNC_CHUNK_BYTES,
+  type SyncContentInspector,
+} from './repositories/sync-repository.js';
+
+const MAX_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
+const DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
+const SINGLE_UPLOAD_SESSION_TTL_MS = 60 * 60 * 1000;
+const DIR_CURSOR_PREFIX = 'dir1:';
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
+  'unset',
+  'confidential',
+  'internal',
+  'public',
+]);
+const CLASSIFICATION_RANK: Record<ClassificationLabel, number> = {
+  unset: 0,
+  public: 1,
+  internal: 2,
+  confidential: 3,
+};
+
+const SYS_ADMIN_CAPABILITIES = [
+  'admin.insights.read',
+  'admin.users.read',
+  'admin.users.suspend',
+  'admin.users.manage',
+  'admin.guests.manage',
+  'admin.groups.manage',
+  'admin.content.unlock',
+  'admin.root_folders.read',
+  'admin.permissions.audit',
+  'admin.trash.manage',
+  'admin.links.revoke',
+  'admin.reports.run',
+  'admin.audit.read',
+  'admin.policies.read',
+  'admin.policies.edit',
+] as const;
+
+const SEC_ADMIN_CAPABILITIES = [
+  'admin.insights.read',
+  'admin.users.read',
+  'admin.users.suspend',
+  'admin.root_folders.read',
+  'admin.permissions.audit',
+  'admin.links.revoke',
+  'admin.reports.run',
+  'admin.audit.read',
+  'admin.policies.read',
+] as const;
+
+export interface WebBffDeps {
+  db: Kysely<OltpDatabase>;
+  boss?: PgBoss;
+  oidc?: OidcConfig;
+  allowDevAuth?: boolean;
+  devAuthTenantId?: string;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  syncObjectStore?: SyncObjectStore;
+  syncContentInspector?: SyncContentInspector;
+  dataPlane?: {
+    gatewayBaseUrl: string;
+    ticketSecret: string;
+    internalToken: string;
+    ticketTtlSeconds?: number;
+  };
+  readSessionCookie: (c: {
+    req: { header: (k: string) => string | undefined; url: string };
+  }) => string | undefined;
+  formatCookie: (
+    name: string,
+    value: string,
+    opts: { maxAge: number; secure: boolean }
+  ) => string;
+}
+
+export interface WebAuthUserDto {
+  id: string;
+  tenantId: string;
+  email: string;
+  displayName: string;
+  role: UserRole;
+  ipAddress: string;
+  userType: 'member' | 'guest';
+  externalOrg: null;
+  expiresAt: null;
+  sessionId: string | null;
+  adminCapabilities?: string[];
+  adminScope: null;
+}
+
+interface WebSessionContext {
+  user: OltpAuthUser;
+  displayName: string;
+  sessionId: string;
+  ipAddress: string;
+}
+
+const VALID_DIRECTORY_SORT_BY = new Set<DirectorySortBy>([
+  'name',
+  'updated_at',
+  'size_bytes',
+  'classification',
+]);
+const VALID_DIRECTORY_SORT_DIR = new Set<DirectorySortDir>(['asc', 'desc']);
+
+function parseDirectorySort(
+  rawBy: string | undefined,
+  rawDir: string | undefined
+): { sortBy: DirectorySortBy; sortDir: DirectorySortDir } {
+  const sortBy =
+    rawBy && VALID_DIRECTORY_SORT_BY.has(rawBy as DirectorySortBy)
+      ? (rawBy as DirectorySortBy)
+      : 'name';
+  const sortDir =
+    rawDir && VALID_DIRECTORY_SORT_DIR.has(rawDir as DirectorySortDir)
+      ? (rawDir as DirectorySortDir)
+      : 'asc';
+  return { sortBy, sortDir };
+}
+
+interface DirPaginationCursor {
+  phase: 'folders' | 'files';
+  cursor: string | null;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
+}
+
+function encodeDirCursor(value: DirPaginationCursor): string {
+  return `${DIR_CURSOR_PREFIX}${Buffer.from(JSON.stringify(value), 'utf8').toString('base64url')}`;
+}
+
+function decodeDirCursor(raw: string | undefined): {
+  ok: true;
+  phase: 'folders' | 'files';
+  innerCursor: KeysetCursor | null;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
+} | {
+  ok: false;
+} {
+  if (!raw) {
+    return { ok: true, phase: 'folders', innerCursor: null };
+  }
+  if (raw.startsWith(DIR_CURSOR_PREFIX)) {
+    try {
+      const parsed = JSON.parse(
+        Buffer.from(raw.slice(DIR_CURSOR_PREFIX.length), 'base64url').toString('utf8')
+      ) as { phase?: unknown; cursor?: unknown; sortBy?: unknown; sortDir?: unknown };
+      if (parsed.phase !== 'folders' && parsed.phase !== 'files') {
+        return { ok: false };
+      }
+      if (
+        parsed.sortBy !== undefined &&
+        (typeof parsed.sortBy !== 'string' ||
+          !VALID_DIRECTORY_SORT_BY.has(parsed.sortBy as DirectorySortBy))
+      ) {
+        return { ok: false };
+      }
+      if (
+        parsed.sortDir !== undefined &&
+        (typeof parsed.sortDir !== 'string' ||
+          !VALID_DIRECTORY_SORT_DIR.has(parsed.sortDir as DirectorySortDir))
+      ) {
+        return { ok: false };
+      }
+      const sortBy = parsed.sortBy as DirectorySortBy | undefined;
+      const sortDir = parsed.sortDir as DirectorySortDir | undefined;
+      if (parsed.cursor === null || parsed.cursor === undefined) {
+        return { ok: true, phase: parsed.phase, innerCursor: null, sortBy, sortDir };
+      }
+      if (typeof parsed.cursor !== 'string') {
+        return { ok: false };
+      }
+      const inner = decodeKeysetCursor(parsed.cursor);
+      if (!inner) return { ok: false };
+      return {
+        ok: true,
+        phase: parsed.phase,
+        innerCursor: inner,
+        sortBy: sortBy ?? inner.sortBy,
+        sortDir: sortDir ?? inner.sortDir,
+      };
+    } catch {
+      return { ok: false };
+    }
+  }
+  const legacy = decodeKeysetCursor(raw);
+  if (!legacy) return { ok: false };
+  return {
+    ok: true,
+    phase: 'folders',
+    innerCursor: legacy,
+    sortBy: legacy.sortBy,
+    sortDir: legacy.sortDir,
+  };
+}
+
+function parseOptionalExpectedVersion(raw: unknown): {
+  ok: true;
+  value?: number;
+} | {
+  ok: false;
+} {
+  if (raw === undefined || raw === null || raw === '') {
+    return { ok: true, value: undefined };
+  }
+  const num =
+    typeof raw === 'number'
+      ? raw
+      : typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw.trim())
+        ? Number.parseInt(raw.trim(), 10)
+        : Number.NaN;
+  if (!Number.isSafeInteger(num) || num < 1) {
+    return { ok: false };
+  }
+  return { ok: true, value: num };
+}
+
+export function resolveAdminCapabilities(user: OltpAuthUser): string[] | undefined {
+  if (!isTenantAdmin(user)) return undefined;
+  return user.role === 'sys_admin'
+    ? [...SYS_ADMIN_CAPABILITIES]
+    : [...SEC_ADMIN_CAPABILITIES];
+}
+
+export function toWebAuthUser(
+  user: OltpAuthUser,
+  meta: { displayName: string; sessionId: string | null; ipAddress: string }
+): WebAuthUserDto {
+  const adminCapabilities = resolveAdminCapabilities(user);
+  return {
+    id: user.id,
+    tenantId: user.tenantId,
+    email: user.email,
+    displayName: meta.displayName,
+    role: user.role,
+    ipAddress: meta.ipAddress,
+    userType: user.userType,
+    externalOrg: null,
+    expiresAt: null,
+    sessionId: meta.sessionId,
+    ...(adminCapabilities ? { adminCapabilities } : {}),
+    adminScope: null,
+  };
+}
+
+function getClientIp(req: { header: (k: string) => string | undefined }): string {
+  return req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1';
+}
+
+function isLoopbackRequestUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function validateSafeItemName(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 255 ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    CONTROL_CHAR_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function extractExtension(fileName: string): string | null {
+  const dot = fileName.lastIndexOf('.');
+  if (dot <= 0 || dot === fileName.length - 1) return null;
+  return fileName.slice(dot + 1).toLowerCase().slice(0, 32);
+}
+
+function formatContentDisposition(
+  disposition: 'inline' | 'attachment',
+  fileName: string
+): string {
+  const asciiFallback = fileName
+    .replace(/[\r\n"]/g, '_')
+    .replace(/[^\x20-\x7e]/g, '_');
+  const utf8Encoded = encodeURIComponent(fileName).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+}
+
+function toFolderSummary(
+  row: AuthorizedFolderItem,
+  updatedAtIso: string
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    parent_id: row.parentId,
+    name: row.name,
+    classification: row.classification,
+    is_pinned: row.isPinned ? 1 : 0,
+    version: Number(row.version),
+    updated_at: updatedAtIso,
+    effectiveRole: row.effectiveRole ?? undefined,
+    capabilities: row.capabilities,
+    accessMode: row.accessMode,
+  };
+}
+
+function toFileItem(
+  row: {
+    id: string;
+    folder_id: string | null;
+    name: string;
+    extension: string | null;
+    mime_type: string;
+    size_bytes: string;
+    version: string;
+    classification: ClassificationLabel;
+    updated_at: Date;
+    upload_state?: 'pending' | 'active' | 'failed';
+  },
+  access?: { effectiveRole: ResourceRole | null; capabilities: Capability[] }
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    folder_id: row.folder_id,
+    name: row.name,
+    extension: row.extension,
+    mime_type: row.mime_type,
+    size_bytes: Number(row.size_bytes),
+    current_version_num: Number(row.version),
+    meta_version: Number(row.version),
+    classification: row.classification,
+    ai_suggested_label: null,
+    ai_confidence: null,
+    ai_reason: null,
+    updated_at: row.updated_at.toISOString(),
+    ...(row.upload_state ? { upload_state: row.upload_state } : {}),
+    ...(access?.effectiveRole ? { effectiveRole: access.effectiveRole } : {}),
+    ...(access?.capabilities ? { capabilities: access.capabilities } : {}),
+  };
+}
+
+function authorizedFileToItem(
+  row: AuthorizedFileItem,
+  meta?: { version: string; updatedAt: Date }
+): Record<string, unknown> {
+  return {
+    id: row.id,
+    folder_id: row.folderId,
+    name: row.name,
+    extension: row.extension,
+    mime_type: row.mimeType,
+    size_bytes: Number(row.sizeBytes),
+    current_version_num: Number(meta?.version ?? '1'),
+    meta_version: Number(meta?.version ?? '1'),
+    classification: row.classification,
+    ai_suggested_label: null,
+    ai_confidence: null,
+    ai_reason: null,
+    updated_at: (meta?.updatedAt ?? new Date()).toISOString(),
+    effectiveRole: row.effectiveRole,
+    capabilities: row.capabilities,
+  };
+}
+
+function toTenantPolicyDto(
+  row: {
+    tenant_id: string;
+    advanced_roles_enabled: boolean;
+    enforce_company_only_links: boolean;
+    require_watermark_confidential: boolean;
+    max_link_expiration_days: number;
+    trash_retention_days: number;
+    version: string;
+    updated_by: string | null;
+    updated_at: Date;
+    sso_require_login: boolean;
+    sso_allowed_domains: string[];
+    ai_classification_mode: 'disabled' | 'metadata_only' | 'content_excerpt';
+  } | null
+): Record<string, unknown> | null {
+  if (!row) return null;
+  return {
+    tenant_id: row.tenant_id,
+    advanced_roles_enabled: row.advanced_roles_enabled ? 1 : 0,
+    enforce_company_only_links: row.enforce_company_only_links ? 1 : 0,
+    require_watermark_confidential: row.require_watermark_confidential ? 1 : 0,
+    max_link_expiration_days: row.max_link_expiration_days,
+    trash_retention_days: row.trash_retention_days,
+    sso_require_login: row.sso_require_login ? 1 : 0,
+    sso_allowed_domains: row.sso_allowed_domains,
+    ai_classification_mode: row.ai_classification_mode,
+    version: Number(row.version),
+    updated_by: row.updated_by,
+    updated_at: row.updated_at.toISOString(),
+  };
+}
+
+async function isFileQuarantinedInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string
+): Promise<boolean> {
+  const row = await tx
+    .selectFrom('file_tags')
+    .select('tag')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('tag', '=', 'quarantined')
+    .executeTakeFirst();
+  return Boolean(row);
+}
+
+async function recordWebBffAuditAndOutboxInTx(
+  tx: Transaction<OltpDatabase>,
+  deps: WebBffDeps,
+  input: {
+    tenantId: string;
+    actorId: string;
+    actorEmail: string;
+    actorIp: string;
+    correlationId: string;
+    action: string;
+    targetType: 'folder' | 'file';
+    targetId: string;
+    classification?: ClassificationLabel;
+    status: 'allowed' | 'blocked' | 'failed';
+    metadata: Record<string, unknown>;
+  }
+): Promise<void> {
+  const operationId = `web-${crypto.randomUUID()}`;
+  const scope: AuditScopeSnapshot = {
+    tenantId: input.tenantId,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    actorId: input.actorId,
+    ...(input.classification ? { classification: input.classification } : {}),
+    capturedAt: new Date().toISOString(),
+  };
+  await recordAuditLog(tx, {
+    tenantId: input.tenantId,
+    operationId,
+    actorId: input.actorId,
+    actorEmail: input.actorEmail,
+    actorIp: input.actorIp,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    status: input.status,
+    correlationId: input.correlationId,
+    scopeSnapshot: scope,
+    metadata: input.metadata,
+  });
+  await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: input.tenantId,
+      operationId,
+      sink: 'retraced',
+      eventType: input.action,
+      scopeSnapshot: scope,
+      payload: {
+        operationId,
+        action: input.action,
+        status: input.status,
+        targetType: input.targetType,
+        targetId: input.targetId,
+        actorId: input.actorId,
+        ...input.metadata,
+      },
+    },
+    deps.boss,
+    { capacityPolicy: deps.auditCapacityPolicy }
+  );
+}
+
+async function loadFolderUpdatedAtMap(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderIds: string[]
+): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  if (folderIds.length === 0) return map;
+  const rows = await tx
+    .selectFrom('folders')
+    .select(['id', 'updated_at'])
+    .where('tenant_id', '=', tenantId)
+    .where('id', 'in', folderIds)
+    .execute();
+  for (const r of rows) {
+    map.set(r.id, r.updated_at.toISOString());
+  }
+  return map;
+}
+
+async function loadFileItemsForAuthorizedList(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  items: AuthorizedFileItem[]
+): Promise<Array<Record<string, unknown>>> {
+  const fileMetaMap = new Map<string, { version: string; updatedAt: Date }>();
+  if (items.length > 0) {
+    const metaRows = await tx
+      .selectFrom('files')
+      .select(['id', 'version', 'updated_at'])
+      .where('tenant_id', '=', tenantId)
+      .where(
+        'id',
+        'in',
+        items.map((f) => f.id)
+      )
+      .execute();
+    for (const m of metaRows) {
+      fileMetaMap.set(m.id, { version: m.version, updatedAt: m.updated_at });
+    }
+  }
+  return items.map((f) => authorizedFileToItem(f, fileMetaMap.get(f.id)));
+}
+
+async function loadFolderBreadcrumbs(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  folderId: string
+): Promise<Array<Record<string, unknown>>> {
+  const ancestorRows = await tx
+    .selectFrom('folder_closures as fc')
+    .innerJoin('folders as f', (join) =>
+      join
+        .onRef('f.tenant_id', '=', 'fc.tenant_id')
+        .onRef('f.id', '=', 'fc.ancestor_id')
+    )
+    .select(['f.id', 'f.name', 'f.classification', 'f.depth'])
+    .where('fc.tenant_id', '=', user.tenantId)
+    .where('fc.descendant_id', '=', folderId)
+    .where('f.deleted_at', 'is', null)
+    .orderBy('f.depth', 'asc')
+    .execute();
+
+  const breadcrumbs: Array<Record<string, unknown>> = [];
+  for (const row of ancestorRows) {
+    const access = await resolveTargetAccess(tx, user, 'folder', row.id);
+    if (!access || !access.exists || access.deletedAt !== null || !access.accessMode) {
+      continue;
+    }
+    breadcrumbs.push({
+      id: row.id,
+      name: row.name,
+      classification: row.classification,
+      depth: row.depth,
+      accessMode: access.accessMode,
+      effectiveRole: access.effectiveRole,
+      capabilities: access.capabilities,
+    });
+  }
+  return breadcrumbs;
+}
+
+async function projectSyncDeltaEventForWeb(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  row: {
+    seq: string;
+    entity_type: 'folder' | 'file' | 'permission' | 'user';
+    entity_id: string;
+    folder_id: string | null;
+    action: string;
+    payload_json: Record<string, unknown> | null;
+    created_at: Date;
+  }
+): Promise<Record<string, unknown> | null> {
+  const p = row.payload_json ?? {};
+  const createdAtIso = row.created_at.toISOString();
+  let action = row.action;
+  let payload: Record<string, unknown> = { ...p };
+
+  if (row.entity_type === 'folder') {
+    if (row.action === 'folder.created' || row.action === 'folder.create') {
+      action = 'folder.create';
+      const folderRow = await tx
+        .selectFrom('folders')
+        .select([
+          'id',
+          'parent_id',
+          'name',
+          'classification',
+          'is_pinned',
+          'version',
+          'updated_at',
+          'deleted_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', row.entity_id)
+        .executeTakeFirst();
+      if (folderRow && folderRow.deleted_at === null) {
+        const access = await resolveTargetAccess(tx, user, 'folder', folderRow.id);
+        if (access && access.exists && access.deletedAt === null && access.accessMode) {
+          payload = {
+            folder: {
+              id: folderRow.id,
+              parent_id: folderRow.parent_id,
+              name: folderRow.name,
+              classification: folderRow.classification,
+              is_pinned: folderRow.is_pinned ? 1 : 0,
+              version: Number(folderRow.version),
+              updated_at: folderRow.updated_at.toISOString(),
+              effectiveRole: access.effectiveRole ?? undefined,
+              capabilities: access.capabilities,
+              accessMode: access.accessMode,
+            },
+          };
+        }
+      }
+    } else if (row.action === 'folder.updated' || row.action === 'folder.update') {
+      action = 'folder.update';
+      payload = {
+        ...p,
+        ...(typeof p.isPinned === 'boolean' ? { isPinned: p.isPinned ? 1 : 0 } : {}),
+        ...(p.version !== undefined ? { version: Number(p.version) } : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
+    } else if (row.action === 'folder.moved' || row.action === 'folder.move') {
+      action = 'folder.move';
+      payload = {
+        fromParentId: p.fromParentId ?? null,
+        toParentId: p.toParentId ?? p.targetParentId ?? row.folder_id,
+        ...(typeof p.name === 'string' ? { name: p.name } : {}),
+        ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
+        ...(p.version !== undefined ? { version: Number(p.version) } : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
+    } else if (row.action === 'folder.deleted' || row.action === 'folder.soft_delete') {
+      action = 'folder.soft_delete';
+      payload = {};
+    }
+  } else if (row.entity_type === 'file') {
+    if (row.action === 'file.synced') {
+      const fileRow = await tx
+        .selectFrom('files')
+        .select([
+          'id',
+          'folder_id',
+          'name',
+          'extension',
+          'mime_type',
+          'size_bytes',
+          'version',
+          'classification',
+          'updated_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', row.entity_id)
+        .executeTakeFirst();
+      const versionNum = Number(fileRow?.version ?? p.version ?? 1);
+      if (versionNum <= 1) {
+        action = 'file.upload_complete';
+        payload = {
+          folderId: fileRow?.folder_id ?? row.folder_id,
+          name: fileRow?.name ?? p.name ?? 'untitled',
+          extension: fileRow?.extension ?? null,
+          mimeType: fileRow?.mime_type ?? null,
+          sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
+          currentVersionNum: versionNum,
+          metaVersion: versionNum,
+          classification: fileRow?.classification ?? p.classification ?? 'unset',
+          updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
+        };
+      } else {
+        action = 'file.version_finalized';
+        payload = {
+          folderId: fileRow?.folder_id ?? row.folder_id,
+          sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
+          mimeType: fileRow?.mime_type ?? null,
+          currentVersionNum: versionNum,
+          metaVersion: versionNum,
+          updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
+        };
+      }
+    } else if (row.action === 'file.updated' || row.action === 'file.update') {
+      action = 'file.update';
+      payload = {
+        folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
+        ...(typeof p.name === 'string' ? { name: p.name } : {}),
+        ...(p.extension !== undefined ? { extension: p.extension } : {}),
+        ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
+        ...(p.metaVersion !== undefined ? { metaVersion: Number(p.metaVersion) } : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
+    } else if (row.action === 'file.deleted' || row.action === 'file.soft_delete') {
+      action = 'file.soft_delete';
+      payload = {};
+    }
+  }
+
+  return {
+    seq: Number(row.seq),
+    entityType: row.entity_type,
+    entityId: row.entity_id,
+    folderId: row.folder_id,
+    targetUserId: row.entity_type === 'user' ? row.entity_id : null,
+    action,
+    payload,
+    createdAt: createdAtIso,
+  };
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function hexEqualConstantTime(a: string, b: string): boolean {
+  const ba = Buffer.from(a.toLowerCase(), 'utf8');
+  const bb = Buffer.from(b.toLowerCase(), 'utf8');
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+
+/**
+ * Mounts same-origin `apps/web` BFF routes backed directly by PostgreSQL (`FORCE RLS`),
+ * Closure Table authorization, server sessions, and atomic audit/outbox writes.
+ */
+export function registerWebBffRoutes(
+  app: Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+  deps: WebBffDeps
+): void {
+  const {
+    db,
+    boss,
+    oidc,
+    auditCapacityPolicy,
+    syncObjectStore,
+    syncContentInspector,
+    dataPlane,
+  } = deps;
+
+  const isDevAuthAllowed = (reqUrl: string): boolean =>
+    Boolean(
+      deps.allowDevAuth &&
+        oidc?.allowInsecureLocalCookies &&
+        deps.devAuthTenantId &&
+        isLoopbackRequestUrl(reqUrl)
+    );
+
+  const requireWebSession = async (
+    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>
+  ): Promise<
+    { ok: true; session: WebSessionContext } | { ok: false; response: Response }
+  > => {
+    c.header('Cache-Control', 'private, no-store');
+    const csrf = verifyCsrfOrigin({
+      method: c.req.method,
+      origin: c.req.header('origin'),
+      expectedOrigin: oidc?.appOrigin,
+      allowLoopbackAliases: Boolean(oidc?.allowInsecureLocalCookies),
+    });
+    if (!csrf.ok) {
+      return {
+        ok: false,
+        response: c.json({ error: csrf.error, code: csrf.code }, csrf.status),
+      };
+    }
+
+    const rawToken = deps.readSessionCookie(c);
+    if (!rawToken) {
+      return {
+        ok: false,
+        response: c.json({ error: 'Authentication required', code: 'UNAUTHORIZED' }, 401),
+      };
+    }
+    const authRes = await authenticateSessionToken(db, rawToken);
+    if (!authRes.ok) {
+      return {
+        ok: false,
+        response: c.json({ error: authRes.message, code: authRes.code }, authRes.status),
+      };
+    }
+    return {
+      ok: true,
+      session: {
+        user: authRes.user,
+        displayName: authRes.displayName,
+        sessionId: authRes.sessionId,
+        ipAddress: getClientIp(c.req),
+      },
+    };
+  };
+
+  // -------------------------------------------------------------------------
+  // Health & Local-Dev-Only Auth (fail-closed outside loopback dev opt-in)
+  // -------------------------------------------------------------------------
+  app.get('/api/health', async (c) => {
+    try {
+      await sql`SELECT 1`.execute(db);
+      return c.json({
+        status: 'ok',
+        profile: 'enterprise_oltp',
+      });
+    } catch {
+      return c.json({ status: 'unhealthy', code: 'DB_UNAVAILABLE' }, 503);
+    }
+  });
+
+  app.get('/auth/dev-accounts', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    if (!isDevAuthAllowed(c.req.url) || !deps.devAuthTenantId) {
+      return c.json({ enabled: false, accounts: [] }, 200);
+    }
+    const accounts = await listDevAuthAccounts(db, deps.devAuthTenantId);
+    return c.json({
+      enabled: accounts.length > 0,
+      tenantId: deps.devAuthTenantId,
+      accounts,
+    });
+  });
+
+  app.post('/auth/dev-login', async (c) => {
+    const headers = new Headers({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+    });
+    if (!isDevAuthAllowed(c.req.url) || !deps.devAuthTenantId) {
+      return new Response(
+        JSON.stringify({ error: 'Dev auth is disabled', code: 'DEV_AUTH_DISABLED' }),
+        { status: 403, headers }
+      );
+    }
+    const csrf = verifyCsrfOrigin({
+      method: c.req.method,
+      origin: c.req.header('origin'),
+      expectedOrigin: oidc?.appOrigin,
+      allowLoopbackAliases: Boolean(oidc?.allowInsecureLocalCookies),
+    });
+    if (!csrf.ok) {
+      return new Response(JSON.stringify({ error: csrf.error, code: csrf.code }), {
+        status: csrf.status,
+        headers,
+      });
+    }
+
+    const body = (await c.req.json().catch(() => null)) as {
+      userId?: unknown;
+      role?: unknown;
+    } | null;
+    const userId =
+      typeof body?.userId === 'string' && body.userId.trim().length > 0
+        ? body.userId.trim()
+        : undefined;
+    const role =
+      body?.role === 'sys_admin' || body?.role === 'sec_admin' || body?.role === 'member'
+        ? body.role
+        : undefined;
+    if (!userId && !role) {
+      return new Response(
+        JSON.stringify({ error: 'userId or role is required', code: 'INVALID_REQUEST' }),
+        { status: 400, headers }
+      );
+    }
+
+    const ipAddress = getClientIp(c.req);
+    const issued = await createDevAuthSession(
+      db,
+      {
+        tenantId: deps.devAuthTenantId,
+        userId,
+        role,
+        ipAddress,
+        userAgent: c.req.header('user-agent') ?? null,
+        correlationId: c.get('correlationId'),
+        sessionTtlSeconds: oidc?.sessionTtlSeconds,
+      },
+      { boss, auditCapacityPolicy }
+    );
+    if (!issued) {
+      return new Response(
+        JSON.stringify({ error: 'Dev account not found', code: 'NOT_FOUND' }),
+        { status: 404, headers }
+      );
+    }
+
+    const secure = shouldUseSecureHostCookie(c.req.url, oidc?.allowInsecureLocalCookies);
+    const cookieName = getSessionCookieName(c.req.url, oidc?.allowInsecureLocalCookies);
+    const otherCookie =
+      cookieName === SESSION_COOKIE ? LOCAL_DEV_SESSION_COOKIE : SESSION_COOKIE;
+    headers.append(
+      'Set-Cookie',
+      deps.formatCookie(cookieName, issued.rawSessionToken, {
+        maxAge: Math.max(0, Math.floor((issued.expiresAt.getTime() - Date.now()) / 1000)),
+        secure,
+      })
+    );
+    headers.append(
+      'Set-Cookie',
+      deps.formatCookie(otherCookie, '', {
+        maxAge: 0,
+        secure: otherCookie.startsWith('__Host-') || secure,
+      })
+    );
+
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        user: toWebAuthUser(issued.user, {
+          displayName: issued.displayName,
+          sessionId: issued.sessionId,
+          ipAddress,
+        }),
+      }),
+      { status: 200, headers }
+    );
+  });
+
+  app.get('/api/auth/tos', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({
+      policy: {
+        version: 0,
+        title: '',
+        bodyMarkdown: '',
+        requireAcceptance: false,
+        updatedAt: null,
+      },
+      acceptedVersion: 0,
+      requiresAcceptance: false,
+    });
+  });
+
+  // -------------------------------------------------------------------------
+  // Sync Bootstrap / Delta / WS Ticket (polling fallback via 501)
+  // -------------------------------------------------------------------------
+  app.get('/api/sync/bootstrap', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, displayName, sessionId, ipAddress } = auth.session;
+
+    const payload = await withTenantTransaction(
+      db,
+      user.tenantId,
+      async (tx) => {
+        const policyRow = await tx
+        .selectFrom('tenant_policies')
+        .select([
+          'tenant_id',
+          'advanced_roles_enabled',
+          'enforce_company_only_links',
+          'require_watermark_confidential',
+          'max_link_expiration_days',
+          'trash_retention_days',
+          'version',
+          'updated_by',
+          'updated_at',
+          'sso_require_login',
+          'sso_allowed_domains',
+          'ai_classification_mode',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .executeTakeFirst();
+
+      const allRootItems: AuthorizedFolderItem[] = [];
+      let rootCursor: KeysetCursor | null = null;
+      let rootNextCursor: string | null = null;
+      const maxRootPages = 50;
+      for (let pageIdx = 0; pageIdx < maxRootPages; pageIdx += 1) {
+        const rootsPage = await listAuthorizedFolders(tx, user, {
+          parentId: null,
+          limit: 200,
+          cursor: rootCursor,
+        });
+        allRootItems.push(...rootsPage.items);
+        rootNextCursor = rootsPage.nextCursor;
+        if (rootsPage.nextCursor === null || rootsPage.items.length === 0) {
+          rootNextCursor = null;
+          break;
+        }
+        const decodedNext = decodeKeysetCursor(rootsPage.nextCursor);
+        if (!decodedNext) {
+          rootNextCursor = null;
+          break;
+        }
+        rootCursor = decodedNext;
+      }
+      const allPinnedRows = await tx
+        .selectFrom('folders')
+        .select([
+          'id',
+          'parent_id',
+          'name',
+          'classification',
+          'is_pinned',
+          'version',
+          'updated_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('is_pinned', '=', true)
+        .where('deleted_at', 'is', null)
+        .orderBy('name', 'asc')
+        .orderBy('id', 'asc')
+        .execute();
+      const updatedMap = new Map<string, string>();
+      const rootIds = allRootItems.map((f) => f.id);
+      for (let i = 0; i < rootIds.length; i += 500) {
+        const chunkMap = await loadFolderUpdatedAtMap(
+          tx,
+          user.tenantId,
+          rootIds.slice(i, i + 500)
+        );
+        for (const [k, v] of chunkMap) updatedMap.set(k, v);
+      }
+      const rootFolders = allRootItems.map((f) =>
+        toFolderSummary(f, updatedMap.get(f.id) ?? new Date().toISOString())
+      );
+      const pinnedFolders: Array<Record<string, unknown>> = [];
+      for (const r of allPinnedRows) {
+        const access = await resolveTargetAccess(tx, user, 'folder', r.id);
+        if (
+          !access ||
+          !access.exists ||
+          access.deletedAt !== null ||
+          access.accessMode !== 'full'
+        ) {
+          continue;
+        }
+        pinnedFolders.push({
+          id: r.id,
+          parent_id: r.parent_id,
+          name: r.name,
+          classification: r.classification,
+          is_pinned: r.is_pinned ? 1 : 0,
+          version: Number(r.version),
+          updated_at: r.updated_at.toISOString(),
+          effectiveRole: access.effectiveRole ?? undefined,
+          capabilities: access.capabilities,
+          accessMode: access.accessMode,
+        });
+      }
+
+      const seqRow = await sql<{ max_seq: string }>`
+        SELECT COALESCE(MAX(seq), 0)::text AS max_seq
+          FROM sync_changes
+         WHERE tenant_id = ${user.tenantId}
+      `.execute(tx);
+      const horizonRow = await tx
+        .selectFrom('tenant_sync_horizons')
+        .select('purged_before_seq')
+        .where('tenant_id', '=', user.tenantId)
+        .executeTakeFirst();
+      const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+
+      return {
+        user: toWebAuthUser(user, { displayName, sessionId, ipAddress }),
+        policy: toTenantPolicyDto(policyRow ?? null),
+        folderStructureMode: 'open',
+        permissionInheritanceMode: 'additive',
+        invitePolicy: 'editors',
+        rootFolders,
+        pinnedFolders,
+        rootNextCursor,
+        currentSeq: Number(seqRow.rows[0]?.max_seq ?? '0'),
+        purgedBeforeSeq: Number(horizonRow?.purged_before_seq ?? '0'),
+        authzEpoch,
+        tosStatus: null,
+      };
+    },
+    { isolationLevel: 'repeatable read' }
+    );
+
+    return c.json(payload, 200);
+  });
+
+  app.get('/api/sync/delta', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const sinceRaw = c.req.query('sinceSeq') ?? '0';
+    const sinceSeq = Number.parseInt(sinceRaw, 10);
+    if (!Number.isSafeInteger(sinceSeq) || sinceSeq < 0) {
+      return c.json({ error: 'Invalid sinceSeq', code: 'INVALID_REQUEST' }, 400);
+    }
+    const limitRaw = c.req.query('limit') ?? '200';
+    const limit = Math.min(Math.max(Number.parseInt(limitRaw, 10) || 200, 1), 200);
+    const clientAuthzEpoch = c.req.query('authzEpoch')?.trim() || undefined;
+
+    const delta = await withTenantTransaction(
+      db,
+      user.tenantId,
+      async (tx) => {
+        const seqRow = await sql<{ max_seq: string }>`
+          SELECT COALESCE(MAX(seq), 0)::text AS max_seq
+            FROM sync_changes
+           WHERE tenant_id = ${user.tenantId}
+        `.execute(tx);
+        const currentSeq = Number(seqRow.rows[0]?.max_seq ?? '0');
+
+        const horizonRow = await tx
+          .selectFrom('tenant_sync_horizons')
+          .select('purged_before_seq')
+          .where('tenant_id', '=', user.tenantId)
+          .executeTakeFirst();
+        const purgedBeforeSeq = Number(horizonRow?.purged_before_seq ?? '0');
+        const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+
+        if (
+          (clientAuthzEpoch !== undefined && clientAuthzEpoch !== currentAuthzEpoch) ||
+          (sinceSeq > 0 && sinceSeq < purgedBeforeSeq)
+        ) {
+          return {
+            resetRequired: true,
+            currentSeq,
+            purgedBeforeSeq,
+            nextSeq: currentSeq,
+            hasMore: false,
+            changes: [],
+            authzEpoch: currentAuthzEpoch,
+          };
+        }
+
+      const rawRows = await tx
+        .selectFrom('sync_changes')
+        .select([
+          'seq',
+          'entity_type',
+          'entity_id',
+          'folder_id',
+          'action',
+          'payload_json',
+          'created_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where(sql<boolean>`seq > ${String(sinceSeq)}::bigint`)
+        .orderBy('seq', 'asc')
+        .limit(limit + 1)
+        .execute();
+
+      const hasMore = rawRows.length > limit;
+      const page = hasMore ? rawRows.slice(0, limit) : rawRows;
+      const nextSeq = page.length > 0 ? Number(page[page.length - 1]!.seq) : sinceSeq;
+      const changes: Array<Record<string, unknown>> = [];
+
+      for (const row of page) {
+        const isSelfUserEvent = row.entity_type === 'user' && row.entity_id === user.id;
+        let visible = isSelfUserEvent;
+        if (!visible && (row.entity_type === 'folder' || row.entity_type === 'file')) {
+          if (
+            row.entity_type === 'folder' &&
+            (row.action === 'folder.moved' || row.action === 'folder.move')
+          ) {
+            const p = row.payload_json ?? {};
+            const fromParentId =
+              typeof p.fromParentId === 'string' && p.fromParentId.length > 0
+                ? p.fromParentId
+                : null;
+            const movedAccess = await resolveTargetAccess(tx, user, 'folder', row.entity_id);
+            const canAccessMoved = Boolean(
+              movedAccess &&
+                movedAccess.exists &&
+                movedAccess.deletedAt === null &&
+                movedAccess.accessMode !== null
+            );
+            let canAccessOldParent = false;
+            if (fromParentId !== null) {
+              const oldParentAccess = await resolveTargetAccess(tx, user, 'folder', fromParentId);
+              canAccessOldParent = Boolean(oldParentAccess && oldParentAccess.accessMode !== null);
+            } else {
+              canAccessOldParent = isTenantAdmin(user);
+            }
+            if (canAccessMoved) {
+              const projected = await projectSyncDeltaEventForWeb(tx, user, row);
+              if (projected) changes.push(projected);
+            } else if (canAccessOldParent) {
+              changes.push({
+                seq: Number(row.seq),
+                entityType: 'folder',
+                entityId: row.entity_id,
+                folderId: fromParentId,
+                targetUserId: null,
+                action: 'folder.soft_delete',
+                payload: {},
+                createdAt: row.created_at.toISOString(),
+              });
+            }
+            continue;
+          }
+          if (
+            row.action.endsWith('.deleted') ||
+            row.action.endsWith('.soft_delete') ||
+            row.action.endsWith('.moved') ||
+            row.action.endsWith('.move')
+          ) {
+            visible = false;
+            if (row.entity_type === 'file') {
+              if (row.folder_id) {
+                const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
+                visible = Boolean(
+                  parentAccess &&
+                    parentAccess.accessMode === 'full' &&
+                    (can(parentAccess.capabilities, 'item.preview') ||
+                      can(parentAccess.capabilities, 'item.download'))
+                );
+              }
+              if (!visible) {
+                const fileAccess = await resolveTargetAccess(tx, user, 'file', row.entity_id);
+                visible = Boolean(
+                  fileAccess &&
+                    fileAccess.exists &&
+                    fileAccess.accessMode === 'full' &&
+                    (can(fileAccess.capabilities, 'item.preview') ||
+                      can(fileAccess.capabilities, 'item.download'))
+                );
+              }
+            } else if (row.folder_id) {
+              const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
+              visible = Boolean(parentAccess && parentAccess.accessMode !== null);
+            } else if (
+              row.entity_type === 'folder' &&
+              (row.action === 'folder.deleted' || row.action === 'folder.soft_delete')
+            ) {
+              // Root folder deletions have folder_id = null; notify admins and former root grantees.
+              if (isTenantAdmin(user)) {
+                visible = true;
+              } else {
+                const grantRow = await tx
+                  .selectFrom('permissions as p')
+                  .innerJoin('folder_closures as fc', (join) =>
+                    join
+                      .onRef('fc.tenant_id', '=', 'p.tenant_id')
+                      .onRef('fc.descendant_id', '=', 'p.target_id')
+                  )
+                  .select('p.id')
+                  .where('p.tenant_id', '=', user.tenantId)
+                  .where('p.target_type', '=', 'folder')
+                  .where('fc.ancestor_id', '=', row.entity_id)
+                  .where((eb) =>
+                    eb.or([
+                      eb.and([
+                        eb('p.grantee_type', '=', 'user'),
+                        eb('p.grantee_id', '=', user.id),
+                      ]),
+                      eb.and([
+                        eb('p.grantee_type', '=', 'group'),
+                        eb.exists(
+                          eb
+                            .selectFrom('group_members as gm')
+                            .select('gm.user_id')
+                            .whereRef('gm.tenant_id', '=', 'p.tenant_id')
+                            .whereRef('gm.group_id', '=', 'p.grantee_id')
+                            .where('gm.user_id', '=', user.id)
+                        ),
+                      ]),
+                    ])
+                  )
+                  .executeTakeFirst();
+                visible = Boolean(grantRow);
+              }
+            }
+          } else {
+            const access = await resolveTargetAccess(tx, user, row.entity_type, row.entity_id);
+            if (row.entity_type === 'file') {
+              visible = Boolean(
+                access &&
+                  access.exists &&
+                  access.accessMode === 'full' &&
+                  (can(access.capabilities, 'item.preview') ||
+                    can(access.capabilities, 'item.download'))
+              );
+            } else {
+              visible = Boolean(access && access.exists && access.accessMode !== null);
+            }
+          }
+        }
+        if (!visible) continue;
+        const projected = await projectSyncDeltaEventForWeb(tx, user, row);
+        if (projected) changes.push(projected);
+      }
+
+      return {
+        resetRequired: false,
+        currentSeq,
+        purgedBeforeSeq,
+        nextSeq,
+        hasMore,
+        changes,
+        authzEpoch: currentAuthzEpoch,
+      };
+    },
+    { isolationLevel: 'repeatable read' }
+    );
+
+    return c.json(delta, 200);
+  });
+
+  app.post('/api/sync/ws-ticket', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json(
+      {
+        error: 'Realtime WebSocket is not enabled on Enterprise OLTP profile',
+        code: 'REALTIME_WS_UNSUPPORTED',
+      },
+      501
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // Folders
+  // -------------------------------------------------------------------------
+  app.get('/api/folders/roots', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const { sortBy, sortDir } = parseDirectorySort(
+      c.req.query('sortBy'),
+      c.req.query('sortDir')
+    );
+    const effectiveSortBy: Exclude<DirectorySortBy, 'size_bytes'> =
+      sortBy === 'size_bytes' ? 'name' : sortBy;
+    const effectiveSortDir: DirectorySortDir = sortBy === 'size_bytes' ? 'asc' : sortDir;
+
+    const rawCursor = c.req.query('cursor');
+    const cursor = decodeKeysetCursor(rawCursor);
+    if (rawCursor && !cursor) {
+      return c.json({ error: 'Invalid cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+    if (
+      cursor &&
+      ((cursor.sortBy ?? 'name') !== effectiveSortBy ||
+        (cursor.sortDir ?? 'asc') !== effectiveSortDir)
+    ) {
+      return c.json(
+        { error: 'Cursor does not match requested sort order', code: 'INVALID_CURSOR' },
+        400
+      );
+    }
+
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const list = await listAuthorizedFolders(tx, user, {
+          parentId: null,
+          limit: 100,
+          cursor,
+          sortBy: effectiveSortBy,
+          sortDir: effectiveSortDir,
+        });
+        const updatedMap = await loadFolderUpdatedAtMap(
+          tx,
+          user.tenantId,
+          list.items.map((f) => f.id)
+        );
+        return {
+          folders: list.items.map((f) =>
+            toFolderSummary(f, updatedMap.get(f.id) ?? new Date().toISOString())
+          ),
+          capabilities: isTenantAdmin(user) ? ['folder.create'] : [],
+          nextCursor: list.nextCursor,
+        };
+      });
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof StaleCursorError) {
+        return c.json({ error: err.message, code: err.code }, 409);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/folders/trash', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ items: [], nextCursor: null }, 200);
+  });
+
+  app.get('/api/shared-items', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ items: [] }, 200);
+  });
+
+  app.get('/api/folders/:folderId/breadcrumbs', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const folderId = c.req.param('folderId');
+
+    const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+      if (
+        !access ||
+        !access.exists ||
+        access.deletedAt !== null ||
+        !access.accessMode ||
+        (!can(access.capabilities, 'folder.list') &&
+          !can(access.capabilities, 'folder.traverse'))
+      ) {
+        return null;
+      }
+      const breadcrumbs = await loadFolderBreadcrumbs(tx, user, folderId);
+      return {
+        breadcrumbs,
+        accessMode: access.accessMode,
+        effectiveRole: access.effectiveRole,
+        capabilities: access.capabilities,
+      };
+    });
+
+    if (!res) {
+      return c.json({ error: 'Folder not found', code: 'NOT_FOUND' }, 404);
+    }
+    return c.json(res, 200);
+  });
+
+  app.get('/api/folders/:folderId/children', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const folderId = c.req.param('folderId');
+    const includeBreadcrumbs = c.req.query('include') === 'breadcrumbs';
+    const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10);
+    const limit = Number.isSafeInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 200) : 50;
+
+    const { sortBy, sortDir } = parseDirectorySort(
+      c.req.query('sortBy'),
+      c.req.query('sortDir')
+    );
+    const folderSortBy: Exclude<DirectorySortBy, 'size_bytes'> =
+      sortBy === 'size_bytes' ? 'name' : sortBy;
+    const folderSortDir: DirectorySortDir = sortBy === 'size_bytes' ? 'asc' : sortDir;
+
+    const rawCursor = c.req.query('cursor');
+    const decodedCursor = decodeDirCursor(rawCursor);
+    if (!decodedCursor.ok) {
+      return c.json({ error: 'Invalid cursor', code: 'INVALID_CURSOR' }, 400);
+    }
+    if (
+      rawCursor &&
+      ((decodedCursor.sortBy ?? 'name') !== sortBy ||
+        (decodedCursor.sortDir ?? 'asc') !== sortDir)
+    ) {
+      return c.json(
+        { error: 'Cursor does not match requested sort order', code: 'INVALID_CURSOR' },
+        400
+      );
+    }
+
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (
+          !access ||
+          !access.exists ||
+          access.deletedAt !== null ||
+          !access.accessMode ||
+          (!can(access.capabilities, 'folder.list') &&
+            !can(access.capabilities, 'folder.traverse'))
+        ) {
+          return null;
+        }
+        const folderDbRow = await tx
+          .selectFrom('folders')
+          .select([
+            'id',
+            'parent_id',
+            'name',
+            'depth',
+            'version',
+            'is_pinned',
+            'classification',
+            'updated_at',
+          ])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst();
+        if (!folderDbRow) return null;
+
+        let folders: Array<Record<string, unknown>> = [];
+        let files: Array<Record<string, unknown>> = [];
+        let nextCursor: string | null = null;
+
+        if (decodedCursor.phase === 'folders') {
+          const childFoldersList = await listAuthorizedFolders(tx, user, {
+            parentId: folderId,
+            limit,
+            cursor: decodedCursor.innerCursor,
+            sortBy: folderSortBy,
+            sortDir: folderSortDir,
+          });
+          const folderUpdatedMap = await loadFolderUpdatedAtMap(
+            tx,
+            user.tenantId,
+            childFoldersList.items.map((f) => f.id)
+          );
+          folders = childFoldersList.items.map((f) =>
+            toFolderSummary(f, folderUpdatedMap.get(f.id) ?? new Date().toISOString())
+          );
+
+          if (childFoldersList.nextCursor !== null) {
+            nextCursor = encodeDirCursor({
+              phase: 'folders',
+              cursor: childFoldersList.nextCursor,
+              sortBy,
+              sortDir,
+            });
+          } else if (access.accessMode === 'full') {
+            // Folder phase finished; fill remaining page slots with files (or probe 1 file).
+            const remaining = limit - folders.length;
+            if (remaining > 0) {
+              const filesList = await listAndSearchAuthorizedFiles(tx, user, {
+                folderId,
+                limit: remaining,
+                sortBy,
+                sortDir,
+              });
+              files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
+              if (filesList.nextCursor !== null) {
+                nextCursor = encodeDirCursor({
+                  phase: 'files',
+                  cursor: filesList.nextCursor,
+                  sortBy,
+                  sortDir,
+                });
+              }
+            } else {
+              const probe = await listAndSearchAuthorizedFiles(tx, user, {
+                folderId,
+                limit: 1,
+                sortBy,
+                sortDir,
+              });
+              if (probe.items.length > 0) {
+                nextCursor = encodeDirCursor({
+                  phase: 'files',
+                  cursor: null,
+                  sortBy,
+                  sortDir,
+                });
+              }
+            }
+          }
+        } else if (access.accessMode === 'full') {
+          // Path-only traversal MUST NEVER leak file listings inside intermediate folders.
+          const filesList = await listAndSearchAuthorizedFiles(tx, user, {
+            folderId,
+            limit,
+            cursor: decodedCursor.innerCursor,
+            sortBy,
+            sortDir,
+          });
+          files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
+          if (filesList.nextCursor !== null) {
+            nextCursor = encodeDirCursor({
+              phase: 'files',
+              cursor: filesList.nextCursor,
+              sortBy,
+              sortDir,
+            });
+          }
+        }
+
+        const breadcrumbs = includeBreadcrumbs
+          ? await loadFolderBreadcrumbs(tx, user, folderId)
+          : undefined;
+
+        return {
+          folder: {
+            id: folderDbRow.id,
+            parent_id: folderDbRow.parent_id,
+            name: folderDbRow.name,
+            classification: folderDbRow.classification,
+            is_pinned: folderDbRow.is_pinned ? 1 : 0,
+            version: Number(folderDbRow.version),
+            updated_at: folderDbRow.updated_at.toISOString(),
+            effectiveRole: access.effectiveRole ?? undefined,
+            capabilities: access.capabilities,
+            accessMode: access.accessMode,
+          },
+          accessMode: access.accessMode,
+          effectiveRole: access.effectiveRole,
+          capabilities: access.capabilities,
+          folders,
+          files,
+          nextCursor,
+          ...(breadcrumbs ? { breadcrumbs } : {}),
+        };
+      });
+
+      if (!res) {
+        return c.json({ error: 'Folder not found', code: 'NOT_FOUND' }, 404);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof StaleCursorError) {
+        return c.json({ error: err.message, code: err.code }, 409);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/folders', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+
+    const body = (await c.req.json().catch(() => null)) as {
+      parentId?: unknown;
+      name?: unknown;
+      classification?: unknown;
+    } | null;
+    const folderName = validateSafeItemName(body?.name);
+    if (!folderName) {
+      return c.json({ error: 'Invalid folder name', code: 'INVALID_NAME' }, 400);
+    }
+    const parentId =
+      body?.parentId === undefined || body?.parentId === null || body?.parentId === ''
+        ? null
+        : typeof body.parentId === 'string'
+          ? body.parentId.trim()
+          : undefined;
+    if (parentId === undefined) {
+      return c.json({ error: 'Invalid parentId', code: 'INVALID_REQUEST' }, 400);
+    }
+    let classification: ClassificationLabel | undefined;
+    if (body?.classification !== undefined) {
+      if (
+        typeof body.classification !== 'string' ||
+        !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+      ) {
+        return c.json({ error: 'Invalid classification', code: 'INVALID_REQUEST' }, 400);
+      }
+      classification = body.classification as ClassificationLabel;
+    }
+
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() || `web-mkdir-${crypto.randomUUID()}`;
+
+    try {
+      const created = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        if (parentId === null) {
+          if (!isTenantAdmin(user)) {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Only tenant administrators can create root folders'
+            );
+          }
+        } else {
+          const access = await resolveTargetAccess(tx, user, 'folder', parentId);
+          if (!access || !access.exists || access.deletedAt !== null) {
+            throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
+          }
+          if (access.accessMode !== 'full' || !can(access.capabilities, 'folder.create')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.create required');
+          }
+        }
+        const res = await createFolder(
+          tx,
+          {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: ipAddress,
+            parentId,
+            name: folderName,
+            classification,
+            idempotencyKey,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        const nowIso = new Date().toISOString();
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'folder',
+            entity_id: res.folderId,
+            folder_id: res.parentId,
+            action: 'folder.created',
+            payload_json: { name: res.name, classification: res.classification },
+          })
+          .execute();
+        const access = await resolveTargetAccess(tx, user, 'folder', res.folderId);
+        return {
+          folder: {
+            id: res.folderId,
+            parent_id: res.parentId,
+            name: res.name,
+            classification: res.classification,
+            is_pinned: 0,
+            version: Number(res.version),
+            updated_at: nowIso,
+            effectiveRole: access?.effectiveRole ?? 'owner',
+            capabilities: access?.capabilities ?? [],
+            accessMode: access?.accessMode ?? 'full',
+          },
+        };
+      });
+      return c.json(created, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/folders/:folderId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const folderId = c.req.param('folderId');
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      classification?: unknown;
+      isPinned?: unknown;
+      expectedVersion?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object') {
+      return c.json({ error: 'Invalid payload', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (body.isPinned !== undefined && typeof body.isPinned !== 'boolean') {
+      return c.json({ error: 'Invalid isPinned', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      body.name === undefined &&
+      body.classification === undefined &&
+      body.isPinned === undefined
+    ) {
+      return c.json(
+        {
+          error: 'At least one updatable field (name, classification, isPinned) is required',
+          code: 'INVALID_REQUEST',
+        },
+        400
+      );
+    }
+
+    try {
+      const updated = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        const existing = await tx
+          .selectFrom('folders')
+          .select(['id', 'parent_id', 'name', 'classification', 'version', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!existing || existing.deleted_at !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+        }
+        const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (
+          !access ||
+          !access.exists ||
+          access.deletedAt !== null ||
+          access.accessMode === null
+        ) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+        }
+        if (access.accessMode !== 'full') {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Forbidden: folder write access required'
+          );
+        }
+
+        const patchValues: Record<string, unknown> = {
+          updated_at: new Date(),
+          version: sql<string>`version + 1`,
+        };
+        let shouldBumpAuthzEpoch = false;
+        if (body.name !== undefined) {
+          if (!can(access.capabilities, 'folder.rename')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
+          }
+          const nextName = validateSafeItemName(body.name);
+          if (!nextName) {
+            throw new OltpDomainError('INVALID_NAME', 400, 'Invalid folder name');
+          }
+          patchValues.name = nextName;
+          if (nextName !== existing.name) {
+            shouldBumpAuthzEpoch = true;
+          }
+        }
+        let nextClassification: ClassificationLabel | undefined;
+        if (body.classification !== undefined) {
+          if (!can(access.capabilities, 'classification.edit')) {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Forbidden: classification.edit required'
+            );
+          }
+          if (
+            typeof body.classification !== 'string' ||
+            !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
+          ) {
+            throw new OltpDomainError('INVALID_REQUEST', 400, 'Invalid classification');
+          }
+          nextClassification = body.classification as ClassificationLabel;
+        }
+        if (body.isPinned !== undefined) {
+          if (!can(access.capabilities, 'folder.rename')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
+          }
+          patchValues.is_pinned = body.isPinned;
+        }
+
+        if (
+          parsedVersion.value !== undefined &&
+          Number(existing.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        }
+
+        if (nextClassification !== undefined) {
+          if (existing.parent_id !== null) {
+            const ancestorRows = await tx
+              .selectFrom('folder_closures as fc')
+              .innerJoin('folders as anc', (join) =>
+                join
+                  .onRef('anc.tenant_id', '=', 'fc.tenant_id')
+                  .onRef('anc.id', '=', 'fc.ancestor_id')
+              )
+              .select(['anc.classification'])
+              .where('fc.tenant_id', '=', user.tenantId)
+              .where('fc.descendant_id', '=', existing.parent_id)
+              .where('anc.deleted_at', 'is', null)
+              .execute();
+            let ancestorFloor: ClassificationLabel = 'unset';
+            for (const anc of ancestorRows) {
+              if (CLASSIFICATION_RANK[anc.classification] > CLASSIFICATION_RANK[ancestorFloor]) {
+                ancestorFloor = anc.classification;
+              }
+            }
+            if (CLASSIFICATION_RANK[nextClassification] < CLASSIFICATION_RANK[ancestorFloor]) {
+              throw new OltpDomainError(
+                'CLASSIFICATION_FLOOR_VIOLATION',
+                409,
+                `Cannot lower folder classification below ancestor floor "${ancestorFloor}"`
+              );
+            }
+          }
+          patchValues.classification = nextClassification;
+        }
+
+        let row: {
+          id: string;
+          parent_id: string | null;
+          name: string;
+          classification: ClassificationLabel;
+          is_pinned: boolean;
+          version: string;
+          updated_at: Date;
+        };
+        try {
+          row = await tx
+            .updateTable('folders')
+            .set(patchValues)
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', folderId)
+            .where('deleted_at', 'is', null)
+            .returning([
+              'id',
+              'parent_id',
+              'name',
+              'classification',
+              'is_pinned',
+              'version',
+              'updated_at',
+            ])
+            .executeTakeFirstOrThrow();
+        } catch (err) {
+          if ((err as { code?: unknown })?.code === '23505') {
+            throw new OltpDomainError(
+              'NAME_CONFLICT',
+              409,
+              'A folder with this name already exists'
+            );
+          }
+          throw err;
+        }
+
+        if (
+          nextClassification !== undefined &&
+          CLASSIFICATION_RANK[nextClassification] > CLASSIFICATION_RANK[existing.classification]
+        ) {
+          const nextRank = CLASSIFICATION_RANK[nextClassification];
+          const raisedFolders = await sql<{ id: string }>`
+            UPDATE folders f
+               SET classification = ${nextClassification},
+                   version = f.version + 1,
+                   updated_at = now()
+             WHERE f.tenant_id = ${user.tenantId}
+               AND f.deleted_at IS NULL
+               AND f.id IN (
+                 SELECT fc.descendant_id
+                   FROM folder_closures fc
+                  WHERE fc.tenant_id = ${user.tenantId}
+                    AND fc.ancestor_id = ${folderId}
+                    AND fc.descendant_id <> ${folderId}
+               )
+               AND (
+                 CASE f.classification
+                   WHEN 'confidential' THEN 3
+                   WHEN 'internal' THEN 2
+                   WHEN 'public' THEN 1
+                   ELSE 0
+                 END
+               ) < ${nextRank}
+            RETURNING f.id
+          `.execute(tx);
+
+          const raisedFiles = await sql<{
+            id: string;
+            prev_version: string;
+            next_version: string;
+          }>`
+            UPDATE files fl
+               SET classification = ${nextClassification},
+                   version = fl.version + 1,
+                   updated_at = now()
+             WHERE fl.tenant_id = ${user.tenantId}
+               AND fl.deleted_at IS NULL
+               AND fl.folder_id IN (
+                 SELECT fc.descendant_id
+                   FROM folder_closures fc
+                  WHERE fc.tenant_id = ${user.tenantId}
+                    AND fc.ancestor_id = ${folderId}
+               )
+               AND (
+                 CASE fl.classification
+                   WHEN 'confidential' THEN 3
+                   WHEN 'internal' THEN 2
+                   WHEN 'public' THEN 1
+                   ELSE 0
+                 END
+               ) < ${nextRank}
+            RETURNING fl.id, (fl.version - 1)::text AS prev_version, fl.version::text AS next_version
+          `.execute(tx);
+
+          for (const rf of raisedFiles.rows) {
+            await carryForwardFileObjectMappingInTx(
+              tx,
+              user.tenantId,
+              rf.id,
+              rf.prev_version,
+              rf.next_version,
+              user.id
+            );
+          }
+
+          if (raisedFolders.rows.length > 0 || raisedFiles.rows.length > 0) {
+            shouldBumpAuthzEpoch = true;
+          }
+        }
+
+        if (shouldBumpAuthzEpoch) {
+          await tx
+            .updateTable('tenants')
+            .set({
+              authz_epoch: sql<string>`authz_epoch + 1`,
+              updated_at: new Date(),
+            })
+            .where('id', '=', user.tenantId)
+            .execute();
+        }
+
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'folder',
+            entity_id: row.id,
+            folder_id: row.parent_id,
+            action: 'folder.updated',
+            payload_json: {
+              name: row.name,
+              classification: row.classification,
+              isPinned: row.is_pinned ? 1 : 0,
+              version: Number(row.version),
+              updatedAt: row.updated_at.toISOString(),
+            },
+          })
+          .execute();
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: 'folder.updated',
+          targetType: 'folder',
+          targetId: row.id,
+          classification: row.classification,
+          status: 'allowed',
+          metadata: { changedFields: Object.keys(body).sort() },
+        });
+
+        return {
+          folder: {
+            id: row.id,
+            parent_id: row.parent_id,
+            name: row.name,
+            classification: row.classification,
+            is_pinned: row.is_pinned ? 1 : 0,
+            version: Number(row.version),
+            updated_at: row.updated_at.toISOString(),
+            effectiveRole: access.effectiveRole ?? undefined,
+            capabilities: access.capabilities,
+            accessMode: access.accessMode,
+          },
+        };
+      });
+      return c.json(updated, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/folders/:folderId/move', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const folderId = c.req.param('folderId');
+    const body = (await c.req.json().catch(() => null)) as {
+      targetParentId?: unknown;
+      expectedVersion?: unknown;
+    } | null;
+    const targetParentId =
+      body?.targetParentId === undefined || body?.targetParentId === null
+        ? null
+        : typeof body.targetParentId === 'string'
+          ? body.targetParentId.trim()
+          : undefined;
+    if (targetParentId === undefined) {
+      return c.json({ error: 'Invalid targetParentId', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(body?.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key')?.trim() || `web-mv-${crypto.randomUUID()}`;
+
+    try {
+      const moved = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        const before = await tx
+          .selectFrom('folders')
+          .select(['id', 'parent_id'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .executeTakeFirst();
+        const fromParentId = before?.parent_id ?? null;
+
+        const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (
+          !srcAccess ||
+          !srcAccess.exists ||
+          srcAccess.deletedAt !== null ||
+          srcAccess.accessMode !== 'full' ||
+          !can(srcAccess.capabilities, 'folder.move')
+        ) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.move required');
+        }
+        if (targetParentId !== null) {
+          const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId);
+          if (
+            !dstAccess ||
+            !dstAccess.exists ||
+            dstAccess.deletedAt !== null ||
+            dstAccess.accessMode !== 'full' ||
+            !can(dstAccess.capabilities, 'folder.create')
+          ) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: destination folder.create required');
+          }
+        } else if (fromParentId !== null) {
+          if (!isTenantAdmin(user)) {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Forbidden: promoting a folder to workspace root requires sys_admin or sec_admin'
+            );
+          }
+          if (srcAccess.effectiveRole !== 'owner') {
+            throw new OltpDomainError(
+              'FORBIDDEN',
+              403,
+              'Forbidden: promoting a folder to workspace root requires effective owner role'
+            );
+          }
+        }
+        const res = await moveFolderSubtree(
+          tx,
+          {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: ipAddress,
+            folderId,
+            targetParentId,
+            expectedVersion: parsedVersion.value,
+            idempotencyKey,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        );
+        const row = await tx
+          .selectFrom('folders')
+          .select([
+            'id',
+            'parent_id',
+            'name',
+            'classification',
+            'is_pinned',
+            'version',
+            'updated_at',
+          ])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', res.folderId)
+          .executeTakeFirstOrThrow();
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'folder',
+            entity_id: row.id,
+            folder_id: row.parent_id,
+            action: 'folder.moved',
+            payload_json: {
+              fromParentId,
+              toParentId: row.parent_id,
+              name: row.name,
+              classification: row.classification,
+              version: Number(row.version),
+              updatedAt: row.updated_at.toISOString(),
+            },
+          })
+          .execute();
+        return {
+          folder: {
+            id: row.id,
+            parent_id: row.parent_id,
+            name: row.name,
+            classification: row.classification,
+            is_pinned: row.is_pinned ? 1 : 0,
+            version: Number(row.version),
+            updated_at: row.updated_at.toISOString(),
+          },
+        };
+      });
+      return c.json(moved, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/folders/:folderId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const folderId = c.req.param('folderId');
+    const body = (await c.req.json().catch(() => null)) as {
+      expectedVersion?: unknown;
+    } | null;
+    const parsedVersion = parseOptionalExpectedVersion(
+      c.req.query('expectedVersion') ?? body?.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const deleted = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        const row = await tx
+          .selectFrom('folders')
+          .select(['id', 'parent_id', 'classification', 'version', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!row || row.deleted_at !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+        }
+        const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (!access || !access.exists || access.deletedAt !== null || access.accessMode === null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+        }
+        const requiredCap = row.parent_id === null ? 'folder.delete_root' : 'folder.delete';
+        if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+          throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
+        }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(row.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        }
+
+        const now = new Date();
+        const updated = await tx
+          .updateTable('folders')
+          .set({ deleted_at: now, updated_at: now, version: sql<string>`version + 1` })
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', folderId)
+          .returning('version')
+          .executeTakeFirstOrThrow();
+        // Bump authz_epoch atomically so native files-sync clients invalidate deleted subtree copies.
+        await tx
+          .updateTable('tenants')
+          .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: now })
+          .where('id', '=', user.tenantId)
+          .execute();
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'folder',
+            entity_id: row.id,
+            folder_id: row.parent_id,
+            action: 'folder.deleted',
+            payload_json: {},
+          })
+          .execute();
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: 'folder.deleted',
+          targetType: 'folder',
+          targetId: row.id,
+          classification: row.classification,
+          status: 'allowed',
+          metadata: {},
+        });
+        return { ok: true, id: row.id, deletedAt: now.toISOString(), version: Number(updated.version) };
+      });
+      return c.json(deleted, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Files: Upload Init -> Single PUT -> Commit, Metadata, Content, Search
+  // -------------------------------------------------------------------------
+  app.post('/api/files/upload-init', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Object store is not configured', code: 'OBJECT_STORE_UNCONFIGURED' },
+        503
+      );
+    }
+
+    const body = (await c.req.json().catch(() => null)) as {
+      folderId?: unknown;
+      fileName?: unknown;
+      mimeType?: unknown;
+      sizeBytes?: unknown;
+      conflictPolicy?: unknown;
+    } | null;
+
+    const folderId =
+      typeof body?.folderId === 'string' && body.folderId.trim().length > 0
+        ? body.folderId.trim()
+        : null;
+    const fileName = validateSafeItemName(body?.fileName);
+    const mimeType =
+      typeof body?.mimeType === 'string' && body.mimeType.trim().length > 0
+        ? body.mimeType.trim().slice(0, 128)
+        : 'application/octet-stream';
+    const sizeBytes = Number(body?.sizeBytes);
+    const conflictPolicy =
+      body?.conflictPolicy === 'rename'
+        ? 'rename'
+        : body?.conflictPolicy === 'overwrite' || body?.conflictPolicy === 'new_version'
+          ? 'new_version'
+          : 'fail';
+
+    if (!folderId || !fileName) {
+      return c.json({ error: 'folderId and valid fileName are required', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      !Number.isSafeInteger(sizeBytes) ||
+      sizeBytes < 0 ||
+      sizeBytes > MAX_SINGLE_UPLOAD_BYTES
+    ) {
+      return c.json(
+        { error: `sizeBytes must be 0..${MAX_SINGLE_UPLOAD_BYTES}`, code: 'INVALID_FILE_SIZE' },
+        400
+      );
+    }
+
+    try {
+      const initRes = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const folderAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
+        if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) {
+          throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
+        }
+        // Preserve non-linear 8-role capability model: uploader / previewer_uploader
+        // hold item.upload_new (and optionally item.upload_version) WITHOUT item.download.
+        if (
+          folderAccess.accessMode !== 'full' ||
+          !can(folderAccess.capabilities, 'item.upload_new')
+        ) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
+        }
+
+        let resolvedName = fileName;
+        let existingFileId: string | null = null;
+        let expectedVersion: string | null = null;
+
+        const existing = await tx
+          .selectFrom('files')
+          .select(['id', 'version', 'name'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('folder_id', '=', folderId)
+          .where('name', '=', fileName)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst();
+
+        if (existing) {
+          if (conflictPolicy === 'new_version') {
+            if (!can(folderAccess.capabilities, 'item.upload_version')) {
+              throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
+            }
+            existingFileId = existing.id;
+            expectedVersion = existing.version;
+          } else if (conflictPolicy === 'rename') {
+            const dot = fileName.lastIndexOf('.');
+            const base = dot > 0 ? fileName.slice(0, dot) : fileName;
+            const ext = dot > 0 ? fileName.slice(dot) : '';
+            resolvedName = `${base}-${crypto.randomBytes(3).toString('hex')}${ext}`.slice(0, 255);
+          } else {
+            throw new OltpDomainError('FILE_CONFLICT', 409, 'A file with this name already exists');
+          }
+        }
+
+        const chunkSizeBytes = Math.min(DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES, MAX_SYNC_CHUNK_BYTES);
+        const chunkCount = Math.max(1, Math.ceil(sizeBytes / chunkSizeBytes));
+        const sessionId = crypto.randomUUID();
+        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+        const expiresAt = new Date(Date.now() + SINGLE_UPLOAD_SESSION_TTL_MS);
+
+        await tx
+          .insertInto('sync_upload_sessions')
+          .values({
+            id: sessionId,
+            tenant_id: user.tenantId,
+            actor_id: user.id,
+            folder_id: folderId,
+            file_id: existingFileId,
+            file_name: resolvedName,
+            relative_path: resolvedName,
+            mime_type: mimeType,
+            expected_version: expectedVersion,
+            expected_sha256: '0'.repeat(64),
+            total_size_bytes: String(sizeBytes),
+            chunk_size_bytes: chunkSizeBytes,
+            chunk_count: chunkCount,
+            uploaded_chunks_json: {},
+            status: 'open',
+            authz_epoch: liveEpoch,
+            expires_at: expiresAt,
+          })
+          .execute();
+
+        return {
+          fileId: existingFileId ?? sessionId,
+          versionId: sessionId,
+          uploadUrl: `/api/files/upload-put/${encodeURIComponent(sessionId)}`,
+          requiredHeaders: {
+            'Content-Type': mimeType,
+          },
+        };
+      });
+      return c.json(initRes, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.put('/api/files/upload-put/:sessionId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Object store is not configured', code: 'OBJECT_STORE_UNCONFIGURED' },
+        503
+      );
+    }
+    const sessionId = c.req.param('sessionId');
+    const contentLengthRaw = c.req.header('content-length');
+    let parsedContentLength: number | undefined;
+    if (contentLengthRaw !== undefined) {
+      const n = Number.parseInt(contentLengthRaw, 10);
+      if (Number.isFinite(n) && n >= 0) {
+        parsedContentLength = n;
+        if (n > MAX_SINGLE_UPLOAD_BYTES) {
+          return c.json({ error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' }, 413);
+        }
+      }
+    }
+
+    let expectedSize: number;
+    try {
+      expectedSize = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const session = await tx
+          .selectFrom('sync_upload_sessions')
+          .select(['id', 'actor_id', 'status', 'expires_at', 'total_size_bytes'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', sessionId)
+          .executeTakeFirst();
+        if (!session) {
+          throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Upload session not found');
+        }
+        if (session.actor_id !== user.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+        }
+        if (session.status !== 'open') {
+          throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
+        }
+        if (session.expires_at.getTime() <= Date.now()) {
+          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
+        }
+        const totalSize = Number(session.total_size_bytes);
+        if (totalSize > MAX_SINGLE_UPLOAD_BYTES) {
+          throw new OltpDomainError('PAYLOAD_TOO_LARGE', 413, 'Payload too large');
+        }
+        if (parsedContentLength !== undefined && parsedContentLength > totalSize) {
+          throw new OltpDomainError(
+            'SIZE_MISMATCH',
+            422,
+            `Expected ${totalSize} bytes, got ${parsedContentLength}`
+          );
+        }
+        return totalSize;
+      });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 422
+        );
+      }
+      throw err;
+    }
+
+    let bytes: Uint8Array;
+    const reader = c.req.raw.body?.getReader();
+    if (!reader) {
+      bytes = new Uint8Array(0);
+    } else {
+      const parts: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          total += value.byteLength;
+          if (total > MAX_SINGLE_UPLOAD_BYTES) {
+            await reader.cancel().catch(() => undefined);
+            return c.json({ error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' }, 413);
+          }
+          if (total > expectedSize) {
+            await reader.cancel().catch(() => undefined);
+            return c.json(
+              {
+                error: `Expected ${expectedSize} bytes, received more than ${expectedSize}`,
+                code: 'SIZE_MISMATCH',
+              },
+              422
+            );
+          }
+          parts.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        merged.set(part, offset);
+        offset += part.byteLength;
+      }
+      bytes = merged;
+    }
+
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const session = await tx
+          .selectFrom('sync_upload_sessions')
+          .selectAll()
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', sessionId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!session) {
+          throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Upload session not found');
+        }
+        if (session.actor_id !== user.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+        }
+        if (session.status !== 'open') {
+          throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
+        }
+        if (session.expires_at.getTime() <= Date.now()) {
+          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
+        }
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+        if (liveEpoch !== session.authz_epoch) {
+          throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
+        }
+        const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+        const requiredCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
+        if (
+          !folderAccess ||
+          !folderAccess.exists ||
+          folderAccess.deletedAt !== null ||
+          folderAccess.accessMode !== 'full' ||
+          !can(folderAccess.capabilities, requiredCap)
+        ) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload permission revoked');
+        }
+        const expectedSize = Number(session.total_size_bytes);
+        if (bytes.byteLength !== expectedSize) {
+          throw new OltpDomainError(
+            'SIZE_MISMATCH',
+            422,
+            `Expected ${expectedSize} bytes, got ${bytes.byteLength}`
+          );
+        }
+
+        const fullSha256 = sha256Hex(bytes);
+        const sessionKey = `${user.tenantId}/${session.id}`;
+        const uploadedChunks: Record<string, { chunkKey: string; sha256: string; sizeBytes: number }> = {};
+
+        for (let idx = 0; idx < session.chunk_count; idx += 1) {
+          const start = idx * session.chunk_size_bytes;
+          const end = Math.min(start + session.chunk_size_bytes, bytes.byteLength);
+          const slice = bytes.byteLength === 0 ? new Uint8Array(0) : bytes.subarray(start, end);
+          const chunkKey = await syncObjectStore.putChunk(sessionKey, idx, slice);
+          uploadedChunks[String(idx)] = {
+            chunkKey,
+            sha256: sha256Hex(slice),
+            sizeBytes: slice.byteLength,
+          };
+        }
+
+        await tx
+          .updateTable('sync_upload_sessions')
+          .set({
+            expected_sha256: fullSha256,
+            uploaded_chunks_json: uploadedChunks,
+            updated_at: new Date(),
+          })
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', session.id)
+          .execute();
+
+        return { etag: fullSha256 };
+      });
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/files/upload-complete', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Object store is not configured', code: 'OBJECT_STORE_UNCONFIGURED' },
+        503
+      );
+    }
+
+    const body = (await c.req.json().catch(() => null)) as {
+      fileId?: unknown;
+      versionId?: unknown;
+    } | null;
+    const sessionId = typeof body?.versionId === 'string' ? body.versionId.trim() : '';
+    if (!sessionId) {
+      return c.json({ error: 'versionId is required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    let writtenObjectKey: string | undefined;
+    try {
+      const committed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const outcome = await commitSyncUpload(tx, user, syncObjectStore, boss, {
+          sessionId,
+          correlationId: c.get('correlationId'),
+          actorIp: ipAddress,
+          auditCapacityPolicy,
+          requireDownloadCapability: false,
+        });
+        writtenObjectKey = outcome.writtenObjectKey;
+        if (outcome.result.status !== 'committed') {
+          return {
+            status: 'conflict' as const,
+            cleanupSessionKey: outcome.cleanupSessionKey,
+          };
+        }
+        const fileRow = await tx
+          .selectFrom('files')
+          .select([
+            'id',
+            'folder_id',
+            'name',
+            'extension',
+            'mime_type',
+            'size_bytes',
+            'version',
+            'classification',
+            'upload_state',
+            'updated_at',
+          ])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', outcome.result.fileId)
+          .executeTakeFirstOrThrow();
+        const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+        return {
+          status: 'committed' as const,
+          cleanupSessionKey: outcome.cleanupSessionKey,
+          payload: {
+            file: toFileItem(
+              fileRow,
+              access
+                ? { effectiveRole: access.effectiveRole, capabilities: access.capabilities }
+                : undefined
+            ),
+          },
+        };
+      });
+      if (committed.cleanupSessionKey) {
+        await syncObjectStore.deleteSessionChunks(committed.cleanupSessionKey).catch(() => undefined);
+      }
+      if (committed.status !== 'committed') {
+        return c.json(
+          { error: 'File upload conflicted with an existing version', code: 'FILE_CONFLICT' },
+          409
+        );
+      }
+      return c.json(committed.payload, 201);
+    } catch (err) {
+      if (writtenObjectKey) {
+        await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+      }
+      if (err instanceof OltpDomainError) {
+        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
+          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
+            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
+          ).catch(() => [] as string[]);
+          for (const key of reclaimed) {
+            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
+          }
+        }
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/files/:fileId/content-url', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const fileId = c.req.param('fileId');
+    const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
+
+    try {
+      const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const fileRow = await tx
+          .selectFrom('files')
+          .select(['id', 'name', 'classification', 'upload_state', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .executeTakeFirst();
+        if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        const requiredCap = intent === 'download' ? 'item.download' : 'item.preview';
+        if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+          throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
+        }
+        if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
+          throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+        }
+        const policyRow = await tx
+          .selectFrom('tenant_policies')
+          .select('require_watermark_confidential')
+          .where('tenant_id', '=', user.tenantId)
+          .executeTakeFirst();
+        const canDownload = can(access.capabilities, 'item.download');
+        const requireWatermark =
+          (intent === 'preview' && !canDownload) ||
+          (fileRow.classification === 'confidential' &&
+            Boolean(policyRow?.require_watermark_confidential ?? true));
+        const watermarkText = requireWatermark
+          ? `${user.email} • ${new Date().toISOString().slice(0, 10)}`
+          : null;
+
+        // Always return a same-origin BFF bridge URL so delivery tickets are NEVER placed in URLs
+        // and the browser sends cookie auth seamlessly whether or not Data Plane Gateway is enabled.
+        return {
+          url: `/api/files/${encodeURIComponent(fileId)}/content?intent=${intent}`,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          disposition: intent === 'download' ? 'attachment' : 'inline',
+          requireWatermark,
+          watermarkText,
+        };
+      });
+      return c.json(payload, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/files/:fileId/content', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
+
+    // When Data Plane Gateway is configured, bridge the HMAC ticket via Authorization: Bearer
+    // server-side (never exposing the ticket in any URL) and stream inspected/watermarked bytes back.
+    if (dataPlane) {
+      try {
+        const ticketResult = await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const fileRow = await tx
+            .selectFrom('files')
+            .select(['name', 'mime_type'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', fileId)
+            .executeTakeFirst();
+          const issued = await issueDeliveryTicket(
+            tx,
+            user,
+            {
+              fileId,
+              intent,
+              gatewayBaseUrl: dataPlane.gatewayBaseUrl,
+              ticketSecret: dataPlane.ticketSecret,
+              ttlSeconds: dataPlane.ticketTtlSeconds,
+              actorIp: ipAddress,
+              correlationId: c.get('correlationId'),
+              auditCapacityPolicy,
+            },
+            boss
+          );
+          if ('denied' in issued) {
+            throw new OltpDomainError(issued.code, issued.status, issued.message);
+          }
+          return {
+            issued,
+            fileName: fileRow?.name ?? 'download',
+            mimeType: fileRow?.mime_type || 'application/octet-stream',
+          };
+        });
+
+        const gatewayRes = await fetch(ticketResult.issued.gatewayUrl, {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${ticketResult.issued.ticket}`,
+          },
+          redirect: 'manual',
+        });
+        if (gatewayRes.status >= 300 && gatewayRes.status < 400) {
+          return c.json(
+            { error: 'Unexpected redirect from data plane gateway', code: 'GATEWAY_ERROR' },
+            502
+          );
+        }
+        if (!gatewayRes.ok) {
+          const errText = await gatewayRes.text().catch(() => '');
+          let errBody: Record<string, unknown> = {
+            error: 'Data plane delivery refused',
+            code: 'GATEWAY_DELIVERY_REFUSED',
+          };
+          try {
+            const parsed = JSON.parse(errText) as Record<string, unknown>;
+            if (typeof parsed.error === 'string' || typeof parsed.code === 'string') {
+              errBody = parsed;
+            }
+          } catch {
+            // keep default error body
+          }
+          return c.json(errBody, gatewayRes.status as 400 | 401 | 403 | 404 | 409 | 422 | 502 | 503);
+        }
+        const disposition = intent === 'download' ? 'attachment' : 'inline';
+        const resHeaders = new Headers({
+          'Content-Type': gatewayRes.headers.get('content-type') || ticketResult.mimeType,
+          'Content-Disposition':
+            gatewayRes.headers.get('content-disposition') ||
+            formatContentDisposition(disposition, ticketResult.fileName),
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cache-Control': 'private, no-store',
+        });
+        const contentLen = gatewayRes.headers.get('content-length');
+        if (contentLen) resHeaders.set('Content-Length', contentLen);
+        return new Response(gatewayRes.body, { status: 200, headers: resHeaders });
+      } catch (err) {
+        if (err instanceof OltpDomainError) {
+          return c.json(
+            { error: err.message, code: err.code },
+            err.status as 400 | 403 | 404 | 409 | 502 | 503
+          );
+        }
+        return c.json(
+          { error: 'Failed to reach data plane gateway', code: 'GATEWAY_UNAVAILABLE' },
+          502
+        );
+      }
+    }
+
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Object store is not configured', code: 'OBJECT_STORE_UNCONFIGURED' },
+        503
+      );
+    }
+
+    try {
+      const delivery = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const fileRow = await tx
+          .selectFrom('files')
+          .select([
+            'id',
+            'name',
+            'mime_type',
+            'size_bytes',
+            'version',
+            'classification',
+            'upload_state',
+            'deleted_at',
+          ])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .executeTakeFirst();
+        if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        const requiredCap = intent === 'download' ? 'item.download' : 'item.preview';
+        if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
+          throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
+        }
+        if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
+          throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+        }
+
+        // Fail-closed: never serve unwatermarked bytes when server-side watermarking is required.
+        const policyRow = await tx
+          .selectFrom('tenant_policies')
+          .select('require_watermark_confidential')
+          .where('tenant_id', '=', user.tenantId)
+          .executeTakeFirst();
+        const requireWatermarkConfidential = policyRow?.require_watermark_confidential ?? true;
+        const canDownload = can(access.capabilities, 'item.download');
+        const watermarkRequired =
+          (intent === 'preview' && !canDownload) ||
+          (requireWatermarkConfidential && fileRow.classification === 'confidential');
+        if (watermarkRequired) {
+          throw new OltpDomainError(
+            'WATERMARK_GATEWAY_REQUIRED',
+            503,
+            'Server-side watermarking requires Data Plane Gateway; delivery refused fail-closed'
+          );
+        }
+
+        // Derive required content inspection policy identically to `downloadSyncChunk` / gateway.
+        const activeDlpRows = await tx
+          .selectFrom('dlp_rules')
+          .select(['id', 'name', 'pattern', 'action'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('enabled', '=', true)
+          .where('deleted_at', 'is', null)
+          .execute();
+        const hasBlockingCustomRule = activeDlpRows.some(
+          (r) => r.action === 'block' || r.action === 'quarantine'
+        );
+        const requiresInspection = fileRow.classification === 'confidential' || hasBlockingCustomRule;
+
+        if (requiresInspection) {
+          for (const rule of activeDlpRows) {
+            const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
+            if (isBlocking && (rule.pattern.trim().length === 0 || rule.pattern.length > 120)) {
+              throw new OltpDomainError(
+                'UNSUPPORTED_DLP_RULE',
+                422,
+                'Active blocking DLP rule cannot be enforced during delivery'
+              );
+            }
+          }
+          if (!syncContentInspector) {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Required content inspection is not configured; delivery refused fail-closed'
+            );
+          }
+        }
+
+        const objRow = await tx
+          .selectFrom('file_objects')
+          .select(['object_key', 'content_sha256', 'size_bytes'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('file_id', '=', fileRow.id)
+          .where('file_version', '=', fileRow.version)
+          .executeTakeFirst();
+        if (!objRow) {
+          throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored file object not found');
+        }
+
+        const expectedLen = Number(objRow.size_bytes);
+        const bytes = await syncObjectStore.getObjectSlice(objRow.object_key, 0, expectedLen);
+        if (!bytes || bytes.byteLength !== expectedLen) {
+          throw new OltpDomainError('INTEGRITY_ERROR', 502, 'Stored file payload missing or truncated');
+        }
+        if (!hexEqualConstantTime(sha256Hex(bytes), objRow.content_sha256)) {
+          throw new OltpDomainError('INTEGRITY_ERROR', 502, 'Stored file checksum mismatch');
+        }
+
+        if (requiresInspection && syncContentInspector) {
+          let verdict: { allowed: boolean; code?: string; message?: string };
+          try {
+            verdict = await syncContentInspector.inspect({
+              tenantId: user.tenantId,
+              fileId: fileRow.id,
+              fileVersion: String(fileRow.version),
+              fileName: fileRow.name,
+              mimeType: fileRow.mime_type,
+              classification: fileRow.classification,
+              objectKey: objRow.object_key,
+              expectedSha256: objRow.content_sha256,
+              bytes,
+              dlpRules: activeDlpRows,
+            });
+          } catch {
+            throw new OltpDomainError(
+              'CONTENT_INSPECTION_UNAVAILABLE',
+              503,
+              'Required content inspection failed; delivery refused fail-closed'
+            );
+          }
+          if (!verdict.allowed) {
+            throw new OltpDomainError(
+              verdict.code ?? 'DLP_BLOCKED',
+              403,
+              verdict.message ?? 'File blocked by required content inspection policy'
+            );
+          }
+        }
+
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: intent === 'download' ? 'file.downloaded' : 'file.previewed',
+          targetType: 'file',
+          targetId: fileRow.id,
+          classification: fileRow.classification,
+          status: 'allowed',
+          metadata: {
+            version: fileRow.version,
+            sizeBytes: expectedLen,
+          },
+        });
+
+        return {
+          bytes,
+          mimeType: fileRow.mime_type || 'application/octet-stream',
+          name: fileRow.name,
+        };
+      });
+
+      const disposition = intent === 'download' ? 'attachment' : 'inline';
+      return new Response(Buffer.from(delivery.bytes), {
+        status: 200,
+        headers: {
+          'Content-Type': delivery.mimeType,
+          'Content-Length': String(delivery.bytes.byteLength),
+          'Content-Disposition': formatContentDisposition(disposition, delivery.name),
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
+          'Cache-Control': 'private, no-store',
+        },
+      });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 502 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/files/:fileId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const fileId = c.req.param('fileId');
+
+    const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const fileRow = await tx
+        .selectFrom('files')
+        .select([
+          'id',
+          'folder_id',
+          'name',
+          'extension',
+          'mime_type',
+          'size_bytes',
+          'version',
+          'classification',
+          'upload_state',
+          'updated_at',
+          'deleted_at',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', fileId)
+        .executeTakeFirst();
+      if (!fileRow || fileRow.deleted_at !== null) return null;
+      const access = await resolveTargetAccess(tx, user, 'file', fileId);
+      if (
+        !access ||
+        !access.exists ||
+        access.deletedAt !== null ||
+        access.accessMode !== 'full' ||
+        (!can(access.capabilities, 'item.preview') &&
+          !can(access.capabilities, 'item.download'))
+      ) {
+        return null;
+      }
+      return {
+        file: toFileItem(fileRow, {
+          effectiveRole: access.effectiveRole,
+          capabilities: access.capabilities,
+        }),
+        effectiveRole: access.effectiveRole,
+        capabilities: access.capabilities,
+        canDownload: can(access.capabilities, 'item.download'),
+      };
+    });
+
+    if (!res) {
+      return c.json({ error: 'File not found', code: 'NOT_FOUND' }, 404);
+    }
+    return c.json(res, 200);
+  });
+
+  app.patch('/api/files/:fileId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      expectedVersion?: unknown;
+    } | null;
+    const nextName = validateSafeItemName(body?.name);
+    if (!nextName) {
+      return c.json({ error: 'Valid file name is required', code: 'INVALID_NAME' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(body?.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        const existing = await tx
+          .selectFrom('files')
+          .select(['id', 'version', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!existing || existing.deleted_at !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'item.rename')) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.rename required');
+        }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(existing.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
+        }
+
+        const now = new Date();
+        let row: {
+          id: string;
+          folder_id: string | null;
+          name: string;
+          extension: string | null;
+          mime_type: string;
+          size_bytes: string;
+          version: string;
+          classification: ClassificationLabel;
+          upload_state: 'pending' | 'active' | 'failed';
+          updated_at: Date;
+        };
+        try {
+          row = await tx
+            .updateTable('files')
+            .set({
+              name: nextName,
+              extension: extractExtension(nextName),
+              updated_by: user.id,
+              updated_at: now,
+              version: sql<string>`version + 1`,
+            })
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', fileId)
+            .where('deleted_at', 'is', null)
+            .returning([
+              'id',
+              'folder_id',
+              'name',
+              'extension',
+              'mime_type',
+              'size_bytes',
+              'version',
+              'classification',
+              'upload_state',
+              'updated_at',
+            ])
+            .executeTakeFirstOrThrow();
+        } catch (err) {
+          if ((err as { code?: unknown })?.code === '23505') {
+            throw new OltpDomainError(
+              'NAME_CONFLICT',
+              409,
+              'A file with this name already exists'
+            );
+          }
+          throw err;
+        }
+
+        // Preserve current content-object binding so downloads and sync listings stay valid.
+        await carryForwardFileObjectMappingInTx(
+          tx,
+          user.tenantId,
+          row.id,
+          String(existing.version),
+          String(row.version),
+          user.id
+        );
+
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'file',
+            entity_id: row.id,
+            folder_id: row.folder_id,
+            action: 'file.updated',
+            payload_json: {
+              folderId: row.folder_id,
+              name: row.name,
+              extension: row.extension,
+              classification: row.classification,
+              metaVersion: Number(row.version),
+              updatedAt: row.updated_at.toISOString(),
+            },
+          })
+          .execute();
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: 'file.updated',
+          targetType: 'file',
+          targetId: row.id,
+          classification: row.classification,
+          status: 'allowed',
+          metadata: { changedFields: ['name'] },
+        });
+        return {
+          file: toFileItem(row, {
+            effectiveRole: access.effectiveRole,
+            capabilities: access.capabilities,
+          }),
+        };
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/files/:fileId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const fileId = c.req.param('fileId');
+    const body = (await c.req.json().catch(() => null)) as {
+      expectedVersion?: unknown;
+    } | null;
+    const parsedVersion = parseOptionalExpectedVersion(
+      c.req.query('expectedVersion') ?? body?.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        await lockTenantFolderHierarchy(tx, user.tenantId);
+        const row = await tx
+          .selectFrom('files')
+          .select(['id', 'folder_id', 'classification', 'version', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!row || row.deleted_at !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null) {
+          throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+        }
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.delete required');
+        }
+        if (
+          parsedVersion.value !== undefined &&
+          Number(row.version) !== parsedVersion.value
+        ) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
+        }
+        const now = new Date();
+        await tx
+          .updateTable('files')
+          .set({
+            deleted_at: now,
+            updated_by: user.id,
+            updated_at: now,
+            version: sql<string>`version + 1`,
+          })
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .execute();
+        await lockTenantSyncFeed(tx, user.tenantId);
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: user.tenantId,
+            entity_type: 'file',
+            entity_id: row.id,
+            folder_id: row.folder_id,
+            action: 'file.deleted',
+            payload_json: {},
+          })
+          .execute();
+        await recordWebBffAuditAndOutboxInTx(tx, deps, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          action: 'file.deleted',
+          targetType: 'file',
+          targetId: row.id,
+          classification: row.classification,
+          status: 'allowed',
+          metadata: {},
+        });
+        return { ok: true, id: row.id };
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409
+        );
+      }
+      throw err;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Search (authorized pre-filter via Closure Table)
+  // -------------------------------------------------------------------------
+  const parseOptionalDateBound = (
+    raw: string | undefined,
+    bound: 'from' | 'to'
+  ): string | undefined => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed) return undefined;
+    const normalized = /^\d{4}-\d{2}-\d{2}$/.test(trimmed)
+      ? bound === 'from'
+        ? `${trimmed}T00:00:00.000Z`
+        : `${trimmed}T23:59:59.999Z`
+      : trimmed;
+    if (Number.isNaN(Date.parse(normalized))) return undefined;
+    return normalized;
+  };
+  const parseOptionalNonNegativeInt = (raw: string | undefined): number | undefined => {
+    const trimmed = (raw ?? '').trim();
+    if (!trimmed || !/^\d+$/.test(trimmed)) return undefined;
+    const n = Number.parseInt(trimmed, 10);
+    return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  };
+
+  const parseSearchQuery = (
+    rawQuery: string
+  ): { classificationFilter: ClassificationLabel | null; textTerms: string[] } => {
+    let classificationFilter: ClassificationLabel | null = null;
+    const textTerms: string[] = [];
+    for (const rawPart of rawQuery.trim().split(/\s+/)) {
+      if (!rawPart) continue;
+      const isMatch = rawPart.match(/^is:(confidential|unset|internal|public)$/i);
+      if (isMatch) {
+        const label = isMatch[1]!.toLowerCase() as ClassificationLabel;
+        if (VALID_CLASSIFICATIONS.has(label)) {
+          classificationFilter = label;
+        }
+        continue;
+      }
+      if (rawPart.length <= 64) {
+        textTerms.push(rawPart);
+      }
+    }
+    return {
+      classificationFilter,
+      textTerms: [...new Set(textTerms)].slice(0, 8),
+    };
+  };
+
+  app.get('/api/search', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const query = (c.req.query('q') ?? '').trim();
+    const type = c.req.query('type') ?? 'all';
+    const rawClass = c.req.query('classification');
+    let classification: ClassificationLabel | undefined;
+    if (rawClass) {
+      if (!VALID_CLASSIFICATIONS.has(rawClass as ClassificationLabel)) {
+        return c.json({ error: 'Invalid classification filter', code: 'INVALID_REQUEST' }, 400);
+      }
+      classification = rawClass as ClassificationLabel;
+    }
+    const rawFolderId = c.req.query('folderId')?.trim() || undefined;
+    const parsedQuery = parseSearchQuery(query);
+    const effectiveClassification = classification ?? parsedQuery.classificationFilter ?? undefined;
+    const queryTerms = parsedQuery.textTerms.length > 0 ? parsedQuery.textTerms : undefined;
+    const extension =
+      (c.req.query('extension') ?? '').trim().replace(/^\.+/, '').toLowerCase() || undefined;
+    const updatedFrom = parseOptionalDateBound(c.req.query('updatedFrom'), 'from');
+    const updatedTo = parseOptionalDateBound(c.req.query('updatedTo'), 'to');
+    const minSize = parseOptionalNonNegativeInt(c.req.query('minSize'));
+    const maxSize = parseOptionalNonNegativeInt(c.req.query('maxSize'));
+
+    const rawLimit = Number.parseInt(c.req.query('limit') ?? '50', 10);
+    const limit = Number.isSafeInteger(rawLimit) ? Math.min(Math.max(rawLimit, 1), 100) : 50;
+    const rawOffset = Number.parseInt(c.req.query('offset') ?? '0', 10);
+    if (Number.isSafeInteger(rawOffset) && rawOffset > 10_000) {
+      return c.json(
+        { error: 'Search offset must be 0..10000', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const offset = Number.isSafeInteger(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+
+    const payload = await withTenantTransaction(
+      db,
+      user.tenantId,
+      async (tx) => {
+        let results: Array<Record<string, unknown>> = [];
+        let filesHasMore = false;
+        let foldersHasMore = false;
+
+        if (type !== 'folder') {
+          const sliced: AuthorizedFileItem[] = [];
+          let skipped = 0;
+          let searchCursor: KeysetCursor | null = null;
+          let moreAfterPage = false;
+
+          // Advance through keyset pages to reach requested offset (supports > 200 matches).
+          while (sliced.length < limit) {
+            const remainingToSkip = Math.max(0, offset - skipped);
+            const batchLimit = Math.min(Math.max(remainingToSkip + (limit - sliced.length) + 1, 1), 200);
+            const page = await listAndSearchAuthorizedFiles(tx, user, {
+              subtreeAncestorId: rawFolderId,
+              classification: effectiveClassification,
+              queryTerms,
+              extension,
+              updatedFrom,
+              updatedTo,
+              minSize,
+              maxSize,
+              limit: batchLimit,
+              cursor: searchCursor,
+            });
+            if (page.items.length === 0) {
+              moreAfterPage = false;
+              break;
+            }
+            for (let idx = 0; idx < page.items.length; idx += 1) {
+              const item = page.items[idx]!;
+              if (skipped < offset) {
+                skipped += 1;
+                continue;
+              }
+              if (sliced.length < limit) {
+                sliced.push(item);
+              } else {
+                moreAfterPage = true;
+                break;
+              }
+            }
+            if (moreAfterPage) {
+              break;
+            }
+            if (page.nextCursor === null) {
+              moreAfterPage = false;
+              break;
+            }
+            searchCursor = decodeKeysetCursor(page.nextCursor);
+            if (!searchCursor) {
+              moreAfterPage = false;
+              break;
+            }
+            if (sliced.length >= limit) {
+              moreAfterPage = true;
+              break;
+            }
+          }
+          filesHasMore = moreAfterPage;
+
+          const fileIds = sliced.map((f) => f.id);
+          const folderIds = [...new Set(sliced.map((f) => f.folderId).filter((id): id is string => Boolean(id)))];
+          const fileUpdatedMap = new Map<string, string>();
+          const folderNameMap = new Map<string, string>();
+
+          if (fileIds.length > 0) {
+            const rows = await tx
+              .selectFrom('files')
+              .select(['id', 'updated_at'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', 'in', fileIds)
+              .execute();
+            for (const r of rows) fileUpdatedMap.set(r.id, r.updated_at.toISOString());
+          }
+          if (folderIds.length > 0) {
+            const rows = await tx
+              .selectFrom('folders')
+              .select(['id', 'name'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', 'in', folderIds)
+              .execute();
+            for (const r of rows) folderNameMap.set(r.id, r.name);
+          }
+
+          results = sliced.map((f) => ({
+            id: f.id,
+            folderId: f.folderId,
+            folderName: f.folderId ? folderNameMap.get(f.folderId) ?? null : null,
+            name: f.name,
+            extension: f.extension,
+            mimeType: f.mimeType,
+            sizeBytes: Number(f.sizeBytes),
+            classification: f.classification,
+            aiSuggestedLabel: null,
+            aiConfidence: null,
+            updatedAt: fileUpdatedMap.get(f.id) ?? new Date().toISOString(),
+          }));
+        }
+
+        let folders: Array<Record<string, unknown>> = [];
+        const hasFileOnlyFilter = Boolean(extension || minSize !== undefined || maxSize !== undefined);
+        if (type !== 'file' && !hasFileOnlyFilter) {
+          const filtered: AuthorizedFolderItem[] = [];
+          let folderSkipped = 0;
+          let folderCursor: KeysetCursor | null = null;
+          let moreFoldersAfterPage = false;
+
+          while (filtered.length < limit) {
+            const remainingToSkip = Math.max(0, offset - folderSkipped);
+            const batchLimit = Math.min(Math.max(remainingToSkip + (limit - filtered.length) + 1, 1), 200);
+            const list = await listAuthorizedFolders(tx, user, {
+              subtreeAncestorId: rawFolderId,
+              classification: effectiveClassification,
+              queryTerms,
+              updatedFrom,
+              updatedTo,
+              fullAccessOnly: true,
+              limit: batchLimit,
+              cursor: folderCursor,
+            });
+            if (list.items.length === 0) {
+              moreFoldersAfterPage = false;
+              break;
+            }
+            for (const f of list.items) {
+              if (folderSkipped < offset) {
+                folderSkipped += 1;
+                continue;
+              }
+              if (filtered.length < limit) {
+                filtered.push(f);
+              } else {
+                moreFoldersAfterPage = true;
+                break;
+              }
+            }
+            if (moreFoldersAfterPage) {
+              break;
+            }
+            if (list.nextCursor === null) {
+              moreFoldersAfterPage = false;
+              break;
+            }
+            const nextCursor = decodeKeysetCursor(list.nextCursor);
+            if (!nextCursor) {
+              moreFoldersAfterPage = false;
+              break;
+            }
+            folderCursor = nextCursor;
+            if (filtered.length >= limit) {
+              moreFoldersAfterPage = true;
+              break;
+            }
+          }
+          foldersHasMore = moreFoldersAfterPage;
+
+          const updatedMap = await loadFolderUpdatedAtMap(
+            tx,
+            user.tenantId,
+            filtered.map((f) => f.id)
+          );
+          const parentIds = [
+            ...new Set(filtered.map((f) => f.parentId).filter((id): id is string => Boolean(id))),
+          ];
+          const parentNameMap = new Map<string, string>();
+          if (parentIds.length > 0) {
+            const rows = await tx
+              .selectFrom('folders')
+              .select(['id', 'name'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', 'in', parentIds)
+              .execute();
+            for (const r of rows) parentNameMap.set(r.id, r.name);
+          }
+          folders = filtered.map((f) => ({
+            id: f.id,
+            parentId: f.parentId,
+            parentName: f.parentId ? parentNameMap.get(f.parentId) ?? null : null,
+            name: f.name,
+            depth: f.depth,
+            classification: f.classification,
+            updatedAt: updatedMap.get(f.id) ?? new Date().toISOString(),
+          }));
+        }
+
+        const hasMore = filesHasMore || foldersHasMore;
+        return {
+          query,
+          limit,
+          offset,
+          hasMore,
+          nextOffset: hasMore ? offset + limit : null,
+          folders,
+          results,
+        };
+      },
+      { isolationLevel: 'repeatable read' }
+    );
+
+    return c.json(payload, 200);
+  });
+
+  // -------------------------------------------------------------------------
+  // Auxiliary workspace stubs (non-blocking UI preloads)
+  // -------------------------------------------------------------------------
+  app.get('/api/favorites', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ items: [] }, 200);
+  });
+
+  app.get('/api/collections', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ collections: [] }, 200);
+  });
+
+  app.post('/api/recents/touch', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ ok: true }, 200);
+  });
+
+  app.get('/api/notifications', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ notifications: [], nextCursor: null }, 200);
+  });
+
+  app.get('/api/notifications/unread-count', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    return c.json({ unreadCount: 0 }, 200);
+  });
+
+  // -------------------------------------------------------------------------
+  // Admin SCIM Token Management Bridge (`sys_admin` member only)
+  // -------------------------------------------------------------------------
+  app.get('/api/admin/scim-tokens', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await listScimTokens(db, auth.session.user);
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/admin/scim-tokens', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      idpIssuer?: unknown;
+    } | null;
+    try {
+      const res = await createScimToken(
+        db,
+        auth.session.user,
+        {
+          name: body?.name,
+          idpIssuer: body?.idpIssuer,
+          ipAddress: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/admin/scim-tokens/:tokenId/rotate', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await rotateScimToken(
+        db,
+        auth.session.user,
+        {
+          tokenId: c.req.param('tokenId'),
+          ipAddress: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/admin/scim-tokens/:tokenId/revoke', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await revokeScimToken(
+        db,
+        auth.session.user,
+        {
+          tokenId: c.req.param('tokenId'),
+          ipAddress: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+}
