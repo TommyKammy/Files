@@ -795,6 +795,34 @@ async function projectSyncDeltaEventForWeb(
           updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
         };
       }
+    } else if (
+      row.action === 'file.version_finalized' ||
+      row.action === 'file.version_restored' ||
+      row.action === 'note.update'
+    ) {
+      action = row.action;
+      const rawMetaVersion = p.metaVersion ?? p.version;
+      const rawCurrentVersionNum = p.currentVersionNum;
+      payload = {
+        folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
+        ...(typeof p.sizeBytes === 'number' && Number.isFinite(p.sizeBytes)
+          ? { sizeBytes: p.sizeBytes }
+          : {}),
+        ...(typeof p.mimeType === 'string' || p.mimeType === null
+          ? { mimeType: p.mimeType }
+          : {}),
+        ...(rawCurrentVersionNum !== undefined &&
+        rawCurrentVersionNum !== null &&
+        Number.isFinite(Number(rawCurrentVersionNum))
+          ? { currentVersionNum: Number(rawCurrentVersionNum) }
+          : {}),
+        ...(rawMetaVersion !== undefined &&
+        rawMetaVersion !== null &&
+        Number.isFinite(Number(rawMetaVersion))
+          ? { metaVersion: Number(rawMetaVersion) }
+          : {}),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : createdAtIso,
+      };
     } else if (row.action === 'file.updated' || row.action === 'file.update') {
       action = 'file.update';
       const rawMetaVersion = p.metaVersion ?? p.version;

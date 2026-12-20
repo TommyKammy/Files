@@ -3537,16 +3537,46 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const latestNoteSync = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       tx
         .selectFrom('sync_changes')
-        .select(['action', 'payload_json'])
+        .select(['seq', 'action', 'payload_json'])
         .where('tenant_id', '=', tenantId)
         .where('entity_type', '=', 'file')
         .where('entity_id', '=', fileId)
-        .where('action', '=', 'file.updated')
+        .where('action', '=', 'file.version_finalized')
         .orderBy('seq', 'desc')
         .limit(1)
         .executeTakeFirstOrThrow()
     );
-    expect((latestNoteSync.payload_json as { metaVersion?: number }).metaVersion).toBe(5);
+    const latestPayload = latestNoteSync.payload_json as {
+      currentVersionNum?: number;
+      metaVersion?: number;
+      sizeBytes?: number;
+      mimeType?: string;
+    };
+    expect(latestPayload.currentVersionNum).toBe(4);
+    expect(latestPayload.metaVersion).toBe(5);
+    expect(typeof latestPayload.sizeBytes).toBe('number');
+    expect(latestPayload.mimeType).toBe('application/vnd.files.nobita+json');
+
+    // Verify GET /api/sync/delta projects the content-version event cleanly for Web clients
+    const sinceBeforeLatest = Math.max(0, Number(latestNoteSync.seq) - 1);
+    const deltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceBeforeLatest}&limit=20`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(deltaRes.status).toBe(200);
+    const deltaChanges = (
+      (await deltaRes.json()) as {
+        changes: Array<{ entityId: string; action: string; payload: Record<string, unknown> }>;
+      }
+    ).changes;
+    const projectedSave = deltaChanges.find(
+      (ch) => ch.entityId === fileId && ch.action === 'file.version_finalized'
+    );
+    expect(projectedSave).toBeDefined();
+    expect(projectedSave?.payload.currentVersionNum).toBe(4);
+    expect(projectedSave?.payload.metaVersion).toBe(5);
+    expect(projectedSave?.payload.mimeType).toBe('application/vnd.files.nobita+json');
+    expect(typeof projectedSave?.payload.sizeBytes).toBe('number');
 
     // Attachment upload: spoofed magic bytes rejected (415)
     const spoofedRes = await app.request(
@@ -3645,7 +3675,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
         .execute()
     );
     expect(syncAllRows.map((r) => r.action)).toEqual(
-      expect.arrayContaining(['file.synced', 'file.updated', 'file.deleted'])
+      expect.arrayContaining(['file.synced', 'file.version_finalized', 'file.deleted'])
     );
   });
 });
