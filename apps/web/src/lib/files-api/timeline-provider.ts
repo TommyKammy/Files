@@ -13,6 +13,7 @@ import type {
   SubmitCommentRequest,
   TimelineListRequest,
 } from '@timelinekit/core/controller';
+import { runAuthPurgeHooks } from './core';
 import {
   createTimelineProviderError,
   mapTimelineHttpFailureToProviderError,
@@ -68,6 +69,9 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
       }
 
       if (!res.ok) {
+        if (res.status === 401) {
+          void runAuthPurgeHooks();
+        }
         const errPayload = await readErrorPayload(res);
         throw mapTimelineHttpFailureToProviderError(
           res.status,
@@ -118,6 +122,9 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
       }
 
       if (!res.ok) {
+        if (res.status === 401) {
+          void runAuthPurgeHooks();
+        }
         const errPayload = await readErrorPayload(res);
         throw mapTimelineHttpFailureToProviderError(
           res.status,
@@ -163,6 +170,9 @@ export function createFilesTimelineProvider(): CommentingTimelineProvider {
       }
 
       if (!res.ok) {
+        if (res.status === 401) {
+          void runAuthPurgeHooks();
+        }
         const errPayload = await readErrorPayload(res);
         throw mapTimelineHttpFailureToProviderError(
           res.status,

@@ -326,13 +326,34 @@ export function NobitaNoteEditor({
         if (!canEditRef.current) {
           throw new Error('編集権限がないため画像をアップロードできません。');
         }
+        const opLoadGen = loadGenRef.current;
         const controller = new AbortController();
         uploadAbortControllersRef.current.add(controller);
         try {
           const res = await uploadNoteAttachment(fileId, file, {
             signal: controller.signal,
           });
+          if (opLoadGen !== loadGenRef.current || !canEditRef.current) {
+            throw new Error('編集権限または表示対象が変更されたため画像挿入を中断しました。');
+          }
           return { src: res.url, alt: file.name };
+        } catch (err) {
+          if (
+            !controller.signal.aborted &&
+            opLoadGen === loadGenRef.current &&
+            err instanceof ApiClientError &&
+            (err.status === 401 || err.status === 403 || err.status === 404)
+          ) {
+            resetFencedDrafts();
+            setSnapshot(null);
+            elementRef.current?.setReadonly(true);
+            setRevokedReason(
+              err.status === 404
+                ? 'このノートは削除または移動されました。'
+                : '権限が変更または失効されたため編集を終了しました。'
+            );
+          }
+          throw err;
         } finally {
           uploadAbortControllersRef.current.delete(controller);
         }

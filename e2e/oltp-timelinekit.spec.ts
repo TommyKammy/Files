@@ -107,16 +107,39 @@ async function revokePermissionViaApi(api: APIRequestContext, permissionId: stri
   expect(res.status(), 'DELETE /api/permissions/:id').toBe(200);
 }
 
-function attachErrorCollectors(page: Page): { pageErrors: string[]; serverErrors: string[] } {
+function attachErrorCollectors(page: Page): {
+  pageErrors: string[];
+  serverErrors: string[];
+  getCspViolations: () => Promise<string[]>;
+} {
   const pageErrors: string[] = [];
   const serverErrors: string[] = [];
+  void page.addInitScript(() => {
+    const key = '__e2eCspViolations';
+    const win = window as unknown as Record<string, string[]>;
+    if (!Array.isArray(win[key])) win[key] = [];
+    document.addEventListener('securitypolicyviolation', (event) => {
+      win[key].push(`${event.violatedDirective}:${event.blockedURI || 'inline'}`);
+    });
+  });
   page.on('pageerror', (err) => pageErrors.push(err.message));
   page.on('response', (res) => {
-    if (res.status() >= 500 && !res.url().includes('/api/sync/ws-ticket')) {
+    if (
+      res.status() >= 500 &&
+      !(res.status() === 501 && res.url().includes('/api/sync/ws-ticket'))
+    ) {
       serverErrors.push(`${res.status()} ${res.url()}`);
     }
   });
-  return { pageErrors, serverErrors };
+  return {
+    pageErrors,
+    serverErrors,
+    getCspViolations: async () =>
+      page.evaluate(() => {
+        const win = window as unknown as Record<string, string[] | undefined>;
+        return win.__e2eCspViolations ?? [];
+      }),
+  };
 }
 
 test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E', () => {
@@ -386,6 +409,7 @@ test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E'
 
       expect(errors.pageErrors).toEqual([]);
       expect(errors.serverErrors).toEqual([]);
+      expect(await errors.getCspViolations()).toEqual([]);
     } finally {
       await admin.context.close();
       await member.context.close();
@@ -490,6 +514,7 @@ test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E'
 
       expect(errors.pageErrors).toEqual([]);
       expect(errors.serverErrors).toEqual([]);
+      expect(await errors.getCspViolations()).toEqual([]);
     } finally {
       await admin.context.close();
       await member.context.close();
@@ -595,6 +620,7 @@ test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E'
 
       expect(errors.pageErrors).toEqual([]);
       expect(errors.serverErrors).toEqual([]);
+      expect(await errors.getCspViolations()).toEqual([]);
     } finally {
       await admin.context.close();
       await member.context.close();

@@ -22,6 +22,7 @@ export interface PersistenceContext {
   persistence: SyncPersistenceAdapter;
   maxDirectories: number;
   now: () => number;
+  readonly authStatus: 'unknown' | 'authenticated' | 'unauthenticated';
   user: AuthUser | null;
   policy: TenantPolicyRow | null;
   syncSeq: number;
@@ -101,19 +102,25 @@ export function pruneAndSchedulePersist(ctx: PersistenceContext): void {
     maxDirectories: ctx.maxDirectories,
   });
 
+  if (!ctx.user || ctx.authStatus !== 'authenticated') return;
   if (typeof window === 'undefined' && !ctx.user) return;
   if (ctx.persistTimer) {
     clearTimeout(ctx.persistTimer);
   }
+  const scheduledGen = ctx.cacheGeneration;
   const timer = setTimeout(() => {
     ctx.persistTimer = null;
-    void persistNow(ctx);
+    void persistNow(ctx, scheduledGen);
   }, 120);
   ctx.persistTimer = timer;
 }
 
-async function persistNow(ctx: PersistenceContext): Promise<void> {
-  if (!ctx.user) return;
+async function persistNow(
+  ctx: PersistenceContext,
+  expectedGen?: number
+): Promise<void> {
+  if (!ctx.user || ctx.authStatus !== 'authenticated') return;
+  if (expectedGen !== undefined && ctx.cacheGeneration !== expectedGen) return;
   const meta: PersistedMetaRecord = {
     key: 'state',
     user: ctx.user,

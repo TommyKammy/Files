@@ -6,6 +6,7 @@ import type {
 } from '@timelinekit/element';
 import { Check, Loader2, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ApiClientError, registerAuthPurgeHook } from '@/lib/files-api/core';
 import {
   deleteComment,
   MAX_TIMELINE_COMMENT_BYTES,
@@ -113,6 +114,13 @@ export function TimelineKitPanel({
               elementRef.current?.refresh();
             } catch (err) {
               if (mutationGen !== generationRef.current) return;
+              if (
+                err instanceof ApiClientError &&
+                (err.status === 401 || err.status === 403 || err.status === 404)
+              ) {
+                setEditingEntry(null);
+                elementRef.current?.refresh();
+              }
               setActionError(
                 err instanceof Error ? err.message : 'コメントの削除に失敗しました。'
               );
@@ -134,6 +142,13 @@ export function TimelineKitPanel({
   useEffect(() => {
     invalidateHostMutations();
   }, [tenantId, itemType, itemId, viewerKey, mode, invalidateHostMutations]);
+
+  // Immediately wipe host comment edit drafts on 401/logout.
+  useEffect(() => {
+    return registerAuthPurgeHook(() => {
+      invalidateHostMutations();
+    });
+  }, [invalidateHostMutations]);
 
   useEffect(() => {
     if (!hasTenant || !hostRef.current) return;
@@ -326,6 +341,13 @@ export function TimelineKitPanel({
       elementRef.current?.refresh();
     } catch (err) {
       if (mutationGen !== generationRef.current) return;
+      if (
+        err instanceof ApiClientError &&
+        (err.status === 401 || err.status === 403 || err.status === 404)
+      ) {
+        setEditingEntry(null);
+        elementRef.current?.refresh();
+      }
       setActionError(
         err instanceof Error ? err.message : 'コメントの更新に失敗しました。'
       );

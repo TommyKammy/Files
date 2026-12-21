@@ -70,6 +70,10 @@ test('sanitizeFilesNoteMediaUrl only permits same-origin attachments bound to ac
     sanitizeFilesNoteMediaUrl('/api/notes/file-abc-123/attachments/att-001?token=leak', fileId),
     null
   );
+  assert.equal(
+    sanitizeFilesNoteMediaUrl('/api/notes/%E0%A4%A/attachments/att-001', fileId),
+    null
+  );
 });
 
 test('applyDeltaChangesToCache handles note creation and version updates across file and note actions', () => {

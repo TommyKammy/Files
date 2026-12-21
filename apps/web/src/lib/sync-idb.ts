@@ -294,24 +294,68 @@ function idbRequestPromise<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 
-function deleteIndexedDbByName(dbName: string): Promise<void> {
-  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+const IDB_DELETE_BLOCKED_TIMEOUT_MS = 1500;
+
+function clearAllObjectStores(db: IDBDatabase): Promise<void> {
+  const storeNames = [
+    STORE_META,
+    STORE_FOLDERS,
+    STORE_FILES,
+    STORE_DIRECTORIES,
+    STORE_OUTBOX,
+  ].filter((name) => db.objectStoreNames.contains(name));
+  if (storeNames.length === 0) {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
     try {
-      const req = window.indexedDB.deleteDatabase(dbName);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-      req.onblocked = () => resolve();
+      const tx = db.transaction(storeNames, 'readwrite');
+      for (const name of storeNames) {
+        tx.objectStore(name).clear();
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+      tx.onabort = () => resolve();
     } catch {
       resolve();
     }
   });
 }
 
+function deleteIndexedDbByName(dbName: string): Promise<void> {
+  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (blockedTimer) {
+        clearTimeout(blockedTimer);
+        blockedTimer = null;
+      }
+      resolve();
+    };
+    try {
+      const req = window.indexedDB.deleteDatabase(dbName);
+      req.onsuccess = () => finish();
+      req.onerror = () => finish();
+      req.onblocked = () => {
+        if (!blockedTimer) {
+          blockedTimer = setTimeout(finish, IDB_DELETE_BLOCKED_TIMEOUT_MS);
+        }
+      };
+    } catch {
+      finish();
+    }
+  });
+}
+
 export class IndexedDbSyncPersistence implements SyncPersistenceAdapter {
   private readonly openDbs = new Map<string, IDBDatabase>();
+  private purgeGeneration = 0;
 
   private async getDb(tenantId: string, userId: string): Promise<IDBDatabase | null> {
     const dbName = getSyncDbName(tenantId, userId);
@@ -366,8 +410,9 @@ export class IndexedDbSyncPersistence implements SyncPersistenceAdapter {
     userId: string,
     snapshot: WorkingSetSnapshot
   ): Promise<void> {
+    const opGen = this.purgeGeneration;
     const db = await this.getDb(tenantId, userId);
-    if (!db) return;
+    if (!db || opGen !== this.purgeGeneration) return;
 
     await new Promise<void>((resolve) => {
       try {
@@ -427,8 +472,11 @@ export class IndexedDbSyncPersistence implements SyncPersistenceAdapter {
     userId: string,
     items: OutboxMutationRecord[]
   ): Promise<void> {
+    const opGen = this.purgeGeneration;
     const db = await this.getDb(tenantId, userId);
-    if (!db || !db.objectStoreNames.contains(STORE_OUTBOX)) return;
+    if (!db || opGen !== this.purgeGeneration || !db.objectStoreNames.contains(STORE_OUTBOX)) {
+      return;
+    }
 
     await new Promise<void>((resolve) => {
       try {
@@ -448,9 +496,11 @@ export class IndexedDbSyncPersistence implements SyncPersistenceAdapter {
   }
 
   async purgeScope(tenantId: string, userId: string): Promise<void> {
+    this.purgeGeneration += 1;
     const dbName = getSyncDbName(tenantId, userId);
     const opened = this.openDbs.get(dbName);
     if (opened) {
+      await clearAllObjectStores(opened);
       opened.close();
       this.openDbs.delete(dbName);
     }
@@ -458,8 +508,10 @@ export class IndexedDbSyncPersistence implements SyncPersistenceAdapter {
   }
 
   async purgeAllScopes(exceptDbName?: string): Promise<void> {
-    for (const [dbName, db] of this.openDbs.entries()) {
+    this.purgeGeneration += 1;
+    for (const [dbName, db] of Array.from(this.openDbs.entries())) {
       if (dbName !== exceptDbName) {
+        await clearAllObjectStores(db);
         db.close();
         this.openDbs.delete(dbName);
         await deleteIndexedDbByName(dbName);

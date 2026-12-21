@@ -225,6 +225,12 @@ export class WorkspaceSyncStore {
       purgeCurrentScope: () => this.purgeCurrentScope(),
       reportSessionError: (err) => this.reportSessionError(err),
       reportSessionRevocation: (event) => this.reportSessionRevocation(event),
+      stopRealtime: () => this.stopRealtime(),
+      clearToastsAndUndo: () => this.clearToastsAndUndo(),
+      clearIdentityState: () => {
+        this.collections.idAliasMap.clear();
+        this.state.outboxLoadedScopeKey = null;
+      },
       startRealtime: () => this.startRealtime(),
       syncDelta: () => this.syncDelta(),
       ensureDirectoryLoaded: (folderId, options) =>

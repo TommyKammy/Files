@@ -198,16 +198,39 @@ async function triggerShareEventViaApi(
   };
 }
 
-function attachErrorCollectors(page: Page): { pageErrors: string[]; serverErrors: string[] } {
+function attachErrorCollectors(page: Page): {
+  pageErrors: string[];
+  serverErrors: string[];
+  getCspViolations: () => Promise<string[]>;
+} {
   const pageErrors: string[] = [];
   const serverErrors: string[] = [];
+  void page.addInitScript(() => {
+    const key = '__e2eCspViolations';
+    const win = window as unknown as Record<string, string[]>;
+    if (!Array.isArray(win[key])) win[key] = [];
+    document.addEventListener('securitypolicyviolation', (event) => {
+      win[key].push(`${event.violatedDirective}:${event.blockedURI || 'inline'}`);
+    });
+  });
   page.on('pageerror', (err) => pageErrors.push(err.message));
   page.on('response', (res) => {
-    if (res.status() >= 500 && !res.url().includes('/api/sync/ws-ticket')) {
+    if (
+      res.status() >= 500 &&
+      !(res.status() === 501 && res.url().includes('/api/sync/ws-ticket'))
+    ) {
       serverErrors.push(`${res.status()} ${res.url()}`);
     }
   });
-  return { pageErrors, serverErrors };
+  return {
+    pageErrors,
+    serverErrors,
+    getCspViolations: async () =>
+      page.evaluate(() => {
+        const win = window as unknown as Record<string, string[] | undefined>;
+        return win.__e2eCspViolations ?? [];
+      }),
+  };
 }
 
 test.describe('Phase 5 Item 1c-3: Draflow governance UI <-> apps/api-oltp E2E', () => {
@@ -339,8 +362,10 @@ test.describe('Phase 5 Item 1c-3: Draflow governance UI <-> apps/api-oltp E2E', 
 
       expect(secErrors.pageErrors).toEqual([]);
       expect(secErrors.serverErrors).toEqual([]);
+      expect(await secErrors.getCspViolations()).toEqual([]);
       expect(memberErrors.pageErrors).toEqual([]);
       expect(memberErrors.serverErrors).toEqual([]);
+      expect(await memberErrors.getCspViolations()).toEqual([]);
     } finally {
       await admin.context.close();
       await secAdmin.context.close();
@@ -397,6 +422,7 @@ test.describe('Phase 5 Item 1c-3: Draflow governance UI <-> apps/api-oltp E2E', 
 
       expect(secErrors.pageErrors).toEqual([]);
       expect(secErrors.serverErrors).toEqual([]);
+      expect(await secErrors.getCspViolations()).toEqual([]);
     } finally {
       await admin.context.close();
       await secAdmin.context.close();

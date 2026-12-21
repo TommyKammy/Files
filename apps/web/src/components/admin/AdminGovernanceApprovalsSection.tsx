@@ -102,7 +102,18 @@ export function AdminGovernanceApprovalsSection({
   const [defsError, setDefsError] = useState<string | null>(null);
   const defsReqIdRef = useRef(0);
 
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyOperationIds, setBusyOperationIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const busyOperationIdsRef = useRef<Set<string>>(new Set());
+  const addBusyOperation = useCallback((operationId: string) => {
+    busyOperationIdsRef.current.add(operationId);
+    setBusyOperationIds(new Set(busyOperationIdsRef.current));
+  }, []);
+  const removeBusyOperation = useCallback((operationId: string) => {
+    busyOperationIdsRef.current.delete(operationId);
+    setBusyOperationIds(new Set(busyOperationIdsRef.current));
+  }, []);
   const [decisionNotice, setDecisionNotice] = useState<{
     tone: 'success' | 'warning' | 'error';
     text: string;
@@ -113,13 +124,33 @@ export function AdminGovernanceApprovalsSection({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const detailOpenRef = useRef(false);
+  const detailOperationIdRef = useRef<string | null>(null);
   const detailReqIdRef = useRef(0);
+
+  const closeDetailModal = useCallback(() => {
+    detailOpenRef.current = false;
+    detailOperationIdRef.current = null;
+    detailReqIdRef.current += 1;
+    setDetailOpen(false);
+    setDetailLoading(false);
+    setDetailError(null);
+    setDetailBundle(null);
+  }, []);
+
+  const userScopeKey = user
+    ? `${user.tenantId}:${user.id}:${user.role}:${user.userType}`
+    : null;
+  const prevUserScopeRef = useRef<string | null>(userScopeKey);
 
   const purgeGovernanceState = useCallback(
     (reason: 'unauthenticated' | 'forbidden') => {
       approvalsReqIdRef.current += 1;
       defsReqIdRef.current += 1;
       detailReqIdRef.current += 1;
+      detailOpenRef.current = false;
+      detailOperationIdRef.current = null;
+      busyOperationIdsRef.current.clear();
       authRevokedRef.current = true;
       setApprovals([]);
       setApprovalsError(null);
@@ -133,7 +164,7 @@ export function AdminGovernanceApprovalsSection({
       setDetailError(null);
       setDetailLoading(false);
       setDecisionNotice(null);
-      setBusyId(null);
+      setBusyOperationIds(new Set());
       setAuthRevokedReason(
         reason === 'unauthenticated'
           ? 'セッションが失効しました。再度サインインしてください。'
@@ -143,6 +174,32 @@ export function AdminGovernanceApprovalsSection({
     },
     []
   );
+
+  useEffect(() => {
+    if (prevUserScopeRef.current === userScopeKey) return;
+    prevUserScopeRef.current = userScopeKey;
+    approvalsReqIdRef.current += 1;
+    defsReqIdRef.current += 1;
+    detailReqIdRef.current += 1;
+    detailOpenRef.current = false;
+    detailOperationIdRef.current = null;
+    busyOperationIdsRef.current.clear();
+    authRevokedRef.current = false;
+    setAuthRevokedReason(null);
+    setApprovals([]);
+    setApprovalsError(null);
+    setApprovalsLoading(false);
+    setRules([]);
+    setWorkflows([]);
+    setDefsError(null);
+    setDefsLoading(false);
+    setDetailOpen(false);
+    setDetailBundle(null);
+    setDetailError(null);
+    setDetailLoading(false);
+    setDecisionNotice(null);
+    setBusyOperationIds(new Set());
+  }, [userScopeKey]);
 
   useEffect(() => {
     return registerAuthPurgeHook(() => {
@@ -253,8 +310,9 @@ export function AdminGovernanceApprovalsSection({
     decision: 'approved' | 'rejected',
     reason?: 'returned'
   ) {
-    if (authRevokedRef.current) return;
-    setBusyId(approval.id);
+    const opId = approval.operationId;
+    if (authRevokedRef.current || busyOperationIdsRef.current.has(opId)) return;
+    addBusyOperation(opId);
     setDecisionNotice(null);
     try {
       const bundle = await decideGovernanceApproval(approval.id, {
@@ -263,7 +321,7 @@ export function AdminGovernanceApprovalsSection({
       });
       if (authRevokedRef.current) return;
       setDecisionNotice(formatGovernanceDecisionSummary(bundle));
-      if (detailOpen && detailBundle?.operation.id === bundle.operation.id) {
+      if (detailOpenRef.current && detailOperationIdRef.current === bundle.operation.id) {
         setDetailBundle(bundle);
       }
       if (activeTabRef.current === 'approvals') {
@@ -284,7 +342,7 @@ export function AdminGovernanceApprovalsSection({
             : '承認処理の実行に失敗しました。',
       });
     } finally {
-      if (!authRevokedRef.current) setBusyId(null);
+      if (!authRevokedRef.current) removeBusyOperation(opId);
     }
   }
 
@@ -292,6 +350,8 @@ export function AdminGovernanceApprovalsSection({
     if (authRevokedRef.current) return;
     const reqId = detailReqIdRef.current + 1;
     detailReqIdRef.current = reqId;
+    detailOpenRef.current = true;
+    detailOperationIdRef.current = operationId;
     setDetailOpen(true);
     setDetailLoading(true);
     setDetailError(null);
@@ -320,14 +380,16 @@ export function AdminGovernanceApprovalsSection({
   }
 
   async function handleCancelOperation(operationId: string) {
-    if (authRevokedRef.current) return;
-    setBusyId(operationId);
+    if (authRevokedRef.current || busyOperationIdsRef.current.has(operationId)) return;
+    addBusyOperation(operationId);
     setDecisionNotice(null);
     try {
       const bundle = await cancelGovernanceOperation(operationId);
       if (authRevokedRef.current) return;
       setDecisionNotice(formatGovernanceDecisionSummary(bundle));
-      setDetailBundle(bundle);
+      if (detailOpenRef.current && detailOperationIdRef.current === bundle.operation.id) {
+        setDetailBundle(bundle);
+      }
       if (activeTabRef.current === 'approvals') {
         await loadApprovals(statusFilterRef.current);
       }
@@ -338,13 +400,17 @@ export function AdminGovernanceApprovalsSection({
         purgeGovernanceState(revoked);
         return;
       }
-      setDetailError(
+      const message =
         err instanceof ApiClientError
           ? err.message
-          : '申請のキャンセルに失敗しました。'
-      );
+          : '申請のキャンセルに失敗しました。';
+      if (detailOpenRef.current && detailOperationIdRef.current === operationId) {
+        setDetailError(message);
+      } else {
+        setDecisionNotice({ tone: 'error', text: message });
+      }
     } finally {
-      if (!authRevokedRef.current) setBusyId(null);
+      if (!authRevokedRef.current) removeBusyOperation(operationId);
     }
   }
 
@@ -549,7 +615,7 @@ export function AdminGovernanceApprovalsSection({
                     </tr>
                   ) : (
                     approvals.map((row) => {
-                      const rowBusy = busyId === row.id || busyId === row.operationId;
+                      const rowBusy = busyOperationIds.has(row.operationId);
                       return (
                         <tr
                           key={row.id}
@@ -805,7 +871,7 @@ export function AdminGovernanceApprovalsSection({
       {detailOpen && (
         <ModalShell
           label="ガバナンス操作詳細"
-          onClose={() => setDetailOpen(false)}
+          onClose={closeDetailModal}
           className="w-full max-w-xl rounded-xl border border-[#e7e7ea] bg-white p-5 shadow-xl"
         >
           <div className="flex items-start justify-between gap-3">
@@ -815,7 +881,7 @@ export function AdminGovernanceApprovalsSection({
             <button
               type="button"
               aria-label="詳細ダイアログを閉じる"
-              onClick={() => setDetailOpen(false)}
+              onClick={closeDetailModal}
               className="rounded-md p-1 text-[#55565a] hover:bg-[#f2f2f4]"
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -897,7 +963,7 @@ export function AdminGovernanceApprovalsSection({
                   <button
                     type="button"
                     data-testid="governance-detail-cancel-btn"
-                    disabled={busyId === detailBundle.operation.id}
+                    disabled={busyOperationIds.has(detailBundle.operation.id)}
                     onClick={() =>
                       void handleCancelOperation(detailBundle.operation.id)
                     }
@@ -908,7 +974,7 @@ export function AdminGovernanceApprovalsSection({
                 )}
                 <button
                   type="button"
-                  onClick={() => setDetailOpen(false)}
+                  onClick={closeDetailModal}
                   className="h-8 rounded-md border border-[#d7d7dc] bg-white px-3 text-xs font-medium text-[#111214] hover:bg-[#f2f2f4]"
                 >
                   閉じる

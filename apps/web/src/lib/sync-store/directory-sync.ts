@@ -83,6 +83,9 @@ export interface DirectorySyncContext {
   emitSecurityRevocation: (event: RealtimeSecurityRevocationEvent) => void;
   purgeCurrentScope: () => Promise<void>;
   reportSessionError?: (err: unknown) => void;
+  stopRealtime: () => void;
+  clearToastsAndUndo: () => void;
+  clearIdentityState: () => void;
   startRealtime: () => void;
   syncDelta: () => Promise<void>;
   ensureDirectoryLoaded: (
@@ -150,14 +153,32 @@ function isUnauthorizedError(err: unknown): boolean {
           prevUser &&
           (prevUser.id !== res.user.id || prevUser.tenantId !== res.user.tenantId)
         ) {
-          await ctx.persistence.purgeScope(prevUser.tenantId, prevUser.id);
+          ctx.stopRealtime();
           ctx.resetMemoryOnly();
+          ctx.outbox.clearAll();
+          ctx.clearToastsAndUndo();
+          ctx.clearIdentityState();
+          ctx.emit();
+          const postResetGen = ctx.cacheGeneration;
+          await ctx.persistence.purgeScope(prevUser.tenantId, prevUser.id);
+          if (ctx.cacheGeneration !== postResetGen) {
+            return null;
+          }
         } else if (
           hint &&
           (hint.userId !== res.user.id || hint.tenantId !== res.user.tenantId)
         ) {
-          await ctx.persistence.purgeScope(hint.tenantId, hint.userId);
+          ctx.stopRealtime();
           ctx.resetMemoryOnly();
+          ctx.outbox.clearAll();
+          ctx.clearToastsAndUndo();
+          ctx.clearIdentityState();
+          ctx.emit();
+          const postResetGen = ctx.cacheGeneration;
+          await ctx.persistence.purgeScope(hint.tenantId, hint.userId);
+          if (ctx.cacheGeneration !== postResetGen) {
+            return null;
+          }
         }
 
         const previousSeq = ctx.syncSeq;
@@ -244,8 +265,12 @@ function isUnauthorizedError(err: unknown): boolean {
         const currentScopeKey = `${res.user.tenantId}:${res.user.id}`;
         if (ctx.outboxLoadedScopeKey !== currentScopeKey) {
           ctx.outboxLoadedScopeKey = currentScopeKey;
+          const outboxGen = ctx.cacheGeneration;
           const persistedOutbox =
             (await ctx.persistence.loadOutbox?.(res.user.tenantId, res.user.id)) ?? [];
+          if (ctx.cacheGeneration !== outboxGen || ctx.authStatus !== 'authenticated') {
+            return null;
+          }
           if (persistedOutbox.length > 0) {
             ctx.outbox.restorePersistedItems(persistedOutbox);
           }
@@ -301,12 +326,14 @@ function isUnauthorizedError(err: unknown): boolean {
           ctx.authzEpoch = delta.authzEpoch;
         }
 
-        if (epochChanged) {
-          ctx.emitSecurityRevocation({
-            kind: 'permission.revoke',
-            scopeFolderIds: [],
-            seq: delta.currentSeq,
-          });
+        if (epochChanged || delta.resetRequired) {
+          if (epochChanged) {
+            ctx.emitSecurityRevocation({
+              kind: 'permission.revoke',
+              scopeFolderIds: [],
+              seq: delta.currentSeq,
+            });
+          }
           ctx.cacheGeneration += 1;
           ctx.inFlightDirs.clear();
           ctx.inFlightLoadMore.clear();
@@ -320,16 +347,6 @@ function isUnauthorizedError(err: unknown): boolean {
           ctx.pendingRebootstrap = true;
           ctx.syncSeq = delta.currentSeq;
           shouldRebootstrap = true;
-          shouldReloadActive = true;
-          break;
-        }
-
-        if (delta.resetRequired) {
-          ctx.cacheGeneration += 1;
-          ctx.inFlightDirs.clear();
-          ctx.inFlightLoadMore.clear();
-          ctx.invalidateAllCachedDirectories();
-          ctx.syncSeq = delta.currentSeq;
           shouldReloadActive = true;
           break;
         }
