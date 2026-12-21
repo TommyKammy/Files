@@ -1,7 +1,7 @@
 # Project Profile — Files（Composable Architecture Standard v0.1）
 
 - Project / owner: `Files`（Box 代替エンタープライズファイル共有・ガバナンス基盤） / PO
-- Baseline commit / date: `9c5f574642786450afe8cf695e5e829137e22ceb`（`main`） / `2026-12-21`
+- Baseline commit / date: `d71d86da662f15c249d430f77206e35a7b539afd`（`main`） / `2026-12-21`
 - Product scope / user groups / data classifications:
   - 対象規模目標: 100TB / 1,000 ユーザー規模、日本語 UI・IME 対応・キーボードファースト操作（[PRODUCT.md](../PRODUCT.md)）
   - 主体種別（[apps/api/src/types/api.ts](../apps/api/src/types/api.ts)）: `UserRole`（`sys_admin | sec_admin | member`）、`UserType`（`member | guest`）、`AdminCapability`（15 種）、`ResourceRole`（8 種非全順序モデル: `owner | co_owner | editor | viewer_uploader | previewer_uploader | viewer | previewer | uploader`）
@@ -9,7 +9,7 @@
 - Development status:
   - 現行 Edge 実装（`apps/api` + `apps/web`: Cloudflare Workers + D1 + R2 + DO + Queues + Next.js）: `existing / coexisting`（Phase 1 Rust Content Engine アダプタ接続済み、カットオーバー完了まで維持）
   - **Phase 0〜Phase 4（バックエンド・Rust 7 クレート・Composable 4 部品統合・独立レビュー追補 PR #6〜#22）**: `completed`（CI `content-engine-ci.yml` + `oltp-ci.yml` 実 PG + FORCE RLS + 実 Rust バイナリ E2E で検証済み）
-  - **Phase 5（PR #24〜#33: S3/R2 SigV4・`objectKey` ストリーミング・AI 送信ガード・OIDC/SCIM・`apps/web` OLTP BFF 切替・`<timeline-kit>`/`<nobita-editor>`/Draflow 承認 UI + 独立レビュー追補 PR #32/#33 + CI `oltp-web-e2e` 本番ビルド厳格 nonce CSP Chromium E2E）**: `in progress`（残: Tenant CAS、1M/sync・PITR・実外部接続検証）
+  - **Phase 5（PR #24〜#35: S3/R2 SigV4・`objectKey` ストリーミング・AI 送信ガード・OIDC/SCIM・`apps/web` OLTP BFF 切替・`<timeline-kit>`/`<nobita-editor>`/Draflow 承認 UI + 独立レビュー追補 PR #32/#33 + `AC-25` ローカル 1M/`files-sync`/PITR 実測 PR #34 + `0011_scale_indexes` & `includeTotalCount: false` PR #35）**: `in progress`（残: Tenant CAS、Case 5 `pg_trgm` 最適化/O(1) 集計、Staging 規模 PITR・実外部接続検証）
 - Local verification environment（2026-12-21 実測）:
   - Apple Silicon Mac Studio / Node `v26.13.0`（`@files/api-oltp` 対象は Node `>=22.15.0`）、pnpm `10.34.9`、rustc `1.97.1`、cargo `1.97.1`、Docker `28.4.0`（Colima `aarch64` 稼働中）
   - CI（GitHub Actions **4 ジョブ全緑**）: `content-engine-ci.yml`（`rust-content-engine`, `control-plane-adapter`）、`oltp-ci.yml`（`oltp-pg-foundation`: 実 PostgreSQL 18 + FORCE RLS + `files-content-engine` / `files-data-plane-gateway` / `files-sync` 実バイナリ + SigV4 S3 E2E、**`oltp-web-e2e`**: 本番ビルド + 厳格 per-request nonce CSP Chromium E2E 11/11）
@@ -20,9 +20,9 @@
 
 | Profile | 適用機能 / 対象環境 | 実行版 / DB / driver / 外部サービス | 対応・未検証 |
 |---|---|---|---|
-| **Enterprise OLTP（目標主軸 / ADR-0001）** | `apps/api-oltp` Control Plane API + Web BFF（Closure ACL・TimelineKit・AccessKit・Retraced/OTel・Nobita Notes・Draflow Workflows・Delivery Ticket・Sync API・S3/R2 SigV4・AI Egress Guard・OIDC/SCIM） | Node.js `>=22.15.0`（ESM/pnpm）、PostgreSQL 18 + FORCE RLS（36 テーブル）+ Kysely `0.29.9`、`pg-boss 12.42.1`/Outbox、`Retraced`、`OpenTelemetry`、Rust `files-content-engine` / `data-plane-gateway` | **Implemented & CI-verified**（PR #12〜#33。`0001`〜`0010` PG マイグレーション、単体 11 ファイル/49 テスト、実 PG 統合 12 ファイル/50 テスト、`@files/web` 単体 358 テスト、CI 本番ビルド + 厳格 nonce CSP Chromium E2E 11/11）。**未了**: Tenant CAS・実外部サービス接続（R2/S3・Okta/Entra・LLM/Ollama）・1M PG ベンチ/PITR |
+| **Enterprise OLTP（目標主軸 / ADR-0001）** | `apps/api-oltp` Control Plane API + Web BFF（Closure ACL・TimelineKit・AccessKit・Retraced/OTel・Nobita Notes・Draflow Workflows・Delivery Ticket・Sync API・S3/R2 SigV4・AI Egress Guard・OIDC/SCIM） | Node.js `>=22.15.0`（ESM/pnpm）、PostgreSQL 18 + FORCE RLS（36 テーブル）+ Kysely `0.29.9`、`pg-boss 12.42.1`/Outbox、`Retraced`、`OpenTelemetry`、Rust `files-content-engine` / `data-plane-gateway` | **Implemented & CI-verified**（PR #12〜#35。`0001`〜`0011` PG マイグレーション、単体 12 ファイル/52 テスト、実 PG 統合 12 ファイル/51 テスト、`@files/web` 単体 358 テスト、CI 本番ビルド厳格 nonce CSP Chromium E2E 11/11、ローカル 1M PG ベンチ & PITR ドリル完了）。**未了**: Tenant CAS・Case 5 `pg_trgm` 最適化・Staging 規模 PITR・実外部サービス接続（R2/S3・Okta/Entra・LLM/Ollama） |
 | **Edge（現行既存 / 移行まで共存）** | 既存の `apps/api` + `apps/web`（OpenNext） | Cloudflare Workers（`compatibility_date: 2026-11-01`）、D1（SQLite 方言）、R2、Durable Objects（`TenantSyncHub`, `FileLockHub`）、Queues（`max_batch_size: 2`）、Workers AI / ローカル LLM、Phase 1 Rust Content Engine アダプタ | **Existing / Coexisting**（PR #10/#11 にて Rust Content Engine 接続・fail-closed DLP/ZIP 隔離済み） |
-| **Standalone / Native Client（Phase 4〜5）** | `files-sync` CLI / デスクトップ同期エージェント、`files-data-plane-gateway` | Rust ネイティブバイナリ（`services/content-engine/crates/files-sync`, `data-plane-gateway`, `object-store`） | **Implemented & CI-verified**（PR #20〜#22, #24。実バイナリ ↔ `api-oltp` ↔ PG 18 FORCE RLS + SigV4 S3 E2E 検証済み）。**未了**: 大規模帯域・メモリ実測、リモート HTTPS S3/R2 接続 |
+| **Standalone / Native Client（Phase 4〜5）** | `files-sync` CLI / デスクトップ同期エージェント、`files-data-plane-gateway` | Rust ネイティブバイナリ（`services/content-engine/crates/files-sync`, `data-plane-gateway`, `object-store`） | **Implemented & CI-verified**（PR #20〜#22, #24, #34。実バイナリ ↔ `api-oltp` ↔ PG 18 FORCE RLS + SigV4 S3 E2E、ローカル `--release` ベンチ `64.98 / 95.38 MiB/s`・Peak RSS `19.75〜22.39 MiB` 完了）。**未了**: リモート HTTPS S3/R2 接続・広域網実測 |
 
 ---
 
@@ -79,25 +79,25 @@
 | `ARC-01` / `ARC-03` | `apps/api-oltp` で Repository / Domain / Route 層を分離し、Web BFF 切替・Chromium E2E を完了（PR #12〜#28）。レガシー `apps/api` は最終切替まで共存 | **Implemented (`api-oltp` + Web BFF)** | `AC-01`, `AC-03` / ADR-0001 / Phase 2 完了・Phase 5 PR #27/#28 | High |
 | `ARC-02` / `ARC-05` | Rust `services/content-engine` 8 クレート分離完了（PR #7〜#11, #20〜#22, #24） | **Compliant** | `AC-02` / ADR-0002, ADR-0003 / Phase 1・4・5 PR #24 | High |
 | `ARC-08` | 契約 JSON Schema 7 件・上限値・プロファイルを明文化 | **Compliant** | `AC-03` / Phase 0・1 完了 | High |
-| `DAT-01` / `DAT-02` | `apps/api-oltp`（PG 18 + FORCE RLS 36 テーブル + Kysely、`0001`〜`0010`）完了（PR #12〜#28） | **Implemented (`api-oltp`)** | `AC-20`, `AC-21` / ADR-0001 / Phase 2・5 完了 | High |
+| `DAT-01` / `DAT-02` | `apps/api-oltp`（PG 18 + FORCE RLS 36 テーブル + Kysely、`0001`〜`0011`）完了（PR #12〜#35） | **Implemented (`api-oltp`)** | `AC-20`, `AC-21` / ADR-0001 / Phase 2・5 完了 | High |
 | `DAT-03` / `DAT-04` | Transactional Outbox + `pg-boss` + 冪等 `operationId` + `AUDIT_CAPACITY_HALT` + `upload-complete` ロールバック補償 + BFF ロック順序統一（PR #12, #15, #21, #27, #28） | **Compliant** | `AC-22`, `AC-23`, `AC-24` / ADR-0001 / Phase 2・5 完了 | High |
-| `DAT-05` / `DAT-06` | SigV4 S3/R2 アダプタ実装済み（PR #24）。実リモート R2/S3 接続、PITR 復元訓練、1M 行 PG ベンチマーク未実施 | **Needs Validation** | `AC-24`, `AC-25` / Phase 5 残課題 | Medium |
+| `DAT-05` / `DAT-06` | SigV4 S3/R2 アダプタ（PR #24）、ローカル PG 18.7 1M ベンチ・`files-sync` ベンチ・PITR ドリル（RTO `1.05〜3.32s` / RPO `0`）完了（PR #34）、`0011_scale_indexes` で Case 1b `17.57ms` / Case 4b `14.15ms` 達成（PR #35）。Staging 規模 PITR・Case 5 `pg_trgm` 計画最適化・実リモート R2/S3 接続が未実施 | **Needs Validation (Staging/External)** | `AC-24`, `AC-25` / Phase 5 PR #34/#35・残課題 | Medium |
 | `SEC-01`〜`SEC-08` | Closure ACL 同値性（PR #12）、コメント再認可（PR #13）、AccessKit AND 合成 & stale epoch & ゲスト隔離（PR #14/#16）、Sync/Gateway 再認可・列挙防止（PR #20〜#22）、削除済み祖先 404・`uploader` delta 隔離・`authzEpoch` 再取得（PR #27/#28）、最後の有効 `owner` 保護・`upload-put` 試行単位ステージング・BFF/Rust 境界ハードニング（PR #32） | **Compliant (`api-oltp`)** | `AC-04`〜`AC-13` / ADR-0003 / Phase 2・4・5 完了 | High |
 | `SEC-09` / `SEC-13` / `SEC-14` | `api-oltp` OIDC PKCE / サーバーセッション / SCIM 2.0 移植・`SECURITY DEFINER` 前段ルックアップ完了（PR #26）、`/auth/callback`・Cookie/CSRF/SCIM ハードニング（PR #32）、SCIM 停止/ログアウト後 `sessionStorage` + IDB 実消去検証（PR #33）。実 Okta/Entra ID 接続・Secrets ローテーション検査が残課題 | **Implemented (`api-oltp` / Mock IdP 検証)** | `AC-14`, `AC-19` / Phase 5 PR #26/#32/#33 | Medium |
 | `SEC-10` / `SEC-11` / `SEC-12` | Rust 線形時間 DLP（4 MiB 日本語・`regex` 単一正本）・DEFLATE ZIP・`required` fail-closed・PDF 動的透かし（`download` 強制）完了（PR #8〜#11, #20〜#22, #24）、S3 Range GET HTTP 200 有界プレフィックス読込・Rust 境界ハードニング（PR #32） | **Compliant** | `AC-15`, `AC-16`, `AC-18`, `AC-19` / ADR-0002 / Phase 1・4・5 完了 | **Highest** |
 | `OBS-01` / `OBS-02` / `OBS-03` | `activity_events` 投影分離（PR #13）＋ `Retraced` Outbox パブリッシャ・`OpenTelemetry` 機密属性除去（PR #15/#19/#21/#26） | **Compliant (`api-oltp`)** | `AC-26`, `AC-27`, `AC-28` / ADR-0003 / Phase 2・5 完了 | High |
-| `OPS-01` / `OPS-02` | Content Engine / Data Plane 停止時の fail-closed 隔離・Runbook 整備済み（PR #10, #20）。本番 SLO・復元訓練は Phase 5 残課題 | **Minor Adjustment** | `AC-29`, `AC-42` / Phase 1・4 完了・Phase 5 運用検証 | Medium |
+| `OPS-01` / `OPS-02` | Content Engine / Data Plane 停止時の fail-closed 隔離・Runbook 整備（PR #10, #20）、ローカル PG 18.7 物理バックアップ/PITR 復元ドリル & Runbook `oltp-backup-pitr-and-benchmark.md` 完了（PR #34）。本番 SLO・Staging 規模復元訓練は Phase 5 残課題 | **Minor Adjustment** | `AC-25`, `AC-29`, `AC-42` / Phase 1・4・5 PR #34 | Medium |
 | `AI-01` / `AI-02` / `AI-03` | `api-oltp` 外部モデル送信禁止ガード・`local_closed -> external_cloud` フォールバック禁止・`0009_ai_governance`（FORCE RLS）完了（PR #25）、AI ガード追補ハードニング（PR #32）。実外部 LLM / Ollama 接続確認は残課題 | **Implemented (`api-oltp` / Mock 検証)** | `AC-17`, `AC-30`, `AC-31`, `AC-32` / Phase 5 PR #25/#32 | Medium |
 | `UI-01` / `UI-02` | Web BFF 切替・`sync-store` `authzEpoch`/`pendingRebootstrap`・`<timeline-kit>`（PR #29）・`<nobita-editor>`（PR #30）・Draflow `/admin/governance` 承認 UI（PR #31）に加え、PR #33（`H-13` 世代フェンシング＆IDB 実消去、`M-5` UI 競合ガード＆フォーカス/可視復帰再検証＆401/403/404 破棄、`H-14` 本番ビルド + `'unsafe-eval'` なし厳格 per-request nonce CSP）を CI `oltp-web-e2e` Chromium E2E **11/11 PASS**（0 `securitypolicyviolation`）で検証済み | **Compliant (`apps/web` ↔ `api-oltp` CI 本番ビルド厳格 CSP E2E 11/11)** | `AC-34`〜`AC-38`, `AC-41` / ADR-0003 / Phase 5 PR #27〜#33 完了 | Medium |
-| `ENG-01`〜`ENG-05` | `content-engine-ci.yml`（`rust-content-engine`, `control-plane-adapter`）+ `oltp-ci.yml`（`oltp-pg-foundation`, **`oltp-web-e2e`** 本番ビルド厳格 CSP Chromium E2E — **4 ジョブ全緑**）、CycloneDX 1.5 SBOM（99 件）、SPDX 許可リスト、`cargo audit`、7 JSON Schema、ADR 運用整備済み | **Compliant** | `AC-38`〜`AC-41` / Phase 0〜5 完了 | Medium |
+| `ENG-01`〜`ENG-05` | `content-engine-ci.yml`（`rust-content-engine`, `control-plane-adapter`）+ `oltp-ci.yml`（`oltp-pg-foundation`, **`oltp-web-e2e`** 本番ビルド厳格 CSP Chromium E2E — **4 ジョブ全緑**）、CycloneDX 1.5 SBOM（99 件）、SPDX 許可リスト、`cargo audit`、7 JSON Schema、`AC-25` 実行可能ベンチ/PITR スイート & Runbook（PR #34）、ADR 運用整備済み | **Compliant** | `AC-25`, `AC-38`〜`AC-41` / Phase 0〜5 完了 | Medium |
 
 ---
 
 ## 5. 例外・移行計画
 
-- **完了済みマイルストーン（Phase 0〜4 / PR #6〜#22、Phase 5 / PR #24〜#33）**:
+- **完了済みマイルストーン（Phase 0〜4 / PR #6〜#22、Phase 5 / PR #24〜#35）**:
   - Rust `files-content-engine`（PR #7〜#11）、Enterprise OLTP Control Plane `apps/api-oltp` + `TimelineKit` / `AccessKit` / `Retraced` / `OTel`（PR #12〜#16）、`Nobita` & `Draflow` 統合（PR #17〜#19）、Rust `data-plane-gateway` & `files-sync` + ハードニング（PR #20〜#22）まで完了。
-  - Phase 5 では、実 S3/R2 SigV4 アダプタ & `objectKey` ストリーミング（PR #24）、AI 外部送信禁止ガード（PR #25）、OIDC PKCE / SCIM 2.0（PR #26）、`apps/web` → `apps/api-oltp` Web BFF 接続切替 & Chromium Playwright E2E（PR #27）+ P2 追補（PR #28）、`<timeline-kit>`（PR #29）・`<nobita-editor>`（PR #30）・Draflow `/admin/governance` 承認 UI（PR #31）に加え、独立レビュー追補 PR #32（`e651f59`: バックエンド & Rust セキュリティ・整合性ハードニング `C-1`, `C-2a`, `H-1`〜`H-12`, `M-1`〜`M-4`）および PR #33（`9c5f574`: フロントエンド世代フェンシング `H-13`・UI 競合ガード `M-5`・CI `oltp-web-e2e` 本番ビルド厳格 nonce CSP Chromium E2E **11/11 PASS** `H-14`）を完了・CI **4/4 全緑**で検証済み。
+  - Phase 5 では、実 S3/R2 SigV4 アダプタ & `objectKey` ストリーミング（PR #24）、AI 外部送信禁止ガード（PR #25）、OIDC PKCE / SCIM 2.0（PR #26）、`apps/web` → `apps/api-oltp` Web BFF 接続切替 & Chromium Playwright E2E（PR #27）+ P2 追補（PR #28）、`<timeline-kit>`（PR #29）・`<nobita-editor>`（PR #30）・Draflow `/admin/governance` 承認 UI（PR #31）、独立レビュー追補 PR #32（`e651f59`）・PR #33（`9c5f574`）、**`AC-25` ローカル 1M/`files-sync`/PG 18 PITR ドリル & Runbook（PR #34 / `b5eff95`）**、および **Migration `0011_scale_indexes` & Web BFF `includeTotalCount: false` + 1M Before/After 実測（PR #35 / `d71d86d`）** を完了・CI **4/4 全緑**で検証済み。
 - **移行・カットオーバー残課題（Phase 5）**:
-  - 任意 Issue 2.5 Tenant-Scoped CAS、1M 行 PG ベンチ、`files-sync` 帯域・メモリ実測、PITR 復元訓練、および実外部サービス（R2/S3・Okta/Entra ID・LLM/Ollama）接続検証を残課題として管理する（これらと最終カットオーバー完了まで既存 Edge `apps/api` を共存維持）。
+  - 任意 Issue 2.5 Tenant-Scoped CAS、Case 5 低選択率 `ILIKE` クエリ計画最適化（`idx_files_name_trgm` 活用）& O(1) `tenant_storage_stats`、本番同等 Staging 規模での大規模 PITR 復元訓練、および実外部サービス（リモート HTTPS R2/S3・Okta/Entra ID・LLM/Ollama）接続検証を残課題として管理する（これらと最終カットオーバー完了まで既存 Edge `apps/api` を共存維持）。
 - **次の Gate**: **Phase 5 Cutover & Production Readiness Gate**（`apps/web` ↔ `apps/api-oltp` ↔ 実 S3/R2 ↔ Rust バイナリ統合）。

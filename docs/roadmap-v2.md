@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `9c5f574`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `d71d86d`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#33 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#35 完了）
 
-### 完了済み（PR #24〜#33）
+### 完了済み（PR #24〜#35）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -151,9 +151,24 @@
   - `H-13`: `sync-idb.ts` `purgeGeneration` フェンス・`clearAllObjectStores` 先行消去・1500ms 有界 `onblocked` タイムアウト、`sync-store` `resetMemoryOnly` / `unauthenticated` 先行適用・`authStatus`/`cacheGeneration` 永続化ガード・identity 切替 `emit()`＆非同期後世代チェック・`resetRequired: true` 強制再ブートストラップ。
   - `M-5`: `nobita.ts` 安全デコード、`AdminGovernanceApprovalsSection`（`busyOperationIds` Set・`detailOpenRef`/`detailOperationIdRef`・`userScopeKey` リセット＆再読込・`scopeGenRef` ミューテーションフェンス）、`AdminGovernancePageClient`/`FileViewerPage` フォーカス/可視復帰再検証＆`noteAccessKey` リマウント、`NobitaNoteEditor`/`TimelineKitPanel`/`timeline-provider` 401/403/404 ドラフト破棄＆`registerAuthPurgeHook` / `runAuthPurgeHooks()`。
   - `H-14`: `next.config.ts` loopback 限定 `LOCAL_API_ORIGIN` 本番 rewrite、`proxy.ts` `E2E_ALLOW_HTTP_ORIGIN=1`（`'unsafe-eval'` なしの厳格 per-request nonce `script-src 'self' 'nonce-...' 'strict-dynamic'`）、`playwright.oltp.config.ts` `E2E_OLTP_USE_PROD_BUILD=1`、全 4 `e2e/oltp-*.spec.ts` で 0 `securitypolicyviolation` アサート＆SCIM サスペンド/ログアウト後 `sessionStorage`＋`files_sync_ws_v1:*` IDB 実消去検証、`.github/workflows/oltp-ci.yml` に **`oltp-web-e2e`** CI ジョブを新設。
-  - **検証（最新 `main` @ `9c5f574`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, **`oltp-web-e2e`**）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/api-oltp` 単体 **11 ファイル / 49 テスト**・PG 18 統合 **12 ファイル / 50 テスト**、`@files/web` 単体 **358/358 PASS**、既定プロダクションビルド + `.next-e2e-oltp` プロダクションビルド PASS、厳格 per-request nonce CSP 下 Chromium Playwright E2E `pnpm test:e2e:oltp` **11/11 PASS**（0 `securitypolicyviolation`、SCIM/ログアウト後 `sessionStorage` + IDB 実消去確認）。
+  - **検証（PR #33 / `9c5f574`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, **`oltp-web-e2e`**）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/api-oltp` 単体 **11 ファイル / 49 テスト**・PG 18 統合 **12 ファイル / 50 テスト**、`@files/web` 単体 **358/358 PASS**、既定プロダクションビルド + `.next-e2e-oltp` プロダクションビルド PASS、厳格 per-request nonce CSP 下 Chromium Playwright E2E `pnpm test:e2e:oltp` **11/11 PASS**（0 `securitypolicyviolation`、SCIM/ログアウト後 `sessionStorage` + IDB 実消去確認）。
+- [x] **`AC-25` 大規模性能実測 & PostgreSQL 18 PITR 復元訓練スイート（PR #34 / `b5eff95`）**
+  - `apps/api-oltp/scripts/bench-pg-1m.mjs`（`pnpm oltp:bench:1m`）、`bench-files-sync.mjs`（`pnpm oltp:bench:sync`）、`drill-pg-pitr.mjs`（`pnpm oltp:drill:pitr`）、共通ヘルパー `lib/bench-utils.mjs`（+ `.d.mts`）、単体テスト `ac25-bench-utils.test.ts`（3 件）、および Runbook [oltp-backup-pitr-and-benchmark.md](runbooks/oltp-backup-pitr-and-benchmark.md) を追加（新規依存ゼロ・スキーマ変更なし）。
+  - **実測（Mac Studio / 隔離 `postgres:18-alpine` 18.7）**:
+    - PG 18.7 1M シード（`24.29s`、正しさ & `FORCE RLS` 全 `PASS`）。
+    - Rust `files-sync` (`--release`): 大容量 8×8 MiB Upload **`64.98 MiB/s`** (RSS `19.75 MiB`) / Download **`95.38 MiB/s`** (RSS `22.39 MiB`)、小容量 500×16 KiB Upload `27.17 files/s` (RSS `6.45 MiB`) / No-op **`70.82 ms`** (`7,060.15 files/s`, RSS `5.63 MiB`) / Download `53.60 files/s` (RSS `7.05 MiB`)、差分 25/500 Push `1.14s` / Pull `0.54s`、SHA-256 全件一致 `PASS`。
+    - PG 18.7 PITR ドリル: 物理ベースバックアップ `4.24 MiB`、実 WAL セグメント `5`（`restore_point` WAL 完了＋`.done` マーカー確認）、**RTO `1.05s〜3.32s` / RPO `0`**、`FORCE RLS` 36 テーブル & 最小権限ロール維持 `PASS`。
+- [x] **Migration `0011_scale_indexes` & Web BFF `includeTotalCount: false` ＋ 1M Before/After 実測（PR #35 / `d71d86d`）**
+  - `0011_scale_indexes.ts`（`pg_trgm` + 7 非破壊インデックス: `idx_files_keyset_c`, `idx_folders_keyset_c`, `idx_folders_deleted`, `idx_files_classification_keyset_c`, `idx_files_name_trgm`, `idx_folders_name_trgm`, `idx_ai_suggestions_pending_queue`、`0001`〜`0011` 計 11 本・`FORCE RLS` 36 テーブル維持）と `authorization-repository.ts` `includeTotalCount?: boolean`（既定 `true`、Web BFF 未使用 8 箇所へ `false` 適用）を実装。
+  - **1M Before/After 実測（`postgres:18-alpine` 18.7）**:
+    - Case 1 Hotspot 50K P250: `COUNT+API` p95 `999.85 → 358.52 ms`（EXPLAIN `390.80 → 12.19 ms`, **32.1x**）、**Web BFF (`Case 1b`) p95 `17.57 ms`（p50 `13.90 ms`, 56.9x）**。
+    - Case 4 `is:confidential`: `COUNT+API` p95 `1282.12 → 444.87 ms`（EXPLAIN `521.17 → 6.49 ms`, **80.3x**）、**Web BFF (`Case 4b`) p95 `14.15 ms`（p50 `12.26 ms`, 90.6x）**。
+    - Case 6 AI Pending Queue: EXPLAIN `1.656 → 0.036 ms`（**46.0x**, hit `179 → 5`）、p95 `2.01 ms`。
+    - 残課題: Case 5 低選択率 `ILIKE`（`roadmap-q4` + `is:confidential`）では PG プランナが `idx_files_name_trgm` でなく `idx_files_classification_keyset_c` を選択し BFF p95 `695.62 ms`。
+  - **検証（最新 `main` @ `d71d86d`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/api-oltp` 単体 **12 ファイル / 52 テスト**・PG 18 統合 **12 ファイル / 51 テスト**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
 
 ### 未完了バックログ（残課題）
 
 - [ ] **任意 Issue 2.5 — Tenant-Scoped CAS（`(tenant_id, sha256)` 重複排除）**: `storage_blobs` テーブルと GC（Legal Hold / Retention 連動）。
-- [ ] **大規模性能実測・運用訓練 ＆ 実外部サービス接続検証（`AC-25`）**: PostgreSQL 1M ファイルシードでの検索/ACL ベンチ、`files-sync` 帯域・ピークメモリ実測、バックアップ/PITR 復元訓練、実 R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認。
+- [ ] **Case 5 低選択率 `ILIKE` クエリ計画最適化（`idx_files_name_trgm` 活用）＆ O(1) `tenant_storage_stats`**: `MATERIALIZED` CTE 等による `pg_trgm` 確実利用と 1,000 万行級向け区分別集計カウンタ導入検討。
+- [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認。
