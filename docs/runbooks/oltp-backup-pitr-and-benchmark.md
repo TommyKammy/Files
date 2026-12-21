@@ -93,6 +93,29 @@ pnpm --filter @files/api-oltp drill:pitr --json=pitr-report.json
    - Case 6 は 5,000 行規模で `p95 = 3.21 ms` と高速だが、将来件数増に備えて `(tenant_id, created_at DESC, id DESC) WHERE status = 'pending_review'` の部分インデックスを推奨。
    - Case 7 は 100 万行でも Parallel `Seq Scan` で `p95 = 108.73 ms`。1,000 万行級へ拡大する際は D1 同様の O(1) `tenant_storage_stats` カウンタ導入を推奨。
 
+### 3.4 Migration `0011_scale_indexes` + `includeTotalCount: false` 適用後 Before/After 実測比較
+
+2026-12-21 Mac Studio 実測（同一 `postgres:18-alpine` 18.7 / 1,000,000 アクティブファイル / warmup 5・計測 30。`test:pg:docker` **12 ファイル / 51 テスト PASS**、`FORCE RLS` 36 テーブル維持）。シード + `VACUUM ANALYZE` 所要時間は `24.29s` → `33.48s`（7 インデックス + `pg_trgm` GIN 構築分）。
+
+| ケース | Before p95 (ms) | After p95 (ms) | Before → After EXPLAIN exec (ms) | 倍率 (p95 / EXPLAIN) | 主な利用インデックス（After） |
+|---|---:|---:|---:|---:|---|
+| Case 1: Hotspot 50K Keyset P250 (`COUNT+API`) | 999.853 | **358.520** | 390.800 → **12.192** | **2.8x / 32.1x** | `idx_files_keyset_c`, `idx_folders_deleted` |
+| Case 1b: Hotspot 50K Keyset P250 (`BFF no-COUNT`) | (999.853) | **17.568** | 390.800 → **12.192** | **56.9x / 32.1x** | `idx_files_keyset_c`, `idx_folders_deleted`（p50 `13.901 ms`） |
+| Case 2: Closure 8-Role RBAC Depth 6 (API) | 5.147 | 5.192 | n/a | 1.0x | (single-target API, `co_owner` 維持) |
+| Case 4: `is:confidential` + RBAC (`COUNT+API`) | 1282.122 | **444.871** | 521.170 → **6.489** | **2.9x / 80.3x** | `idx_files_classification_keyset_c`, `idx_folders_deleted` |
+| Case 4b: `is:confidential` + RBAC (`BFF no-COUNT`) | (1282.122) | **14.151** | 521.170 → **6.489** | **90.6x / 80.3x** | `idx_files_classification_keyset_c`, `idx_folders_deleted`（p50 `12.264 ms`） |
+| Case 5a: Search `roadmap-q4` `ILIKE` (`COUNT+API`) | 1205.090 | 1106.495 | 441.650 → 424.816 | 1.1x / 1.0x | `idx_files_classification_keyset_c`（下記残課題参照） |
+| Case 5c: Search `roadmap-q4` `ILIKE` (`BFF no-COUNT`) | (1205.090) | 695.616 | 441.650 → 424.816 | 1.7x / 1.0x | `idx_files_classification_keyset_c`（下記残課題参照） |
+| Case 5b: Search `roadmap-q4` GIN FTS (SQL 比較) | 461.100 | 475.974 | 450.394 → 419.916 | 1.0x / 1.1x | `idx_files_classification_keyset_c`（0 件） |
+| Case 6: AI Pending Queue (SQL) | 3.207 | **2.006** | 1.656 → **0.036** | **1.6x / 46.0x** | `idx_ai_suggestions_pending_queue`（hit `179 → 5`） |
+| Case 7: Classification Aggregation (SQL) | 108.734 | 110.454 | 122.635 → 121.830 | 1.0x | Parallel `Seq Scan`（変化なし） |
+
+**解消済み / 残課題**:
+- **解消済み**: Case 1（`idx_files_keyset_c` + `idx_folders_deleted` により `Sort` 完全消滅、Web BFF p95 `17.57 ms`）、Case 4（`idx_files_classification_keyset_c` により 1M 行 `Seq Scan` 消滅、Web BFF p95 `14.15 ms`）、Case 6（`idx_ai_suggestions_pending_queue` により `EXPLAIN 0.036 ms`）。
+- **残課題（次期改善候補）**:
+  - **Case 5（低選択率 `ILIKE` + `is:confidential` + `ORDER BY ... LIMIT 51`）**: PostgreSQL プランナが `idx_files_name_trgm`（`pg_trgm` GIN）ではなく `idx_files_classification_keyset_c` による `LIMIT 51` 早期終了を過大評価して選択しているため、10 万件の `confidential` 行走査が残り `EXPLAIN 424.82 ms` / `BFF p95 695.62 ms` に留まった。次期 PR で `pg_trgm` を確実に活かすクエリ計画改善（テキスト検索候補の `MATERIALIZED` 抽出・統計見直し）または専用検索インデックス設計を検討する。
+  - **Case 7（全件区分集計）**: 1,000 万行級に向けて D1 同様の O(1) `tenant_storage_stats` カウンタ導入を検討。
+
 ---
 
 ## 4. Rust `files-sync` (`--release`) スループット & Peak RSS 実測

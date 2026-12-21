@@ -601,6 +601,18 @@ async function main() {
         })
       )
     );
+    const case1b = await measureFn(warmup, iterations, () =>
+      withTenantTransaction(dbHandle.db, DEFAULT_TENANT_ID, (tx) =>
+        listAndSearchAuthorizedFiles(tx, user5, {
+          folderId: 'folder-000001',
+          limit: 50,
+          cursor: page250Cursor,
+          sortBy: 'name',
+          sortDir: 'asc',
+          includeTotalCount: false,
+        })
+      )
+    );
     const case1Explain = await runExplain(
       dbHandle.pool,
       DEFAULT_TENANT_ID,
@@ -681,6 +693,15 @@ async function main() {
         })
       )
     );
+    const case4b = await measureFn(warmup, iterations, () =>
+      withTenantTransaction(dbHandle.db, DEFAULT_TENANT_ID, (tx) =>
+        listAndSearchAuthorizedFiles(tx, user5, {
+          classification: 'confidential',
+          limit: 50,
+          includeTotalCount: false,
+        })
+      )
+    );
     const case4Explain = await runExplain(
       dbHandle.pool,
       DEFAULT_TENANT_ID,
@@ -703,6 +724,16 @@ async function main() {
           query: 'roadmap-q4',
           classification: 'confidential',
           limit: 50,
+        })
+      )
+    );
+    const case5c = await measureFn(warmup, iterations, () =>
+      withTenantTransaction(dbHandle.db, DEFAULT_TENANT_ID, (tx) =>
+        listAndSearchAuthorizedFiles(tx, user5, {
+          query: 'roadmap-q4',
+          classification: 'confidential',
+          limit: 50,
+          includeTotalCount: false,
         })
       )
     );
@@ -799,10 +830,18 @@ async function main() {
     const cases = [
       {
         id: 'case1_hotspot_keyset_p250',
-        label: 'Case 1: Hotspot 50K Keyset Page 250 (API)',
+        label: 'Case 1: Hotspot 50K Keyset P250 (COUNT+API)',
         rowsReturned: case1.lastResult.items.length,
         totalCount: case1.lastResult.totalCount,
         ...case1.stats,
+        explain: case1Explain,
+      },
+      {
+        id: 'case1b_hotspot_keyset_p250_nocount',
+        label: 'Case 1b: Hotspot 50K Keyset P250 (BFF no-COUNT)',
+        rowsReturned: case1b.lastResult.items.length,
+        totalCount: case1b.lastResult.totalCount,
+        ...case1b.stats,
         explain: case1Explain,
       },
       {
@@ -815,18 +854,34 @@ async function main() {
       },
       {
         id: 'case4_classification_filter',
-        label: 'Case 4: is:confidential + RBAC (API)',
+        label: 'Case 4: is:confidential + RBAC (COUNT+API)',
         rowsReturned: case4.lastResult.items.length,
         totalCount: case4.lastResult.totalCount,
         ...case4.stats,
         explain: case4Explain,
       },
       {
+        id: 'case4b_classification_filter_nocount',
+        label: 'Case 4b: is:confidential + RBAC (BFF no-COUNT)',
+        rowsReturned: case4b.lastResult.items.length,
+        totalCount: case4b.lastResult.totalCount,
+        ...case4b.stats,
+        explain: case4Explain,
+      },
+      {
         id: 'case5a_search_ilike',
-        label: 'Case 5a: Search roadmap-q4 ILIKE + RBAC (API)',
+        label: 'Case 5a: Search roadmap-q4 ILIKE (COUNT+API)',
         rowsReturned: case5a.lastResult.items.length,
         totalCount: case5a.lastResult.totalCount,
         ...case5a.stats,
+        explain: case5aExplain,
+      },
+      {
+        id: 'case5c_search_ilike_nocount',
+        label: 'Case 5c: Search roadmap-q4 ILIKE (BFF no-COUNT)',
+        rowsReturned: case5c.lastResult.items.length,
+        totalCount: case5c.lastResult.totalCount,
+        ...case5c.stats,
         explain: case5aExplain,
       },
       {

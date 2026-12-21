@@ -17,6 +17,7 @@ import * as migration0007 from './migrations/0007_data_plane_delivery.js';
 import * as migration0008 from './migrations/0008_sync_engine.js';
 import * as migration0009 from './migrations/0009_ai_governance.js';
 import * as migration0010 from './migrations/0010_oidc_scim_sessions.js';
+import * as migration0011 from './migrations/0011_scale_indexes.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -33,6 +34,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0008_sync_engine': migration0008,
       '0009_ai_governance': migration0009,
       '0010_oidc_scim_sessions': migration0010,
+      '0011_scale_indexes': migration0011,
     };
   }
 }

@@ -499,30 +499,52 @@ export async function resolveTargetAccess(
   };
 }
 
+export interface ListAuthorizedFoldersOptions {
+  parentId?: string | null;
+  subtreeAncestorId?: string;
+  classification?: ClassificationLabel;
+  query?: string;
+  queryTerms?: string[];
+  updatedFrom?: string;
+  updatedTo?: string;
+  fullAccessOnly?: boolean;
+  limit?: number;
+  cursor?: KeysetCursor | null;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
+  includeTotalCount?: boolean;
+}
+
 export async function listAuthorizedFolders(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
-  options?: {
-    parentId?: string | null;
-    subtreeAncestorId?: string;
-    classification?: ClassificationLabel;
-    query?: string;
-    queryTerms?: string[];
-    updatedFrom?: string;
-    updatedTo?: string;
-    fullAccessOnly?: boolean;
-    limit?: number;
-    cursor?: KeysetCursor | null;
-    sortBy?: DirectorySortBy;
-    sortDir?: DirectorySortDir;
-  }
+  options?: ListAuthorizedFoldersOptions & { includeTotalCount?: true }
 ): Promise<{
   items: AuthorizedFolderItem[];
   totalCount: number;
   nextCursor: string | null;
+}>;
+export async function listAuthorizedFolders(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  options: ListAuthorizedFoldersOptions & { includeTotalCount: false }
+): Promise<{
+  items: AuthorizedFolderItem[];
+  totalCount: null;
+  nextCursor: string | null;
+}>;
+export async function listAuthorizedFolders(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  options?: ListAuthorizedFoldersOptions
+): Promise<{
+  items: AuthorizedFolderItem[];
+  totalCount: number | null;
+  nextCursor: string | null;
 }> {
+  const includeTotalCount = options?.includeTotalCount !== false;
   if (user.status !== 'active') {
-    return { items: [], totalCount: 0, nextCursor: null };
+    return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
   }
 
   const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
@@ -607,21 +629,24 @@ export async function listAuthorizedFolders(
 
   const noDeletedAncestor = folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true);
 
-  const countRes = await sql<{ cnt: string }>`
-    SELECT COUNT(*)::text AS cnt
-      FROM folders f
-     WHERE f.tenant_id = ${user.tenantId}
-       AND f.deleted_at IS NULL
-       AND ${noDeletedAncestor}
-       AND ${parentFilter}
-       AND ${subtreeFilter}
-       AND ${classFilter}
-       AND ${queryFilter}
-       AND ${updatedFromFilter}
-       AND ${updatedToFilter}
-       AND ${visibilityPredicate}
-  `.execute(tx);
-  const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
+  let totalCount: number | null = null;
+  if (includeTotalCount) {
+    const countRes = await sql<{ cnt: string }>`
+      SELECT COUNT(*)::text AS cnt
+        FROM folders f
+       WHERE f.tenant_id = ${user.tenantId}
+         AND f.deleted_at IS NULL
+         AND ${noDeletedAncestor}
+         AND ${parentFilter}
+         AND ${subtreeFilter}
+         AND ${classFilter}
+         AND ${queryFilter}
+         AND ${updatedFromFilter}
+         AND ${updatedToFilter}
+         AND ${visibilityPredicate}
+    `.execute(tx);
+    totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
+  }
 
   const dirSql = effectiveSortDir === 'desc' ? sql.raw('DESC') : sql.raw('ASC');
   const opSql = effectiveSortDir === 'desc' ? sql.raw('<') : sql.raw('>');
@@ -756,32 +781,54 @@ export async function listAuthorizedFolders(
  * single-item authorization, paginated lists, search, and `COUNT(*)` are
  * mathematically equivalent (`AC-09`).
  */
+export interface ListAndSearchAuthorizedFilesOptions {
+  folderId?: string | null;
+  subtreeAncestorId?: string;
+  classification?: ClassificationLabel;
+  query?: string;
+  queryTerms?: string[];
+  extension?: string;
+  updatedFrom?: string;
+  updatedTo?: string;
+  minSize?: number;
+  maxSize?: number;
+  limit?: number;
+  cursor?: KeysetCursor | null;
+  sortBy?: DirectorySortBy;
+  sortDir?: DirectorySortDir;
+  includeTotalCount?: boolean;
+}
+
 export async function listAndSearchAuthorizedFiles(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
-  options?: {
-    folderId?: string | null;
-    subtreeAncestorId?: string;
-    classification?: ClassificationLabel;
-    query?: string;
-    queryTerms?: string[];
-    extension?: string;
-    updatedFrom?: string;
-    updatedTo?: string;
-    minSize?: number;
-    maxSize?: number;
-    limit?: number;
-    cursor?: KeysetCursor | null;
-    sortBy?: DirectorySortBy;
-    sortDir?: DirectorySortDir;
-  }
+  options?: ListAndSearchAuthorizedFilesOptions & { includeTotalCount?: true }
 ): Promise<{
   items: AuthorizedFileItem[];
   totalCount: number;
   nextCursor: string | null;
+}>;
+export async function listAndSearchAuthorizedFiles(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  options: ListAndSearchAuthorizedFilesOptions & { includeTotalCount: false }
+): Promise<{
+  items: AuthorizedFileItem[];
+  totalCount: null;
+  nextCursor: string | null;
+}>;
+export async function listAndSearchAuthorizedFiles(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  options?: ListAndSearchAuthorizedFilesOptions
+): Promise<{
+  items: AuthorizedFileItem[];
+  totalCount: number | null;
+  nextCursor: string | null;
 }> {
+  const includeTotalCount = options?.includeTotalCount !== false;
   if (user.status !== 'active') {
-    return { items: [], totalCount: 0, nextCursor: null };
+    return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
   }
 
   const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
@@ -851,24 +898,27 @@ export async function listAndSearchAuthorizedFiles(
 
   const authSql = filePreviewAuthorizedSql('fl', user.id);
 
-  const countRes = await sql<{ cnt: string }>`
-    SELECT COUNT(*)::text AS cnt
-      FROM files fl
-     WHERE fl.tenant_id = ${user.tenantId}
-       AND fl.deleted_at IS NULL
-       AND fl.upload_state = 'active'
-       AND ${folderFilter}
-       AND ${subtreeFilter}
-       AND ${classFilter}
-       AND ${queryFilter}
-       AND ${extFilter}
-       AND ${updatedFromFilter}
-       AND ${updatedToFilter}
-       AND ${minSizeFilter}
-       AND ${maxSizeFilter}
-       AND ${authSql}
-  `.execute(tx);
-  const totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
+  let totalCount: number | null = null;
+  if (includeTotalCount) {
+    const countRes = await sql<{ cnt: string }>`
+      SELECT COUNT(*)::text AS cnt
+        FROM files fl
+       WHERE fl.tenant_id = ${user.tenantId}
+         AND fl.deleted_at IS NULL
+         AND fl.upload_state = 'active'
+         AND ${folderFilter}
+         AND ${subtreeFilter}
+         AND ${classFilter}
+         AND ${queryFilter}
+         AND ${extFilter}
+         AND ${updatedFromFilter}
+         AND ${updatedToFilter}
+         AND ${minSizeFilter}
+         AND ${maxSizeFilter}
+         AND ${authSql}
+    `.execute(tx);
+    totalCount = Number.parseInt(countRes.rows[0]?.cnt ?? '0', 10);
+  }
 
   const dirSql = sortDir === 'desc' ? sql.raw('DESC') : sql.raw('ASC');
   const opSql = sortDir === 'desc' ? sql.raw('<') : sql.raw('>');
