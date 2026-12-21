@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `4e5e043`, `2026-12-20`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `1fa29de`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -58,7 +58,7 @@
 ### [x] Issue 2.2: `TimelineKit` 統合と監査・タイムライン分離（`OBS-01` 是正）（PR #13 / `20a7cf8`）
 - `@timelinekit/core 0.4.0`（vendor tarball）を統合し、利用者向け活動投影テーブル/API・opaque cursor・`accessVersion`・永続冪等性キーで `OBS-01` を是正。
 - コメント編集・削除時の対象アイテム現在アクセス権再検証を追加し負の試験を整備。
-- **検証**: `AC-04`, `AC-23`, `AC-26`, `AC-34`, `AC-35`（API/PG 側完了。`apps/web` への `<timeline-kit>` 実ブラウザ統合は Phase 5 残課題）。
+- **検証**: `AC-04`, `AC-23`, `AC-26`, `AC-34`, `AC-35`（API/PG 側完了。`apps/web` への `<timeline-kit>` 実ブラウザ統合 E2E は Phase 5 Item 1c-1 / PR #29 で完了）。
 
 ### [x] Issue 2.3: `AccessKit` 部分統合（平坦管理認可 + `protector-json` + `enforcement`）（PR #14 / `907cd61`）
 - `@accesskit/core` / `provider-casl` / `protector-json` / `enforcement` / `dlp`（`0.0.0` vendor tarball）を組み込み、既存フォルダ ACL と **AND 合成**。
@@ -79,7 +79,7 @@
 ### [x] Issue 3.1: `Nobita` による `Files Notes`（軽量ネイティブ文書）導入（PR #17 / `79fb263`）
 - `@nobita/core 0.1.0`（vendor tarball）を `apps/api-oltp` へ統合（`0005_files_notes.ts`）。文書 JSON の版管理・競合検知・ソフト削除・添付アップロード認可をホスト PG で永続化。
 - Office 文書（Collabora/WOPI）との棲み分け（バイナリ同期対象からの `.nobita.json` 除外含む）。
-- **検証**: `AC-34`, `AC-35`, `AC-40`（API/PG 側完了。`apps/web` の `<nobita-editor>` 実ブラウザ IME/A11y 検証は Phase 5 残課題）。
+- **検証**: `AC-34`, `AC-35`, `AC-40`（API/PG 側完了。`apps/web` の `<nobita-editor>` 実ブラウザ IME/A11y 検証は Phase 5 Item 1c-2 / PR #30 で完了）。
 
 ### [x] Issue 3.2: `Draflow` によるガバナンス自動化・承認ワークフロー導入（PR #18 / `33583fe`）
 - `@draflow/* 0.1.0`（vendor tarball）を `apps/api-oltp` へ統合（`0006_draflow_governance_workflows.ts`）。ルール評価・Human Task 承認・承認証跡（対象版・主体・operation ID）束縛によるホスト側原子的 commit、定義版固定、取消競合シリアライズを実装。
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#28 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#31 完了）
 
-### 完了済み（PR #24〜#28）
+### 完了済み（PR #24〜#31）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -128,10 +128,21 @@
 - [x] **Item 1b — `apps/web` → `apps/api-oltp` 接続切替 ＆ Chromium Playwright E2E（PR #27 / `3eb25fc`）＋ P2 追補（PR #28 / `4e5e043`）**
   - `apps/api-oltp/src/web-bff-routes.ts`（`/api/*` Web BFF・dev-auth loopback ガード・Closure ACL / 8-role capability・削除済み祖先 404・`uploader` delta 隔離・`upload-complete` ロールバック補償・cursor-bound sort・`REPEATABLE READ`・`is:<classification>` 検索）、Next.js `/v1/oltp/:path*` rewrite、Web `sync-store`（`authzEpoch` / `cacheGeneration` / `pendingRebootstrap` / bootstrap 失効通知・WS `501` フォールバック）を実装。
   - PR #28 で PR #27 残存 P2×3 件（BFF フォルダ作成/移動の `lookupIdempotentOperation` → `lockTenantFolderHierarchy` ロック順序統一、`file.updated` の `version` → `metaVersion` フォールバック投影、共有 `createFolder()` からの `folder.created` 原子的 `sync_changes` 発行）を解消。
-  - **検証**: `@files/api-oltp` 単体 **11 ファイル / 47 テスト**、実 PG 18 統合 **12 ファイル / 45 テスト**、`@files/web` 単体 **353 テスト**、実ブラウザ Chromium Playwright E2E（`pnpm test:e2e:oltp`）**3/3 PASS**。
+  - **検証（PR #28 時点）**: `@files/api-oltp` 単体 **11 ファイル / 47 テスト**、実 PG 18 統合 **12 ファイル / 45 テスト**、`@files/web` 単体 **353 テスト**、実ブラウザ Chromium Playwright E2E（`oltp-cutover.spec.ts`）**3/3 PASS**。
+- [x] **Item 1c-1 — `<timeline-kit>` Web BFF・`OBS-01` ファイル活動投影・Chromium E2E（PR #29 / `a45d90a`）**
+  - `apps/api-oltp` に `/api/items/:itemType/:itemId/timeline*`・`/api/comments/:commentId`・`/api/permissions`・`/api/principals/search` Web BFF を配線し、`permission.view` 認可・継承付与・`advanced_roles_enabled`・`grantableRoles` 整合を修正。
+  - `apps/web` で Light-DOM ARIA tabpanel・日本語 IME 誤爆防止・`409 VIEW_CHANGED` 時の内部メモ即時破棄・`mid-import` 選択切替ガードを統合。
+  - **検証**: `oltp-timelinekit.spec.ts`（3 テスト）を含む Chromium OLTP E2E 検証済み。
+- [x] **Item 1c-2 — `<nobita-editor>` Web BFF・FS 添付ストア・`sync_changes`・Chromium E2E（PR #30 / `1afbd7b`）**
+  - `apps/api-oltp` に `/api/notes*` 8 ルート・FS `NoteAttachmentStore`（`nosniff` / `default-src 'none'; sandbox` / `private, no-store`）・`actorDisplayName` 射影・保存/復元時 `sync_changes` `file.version_finalized`（`files.version` → `metaVersion`）を実装。
+  - `apps/web` で CSP + Linear トークン下 `<nobita-editor>`・日本語 IME・明示保存・PNG 添付・`409` 保存競合解決・危険 URL 遮断・権限剥奪フェンスを統合。
+  - **検証**: `AC-34`, `AC-35`, `AC-40`, `UI-01`, `UI-02`（`oltp-nobita-notes.spec.ts` 2 テスト含む Chromium OLTP E2E 検証済み）。
+- [x] **Item 1c-3 — Draflow ガバナンス／承認 UI の Web BFF 配線・Chromium E2E（PR #31 / `1fa29de`）**
+  - `apps/api-oltp` に Cookie 認証 + CSRF `Origin` + `Cache-Control: private, no-store` の `/api/governance/*` 9 ルート（`listGovernanceRules` / `listGovernanceWorkflows` 含む）、`files.name` / `users.display_name` 射影（生メールアドレス非露出）、`telemetry-sanitizer.ts` 7 ルートテンプレート登録を実装。
+  - `apps/web` に `/admin/governance`（`await connection()` CSP nonce 整合・`member`/`guest` fail-closed `governance-access-denied`）、`AdminGovernanceApprovalsSection`（Light-DOM tablist/tabpanel、スクロール可能セマンティックテーブル、ネイティブ `<ModalShell>` 詳細・`ruleEvidence`）、`registerAuthPurgeHook` + 401/403 即時状態消去、承認/キャンセル中フィルタ切替レース防止（`statusFilterRef` / `activeTabRef`）を実装。
+  - **検証（最新 `main` @ `1fa29de`）**: `AC-36`, `AC-37`, `AC-38`, `AC-41`, `SEC-01`, `ARC-01`, `OBS-01`（`@files/api-oltp` 単体 **11 ファイル / 48 テスト**、実 PG 18 統合 **12 ファイル / 48 テスト**（`web-bff.pg.test.ts` 14 テスト）、`@files/web` 単体 **356/356 PASS**、Chromium Playwright E2E `pnpm test:e2e:oltp` **11/11 PASS** — `oltp-cutover` 3 + `oltp-draflow-governance` 3 + `oltp-nobita-notes` 2 + `oltp-timelinekit` 3）。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **`<timeline-kit>` / `<nobita-editor>` / Draflow 承認 UI の `apps/web` 実ブラウザ統合 ＆ E2E**（`UI-01` / `UI-02`, `AC-34` / `AC-35`: IME・A11y・viewer 切替破棄）。
 - [ ] **任意 Issue 2.5 — Tenant-Scoped CAS（`(tenant_id, sha256)` 重複排除）**: `storage_blobs` テーブルと GC（Legal Hold / Retention 連動）。
 - [ ] **大規模性能実測・運用訓練 ＆ 実外部サービス接続検証（`AC-25`）**: PostgreSQL 1M ファイルシードでの検索/ACL ベンチ、`files-sync` 帯域・ピークメモリ実測、バックアップ/PITR 復元訓練、実 R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認。
