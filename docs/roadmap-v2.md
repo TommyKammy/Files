@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `595165f`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `0a69b59`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#36 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#38 完了）
 
-### 完了済み（PR #24〜#36）
+### 完了済み（PR #24〜#38）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -124,7 +124,7 @@
 - [x] **Item 1a — OIDC PKCE 認証・サーバーセッション・SCIM 2.0 プロビジョニング（PR #26 / `e005a80`）**
   - `0010_oidc_scim_sessions.ts`（`sessions`, `scim_tokens` を含む **`FORCE RLS` 計 36 テーブル**、`files_auth_lookup_owner` による 3 種 `SECURITY DEFINER` 前段ルックアップ）を追加。
   - PKCE S256・AES-256-GCM state cookie・RS256/ES256 検証・CSRF `Origin` 強制・ゲスト非昇格・SCIM 2.0 `/scim/v2/*`（即時セッション失効 + `permission_epoch`/`authz_epoch` 更新 + `sync_changes` `user.suspended`）を実装。
-  - **検証**: `AC-14`, `AC-19`, `AC-20`, `AC-21`, `AC-27`（`oidc-scim.test.ts`、`oidc-scim.pg.test.ts`）。実 Okta/Entra ID 接続は RS256 ローカルモック IdP 検証のみ。
+  - **検証**: `AC-14`, `AC-19`, `AC-20`, `AC-21`, `AC-27`（`oidc-scim.test.ts`、`oidc-scim.pg.test.ts`）。実 Okta/Entra ID 接続は RS256 ローカルモック IdP 検証（PR #37/#38 で隔離 Docker `ssojet/mock-idp` Okta/Entra 方言 5 スイート結合検証へ拡充済み。実クラウドテナント検証は残課題）。
 - [x] **Item 1b — `apps/web` → `apps/api-oltp` 接続切替 ＆ Chromium Playwright E2E（PR #27 / `3eb25fc`）＋ P2 追補（PR #28 / `4e5e043`）**
   - `apps/api-oltp/src/web-bff-routes.ts`（`/api/*` Web BFF・dev-auth loopback ガード・Closure ACL / 8-role capability・削除済み祖先 404・`uploader` delta 隔離・`upload-complete` ロールバック補償・cursor-bound sort・`REPEATABLE READ`・`is:<classification>` 検索）、Next.js `/v1/oltp/:path*` rewrite、Web `sync-store`（`authzEpoch` / `cacheGeneration` / `pendingRebootstrap` / bootstrap 失効通知・WS `501` フォールバック）を実装。
   - PR #28 で PR #27 残存 P2×3 件（BFF フォルダ作成/移動の `lookupIdempotentOperation` → `lockTenantFolderHierarchy` ロック順序統一、`file.updated` の `version` → `metaVersion` フォールバック投影、共有 `createFolder()` からの `folder.created` 原子的 `sync_changes` 発行）を解消。
@@ -174,7 +174,14 @@
     - Case 5d（広範囲 `doc` `>5K` フォールバック, BFF）: p95 `83.67 ms`（p50 `55.44 ms`）。
     - Case 5e（0 件 `nonexistent-q9` ショートサーキット, BFF）: p95 `2.11 ms`（p50 `1.87 ms`）。
     - 他ケース維持: Case 1b p95 `18.48 ms`（EXPLAIN `9.62 ms`）、Case 4b p95 `14.32 ms`（EXPLAIN `6.46 ms`）、Case 6 p95 `1.96 ms`（EXPLAIN `0.035 ms`, hit `5`）、Case 2 p95 `4.21 ms`。
-  - **検証（最新 `main` @ `595165f`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・7 JSON Schema・CycloneDX 1.5 SBOM **99**、`@files/api-oltp` 単体 **13 ファイル / 54 テスト**（`trgm-search-term.test.ts` 追加）・PG 18 統合 **12 ファイル / 52 テスト**（`oltp-foundation` 11 件、`0001`〜`0012`、`FORCE RLS` 36 テーブル）、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+- [x] **隔離 Docker `ssojet/mock-idp` OIDC / SCIM 2.0 実外部プロセス結合検証ハーネス（PR #37 / `1f2608e`）**
+  - マルチアーキ digest 固定 `ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14`（`v0.1.0`）＋隔離 `postgres:18-alpine`＋ループバック限定（`127.0.0.1`）実起動 `apps/api-oltp` による 5 スイート検証スクリプト `pnpm oltp:verify:idp`（`verify-mock-idp.mjs`, `mock-idp-utils.mjs` / `.d.mts`, `mock-idp-utils.test.ts` 4 件）および Runbook [oltp-mock-idp-verification.md](runbooks/oltp-mock-idp-verification.md) を追加（新規依存ゼロ・スキーマ変更なし・`finally` クリーンアップ順序保護済み）。
+  - 実測知見として、① `users` の `name.givenName`/`familyName` 欠落（PR #38 で解消）、② `DELETE /scim/v2/Users/:id` 論理停止仕様（`OBS-02` 意図的維持）、③ 実 Entra ID 本番接続では Optional Claim `xms_edov` 付与または SCIM `objectId -> externalId` マッピングが必須であることを確認。
+- [x] **Migration `0013_scim_user_name_fields` & SCIM `name.givenName`/`familyName` 永続化・返却（PR #38 / `0a69b59`）**
+  - `0013_scim_user_name_fields.ts`（`users` に nullable `given_name` / `family_name` 列追加、`down()` は両列のみ削除、`0001`〜`0013` 計 13 本・`FORCE RLS` 36 テーブル維持）を実装。
+  - `domain/scim.ts`・`repositories/scim-repository.ts` で `toScimUserResource` に `name: { formatted, givenName?, familyName? }` を返却し、`POST`/`PUT`/`PATCH`（`name.givenName`/`name.familyName`/`name`/pathless/`Remove`・連続オペレーション順序適用・同一オペレーション内 `displayName` 優先・部分 PATCH 時 `displayName` 非上書き）に対応。`mock-idp-utils.mjs` で `Update persisted` を必須 PASS 化。
+  - **`pnpm oltp:verify:idp` 実測（Mac Studio / `3,424 ms` / 残存コンテナ `0` 件）**: Suite 1（Okta OIDC PKCE）、Suite 2（JWKS `rotate-keys` + 12/12 OIDC Fault）、Suite 3（Entra nOAuth `409`・未検証 JIT `403 EMAIL_NOT_VERIFIED`・事前バインド `oid` `302`/GUID `sys_admin`）、Suite 4（Okta/Entra SCIM Outbound `failed = 0`・無効化直後 `401`・`user.suspended`・`oid` 維持）全 **`PASS`**。Suite 5（SCIM Conformance）**Okta `23/24 PASS` / Entra `23/24 PASS`**（既知ギャップ `1` [`Deleted user is 404`]・予期せぬ失敗 **`0`**）。
+  - **検証（最新 `main` @ `0a69b59`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・7 JSON Schema・CycloneDX 1.5 SBOM **99**、`@files/api-oltp` 単体 **14 ファイル / 58 テスト**（`mock-idp-utils.test.ts` 追加）・PG 18 統合 **12 ファイル / 52 テスト**（`0001`〜`0013`、`FORCE RLS` 36 テーブル）、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
 
 ### 未完了バックログ（残課題）
 
