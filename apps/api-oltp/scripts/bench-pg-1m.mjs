@@ -737,21 +737,86 @@ async function main() {
         })
       )
     );
-    const case5aExplain = await runExplain(
-      dbHandle.pool,
-      DEFAULT_TENANT_ID,
-      `SELECT fl.id, fl.name
-         FROM files fl
-        WHERE fl.tenant_id = $1
-          AND fl.deleted_at IS NULL
-          AND fl.upload_state = 'active'
-          AND fl.classification = 'confidential'
-          AND fl.name ILIKE '%roadmap-q4%' ESCAPE '\\'
-          AND ${buildAuthSql('$2')}
-        ORDER BY lower(fl.name) COLLATE "C" ASC, fl.id COLLATE "C" ASC
-        LIMIT 51`,
-      [DEFAULT_TENANT_ID, user5.id]
+    const case5d = await measureFn(warmup, iterations, () =>
+      withTenantTransaction(dbHandle.db, DEFAULT_TENANT_ID, (tx) =>
+        listAndSearchAuthorizedFiles(tx, user5, {
+          query: 'doc',
+          classification: 'confidential',
+          limit: 50,
+          includeTotalCount: false,
+        })
+      )
     );
+    const case5e = await measureFn(warmup, iterations, () =>
+      withTenantTransaction(dbHandle.db, DEFAULT_TENANT_ID, (tx) =>
+        listAndSearchAuthorizedFiles(tx, user5, {
+          query: 'nonexistent-q9',
+          classification: 'confidential',
+          limit: 50,
+          includeTotalCount: false,
+        })
+      )
+    );
+    const case5aExplain = await (async () => {
+      const client = await dbHandle.pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query("SELECT set_config('app.tenant_id', $1, true)", [DEFAULT_TENANT_ID]);
+        const candExplainRes = await client.query(
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+           SELECT file_id FROM public.search_tenant_file_ids_trgm($1, $2)`,
+          ['roadmap-q4', 5001]
+        );
+        const candExplain = extractExplainMetrics(candExplainRes.rows[0]?.['QUERY PLAN']);
+        const candRes = await client.query(
+          'SELECT file_id FROM public.search_tenant_file_ids_trgm($1, $2)',
+          ['roadmap-q4', 5001]
+        );
+        const candidateIds = candRes.rows.map((r) => r.file_id);
+        const res = await client.query(
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+           SELECT fl.id, fl.name
+             FROM files fl
+            WHERE fl.tenant_id = $1
+              AND fl.deleted_at IS NULL
+              AND fl.upload_state = 'active'
+              AND fl.classification = 'confidential'
+              AND fl.id = ANY($3::text[])
+              AND fl.name ILIKE '%roadmap-q4%' ESCAPE '\\'
+              AND ${buildAuthSql('$2')}
+            ORDER BY lower(fl.name) COLLATE "C" ASC, fl.id COLLATE "C" ASC
+            LIMIT 51`,
+          [DEFAULT_TENANT_ID, user5.id, candidateIds]
+        );
+        const outerExplain = extractExplainMetrics(res.rows[0]?.['QUERY PLAN']);
+        await client.query('COMMIT');
+        const totalExec = Number(
+          ((candExplain.executionTimeMs ?? 0) + (outerExplain.executionTimeMs ?? 0)).toFixed(3)
+        );
+        const totalPlan = Number(
+          ((candExplain.planningTimeMs ?? 0) + (outerExplain.planningTimeMs ?? 0)).toFixed(3)
+        );
+        const totalHit =
+          (candExplain.sharedHitBlocks ?? 0) + (outerExplain.sharedHitBlocks ?? 0);
+        const totalRead =
+          (candExplain.sharedReadBlocks ?? 0) + (outerExplain.sharedReadBlocks ?? 0);
+        return {
+          ...outerExplain,
+          planningTimeMs: totalPlan,
+          executionTimeMs: totalExec,
+          sharedHitBlocks: totalHit,
+          sharedReadBlocks: totalRead,
+          candidateExplain: candExplain,
+          outerExplain,
+          summary: `[cand exec=${candExplain.executionTimeMs}ms hit=${candExplain.sharedHitBlocks} | outer exec=${outerExplain.executionTimeMs}ms hit=${outerExplain.sharedHitBlocks}] ${outerExplain.summary}`,
+        };
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+      } finally {
+        client.release();
+      }
+    })();
 
     // Case 5b: Comparative GIN FTS query using idx_files_name_tsv
     const case5bSql = `SELECT fl.id, fl.name
@@ -883,6 +948,22 @@ async function main() {
         totalCount: case5c.lastResult.totalCount,
         ...case5c.stats,
         explain: case5aExplain,
+      },
+      {
+        id: 'case5d_search_broad_fallback',
+        label: 'Case 5d: Broad search doc >5K fallback (BFF)',
+        rowsReturned: case5d.lastResult.items.length,
+        totalCount: case5d.lastResult.totalCount,
+        ...case5d.stats,
+        explain: null,
+      },
+      {
+        id: 'case5e_search_zero_short_circuit',
+        label: 'Case 5e: Zero-match nonexistent-q9 (BFF)',
+        rowsReturned: case5e.lastResult.items.length,
+        totalCount: case5e.lastResult.totalCount,
+        ...case5e.stats,
+        explain: null,
       },
       {
         id: 'case5b_search_gin_fts',

@@ -177,6 +177,23 @@ function parsePgRoleArray(raw: string[] | string | null | undefined): ResourceRo
   return [...out];
 }
 
+const TRGM_CANDIDATE_CAP = 5_000;
+
+export function selectPrimaryTrigramTerm(terms: readonly string[]): string | null {
+  let best: string | null = null;
+  let bestCodePoints = 0;
+  for (const raw of terms) {
+    const trimmed = raw.trim();
+    const codePoints = Array.from(trimmed).length;
+    if (codePoints < 3) continue;
+    if (best === null || codePoints > bestCodePoints) {
+      best = trimmed;
+      bestCodePoints = codePoints;
+    }
+  }
+  return best;
+}
+
 function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
@@ -589,6 +606,27 @@ export async function listAuthorizedFolders(
   const cleanFolderTerms = (options?.queryTerms ?? [])
     .map((t) => t.trim())
     .filter((t) => t.length > 0);
+  const folderRawTerms =
+    cleanFolderTerms.length > 0 ? cleanFolderTerms : trimmedQuery ? [trimmedQuery] : [];
+  const primaryFolderTrgmTerm = selectPrimaryTrigramTerm(folderRawTerms);
+  let folderCandidateFilter = sql`TRUE`;
+  if (primaryFolderTrgmTerm !== null) {
+    const candRes = await sql<{ folder_id: string }>`
+      SELECT folder_id
+        FROM public.search_tenant_folder_ids_trgm(${primaryFolderTrgmTerm}, ${TRGM_CANDIDATE_CAP + 1})
+    `.execute(tx);
+    if (candRes.rows.length === 0) {
+      return {
+        items: [],
+        totalCount: (includeTotalCount ? 0 : null) as number,
+        nextCursor: null,
+      };
+    }
+    if (candRes.rows.length <= TRGM_CANDIDATE_CAP) {
+      const candidateIds = candRes.rows.map((r) => r.folder_id);
+      folderCandidateFilter = sql`f.id = ANY(${candidateIds}::text[])`;
+    }
+  }
   const queryFilter =
     cleanFolderTerms.length > 0
       ? sql.join(
@@ -640,6 +678,7 @@ export async function listAuthorizedFolders(
          AND ${parentFilter}
          AND ${subtreeFilter}
          AND ${classFilter}
+         AND ${folderCandidateFilter}
          AND ${queryFilter}
          AND ${updatedFromFilter}
          AND ${updatedToFilter}
@@ -715,6 +754,7 @@ export async function listAuthorizedFolders(
        AND ${parentFilter}
        AND ${subtreeFilter}
        AND ${classFilter}
+       AND ${folderCandidateFilter}
        AND ${queryFilter}
        AND ${updatedFromFilter}
        AND ${updatedToFilter}
@@ -867,6 +907,27 @@ export async function listAndSearchAuthorizedFiles(
   const cleanFileTerms = (options?.queryTerms ?? [])
     .map((t) => t.trim())
     .filter((t) => t.length > 0);
+  const fileRawTerms =
+    cleanFileTerms.length > 0 ? cleanFileTerms : trimmedQuery ? [trimmedQuery] : [];
+  const primaryFileTrgmTerm = selectPrimaryTrigramTerm(fileRawTerms);
+  let fileCandidateFilter = sql`TRUE`;
+  if (primaryFileTrgmTerm !== null) {
+    const candRes = await sql<{ file_id: string }>`
+      SELECT file_id
+        FROM public.search_tenant_file_ids_trgm(${primaryFileTrgmTerm}, ${TRGM_CANDIDATE_CAP + 1})
+    `.execute(tx);
+    if (candRes.rows.length === 0) {
+      return {
+        items: [],
+        totalCount: (includeTotalCount ? 0 : null) as number,
+        nextCursor: null,
+      };
+    }
+    if (candRes.rows.length <= TRGM_CANDIDATE_CAP) {
+      const candidateIds = candRes.rows.map((r) => r.file_id);
+      fileCandidateFilter = sql`fl.id = ANY(${candidateIds}::text[])`;
+    }
+  }
   const queryFilter =
     cleanFileTerms.length > 0
       ? sql.join(
@@ -909,6 +970,7 @@ export async function listAndSearchAuthorizedFiles(
          AND ${folderFilter}
          AND ${subtreeFilter}
          AND ${classFilter}
+         AND ${fileCandidateFilter}
          AND ${queryFilter}
          AND ${extFilter}
          AND ${updatedFromFilter}
@@ -1004,6 +1066,7 @@ export async function listAndSearchAuthorizedFiles(
        AND ${folderFilter}
        AND ${subtreeFilter}
        AND ${classFilter}
+       AND ${fileCandidateFilter}
        AND ${queryFilter}
        AND ${extFilter}
        AND ${updatedFromFilter}
