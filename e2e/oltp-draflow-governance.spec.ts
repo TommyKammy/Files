@@ -403,4 +403,102 @@ test.describe('Phase 5 Item 1c-3: Draflow governance UI <-> apps/api-oltp E2E', 
       await member.context.close();
     }
   });
+
+  test('P1/P2 regressions: purges governance state on 403 revocation and refreshes active filter after decision', async ({
+    browser,
+  }) => {
+    const tag = shortId();
+    const admin = await openActor(browser, DEV_ADMIN_ID);
+    const secAdmin = await openActor(browser, DEV_SEC_ID);
+    const member = await openActor(browser, DEV_MEMBER_ID);
+
+    try {
+      const folder = await createFolderViaApi(admin.api, {
+        parentId: null,
+        name: `gov-reg-${tag}`,
+        classification: 'confidential',
+      });
+      await grantPermissionViaApi(admin.api, {
+        targetType: 'folder',
+        targetId: folder.id,
+        granteeType: 'user',
+        granteeId: DEV_MEMBER_ID,
+        role: 'editor',
+      });
+      const file1 = await uploadFileViaApi(admin.api, {
+        folderId: folder.id,
+        name: `filter-race-1-${tag}.txt`,
+        content: 'File 1 for filter race test',
+      });
+      const file2 = await uploadFileViaApi(admin.api, {
+        folderId: folder.id,
+        name: `filter-race-2-${tag}.txt`,
+        content: 'File 2 staying pending',
+      });
+
+      const { workflowId } = await publishShareGovernanceViaApi(admin.api, tag);
+      const op1 = await triggerShareEventViaApi(member.api, {
+        fileId: file1.id,
+        workflowId,
+        idempotencyKey: `e2e-reg1-${tag}`,
+      });
+      const op2 = await triggerShareEventViaApi(member.api, {
+        fileId: file2.id,
+        workflowId,
+        idempotencyKey: `e2e-reg2-${tag}`,
+      });
+
+      await secAdmin.page.goto('/admin/governance');
+      const row1 = secAdmin.page.getByTestId(`governance-approval-row-${op1.operation.id}`);
+      const row2 = secAdmin.page.getByTestId(`governance-approval-row-${op2.operation.id}`);
+      await expect(row1).toBeVisible();
+      await expect(row2).toBeVisible();
+
+      // P2: Delay POST /decide, switch to 'approved' filter before it resolves, ensure pending row2 does NOT appear under 'approved'
+      let releaseDecide!: () => void;
+      const decideGate = new Promise<void>((resolve) => {
+        releaseDecide = resolve;
+      });
+      let decideIntercepted!: () => void;
+      const decideStarted = new Promise<void>((resolve) => {
+        decideIntercepted = resolve;
+      });
+      const decidePattern = `**/api/governance/approvals/${op1.approval.id}/decide`;
+      await secAdmin.page.route(decidePattern, async (route) => {
+        decideIntercepted();
+        await decideGate;
+        await route.continue();
+      });
+
+      await row1.getByTestId('governance-approve-btn').click();
+      await decideStarted;
+      await secAdmin.page.getByTestId('governance-filter-approved').click();
+      releaseDecide();
+
+      await expect(secAdmin.page.getByTestId('governance-decision-notice')).toContainText(
+        'committed'
+      );
+      await secAdmin.page.unroute(decidePattern);
+      await expect(row1).toBeVisible();
+      await expect(row2).toBeHidden();
+
+      // P1: Revocation (403) during refresh clears previously rendered metadata and fails closed
+      const listPattern = '**/api/governance/approvals*';
+      await secAdmin.page.route(listPattern, (route) =>
+        route.fulfill({
+          status: 403,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'Forbidden', code: 'FORBIDDEN' }),
+        })
+      );
+      await secAdmin.page.getByRole('button', { name: '再読み込み' }).click();
+      await expect(secAdmin.page.getByTestId('governance-access-denied')).toBeVisible();
+      await expect(row1).toBeHidden();
+      await secAdmin.page.unroute(listPattern);
+    } finally {
+      await admin.context.close();
+      await secAdmin.context.close();
+      await member.context.close();
+    }
+  });
 });

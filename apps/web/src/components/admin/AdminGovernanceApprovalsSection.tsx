@@ -27,6 +27,7 @@ import {
   listGovernanceApprovals,
   listGovernanceRules,
   listGovernanceWorkflows,
+  registerAuthPurgeHook,
   type GovernanceApprovalDto,
   type GovernanceApprovalStatus,
   type GovernanceOperationBundleDto,
@@ -61,16 +62,34 @@ function canAccessGovernanceQueue(user: AuthUser | null): boolean {
   return user.role === 'sys_admin' || user.role === 'sec_admin';
 }
 
+function isAuthRevocationError(err: unknown): 'unauthenticated' | 'forbidden' | null {
+  if (!(err instanceof ApiClientError)) return null;
+  if (err.status === 401) return 'unauthenticated';
+  if (err.status === 403) return 'forbidden';
+  return null;
+}
+
 export function AdminGovernanceApprovalsSection({
   user,
+  onAuthRevoked,
 }: {
   user: AuthUser | null;
+  onAuthRevoked?: (reason: 'unauthenticated' | 'forbidden') => void;
 }) {
   const baseId = useId();
   const allowed = canAccessGovernanceQueue(user);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('approvals');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('pending');
+  const activeTabRef = useRef<ActiveTab>(activeTab);
+  activeTabRef.current = activeTab;
+  const statusFilterRef = useRef<StatusFilter>(statusFilter);
+  statusFilterRef.current = statusFilter;
+
+  const [authRevokedReason, setAuthRevokedReason] = useState<string | null>(null);
+  const authRevokedRef = useRef(false);
+  const onAuthRevokedRef = useRef(onAuthRevoked);
+  onAuthRevokedRef.current = onAuthRevoked;
 
   const [approvals, setApprovals] = useState<GovernanceApprovalDto[]>([]);
   const [approvalsLoading, setApprovalsLoading] = useState(false);
@@ -94,34 +113,87 @@ export function AdminGovernanceApprovalsSection({
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const detailReqIdRef = useRef(0);
 
-  const loadApprovals = useCallback(async () => {
-    if (!allowed) return;
-    const reqId = approvalsReqIdRef.current + 1;
-    approvalsReqIdRef.current = reqId;
-    setApprovalsLoading(true);
-    try {
-      const res = await listGovernanceApprovals({
-        status: statusFilter,
-        limit: 50,
-      });
-      if (approvalsReqIdRef.current !== reqId) return;
-      setApprovals(res.approvals);
+  const purgeGovernanceState = useCallback(
+    (reason: 'unauthenticated' | 'forbidden') => {
+      approvalsReqIdRef.current += 1;
+      defsReqIdRef.current += 1;
+      detailReqIdRef.current += 1;
+      authRevokedRef.current = true;
+      setApprovals([]);
       setApprovalsError(null);
-    } catch (err) {
-      if (approvalsReqIdRef.current !== reqId) return;
-      setApprovalsError(
-        err instanceof ApiClientError
-          ? err.message
-          : '承認キューの取得に失敗しました。'
+      setApprovalsLoading(false);
+      setRules([]);
+      setWorkflows([]);
+      setDefsError(null);
+      setDefsLoading(false);
+      setDetailOpen(false);
+      setDetailBundle(null);
+      setDetailError(null);
+      setDetailLoading(false);
+      setDecisionNotice(null);
+      setBusyId(null);
+      setAuthRevokedReason(
+        reason === 'unauthenticated'
+          ? 'セッションが失効しました。再度サインインしてください。'
+          : '管理者権限が取り消されたため、ガバナンス情報を消去しました。'
       );
-    } finally {
-      if (approvalsReqIdRef.current === reqId) setApprovalsLoading(false);
-    }
-  }, [allowed, statusFilter]);
+      onAuthRevokedRef.current?.(reason);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return registerAuthPurgeHook(() => {
+      purgeGovernanceState('unauthenticated');
+    });
+  }, [purgeGovernanceState]);
+
+  const loadApprovals = useCallback(
+    async (explicitFilter?: StatusFilter) => {
+      if (!allowed || authRevokedRef.current) return;
+      const targetFilter = explicitFilter ?? statusFilterRef.current;
+      const reqId = approvalsReqIdRef.current + 1;
+      approvalsReqIdRef.current = reqId;
+      setApprovalsLoading(true);
+      try {
+        const res = await listGovernanceApprovals({
+          status: targetFilter,
+          limit: 50,
+        });
+        if (
+          authRevokedRef.current ||
+          approvalsReqIdRef.current !== reqId ||
+          statusFilterRef.current !== targetFilter
+        ) {
+          return;
+        }
+        setApprovals(res.approvals);
+        setApprovalsError(null);
+      } catch (err) {
+        if (authRevokedRef.current || approvalsReqIdRef.current !== reqId) return;
+        const revoked = isAuthRevocationError(err);
+        if (revoked) {
+          purgeGovernanceState(revoked);
+          return;
+        }
+        setApprovalsError(
+          err instanceof ApiClientError
+            ? err.message
+            : '承認キューの取得に失敗しました。'
+        );
+      } finally {
+        if (!authRevokedRef.current && approvalsReqIdRef.current === reqId) {
+          setApprovalsLoading(false);
+        }
+      }
+    },
+    [allowed, purgeGovernanceState]
+  );
 
   const loadDefinitions = useCallback(async () => {
-    if (!allowed) return;
+    if (!allowed || authRevokedRef.current) return;
     const reqId = defsReqIdRef.current + 1;
     defsReqIdRef.current = reqId;
     setDefsLoading(true);
@@ -130,38 +202,58 @@ export function AdminGovernanceApprovalsSection({
         listGovernanceRules({ limit: 50 }),
         listGovernanceWorkflows({ limit: 50 }),
       ]);
-      if (defsReqIdRef.current !== reqId) return;
+      if (authRevokedRef.current || defsReqIdRef.current !== reqId) return;
       setRules(rulesRes.rules);
       setWorkflows(workflowsRes.workflows);
       setDefsError(null);
     } catch (err) {
-      if (defsReqIdRef.current !== reqId) return;
+      if (authRevokedRef.current || defsReqIdRef.current !== reqId) return;
+      const revoked = isAuthRevocationError(err);
+      if (revoked) {
+        purgeGovernanceState(revoked);
+        return;
+      }
       setDefsError(
         err instanceof ApiClientError
           ? err.message
           : 'ルール・ワークフロー定義の取得に失敗しました。'
       );
     } finally {
-      if (defsReqIdRef.current === reqId) setDefsLoading(false);
+      if (!authRevokedRef.current && defsReqIdRef.current === reqId) {
+        setDefsLoading(false);
+      }
     }
-  }, [allowed]);
+  }, [allowed, purgeGovernanceState]);
 
   useEffect(() => {
-    if (!allowed) return;
+    if (!allowed || authRevokedRef.current) return;
     if (activeTab === 'approvals') {
-      void loadApprovals();
+      void loadApprovals(statusFilter);
     } else {
       void loadDefinitions();
     }
-  }, [allowed, activeTab, loadApprovals, loadDefinitions]);
+  }, [allowed, activeTab, statusFilter, loadApprovals, loadDefinitions]);
 
   if (!allowed) return null;
+
+  if (authRevokedReason) {
+    return (
+      <section
+        data-testid="governance-access-denied"
+        role="alert"
+        className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-xs text-amber-900"
+      >
+        {authRevokedReason}
+      </section>
+    );
+  }
 
   async function handleDecide(
     approval: GovernanceApprovalDto,
     decision: 'approved' | 'rejected',
     reason?: 'returned'
   ) {
+    if (authRevokedRef.current) return;
     setBusyId(approval.id);
     setDecisionNotice(null);
     try {
@@ -169,12 +261,21 @@ export function AdminGovernanceApprovalsSection({
         decision,
         ...(reason ? { reason } : {}),
       });
+      if (authRevokedRef.current) return;
       setDecisionNotice(formatGovernanceDecisionSummary(bundle));
       if (detailOpen && detailBundle?.operation.id === bundle.operation.id) {
         setDetailBundle(bundle);
       }
-      await loadApprovals();
+      if (activeTabRef.current === 'approvals') {
+        await loadApprovals(statusFilterRef.current);
+      }
     } catch (err) {
+      if (authRevokedRef.current) return;
+      const revoked = isAuthRevocationError(err);
+      if (revoked) {
+        purgeGovernanceState(revoked);
+        return;
+      }
       setDecisionNotice({
         tone: 'error',
         text:
@@ -183,45 +284,67 @@ export function AdminGovernanceApprovalsSection({
             : '承認処理の実行に失敗しました。',
       });
     } finally {
-      setBusyId(null);
+      if (!authRevokedRef.current) setBusyId(null);
     }
   }
 
   async function handleInspect(operationId: string) {
+    if (authRevokedRef.current) return;
+    const reqId = detailReqIdRef.current + 1;
+    detailReqIdRef.current = reqId;
     setDetailOpen(true);
     setDetailLoading(true);
     setDetailError(null);
     setDetailBundle(null);
     try {
       const bundle = await getGovernanceOperation(operationId);
+      if (authRevokedRef.current || detailReqIdRef.current !== reqId) return;
       setDetailBundle(bundle);
     } catch (err) {
+      if (authRevokedRef.current || detailReqIdRef.current !== reqId) return;
+      const revoked = isAuthRevocationError(err);
+      if (revoked) {
+        purgeGovernanceState(revoked);
+        return;
+      }
       setDetailError(
         err instanceof ApiClientError
           ? err.message
           : '操作詳細の取得に失敗しました。'
       );
     } finally {
-      setDetailLoading(false);
+      if (!authRevokedRef.current && detailReqIdRef.current === reqId) {
+        setDetailLoading(false);
+      }
     }
   }
 
   async function handleCancelOperation(operationId: string) {
+    if (authRevokedRef.current) return;
     setBusyId(operationId);
     setDecisionNotice(null);
     try {
       const bundle = await cancelGovernanceOperation(operationId);
+      if (authRevokedRef.current) return;
       setDecisionNotice(formatGovernanceDecisionSummary(bundle));
       setDetailBundle(bundle);
-      await loadApprovals();
+      if (activeTabRef.current === 'approvals') {
+        await loadApprovals(statusFilterRef.current);
+      }
     } catch (err) {
+      if (authRevokedRef.current) return;
+      const revoked = isAuthRevocationError(err);
+      if (revoked) {
+        purgeGovernanceState(revoked);
+        return;
+      }
       setDetailError(
         err instanceof ApiClientError
           ? err.message
           : '申請のキャンセルに失敗しました。'
       );
     } finally {
-      setBusyId(null);
+      if (!authRevokedRef.current) setBusyId(null);
     }
   }
 
@@ -254,7 +377,9 @@ export function AdminGovernanceApprovalsSection({
         <button
           type="button"
           onClick={() =>
-            void (activeTab === 'approvals' ? loadApprovals() : loadDefinitions())
+            void (activeTab === 'approvals'
+              ? loadApprovals(statusFilterRef.current)
+              : loadDefinitions())
           }
           disabled={activeTab === 'approvals' ? approvalsLoading : defsLoading}
           className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#d7d7dc] bg-white px-2.5 text-[0.75rem] font-medium text-[#111214] hover:bg-[#f2f2f4] disabled:opacity-50"

@@ -5,12 +5,24 @@ import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import { AppShellRail } from '@/components/AppShellRail';
 import { AdminGovernanceApprovalsSection } from '@/components/admin/AdminGovernanceApprovalsSection';
-import { ApiClientError, fetchCurrentUser } from '@/lib/files-api';
+import {
+  ApiClientError,
+  fetchCurrentUser,
+  registerAuthPurgeHook,
+} from '@/lib/files-api';
 import type { AuthUser } from '@/types/files';
 
 export function AdminGovernancePageClient() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
+  const [accessRevoked, setAccessRevoked] = useState(false);
+
+  useEffect(() => {
+    return registerAuthPurgeHook(() => {
+      setUser(null);
+      setAccessRevoked(false);
+    });
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -66,6 +78,7 @@ export function AdminGovernancePageClient() {
   }
 
   const isGovernanceAdmin =
+    !accessRevoked &&
     user.userType !== 'guest' &&
     (user.role === 'sys_admin' || user.role === 'sec_admin');
 
@@ -118,7 +131,16 @@ export function AdminGovernancePageClient() {
           </Link>
         </header>
 
-        <AdminGovernanceApprovalsSection user={user} />
+        <AdminGovernanceApprovalsSection
+          user={user}
+          onAuthRevoked={(reason) => {
+            if (reason === 'unauthenticated') {
+              setUser(null);
+            } else {
+              setAccessRevoked(true);
+            }
+          }}
+        />
       </main>
     </div>
   );
