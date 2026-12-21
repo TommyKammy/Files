@@ -505,6 +505,30 @@ export async function syncOidcUserAndCreateSession(
         };
       }
 
+      if (!claims.emailVerified) {
+        await recordAuthAuditAndOutboxInTx(tx, deps, {
+          tenantId,
+          actorId: null,
+          actorEmail: claims.email,
+          actorIp: input.ipAddress,
+          correlationId: input.correlationId,
+          action: 'auth.email_unverified_blocked',
+          targetType: 'tenant',
+          targetId: tenantId,
+          status: 'blocked',
+          metadata: {
+            provider: claims.provider,
+            issuer: claims.issuer,
+          },
+        });
+        return {
+          kind: 'denied',
+          status: 403,
+          code: 'EMAIL_NOT_VERIFIED',
+          message: 'Email address must be verified by the identity provider before login',
+        };
+      }
+
       const newUserId = crypto.randomUUID();
       const initialRole: UserRole = claims.resolvedRole ?? 'member';
       await tx

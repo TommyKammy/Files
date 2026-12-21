@@ -21,6 +21,7 @@ const READ_BUF_BYTES: usize = 16 * 1024;
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3Config {
     pub endpoint: String,
+    pub connect_proxy: Option<String>,
     pub bucket: String,
     pub region: String,
     pub access_key_id: String,
@@ -35,6 +36,7 @@ impl fmt::Debug for S3Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Config")
             .field("endpoint", &self.endpoint)
+            .field("connect_proxy", &self.connect_proxy)
             .field("bucket", &self.bucket)
             .field("region", &self.region)
             .field("access_key_id", &self.access_key_id)
@@ -90,19 +92,34 @@ fn validate_bucket_name(bucket: &str) -> Result<(), ObjectStoreError> {
     Ok(())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
 fn parse_s3_endpoint(
     raw: &str,
+    allow_https: bool,
     allow_non_loopback: bool,
 ) -> Result<ParsedEndpoint, ObjectStoreError> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("https://") {
+    let (rest, default_port) = if let Some(after) = trimmed.strip_prefix("https://") {
+        if !allow_https {
+            return Err(ObjectStoreError::Io(
+                "Rust zero-TLS S3 adapter requires an http:// endpoint or explicit connect_proxy for upstream HTTPS S3/R2".to_string(),
+            ));
+        }
+        (after, 443u16)
+    } else if let Some(after) = trimmed.strip_prefix("http://") {
+        (after, 80u16)
+    } else {
         return Err(ObjectStoreError::Io(
-            "Rust zero-TLS S3 adapter requires an http:// endpoint (use a local TLS proxy/sidecar for remote HTTPS S3/R2)".to_string(),
+            "S3 endpoint must start with http:// (or https:// with connect_proxy)".to_string(),
         ));
-    }
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| ObjectStoreError::Io("S3 endpoint must start with http://".to_string()))?;
+    };
     if rest.contains('?') || rest.contains('#') || rest.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(ObjectStoreError::Io(
             "S3 endpoint must not contain query, fragment, whitespace, or control characters"
@@ -119,14 +136,14 @@ fn parse_s3_endpoint(
         ));
     }
 
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+    let (host, port, is_ipv6_literal) = if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open.find(']').ok_or_else(|| {
             ObjectStoreError::Io("unterminated IPv6 literal in S3 endpoint".to_string())
         })?;
         let host = after_open[..close].to_string();
         let tail = &after_open[close + 1..];
         let port = if tail.is_empty() {
-            80u16
+            default_port
         } else if let Some(p) = tail.strip_prefix(':') {
             p.parse::<u16>()
                 .map_err(|_| ObjectStoreError::Io("invalid port in S3 endpoint".to_string()))?
@@ -135,14 +152,14 @@ fn parse_s3_endpoint(
                 "invalid IPv6 authority in S3 endpoint".to_string(),
             ));
         };
-        (host, port)
+        (host, port, true)
     } else if let Some((h, p)) = authority.rsplit_once(':') {
         let port = p
             .parse::<u16>()
             .map_err(|_| ObjectStoreError::Io("invalid port in S3 endpoint".to_string()))?;
-        (h.to_string(), port)
+        (h.to_string(), port, false)
     } else {
-        (authority.to_string(), 80u16)
+        (authority.to_string(), default_port, false)
     };
 
     if host.is_empty() {
@@ -151,31 +168,72 @@ fn parse_s3_endpoint(
         ));
     }
 
-    if !allow_non_loopback {
-        let is_loopback = host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<IpAddr>()
-                .map(|ip| ip.is_loopback())
-                .unwrap_or(false);
-        if !is_loopback {
-            return Err(ObjectStoreError::Io(format!(
-                "non-loopback S3 endpoint host '{host}' requires allow_non_loopback=true"
-            )));
-        }
+    if !allow_non_loopback && !is_loopback_host(&host) {
+        return Err(ObjectStoreError::Io(format!(
+            "non-loopback S3 endpoint host '{host}' requires allow_non_loopback=true"
+        )));
     }
+
+    let normalized_authority = if port == default_port {
+        if is_ipv6_literal {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        }
+    } else if is_ipv6_literal {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
 
     let base_path = raw_path.trim_end_matches('/').to_string();
     Ok(ParsedEndpoint {
         host,
         port,
-        authority: authority.to_string(),
+        authority: normalized_authority,
         base_path,
     })
 }
 
+fn parse_connect_proxy(
+    raw: &str,
+    allow_non_loopback: bool,
+) -> Result<ParsedEndpoint, ObjectStoreError> {
+    let parsed = parse_s3_endpoint(raw, false, allow_non_loopback)?;
+    if !parsed.base_path.is_empty() {
+        return Err(ObjectStoreError::Io(
+            "S3 connect_proxy must not contain a path".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
 impl S3Config {
     pub fn validate(&self) -> Result<(), ObjectStoreError> {
-        parse_s3_endpoint(&self.endpoint, self.allow_non_loopback)?;
+        let has_proxy = self
+            .connect_proxy
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let endpoint = parse_s3_endpoint(
+            &self.endpoint,
+            has_proxy,
+            has_proxy || self.allow_non_loopback,
+        )?;
+        if let Some(ref raw_proxy) = self.connect_proxy {
+            let trimmed = raw_proxy.trim();
+            if trimmed.is_empty() {
+                return Err(ObjectStoreError::Io(
+                    "S3 connect_proxy must not be empty when set".to_string(),
+                ));
+            }
+            parse_connect_proxy(trimmed, self.allow_non_loopback)?;
+        }
+        if !self.force_path_style && endpoint.host.parse::<IpAddr>().is_ok() {
+            return Err(ObjectStoreError::Io(
+                "virtual-hosted S3 addressing (force_path_style=false) cannot use an IP literal endpoint"
+                    .to_string(),
+            ));
+        }
         validate_bucket_name(&self.bucket)?;
         if self.region.trim().is_empty() || has_control_chars(&self.region) {
             return Err(ObjectStoreError::Io("invalid S3 region".to_string()));
@@ -189,7 +247,7 @@ impl S3Config {
             ));
         }
         if let Some(ref token) = self.session_token {
-            if token.is_empty() || has_control_chars(token) {
+            if token.trim().is_empty() || has_control_chars(token) {
                 return Err(ObjectStoreError::Io("invalid S3 session token".to_string()));
             }
         }
@@ -206,17 +264,31 @@ impl S3Config {
 pub struct S3ObjectStore {
     config: S3Config,
     endpoint: ParsedEndpoint,
+    connect_target: ParsedEndpoint,
     timeout: Duration,
 }
 
 impl S3ObjectStore {
     pub fn new(config: S3Config) -> Result<Self, ObjectStoreError> {
         config.validate()?;
-        let endpoint = parse_s3_endpoint(&config.endpoint, config.allow_non_loopback)?;
+        let has_proxy = config
+            .connect_proxy
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let endpoint = parse_s3_endpoint(
+            &config.endpoint,
+            has_proxy,
+            has_proxy || config.allow_non_loopback,
+        )?;
+        let connect_target = match config.connect_proxy.as_deref() {
+            Some(raw_proxy) => parse_connect_proxy(raw_proxy.trim(), config.allow_non_loopback)?,
+            None => endpoint.clone(),
+        };
         let timeout = Duration::from_millis(config.timeout_ms);
         Ok(Self {
             config,
             endpoint,
+            connect_target,
             timeout,
         })
     }
@@ -283,14 +355,30 @@ fn parse_response_head(raw: &[u8]) -> Result<ParsedResponseHead, ObjectStoreErro
                     }
                 }
                 content_length = Some(parsed);
-            } else if key.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if !val.eq_ignore_ascii_case("chunked") {
+                    return Err(ObjectStoreError::Io(
+                        "unsupported Transfer-Encoding in S3 response".to_string(),
+                    ));
+                }
                 is_chunked = true;
+            } else if key.eq_ignore_ascii_case("content-encoding")
+                && !val.is_empty()
+                && !val.eq_ignore_ascii_case("identity")
+            {
+                return Err(ObjectStoreError::Io(
+                    "unsupported Content-Encoding in S3 response".to_string(),
+                ));
             } else if key.eq_ignore_ascii_case("etag") && !val.is_empty() && val.len() <= 256 {
                 etag = Some(val.to_string());
             }
         }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err(ObjectStoreError::Io(
+            "conflicting Transfer-Encoding and Content-Length headers".to_string(),
+        ));
     }
 
     Ok(ParsedResponseHead {
@@ -308,8 +396,18 @@ async fn read_response_head(
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     loop {
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if sep > MAX_RESPONSE_HEADER_BYTES {
+                return Err(ObjectStoreError::Io(
+                    "HTTP response headers exceeded 32 KiB limit".to_string(),
+                ));
+            }
             return parse_response_head(&buf);
+        }
+        if buf.len() > MAX_RESPONSE_HEADER_BYTES {
+            return Err(ObjectStoreError::Io(
+                "HTTP response headers exceeded 32 KiB limit".to_string(),
+            ));
         }
         let n = stream
             .read(&mut chunk)
@@ -318,11 +416,6 @@ async fn read_response_head(
         if n == 0 {
             return Err(ObjectStoreError::Io(
                 "unexpected EOF reading HTTP response headers".to_string(),
-            ));
-        }
-        if buf.len() + n > MAX_RESPONSE_HEADER_BYTES {
-            return Err(ObjectStoreError::Io(
-                "HTTP response headers exceeded 32 KiB limit".to_string(),
             ));
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -397,11 +490,19 @@ async fn stream_chunked_body(
     loop {
         let line = read_exact_line(stream, &mut buf, cancel).await?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ObjectStoreError::Io("invalid HTTP chunk size".to_string()));
+        }
         let chunk_len = usize::from_str_radix(size_hex, 16)
             .map_err(|_| ObjectStoreError::Io("invalid HTTP chunk size".to_string()))?;
         if chunk_len == 0 {
-            // Drain trailer terminator `\r\n` if present
-            return Ok(());
+            // Require terminating empty line (optionally after trailer headers).
+            loop {
+                let trailer_line = read_exact_line(stream, &mut buf, cancel).await?;
+                if trailer_line.is_empty() {
+                    return Ok(());
+                }
+            }
         }
         let projected = total
             .checked_add(chunk_len as u64)
@@ -552,8 +653,8 @@ impl ObjectStore for S3ObjectStore {
             }
             req_head.push_str("Connection: close\r\n\r\n");
 
-            let connect_host = self.endpoint.host.clone();
-            let connect_port = self.endpoint.port;
+            let connect_host = self.connect_target.host.clone();
+            let connect_port = self.connect_target.port;
             let timeout = self.timeout;
             let cancel_for_head = cancel.clone();
 

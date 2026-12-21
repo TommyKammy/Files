@@ -27,6 +27,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const MAX_ZIP_SERVER_UNCOMPRESSED_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_ZIP_SERVER_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ZIP_CONCURRENCY: usize = 8;
 
 pub const CORRELATION_ID_HEADER: &str = "x-correlation-id";
 static CORR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -35,24 +36,33 @@ static CORR_SEQ: AtomicU64 = AtomicU64::new(1);
 pub struct AppState {
     pub config: Arc<ServerConfig>,
     pub concurrency: Arc<Semaphore>,
+    pub zip_concurrency: Arc<Semaphore>,
     pub object_store: Option<Arc<dyn ObjectStore>>,
 }
 
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let concurrency = Arc::new(Semaphore::new(config.max_concurrency));
+        let zip_concurrency = Arc::new(Semaphore::new(
+            config.max_concurrency.clamp(1, MAX_ZIP_CONCURRENCY),
+        ));
         Self {
             config: Arc::new(config),
             concurrency,
+            zip_concurrency,
             object_store: None,
         }
     }
 
     pub fn with_object_store(config: ServerConfig, object_store: Arc<dyn ObjectStore>) -> Self {
         let concurrency = Arc::new(Semaphore::new(config.max_concurrency));
+        let zip_concurrency = Arc::new(Semaphore::new(
+            config.max_concurrency.clamp(1, MAX_ZIP_CONCURRENCY),
+        ));
         Self {
             config: Arc::new(config),
             concurrency,
+            zip_concurrency,
             object_store: Some(object_store),
         }
     }
@@ -285,7 +295,7 @@ fn map_store_error_to_zip(err: ObjectStoreError) -> ZipBuildTaskError {
         ObjectStoreError::TooLarge(_) => ZipBuildTaskError::LimitExceeded(err.to_string()),
         ObjectStoreError::Cancelled => ZipBuildTaskError::Cancelled,
         ObjectStoreError::AccessDenied | ObjectStoreError::Io(_) => {
-            ZipBuildTaskError::StoreFailure(err.to_string())
+            ZipBuildTaskError::StoreFailure("object store read failed".to_string())
         }
     }
 }
@@ -319,7 +329,7 @@ fn map_store_error_response(err: ObjectStoreError, corr_id: String) -> Response 
         ObjectStoreError::AccessDenied | ObjectStoreError::Io(_) => error_response(
             StatusCode::BAD_GATEWAY,
             "OBJECT_STORE_ERROR",
-            err.to_string(),
+            "object store read failed",
             corr_id,
         ),
     }
@@ -341,6 +351,15 @@ async fn zip_build_handler(
             corr_id,
         );
     }
+
+    let Ok(_zip_permit) = Arc::clone(&state.zip_concurrency).try_acquire_owned() else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "zip concurrency limit exceeded",
+            corr_id,
+        );
+    };
 
     let has_object_keys = payload.entries.iter().any(|e| e.object_key.is_some());
     let object_store = if has_object_keys {

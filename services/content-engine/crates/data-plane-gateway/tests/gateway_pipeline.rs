@@ -791,6 +791,7 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
 
     let s3_store = S3ObjectStore::new(S3Config {
         endpoint: format!("http://{addr}"),
+        connect_proxy: None,
         bucket: "gw-bucket".to_string(),
         region: "us-east-1".to_string(),
         access_key_id: "gw-ak".to_string(),

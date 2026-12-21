@@ -11,6 +11,7 @@ import { createOltpApp } from '../../src/app.js';
 import { createOltpDb, withTenantTransaction, type OltpDbHandle } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
+import { countEffectiveOwners } from '../../src/repositories/authorization-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 import {
   createFsNoteAttachmentStore,
@@ -715,7 +716,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       (ch) => ch.action
     );
     expect(deltaActions).toContain('folder.create');
-    expect(deltaActions).toContain('folder.update');
+    expect(deltaActions).not.toContain('folder.update');
     expect(deltaActions).toContain('folder.soft_delete');
     expect(deltaActions).toContain('file.version_finalized');
     expect(deltaActions).toContain('file.update');
@@ -979,7 +980,12 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const bootBeforeMove = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
       headers: { Cookie: adminCookie },
     });
-    const seqBeforeMove = ((await bootBeforeMove.json()) as { currentSeq: number }).currentSeq;
+    const bootBeforeMoveBody = (await bootBeforeMove.json()) as {
+      currentSeq: number;
+      authzEpoch: string;
+    };
+    const seqBeforeMove = bootBeforeMoveBody.currentSeq;
+    const epochBeforeMove = encodeURIComponent(bootBeforeMoveBody.authzEpoch);
 
     const moveOutRes = await app.request(
       `${API_ORIGIN}/api/folders/${encodeURIComponent(movableId)}/move`,
@@ -991,8 +997,23 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(moveOutRes.status).toBe(200);
 
+    // Pre-move authzEpoch MUST trigger resetRequired because folder move advances authz_epoch.
+    const staleMoveDeltaRes = await app.request(
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&authzEpoch=${epochBeforeMove}&limit=50`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(staleMoveDeltaRes.status).toBe(200);
+    const staleMoveBody = (await staleMoveDeltaRes.json()) as {
+      resetRequired?: boolean;
+      changes: unknown[];
+      authzEpoch: string;
+    };
+    expect(staleMoveBody.resetRequired).toBe(true);
+    expect(staleMoveBody.changes).toEqual([]);
+    const epochAfterMove = encodeURIComponent(staleMoveBody.authzEpoch);
+
     const adminMoveDeltaRes = await app.request(
-      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&limit=50`,
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&authzEpoch=${epochAfterMove}&limit=50`,
       { headers: { Cookie: adminCookie } }
     );
     expect(adminMoveDeltaRes.status).toBe(200);
@@ -1009,7 +1030,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     ).toBe(true);
 
     const memberMoveDeltaRes = await app.request(
-      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&limit=50`,
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeMove}&authzEpoch=${epochAfterMove}&limit=50`,
       { headers: { Cookie: memberCookie } }
     );
     expect(memberMoveDeltaRes.status).toBe(200);
@@ -1032,8 +1053,11 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const bootBeforeRootMove = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
       headers: { Cookie: adminCookie },
     });
-    const seqBeforeRootMove = ((await bootBeforeRootMove.json()) as { currentSeq: number })
-      .currentSeq;
+    const bootBeforeRootMoveBody = (await bootBeforeRootMove.json()) as {
+      currentSeq: number;
+      authzEpoch: string;
+    };
+    const seqBeforeRootMove = bootBeforeRootMoveBody.currentSeq;
     const moveToRootRes = await app.request(
       `${API_ORIGIN}/api/folders/${encodeURIComponent(movableId)}/move`,
       {
@@ -1043,11 +1067,20 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       }
     );
     expect(moveToRootRes.status).toBe(200);
+    const bootAfterRootMove = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    const epochAfterRootMove = encodeURIComponent(
+      ((await bootAfterRootMove.json()) as { authzEpoch: string }).authzEpoch
+    );
     const adminRootMoveDelta = (
       (await (
-        await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeRootMove}&limit=50`, {
-          headers: { Cookie: adminCookie },
-        })
+        await app.request(
+          `${API_ORIGIN}/api/sync/delta?sinceSeq=${seqBeforeRootMove}&authzEpoch=${epochAfterRootMove}&limit=50`,
+          {
+            headers: { Cookie: adminCookie },
+          }
+        )
       ).json()) as {
         changes: Array<{ action: string; entityId: string; folderId: string | null }>;
       }
@@ -2419,7 +2452,9 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       headers: { Cookie: adminCookie },
     });
     expect(bootRes.status).toBe(200);
-    const sinceSeq = ((await bootRes.json()) as { currentSeq: number }).currentSeq;
+    const bootBody = (await bootRes.json()) as { currentSeq: number; authzEpoch: string };
+    const sinceSeq = bootBody.currentSeq;
+    const authzEpochParam = encodeURIComponent(bootBody.authzEpoch);
 
     const otherFile = await uploadViaBff(
       adminCookie,
@@ -2443,7 +2478,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(delOtherRes.status).toBe(200);
 
     const uploaderDeltaRes = await app.request(
-      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&limit=200`,
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&authzEpoch=${authzEpochParam}&limit=200`,
       { headers: { Cookie: uploaderCookie } }
     );
     expect(uploaderDeltaRes.status).toBe(200);
@@ -2453,7 +2488,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(uploaderDeltaBody.changes.filter((c) => c.entityId === otherFile.id)).toEqual([]);
 
     const adminDeltaRes = await app.request(
-      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&limit=200`,
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&authzEpoch=${authzEpochParam}&limit=200`,
       { headers: { Cookie: adminCookie } }
     );
     expect(adminDeltaRes.status).toBe(200);
@@ -2463,8 +2498,8 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const adminFileActions = adminDeltaBody.changes
       .filter((c) => c.entityId === otherFile.id)
       .map((c) => c.action);
-    expect(adminFileActions).toContain('file.version_finalized');
-    expect(adminFileActions).toContain('file.update');
+    expect(adminFileActions).not.toContain('file.version_finalized');
+    expect(adminFileActions).not.toContain('file.update');
     expect(adminFileActions).toContain('file.soft_delete');
   });
 
@@ -2772,7 +2807,12 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       headers: { Cookie: adminCookie },
     });
     expect(bootBeforeShared.status).toBe(200);
-    const sinceSeq = ((await bootBeforeShared.json()) as { currentSeq: number }).currentSeq;
+    const bootBeforeSharedBody = (await bootBeforeShared.json()) as {
+      currentSeq: number;
+      authzEpoch: string;
+    };
+    const sinceSeq = bootBeforeSharedBody.currentSeq;
+    const authzEpochParam = encodeURIComponent(bootBeforeSharedBody.authzEpoch);
 
     const sharedCreated = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       createFolder(tx, {
@@ -2822,7 +2862,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
 
     const deltaRes = await app.request(
-      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&limit=200`,
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&authzEpoch=${authzEpochParam}&limit=200`,
       { headers: { Cookie: adminCookie } }
     );
     expect(deltaRes.status).toBe(200);
@@ -3559,9 +3599,16 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(latestPayload.mimeType).toBe('application/vnd.files.nobita+json');
 
     // Verify GET /api/sync/delta projects the content-version event cleanly for Web clients
+    const bootForNoteRes = await app.request(`${API_ORIGIN}/api/sync/bootstrap`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(bootForNoteRes.status).toBe(200);
+    const noteAuthzEpoch = encodeURIComponent(
+      ((await bootForNoteRes.json()) as { authzEpoch: string }).authzEpoch
+    );
     const sinceBeforeLatest = Math.max(0, Number(latestNoteSync.seq) - 1);
     const deltaRes = await app.request(
-      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceBeforeLatest}&limit=20`,
+      `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceBeforeLatest}&authzEpoch=${noteAuthzEpoch}&limit=20`,
       { headers: { Cookie: adminCookie } }
     );
     expect(deltaRes.status).toBe(200);
@@ -4064,5 +4111,136 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
         .execute()
     );
     expect(grantsAfterRevoke).toHaveLength(0);
+  });
+
+  it('[Phase 5 PR #32] backend hardening regressions: delta authzEpoch reset, short principal search, quarantine guards, and active-only owner count', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const noteAttachmentStore = createFsNoteAttachmentStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      noteAttachmentStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        defaultTenantId: tenantId,
+        stateCookieKey: 'pr32-hardening-test-key-32-chars!!',
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const loginAs = async (userId: string): Promise<string> => {
+      const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(loginRes.status).toBe(200);
+      return `files_session_local=${encodeURIComponent(extractCookie(loginRes, 'files_session_local')!)}`;
+    };
+    const adminCookie = await loginAs(adminId);
+
+    // 1. H-9: GET /api/sync/delta with sinceSeq > 0 and missing authzEpoch returns resetRequired: true
+    const missingEpochRes = await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=1&limit=20`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(missingEpochRes.status).toBe(200);
+    const missingEpochBody = (await missingEpochRes.json()) as {
+      resetRequired?: boolean;
+      changes: unknown[];
+    };
+    expect(missingEpochBody.resetRequired).toBe(true);
+    expect(missingEpochBody.changes).toEqual([]);
+
+    // 2. GET /api/principals/search?q=a returns empty array (min length 2)
+    const shortSearchRes = await app.request(`${API_ORIGIN}/api/principals/search?q=a`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(shortSearchRes.status).toBe(200);
+    expect(await shortSearchRes.json()).toEqual({ principals: [] });
+
+    // 3. H-11: Quarantined file rename/delete and note read return 403 FILE_QUARANTINED
+    const qFolderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: null, name: `QHardening-${suffix}` }),
+    });
+    expect(qFolderRes.status).toBe(201);
+    const qFolderId = ((await qFolderRes.json()) as { folder: { id: string } }).folder.id;
+
+    const qNoteRes = await app.request(`${API_ORIGIN}/api/notes`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: qFolderId, name: `QNote-${suffix}` }),
+    });
+    expect(qNoteRes.status).toBe(201);
+    const qNoteId = ((await qNoteRes.json()) as { file: { id: string } }).file.id;
+
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('file_tags')
+        .values({
+          tenant_id: tenantId,
+          file_id: qNoteId,
+          tag: 'quarantined',
+          applied_by: adminId,
+        })
+        .execute();
+    });
+
+    const qNoteGet = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(qNoteId)}`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(qNoteGet.status).toBe(403);
+    expect(((await qNoteGet.json()) as { code?: string }).code).toBe('FILE_QUARANTINED');
+
+    const qFileRename = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(qNoteId)}`, {
+      method: 'PATCH',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: `renamed-${suffix}.nobita.json`, expectedVersion: 1 }),
+    });
+    expect(qFileRename.status).toBe(403);
+    expect(((await qFileRename.json()) as { code?: string }).code).toBe('FILE_QUARANTINED');
+
+    const qFileDel = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(qNoteId)}?expectedVersion=1`,
+      { method: 'DELETE', headers: { Cookie: adminCookie, Origin: APP_ORIGIN } }
+    );
+    expect(qFileDel.status).toBe(403);
+    expect(((await qFileDel.json()) as { code?: string }).code).toBe('FILE_QUARANTINED');
+
+    // 4. countEffectiveOwners ignores suspended owner users
+    const suspendedOwnerId = `bff-susp-owner-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: suspendedOwnerId,
+          tenant_id: tenantId,
+          email: `susp-owner-${suffix}@example.test`,
+          display_name: 'Suspended Owner',
+          role: 'member',
+          user_type: 'member',
+          status: 'suspended',
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: `perm-susp-owner-${suffix}`,
+          tenant_id: tenantId,
+          target_type: 'folder',
+          target_id: qFolderId,
+          grantee_type: 'user',
+          grantee_id: suspendedOwnerId,
+          role: 'owner',
+          granted_by: adminId,
+        })
+        .execute();
+      const ownerCount = await countEffectiveOwners(tx, tenantId, 'folder', qFolderId, null);
+      expect(ownerCount).toBe(1);
+    });
   });
 });

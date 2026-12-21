@@ -166,6 +166,15 @@ describe('Telemetry sanitization & metric cardinality guards (OBS-03 / AC-28)', 
     expect(normalizeHttpRoute('POST', '/api/governance/approvals/req-456/decide')).toBe(
       '/api/governance/approvals/:requestId/decide'
     );
+    expect(normalizeHttpRoute('POST', '/v1/oltp/files/file-123/ai-classify')).toBe(
+      '/v1/oltp/files/:fileId/ai-classify'
+    );
+    expect(normalizeHttpRoute('PATCH', '/v1/oltp/files/file-123/classification')).toBe(
+      '/v1/oltp/files/:fileId/classification'
+    );
+    expect(normalizeHttpRoute('POST', '/v1/oltp/ai/suggestions/sug-123/decide')).toBe(
+      '/v1/oltp/ai/suggestions/:suggestionId/decide'
+    );
 
     const labels = sanitizeMetricLabels({
       'http.route': '/v1/oltp/audit/events',

@@ -303,9 +303,18 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       'https://evil.example/redirect'
     );
     expect(linkRes.status).toBe(302);
-    expect(linkRes.headers.get('location')).toBe('/workspace');
+    expect(linkRes.headers.get('location')).toBe(`${APP_ORIGIN}/workspace`);
     const adminSession = extractCookie(linkRes, '__Host-files_session')!;
     expect(adminSession).toBeTruthy();
+
+    // Cross-tenant OIDC login using provider bound to tenantA MUST be rejected (`C-1`)
+    const crossTenantLoginRes = await app.request(
+      `${APP_ORIGIN}/auth/login?idp=okta&tenant=${encodeURIComponent(tenantB)}`
+    );
+    expect(crossTenantLoginRes.status).toBe(403);
+    expect(((await crossTenantLoginRes.json()) as { code?: string }).code).toBe(
+      'OIDC_TENANT_NOT_ALLOWED'
+    );
 
     // Verify session authenticates /api/auth/me and /v1/oltp/auth/me
     const meRes = await app.request(`${APP_ORIGIN}/api/auth/me`, {
@@ -810,5 +819,51 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       const built = buildRetracedEventPayload(row);
       expect(built.ok, `failed Retraced payload mapping for ${row.event_type}`).toBe(true);
     }
+
+    // 6. Phase 5 M-3 regressions: PUT omitting `active` preserves suspended status,
+    //    and rotating a revoked SCIM token returns 409 SCIM_TOKEN_ALREADY_REVOKED.
+    const carolPutRes = await app.request(`${APP_ORIGIN}/scim/v2/Users/${carol.id}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${scimToken}`,
+        'Content-Type': 'application/scim+json',
+      },
+      body: JSON.stringify({
+        externalId: 'scim-ext-carol',
+        userName: 'carol@example.test',
+        displayName: 'Carol Still Suspended',
+      }),
+    });
+    expect(carolPutRes.status).toBe(200);
+    const carolPutBody = (await carolPutRes.json()) as { active: boolean; displayName: string };
+    expect(carolPutBody.active).toBe(false);
+    expect(carolPutBody.displayName).toBe('Carol Still Suspended');
+
+    const revokeTokRes = await app.request(
+      `${APP_ORIGIN}/v1/oltp/admin/scim-tokens/${createdTok.scimToken.id}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+          Origin: APP_ORIGIN,
+        },
+      }
+    );
+    expect(revokeTokRes.status).toBe(200);
+
+    const rotateRevokedRes = await app.request(
+      `${APP_ORIGIN}/v1/oltp/admin/scim-tokens/${createdTok.scimToken.id}/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+          Origin: APP_ORIGIN,
+        },
+      }
+    );
+    expect(rotateRevokedRes.status).toBe(409);
+    expect(((await rotateRevokedRes.json()) as { code?: string }).code).toBe(
+      'SCIM_TOKEN_ALREADY_REVOKED'
+    );
   });
 });

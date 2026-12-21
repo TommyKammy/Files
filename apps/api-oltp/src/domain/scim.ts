@@ -249,7 +249,7 @@ export interface NormalizedScimUserInput {
   email: string;
   displayName: string;
   department: string | null;
-  active: boolean;
+  active?: boolean;
 }
 
 export interface ScimUserPatchUpdates {
@@ -296,7 +296,7 @@ export function normalizeScimUserPayload(raw: unknown): NormalizedScimUserInput 
       ? raw.externalId.trim()
       : null;
   const department = extractDepartmentFromPayload(raw) ?? null;
-  const active = parseScimBoolean(raw.active) ?? true;
+  const active = parseScimBoolean(raw.active);
   return {
     externalIdpId,
     email,

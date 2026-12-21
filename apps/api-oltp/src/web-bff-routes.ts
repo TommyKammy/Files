@@ -84,8 +84,10 @@ import {
   rotateScimToken,
 } from './repositories/scim-repository.js';
 import {
+  FILES_NOTE_MIME_TYPE,
   MAX_ATTACHMENT_BYTES,
   MAX_NOTE_DOC_BYTES,
+  normalizeNoteFileName,
   NoteValidationError,
 } from './domain/nobita-note.js';
 import {
@@ -743,7 +745,11 @@ async function projectSyncDeltaEventForWeb(
               accessMode: access.accessMode,
             },
           };
+        } else {
+          return null;
         }
+      } else {
+        return null;
       }
     } else if (row.action === 'folder.updated' || row.action === 'folder.update') {
       action = 'folder.update';
@@ -780,12 +786,17 @@ async function projectSyncDeltaEventForWeb(
           'size_bytes',
           'version',
           'classification',
+          'upload_state',
+          'deleted_at',
           'updated_at',
         ])
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', row.entity_id)
         .executeTakeFirst();
-      const versionNum = Number(fileRow?.version ?? p.version ?? 1);
+      if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+        return null;
+      }
+      const versionNum = Number(fileRow.version ?? p.version ?? 1);
       if (versionNum <= 1) {
         action = 'file.upload_complete';
         payload = {
@@ -905,8 +916,77 @@ export function registerWebBffRoutes(
       deps.allowDevAuth &&
         oidc?.allowInsecureLocalCookies &&
         deps.devAuthTenantId &&
+        isLoopbackRequestUrl(oidc.appOrigin) &&
         isLoopbackRequestUrl(reqUrl)
     );
+
+  const readBoundedUtf8Body = async (
+    rawReq: Request,
+    maxBytes: number
+  ): Promise<{ ok: true; text: string } | { ok: false }> => {
+    const contentLen = Number.parseInt(rawReq.headers.get('content-length') ?? '', 10);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      await rawReq.body?.cancel().catch(() => undefined);
+      return { ok: false };
+    }
+    const reader = rawReq.body?.getReader();
+    if (!reader) return { ok: true, text: '' };
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false };
+        }
+        parts.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return { ok: true, text: Buffer.concat(parts.map((p) => Buffer.from(p))).toString('utf8') };
+  };
+
+  const readBoundedBinaryBody = async (
+    rawReq: Request,
+    maxBytes: number
+  ): Promise<{ ok: true; bytes: Uint8Array } | { ok: false }> => {
+    const contentLen = Number.parseInt(rawReq.headers.get('content-length') ?? '', 10);
+    if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+      await rawReq.body?.cancel().catch(() => undefined);
+      return { ok: false };
+    }
+    const reader = rawReq.body?.getReader();
+    if (!reader) return { ok: true, bytes: new Uint8Array(0) };
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          return { ok: false };
+        }
+        parts.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const p of parts) {
+      out.set(p, pos);
+      pos += p.byteLength;
+    }
+    return { ok: true, bytes: out };
+  };
 
   const requireWebSession = async (
     c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>
@@ -1269,6 +1349,7 @@ export function registerWebBffRoutes(
 
         if (
           (clientAuthzEpoch !== undefined && clientAuthzEpoch !== currentAuthzEpoch) ||
+          (sinceSeq > 0 && clientAuthzEpoch === undefined) ||
           (sinceSeq > 0 && sinceSeq < purgedBeforeSeq)
         ) {
           return {
@@ -1327,7 +1408,7 @@ export function registerWebBffRoutes(
             let canAccessOldParent = false;
             if (fromParentId !== null) {
               const oldParentAccess = await resolveTargetAccess(tx, user, 'folder', fromParentId);
-              canAccessOldParent = Boolean(oldParentAccess && oldParentAccess.accessMode !== null);
+              canAccessOldParent = Boolean(oldParentAccess && oldParentAccess.accessMode === 'full');
             } else {
               canAccessOldParent = isTenantAdmin(user);
             }
@@ -1377,7 +1458,7 @@ export function registerWebBffRoutes(
               }
             } else if (row.folder_id) {
               const parentAccess = await resolveTargetAccess(tx, user, 'folder', row.folder_id);
-              visible = Boolean(parentAccess && parentAccess.accessMode !== null);
+              visible = Boolean(parentAccess && parentAccess.accessMode === 'full');
             } else if (
               row.entity_type === 'folder' &&
               (row.action === 'folder.deleted' || row.action === 'folder.soft_delete')
@@ -1426,12 +1507,19 @@ export function registerWebBffRoutes(
               visible = Boolean(
                 access &&
                   access.exists &&
+                  access.deletedAt === null &&
+                  access.uploadState === 'active' &&
                   access.accessMode === 'full' &&
                   (can(access.capabilities, 'item.preview') ||
                     can(access.capabilities, 'item.download'))
               );
             } else {
-              visible = Boolean(access && access.exists && access.accessMode !== null);
+              visible = Boolean(
+                access &&
+                  access.exists &&
+                  access.deletedAt === null &&
+                  access.accessMode !== null
+              );
             }
           }
         }
@@ -1766,7 +1854,7 @@ export function registerWebBffRoutes(
   app.post('/api/folders', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const { user, ipAddress } = auth.session;
+    const { user, displayName, ipAddress } = auth.session;
 
     const body = (await c.req.json().catch(() => null)) as {
       parentId?: unknown;
@@ -1815,6 +1903,12 @@ export function registerWebBffRoutes(
         });
         if (replayed) {
           const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId);
+          if (!access || !access.exists || access.deletedAt !== null) {
+            throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+          }
+          if (access.accessMode !== 'full') {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: access revoked');
+          }
           return {
             replayed: true,
             body: {
@@ -1826,9 +1920,9 @@ export function registerWebBffRoutes(
                 is_pinned: 0,
                 version: Number(replayed.replay.version),
                 updated_at: new Date().toISOString(),
-                effectiveRole: access?.effectiveRole ?? 'owner',
-                capabilities: access?.capabilities ?? [],
-                accessMode: access?.accessMode ?? 'full',
+                effectiveRole: access.effectiveRole ?? undefined,
+                capabilities: access.capabilities,
+                accessMode: access.accessMode,
               },
             },
           };
@@ -1857,6 +1951,7 @@ export function registerWebBffRoutes(
             tenantId: user.tenantId,
             actorId: user.id,
             actorEmail: user.email,
+            actorDisplayName: displayName,
             actorIp: ipAddress,
             parentId,
             name: folderName,
@@ -2228,7 +2323,7 @@ export function registerWebBffRoutes(
   app.post('/api/folders/:folderId/move', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const { user, ipAddress } = auth.session;
+    const { user, displayName, ipAddress } = auth.session;
     const folderId = c.req.param('folderId');
     const body = (await c.req.json().catch(() => null)) as {
       targetParentId?: unknown;
@@ -2265,40 +2360,38 @@ export function registerWebBffRoutes(
         });
         if (replayed) {
           const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId);
-          if (access && access.exists && access.deletedAt === null && access.accessMode !== null) {
-            const liveRow = await tx
-              .selectFrom('folders')
-              .select([
-                'id',
-                'parent_id',
-                'name',
-                'classification',
-                'is_pinned',
-                'version',
-                'updated_at',
-              ])
-              .where('tenant_id', '=', user.tenantId)
-              .where('id', '=', replayed.replay.folderId)
-              .executeTakeFirst();
-            if (liveRow) {
-              return {
-                folder: {
-                  id: liveRow.id,
-                  parent_id: liveRow.parent_id,
-                  name: liveRow.name,
-                  classification: liveRow.classification,
-                  is_pinned: liveRow.is_pinned ? 1 : 0,
-                  version: Number(liveRow.version),
-                  updated_at: liveRow.updated_at.toISOString(),
-                },
-              };
-            }
+          if (!access || !access.exists || access.deletedAt !== null) {
+            throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
+          }
+          if (access.accessMode !== 'full') {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: access revoked');
+          }
+          const liveRow = await tx
+            .selectFrom('folders')
+            .select([
+              'id',
+              'parent_id',
+              'name',
+              'classification',
+              'is_pinned',
+              'version',
+              'updated_at',
+            ])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', replayed.replay.folderId)
+            .executeTakeFirst();
+          if (!liveRow) {
+            throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
           }
           return {
             folder: {
-              id: replayed.replay.folderId,
-              parent_id: replayed.replay.parentId,
-              version: Number(replayed.replay.version),
+              id: liveRow.id,
+              parent_id: liveRow.parent_id,
+              name: liveRow.name,
+              classification: liveRow.classification,
+              is_pinned: liveRow.is_pinned ? 1 : 0,
+              version: Number(liveRow.version),
+              updated_at: liveRow.updated_at.toISOString(),
             },
           };
         }
@@ -2354,6 +2447,7 @@ export function registerWebBffRoutes(
             tenantId: user.tenantId,
             actorId: user.id,
             actorEmail: user.email,
+            actorDisplayName: displayName,
             actorIp: ipAddress,
             folderId,
             targetParentId,
@@ -2603,6 +2697,9 @@ export function registerWebBffRoutes(
             if (!can(folderAccess.capabilities, 'item.upload_version')) {
               throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
             }
+            if (await isFileQuarantinedInTx(tx, user.tenantId, existing.id)) {
+              throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+            }
             existingFileId = existing.id;
             expectedVersion = existing.version;
           } else if (conflictPolicy === 'rename') {
@@ -2773,14 +2870,15 @@ export function registerWebBffRoutes(
       bytes = merged;
     }
 
+    let sessionKeyForCleanup: string | null = null;
     try {
-      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      // Phase 1: short validation read WITHOUT holding lockTenantFolderHierarchy during S3 I/O (`H-12`).
+      const prep = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const session = await tx
           .selectFrom('sync_upload_sessions')
           .selectAll()
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', sessionId)
-          .forUpdate()
           .executeTakeFirst();
         if (!session) {
           throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Upload session not found');
@@ -2794,7 +2892,6 @@ export function registerWebBffRoutes(
         if (session.expires_at.getTime() <= Date.now()) {
           throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
         }
-        await lockTenantFolderHierarchy(tx, user.tenantId);
         const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
         if (liveEpoch !== session.authz_epoch) {
           throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
@@ -2818,21 +2915,69 @@ export function registerWebBffRoutes(
             `Expected ${expectedSize} bytes, got ${bytes.byteLength}`
           );
         }
+        return {
+          sessionId: session.id,
+          folderId: session.folder_id,
+          fileId: session.file_id,
+          authzEpoch: session.authz_epoch,
+          chunkCount: session.chunk_count,
+          chunkSizeBytes: session.chunk_size_bytes,
+        };
+      });
 
-        const fullSha256 = sha256Hex(bytes);
-        const sessionKey = `${user.tenantId}/${session.id}`;
-        const uploadedChunks: Record<string, { chunkKey: string; sha256: string; sizeBytes: number }> = {};
+      // Phase 2: write object chunks OUTSIDE PostgreSQL transaction & tenant advisory lock.
+      const fullSha256 = sha256Hex(bytes);
+      const sessionKey = `${user.tenantId}/${prep.sessionId}`;
+      sessionKeyForCleanup = sessionKey;
+      const uploadedChunks: Record<string, { chunkKey: string; sha256: string; sizeBytes: number }> = {};
 
-        for (let idx = 0; idx < session.chunk_count; idx += 1) {
-          const start = idx * session.chunk_size_bytes;
-          const end = Math.min(start + session.chunk_size_bytes, bytes.byteLength);
-          const slice = bytes.byteLength === 0 ? new Uint8Array(0) : bytes.subarray(start, end);
-          const chunkKey = await syncObjectStore.putChunk(sessionKey, idx, slice);
-          uploadedChunks[String(idx)] = {
-            chunkKey,
-            sha256: sha256Hex(slice),
-            sizeBytes: slice.byteLength,
-          };
+      for (let idx = 0; idx < prep.chunkCount; idx += 1) {
+        const start = idx * prep.chunkSizeBytes;
+        const end = Math.min(start + prep.chunkSizeBytes, bytes.byteLength);
+        const slice = bytes.byteLength === 0 ? new Uint8Array(0) : bytes.subarray(start, end);
+        const chunkKey = await syncObjectStore.putChunk(sessionKey, idx, slice);
+        uploadedChunks[String(idx)] = {
+          chunkKey,
+          sha256: sha256Hex(slice),
+          sizeBytes: slice.byteLength,
+        };
+      }
+
+      // Phase 3: short commit TX re-validating session, authz epoch, and live permissions.
+      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const session = await tx
+          .selectFrom('sync_upload_sessions')
+          .select(['id', 'actor_id', 'status', 'expires_at', 'folder_id', 'file_id', 'authz_epoch'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', sessionId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (!session) {
+          throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Upload session not found');
+        }
+        if (session.actor_id !== user.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+        }
+        if (session.status !== 'open') {
+          throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
+        }
+        if (session.expires_at.getTime() <= Date.now()) {
+          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
+        }
+        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+        if (liveEpoch !== session.authz_epoch) {
+          throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
+        }
+        const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+        const requiredCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
+        if (
+          !folderAccess ||
+          !folderAccess.exists ||
+          folderAccess.deletedAt !== null ||
+          folderAccess.accessMode !== 'full' ||
+          !can(folderAccess.capabilities, requiredCap)
+        ) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload permission revoked');
         }
 
         await tx
@@ -2848,8 +2993,12 @@ export function registerWebBffRoutes(
 
         return { etag: fullSha256 };
       });
+      sessionKeyForCleanup = null;
       return c.json(result, 200);
     } catch (err) {
+      if (sessionKeyForCleanup) {
+        await syncObjectStore.deleteSessionChunks(sessionKeyForCleanup).catch(() => undefined);
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
@@ -3246,7 +3395,7 @@ export function registerWebBffRoutes(
               fileName: fileRow.name,
               mimeType: fileRow.mime_type,
               classification: fileRow.classification,
-              objectKey: objRow.object_key,
+              // `bytes` are already loaded & SHA-256 verified above; omit `objectKey` to avoid double fetch.
               expectedSha256: objRow.content_sha256,
               bytes,
               dlpRules: activeDlpRows,
@@ -3391,7 +3540,7 @@ export function registerWebBffRoutes(
         await lockTenantFolderHierarchy(tx, user.tenantId);
         const existing = await tx
           .selectFrom('files')
-          .select(['id', 'version', 'deleted_at'])
+          .select(['id', 'version', 'mime_type', 'deleted_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', fileId)
           .forUpdate()
@@ -3405,6 +3554,9 @@ export function registerWebBffRoutes(
         }
         if (access.accessMode !== 'full' || !can(access.capabilities, 'item.rename')) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.rename required');
+        }
+        if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
+          throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be renamed');
         }
         if (
           parsedVersion.value !== undefined &&
@@ -3426,12 +3578,17 @@ export function registerWebBffRoutes(
           upload_state: 'pending' | 'active' | 'failed';
           updated_at: Date;
         };
+        const isNote = existing.mime_type === FILES_NOTE_MIME_TYPE;
+        const resolvedName = isNote ? normalizeNoteFileName(nextName) : nextName;
+        if (!resolvedName) {
+          throw new OltpDomainError('INVALID_REQUEST', 400, 'Invalid note file name');
+        }
         try {
           row = await tx
             .updateTable('files')
             .set({
-              name: nextName,
-              extension: extractExtension(nextName),
+              name: resolvedName,
+              extension: isNote ? 'nobita.json' : extractExtension(resolvedName),
               updated_by: user.id,
               updated_at: now,
               version: sql<string>`version + 1`,
@@ -3572,6 +3729,9 @@ export function registerWebBffRoutes(
         }
         if (access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.delete required');
+        }
+        if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
+          throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be deleted');
         }
         if (
           parsedVersion.value !== undefined &&
@@ -4444,7 +4604,12 @@ export function registerWebBffRoutes(
               row.grantee_type === 'user'
                 ? row.user_display_name ?? row.grantee_id
                 : row.group_name ?? row.grantee_id,
-            granteeEmail: row.grantee_type === 'user' ? row.user_email ?? null : null,
+            granteeEmail:
+              user.userType === 'guest'
+                ? null
+                : row.grantee_type === 'user'
+                  ? (row.user_email ?? null)
+                  : null,
             role: row.role,
             inherited: Boolean(row.is_inherited),
             sourceName: row.source_name ?? null,
@@ -4469,7 +4634,7 @@ export function registerWebBffRoutes(
     c.header('Cache-Control', 'private, no-store');
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const { user, ipAddress } = auth.session;
+    const { user, displayName, ipAddress } = auth.session;
 
     const body = (await c.req.json().catch(() => null)) as {
       targetType?: unknown;
@@ -4583,7 +4748,10 @@ export function registerWebBffRoutes(
           .executeTakeFirst();
 
         const isOwnerChange = requestedRole === 'owner' || existing?.role === 'owner';
-        if (isOwnerChange && access.effectiveRole !== 'owner' && !isTenantAdmin(user)) {
+        const callerCanGrantOwner =
+          access.effectiveRole === 'owner' ||
+          (isTenantAdmin(user) && capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
+        if (isOwnerChange && !callerCanGrantOwner) {
           throw new OltpDomainError(
             'FORBIDDEN',
             403,
@@ -4864,6 +5032,9 @@ export function registerWebBffRoutes(
         400
       );
     }
+    if (rawQuery.length < 2) {
+      return c.json({ principals: [] }, 200);
+    }
     const includeMembers = rawKind === 'all' || rawKind === 'member';
     const includeGuests = rawKind === 'all' || rawKind === 'guest';
     const pattern = `%${rawQuery.replace(/[%_\\]/g, '\\$&')}%`;
@@ -5048,10 +5219,11 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, displayName, ipAddress } = auth.session;
 
-    const rawText = await c.req.text();
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_NOTE_DOC_BYTES + 16_384) {
+    const noteBodyRes = await readBoundedUtf8Body(c.req.raw, MAX_NOTE_DOC_BYTES + 16_384);
+    if (!noteBodyRes.ok) {
       return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
     }
+    const rawText = noteBodyRes.text;
     let body: {
       folderId?: unknown;
       name?: unknown;
@@ -5170,10 +5342,11 @@ export function registerWebBffRoutes(
     const { user, displayName, ipAddress } = auth.session;
     const fileId = c.req.param('fileId');
 
-    const rawText = await c.req.text();
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_NOTE_DOC_BYTES + 16_384) {
+    const noteSaveBodyRes = await readBoundedUtf8Body(c.req.raw, MAX_NOTE_DOC_BYTES + 16_384);
+    if (!noteSaveBodyRes.ok) {
       return c.json({ error: 'Note request body too large', code: 'NOTE_TOO_LARGE' }, 413);
     }
+    const rawText = noteSaveBodyRes.text;
     let body: {
       doc?: unknown;
       expectedVersion?: unknown;
@@ -5410,7 +5583,26 @@ export function registerWebBffRoutes(
     let bytes: Uint8Array;
 
     if (contentType.startsWith('multipart/form-data')) {
-      const form = await c.req.formData().catch(() => null);
+      const contentLen = Number.parseInt(c.req.header('content-length') ?? '', 10);
+      if (Number.isFinite(contentLen) && contentLen > MAX_ATTACHMENT_BYTES + 65_536) {
+        return c.json(
+          { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      const bounded = await readBoundedBinaryBody(c.req.raw, MAX_ATTACHMENT_BYTES + 65_536);
+      if (!bounded.ok) {
+        return c.json(
+          { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
+          413
+        );
+      }
+      const boundedReq = new Request(c.req.url, {
+        method: 'POST',
+        headers: c.req.raw.headers,
+        body: Buffer.from(bounded.bytes),
+      });
+      const form = await boundedReq.formData().catch(() => null);
       const uploaded = form?.get('file');
       if (!uploaded || typeof uploaded === 'string') {
         return c.json({ error: 'Multipart file field is required', code: 'INVALID_REQUEST' }, 400);
@@ -5426,14 +5618,14 @@ export function registerWebBffRoutes(
       bytes = new Uint8Array(await uploaded.arrayBuffer());
     } else {
       declaredMimeType = contentType;
-      const buf = await c.req.arrayBuffer();
-      if (buf.byteLength > MAX_ATTACHMENT_BYTES) {
+      const bounded = await readBoundedBinaryBody(c.req.raw, MAX_ATTACHMENT_BYTES);
+      if (!bounded.ok) {
         return c.json(
           { error: `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`, code: 'PAYLOAD_TOO_LARGE' },
           413
         );
       }
-      bytes = new Uint8Array(buf);
+      bytes = bounded.bytes;
     }
 
     let writtenObjectKey: string | undefined;
@@ -5575,8 +5767,11 @@ export function registerWebBffRoutes(
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
-    const rawText = await c.req.text();
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_GOVERNANCE_RULE_BYTES + 4_096) {
+    if (!isTenantAdmin(user) || user.userType === 'guest') {
+      return c.json({ error: 'Governance administrator role required', code: 'FORBIDDEN' }, 403);
+    }
+    const ruleBodyRes = await readBoundedUtf8Body(c.req.raw, MAX_GOVERNANCE_RULE_BYTES + 4_096);
+    if (!ruleBodyRes.ok) {
       return c.json(
         {
           error: `Rule request body exceeds maximum size (${MAX_GOVERNANCE_RULE_BYTES} bytes)`,
@@ -5585,6 +5780,7 @@ export function registerWebBffRoutes(
         413
       );
     }
+    const rawText = ruleBodyRes.text;
     let body: { rule?: unknown } | null = null;
     try {
       body = JSON.parse(rawText) as { rule?: unknown } | null;
@@ -5656,8 +5852,11 @@ export function registerWebBffRoutes(
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
-    const rawText = await c.req.text();
-    if (Buffer.byteLength(rawText, 'utf8') > MAX_GOVERNANCE_WORKFLOW_BYTES + 8_192) {
+    if (!isTenantAdmin(user) || user.userType === 'guest') {
+      return c.json({ error: 'Governance administrator role required', code: 'FORBIDDEN' }, 403);
+    }
+    const wfBodyRes = await readBoundedUtf8Body(c.req.raw, MAX_GOVERNANCE_WORKFLOW_BYTES + 8_192);
+    if (!wfBodyRes.ok) {
       return c.json(
         {
           error: `Workflow request body exceeds maximum size (${MAX_GOVERNANCE_WORKFLOW_BYTES} bytes)`,
@@ -5666,6 +5865,7 @@ export function registerWebBffRoutes(
         413
       );
     }
+    const rawText = wfBodyRes.text;
     let body: Record<string, unknown> | null = null;
     try {
       body = JSON.parse(rawText) as Record<string, unknown> | null;

@@ -101,6 +101,7 @@ async fn s3_store_reads_verifies_sigv4_handles_errors_and_streams_chunked() {
 
     let store = S3ObjectStore::new(S3Config {
         endpoint,
+        connect_proxy: None,
         bucket: "files-bucket".to_string(),
         region: "us-east-1".to_string(),
         access_key_id: "test-ak".to_string(),
@@ -195,6 +196,7 @@ async fn s3_store_handles_raw_chunked_streaming_and_oversize_abort() {
 
     let store = S3ObjectStore::new(S3Config {
         endpoint: format!("http://{addr}"),
+        connect_proxy: None,
         bucket: "files-bucket".to_string(),
         region: "auto".to_string(),
         access_key_id: "test-ak".to_string(),
@@ -225,6 +227,7 @@ async fn s3_store_handles_raw_chunked_streaming_and_oversize_abort() {
 fn s3_config_blocks_https_and_non_loopback_without_opt_in() {
     let base = S3Config {
         endpoint: "https://account.r2.cloudflarestorage.com".to_string(),
+        connect_proxy: None,
         bucket: "files-bucket".to_string(),
         region: "auto".to_string(),
         access_key_id: "ak".to_string(),
@@ -235,6 +238,18 @@ fn s3_config_blocks_https_and_non_loopback_without_opt_in() {
         allow_non_loopback: true,
     };
     assert!(S3ObjectStore::new(base.clone()).is_err());
+
+    // connect_proxy enables upstream HTTPS while signing the upstream Host (`C-2a`)
+    let mut proxied = base.clone();
+    proxied.connect_proxy = Some("http://127.0.0.1:18080".to_string());
+    proxied.allow_non_loopback = false;
+    assert!(S3ObjectStore::new(proxied).is_ok());
+
+    // Virtual-hosted style forbids IP literal endpoint
+    let mut vh_ip = base.clone();
+    vh_ip.endpoint = "http://127.0.0.1:9000".to_string();
+    vh_ip.force_path_style = false;
+    assert!(S3ObjectStore::new(vh_ip).is_err());
 
     let mut non_loopback = base;
     non_loopback.endpoint = "http://minio.internal:9000".to_string();
@@ -250,10 +265,17 @@ fn validates_tenant_object_keys_and_blocks_cross_tenant_and_chunks() {
     assert!(validate_tenant_object_key("t1", "tenants/t1/files/f1").is_ok());
     assert!(validate_tenant_object_key("t1", "t1/f1/v1.pdf").is_ok());
 
+    // Reserved tenant IDs (`H-6`)
+    assert!(validate_tenant_object_key("tenants", "tenants/victim/files/f1").is_err());
+    assert!(validate_tenant_object_key("TENANTS", "TENANTS/victim/files/f1").is_err());
+    assert!(validate_tenant_object_key("_chunks", "_chunks/sess/0.part").is_err());
+    assert!(validate_tenant_object_key("_CHUNKS", "_CHUNKS/sess/0.part").is_err());
+
     for bad in [
         "tenants/t2/files/f1",
         "t2/f1/v1.pdf",
         "_chunks/session/0.part",
+        "_CHUNKS/session/0.part",
         "tenants/t1/../t2/secret",
         "/tenants/t1/files/f1",
         "t1",
@@ -304,6 +326,18 @@ async fn fs_store_reads_streams_and_blocks_traversal_and_symlink() {
         std::os::unix::fs::symlink(&secret, &link).unwrap();
         assert!(matches!(
             store.read_object("tenants/t1/escape.txt", 1024).await,
+            Err(ObjectStoreError::InvalidKey)
+        ));
+
+        // Intra-root cross-tenant symlink must also be rejected (`H-7`).
+        let t2_dir = dir.path().join("tenants/t2");
+        std::fs::create_dir_all(&t2_dir).unwrap();
+        let t2_secret = t2_dir.join("secret.txt");
+        std::fs::write(&t2_secret, b"tenant2-secret").unwrap();
+        let intra_link = dir.path().join("tenants/t1/alias.txt");
+        std::os::unix::fs::symlink(&t2_secret, &intra_link).unwrap();
+        assert!(matches!(
+            store.read_object("tenants/t1/alias.txt", 1024).await,
             Err(ObjectStoreError::InvalidKey)
         ));
     }

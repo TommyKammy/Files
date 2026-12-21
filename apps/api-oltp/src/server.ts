@@ -243,9 +243,25 @@ export async function startServer(): Promise<void> {
   const syncContentInspector = createSyncContentInspectorFromEnv();
   const aiRuntime = createAiModelRuntimeFromEnv();
   const oidc = createOidcConfigFromEnv();
+  const allowInsecureLocalCookies =
+    process.env.OIDC_ALLOW_INSECURE_LOCAL_COOKIES === 'true' ||
+    process.env.OLTP_ALLOW_INSECURE_LOCAL_COOKIES === 'true';
+  const appOriginHost = (() => {
+    try {
+      return new URL(oidc?.appOrigin ?? process.env.APP_ORIGIN ?? '').hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  })();
+  const isLoopbackOrigin =
+    appOriginHost === 'localhost' || appOriginHost === '127.0.0.1' || appOriginHost === '::1' || appOriginHost === '[::1]';
+  const isLoopbackBind =
+    hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]';
   const allowDevAuth =
     process.env.ALLOW_DEV_AUTH === 'true' &&
-    process.env.OLTP_ALLOW_INSECURE_LOCAL_COOKIES === 'true';
+    allowInsecureLocalCookies &&
+    isLoopbackBind &&
+    (isLoopbackOrigin || !oidc);
   const devAuthTenantId =
     process.env.DEFAULT_TENANT_ID?.trim() ||
     process.env.OIDC_DEFAULT_TENANT_ID?.trim() ||

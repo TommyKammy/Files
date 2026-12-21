@@ -1016,8 +1016,16 @@ export async function countEffectiveOwners(
 ): Promise<number> {
   if (targetType === 'folder') {
     const res = await sql<{ cnt: string }>`
-      SELECT COUNT(*)::text AS cnt
+      SELECT COUNT(DISTINCT u.id)::text AS cnt
         FROM permissions p
+        LEFT JOIN group_members gm
+          ON p.grantee_type = 'group'
+         AND gm.tenant_id = p.tenant_id
+         AND gm.group_id = p.grantee_id
+        JOIN users u
+          ON u.tenant_id = p.tenant_id
+         AND u.id = CASE WHEN p.grantee_type = 'user' THEN p.grantee_id ELSE gm.user_id END
+         AND u.status = 'active'
        WHERE p.tenant_id = ${tenantId}
          AND p.target_type = 'folder'
          AND p.role = 'owner'
@@ -1036,8 +1044,16 @@ export async function countEffectiveOwners(
   }
 
   const res = await sql<{ cnt: string }>`
-    SELECT COUNT(*)::text AS cnt
+    SELECT COUNT(DISTINCT u.id)::text AS cnt
       FROM permissions p
+      LEFT JOIN group_members gm
+        ON p.grantee_type = 'group'
+       AND gm.tenant_id = p.tenant_id
+       AND gm.group_id = p.grantee_id
+      JOIN users u
+        ON u.tenant_id = p.tenant_id
+       AND u.id = CASE WHEN p.grantee_type = 'user' THEN p.grantee_id ELSE gm.user_id END
+       AND u.status = 'active'
      WHERE p.tenant_id = ${tenantId}
        AND p.role = 'owner'
        AND (

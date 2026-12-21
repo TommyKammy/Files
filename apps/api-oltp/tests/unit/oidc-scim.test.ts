@@ -70,9 +70,11 @@ describe('OIDC / SCIM domain & security guards', () => {
     expect(sanitizeReturnTo('/\\evil.example')).toBe('/workspace');
     expect(sanitizeReturnTo('/ok\r\nSet-Cookie: evil=1')).toBe('/workspace');
 
-    expect(isSsoEmailDomainAllowed('alice@example.com', [])).toBe(true);
+    expect(isSsoEmailDomainAllowed('alice@example.com', [])).toBe(false);
     expect(isSsoEmailDomainAllowed('alice@Example.COM', ['@example.com'])).toBe(true);
     expect(isSsoEmailDomainAllowed('mallory@other.com', ['example.com'])).toBe(false);
+    expect(sanitizeReturnTo('/.//evil.example/phish')).toBe('/workspace');
+    expect(sanitizeReturnTo('/a/..//evil.example/phish')).toBe('/workspace');
 
     expect(
       verifyCsrfOrigin({ method: 'GET', origin: undefined, expectedOrigin: 'https://files.test' }).ok
@@ -177,6 +179,7 @@ describe('OIDC / SCIM domain & security guards', () => {
         oid: 'oid-alice',
         sub: 'sub-alice',
         email: 'Alice@Example.com',
+        email_verified: true,
         name: 'Alice Admin',
         nonce: 'nonce-123',
         exp: nowSec + 300,
@@ -192,6 +195,32 @@ describe('OIDC / SCIM domain & security guards', () => {
       emailVerified: true,
       resolvedRole: 'sys_admin',
     });
+
+    // Entra nOAuth regression: missing email_verified & xms_edov MUST stay unverified (`H-2`)
+    const noEmailVerified = await signJwt(
+      { alg: 'RS256', kid: 'rsa-1' },
+      {
+        iss: entraProvider.issuer,
+        aud: entraProvider.audience,
+        tid: 'tenant-uuid',
+        oid: 'oid-mallory',
+        sub: 'sub-mallory',
+        email: 'admin@example.com',
+        name: 'Mallory',
+        nonce: 'nonce-123',
+        exp: nowSec + 300,
+      },
+      rsaPair.privateKey,
+      'RS256'
+    );
+    const unverifiedClaims = await verifyOidcIdToken(
+      noEmailVerified,
+      entraProvider,
+      'nonce-123',
+      mockFetch,
+      nowSec
+    );
+    expect(unverifiedClaims.emailVerified).toBe(false);
 
     const validEs256 = await signJwt(
       { alg: 'ES256', kid: 'ec-1' },

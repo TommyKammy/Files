@@ -564,6 +564,23 @@ export async function createFilesNote(
   return snapshot;
 }
 
+async function assertNoteNotQuarantined(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string
+): Promise<void> {
+  const row = await tx
+    .selectFrom('file_tags')
+    .select('tag')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('tag', '=', 'quarantined')
+    .executeTakeFirst();
+  if (row) {
+    throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be accessed or modified');
+  }
+}
+
 export async function getFilesNote(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
@@ -573,6 +590,7 @@ export async function getFilesNote(
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
     return {
       denied: {
@@ -723,6 +741,7 @@ export async function saveFilesNote(
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, input.fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
     return {
       denied: {
@@ -968,6 +987,7 @@ export async function listNoteVersions(
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
     return {
       denied: {
@@ -1039,6 +1059,7 @@ export async function restoreNoteVersion(
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, input.fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
     return {
       denied: {
@@ -1137,6 +1158,7 @@ export async function softDeleteFilesNote(
   ) {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, input.fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.delete')) {
     return {
       denied: {
@@ -1262,6 +1284,7 @@ export async function registerNoteAttachment(
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, input.fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
     return {
       denied: {
@@ -1379,6 +1402,7 @@ export async function getAuthorizedNoteAttachment(
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
+  await assertNoteNotQuarantined(tx, user.tenantId, fileId);
   if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
     return {
       denied: {

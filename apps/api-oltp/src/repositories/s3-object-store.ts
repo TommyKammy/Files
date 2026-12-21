@@ -169,22 +169,26 @@ export function signS3Request(params: {
     .map(([k, v]) => `${k}=${v}`)
     .join('&');
 
+function trimAllHeaderValue(value: string): string {
+  return value.trim().replace(/\s+/g, ' ');
+}
+
   const headerPairs: Array<[string, string]> = [
-    ['host', params.hostHeader.trim()],
+    ['host', trimAllHeaderValue(params.hostHeader)],
     ['x-amz-content-sha256', params.payloadSha256],
     ['x-amz-date', amzDate],
   ];
   if (params.contentType) {
-    headerPairs.push(['content-type', params.contentType.trim()]);
+    headerPairs.push(['content-type', trimAllHeaderValue(params.contentType)]);
   }
   if (params.range) {
-    headerPairs.push(['range', params.range.trim()]);
+    headerPairs.push(['range', trimAllHeaderValue(params.range)]);
   }
   if (params.ifMatch) {
-    headerPairs.push(['if-match', params.ifMatch.trim()]);
+    headerPairs.push(['if-match', trimAllHeaderValue(params.ifMatch)]);
   }
   if (params.sessionToken) {
-    headerPairs.push(['x-amz-security-token', params.sessionToken.trim()]);
+    headerPairs.push(['x-amz-security-token', trimAllHeaderValue(params.sessionToken)]);
   }
   headerPairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 
@@ -295,6 +299,12 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     throw new Error('S3_SESSION_TOKEN must not contain control characters');
   }
   const forcePathStyle = config.forcePathStyle ?? true;
+  if (!forcePathStyle) {
+    const rawHost = endpointUrl.hostname.replace(/^\[|\]$/g, '');
+    if (net.isIP(rawHost) !== 0) {
+      throw new Error('Virtual-hosted S3 addressing (forcePathStyle=false) cannot use an IP literal endpoint');
+    }
+  }
   const timeoutMs = Math.max(100, Math.min(120_000, Math.floor(config.timeoutMs ?? DEFAULT_S3_TIMEOUT_MS)));
   const fetchFn = config.fetchFn ?? fetch;
   const basePath = endpointUrl.pathname.replace(/\/+$/, '');
@@ -322,6 +332,48 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       hostHeader,
       canonicalUri,
     };
+  };
+
+  const readBoundedBytes = async (
+    res: Response,
+    maxBytes: number,
+    label: string
+  ): Promise<Uint8Array> => {
+    const rawLen = Number.parseInt(res.headers.get('content-length') ?? '', 10);
+    if (Number.isFinite(rawLen) && rawLen > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      throw new Error(`${label} exceeded maximum allowed bytes (${maxBytes})`);
+    }
+    if (!res.body) {
+      return new Uint8Array(0);
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`${label} exceeded maximum allowed bytes (${maxBytes})`);
+      }
+      chunks.push(value);
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const ch of chunks) {
+      out.set(ch, pos);
+      pos += ch.byteLength;
+    }
+    return out;
+  };
+
+  const cancelBody = async (res: Response): Promise<void> => {
+    await res.body?.cancel().catch(() => undefined);
   };
 
   const execute = async (input: {
@@ -357,6 +409,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.status >= 300 && res.status < 400) {
+      await cancelBody(res);
       throw new Error(`S3 redirect rejected fail-closed (HTTP ${res.status})`);
     }
     return res;
@@ -368,6 +421,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
   ): Promise<S3ObjectMetadata | null> => {
     const safeKey = validateObjectKey(objectKey);
     const res = await execute({ method: 'HEAD', objectKey: safeKey, ifMatch });
+    await cancelBody(res);
     if (res.status === 412) {
       throw new ObjectStorePreconditionError();
     }
@@ -403,21 +457,29 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       body: bytes,
       contentType: mimeType,
     });
+    await cancelBody(res);
     if (!res.ok) {
       throw new Error(`S3 PUT failed (HTTP ${res.status})`);
     }
   };
+
+  const MAX_WHOLE_OBJECT_BYTES = 128 * 1024 * 1024;
+  const MAX_LIST_XML_BYTES = 4 * 1024 * 1024;
 
   const getObjectInternal = async (
     objectKey: string
   ): Promise<{ bytes: Uint8Array; mimeType: string } | null> => {
     const safeKey = validateObjectKey(objectKey);
     const res = await execute({ method: 'GET', objectKey: safeKey });
-    if (res.status === 404) return null;
+    if (res.status === 404) {
+      await cancelBody(res);
+      return null;
+    }
     if (!res.ok) {
+      await cancelBody(res);
       throw new Error(`S3 GET failed (HTTP ${res.status})`);
     }
-    const arr = new Uint8Array(await res.arrayBuffer());
+    const arr = await readBoundedBytes(res, MAX_WHOLE_OBJECT_BYTES, 'S3 GET response');
     return {
       bytes: arr,
       mimeType: res.headers.get('content-type') ?? 'application/octet-stream',
@@ -427,6 +489,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
   const deleteObjectInternal = async (objectKey: string): Promise<void> => {
     const safeKey = validateObjectKey(objectKey);
     const res = await execute({ method: 'DELETE', objectKey: safeKey });
+    await cancelBody(res);
     if (res.status === 404) return;
     if (!res.ok) {
       throw new Error(`S3 DELETE failed (HTTP ${res.status})`);
@@ -446,9 +509,11 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       }
       const res = await execute({ method: 'GET', objectKey: null, query });
       if (!res.ok) {
+        await cancelBody(res);
         throw new Error(`S3 ListObjectsV2 failed (HTTP ${res.status})`);
       }
-      const xml = await res.text();
+      const xmlBytes = await readBoundedBytes(res, MAX_LIST_XML_BYTES, 'S3 ListObjectsV2 XML');
+      const xml = Buffer.from(xmlBytes).toString('utf8');
       const parsed = parseListObjectsV2Xml(xml);
       keys.push(...parsed.keys);
       if (!parsed.isTruncated || !parsed.nextContinuationToken) {
@@ -524,12 +589,15 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
         ifMatch,
       });
       if (res.status === 412) {
+        await cancelBody(res);
         throw new ObjectStorePreconditionError();
       }
       if (res.status === 404) {
+        await cancelBody(res);
         return null;
       }
       if (res.status === 416) {
+        await cancelBody(res);
         const meta = await headObject(safeKey, ifMatch);
         if (!meta) {
           return null;
@@ -547,23 +615,31 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       if (ifMatch && (res.status === 200 || res.status === 206)) {
         const actualEtag = res.headers.get('etag')?.trim();
         if (!actualEtag || actualEtag !== ifMatch) {
+          await cancelBody(res);
           throw new ObjectStorePreconditionError();
         }
       }
       if (res.status === 206) {
-        const body = new Uint8Array(await res.arrayBuffer());
-        if (body.byteLength > length) {
-          throw new Error('S3 Range 206 response exceeded requested length');
+        const contentRange = res.headers.get('content-range')?.trim() ?? '';
+        const crMatch = /^bytes\s+(\d+)-(\d+)\/(?:\d+|\*)$/i.exec(contentRange);
+        if (!crMatch || Number.parseInt(crMatch[1]!, 10) !== offset) {
+          await cancelBody(res);
+          throw new Error(`S3 Range 206 Content-Range mismatch: "${contentRange}"`);
         }
-        return body;
+        return readBoundedBytes(res, length, 'S3 Range 206 response');
       }
       if (res.status === 200) {
-        const body = new Uint8Array(await res.arrayBuffer());
+        const body = await readBoundedBytes(
+          res,
+          offset + length,
+          'S3 full-body response to Range GET'
+        );
         if (offset > body.byteLength) {
           return null;
         }
         return body.subarray(offset, offset + length);
       }
+      await cancelBody(res);
       throw new Error(`S3 Range GET failed (HTTP ${res.status})`);
     },
   };

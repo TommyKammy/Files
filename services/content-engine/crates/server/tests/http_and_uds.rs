@@ -1357,6 +1357,7 @@ async fn v1_zip_and_extract_stream_object_key_from_sigv4_s3_store() {
     let store = Arc::new(
         S3ObjectStore::new(S3Config {
             endpoint: format!("http://{addr}"),
+            connect_proxy: None,
             bucket: "test-bucket".to_string(),
             region: "us-east-1".to_string(),
             access_key_id: "ce-ak".to_string(),
