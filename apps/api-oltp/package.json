@@ -12,7 +12,10 @@
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run tests/unit",
     "test:pg": "vitest run --no-file-parallelism tests/pg",
-    "test:pg:docker": "node scripts/run-pg-tests-docker.mjs"
+    "test:pg:docker": "node scripts/run-pg-tests-docker.mjs",
+    "bench:1m": "node scripts/bench-pg-1m.mjs",
+    "bench:sync": "node scripts/bench-files-sync.mjs",
+    "drill:pitr": "node scripts/drill-pg-pitr.mjs"
   },
   "dependencies": {
     "@accesskit/core": "file:../../vendor/accesskit/accesskit-core-0.0.0.tgz",

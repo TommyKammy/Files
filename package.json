@@ -23,7 +23,10 @@
     "rust:adapter:e2e": "node services/content-engine/scripts/verify-adapter-e2e.mjs",
     "oltp:test": "pnpm --filter @files/api-oltp test",
     "oltp:test:pg": "pnpm --filter @files/api-oltp test:pg",
-    "oltp:test:pg:docker": "pnpm --filter @files/api-oltp test:pg:docker"
+    "oltp:test:pg:docker": "pnpm --filter @files/api-oltp test:pg:docker",
+    "oltp:bench:1m": "pnpm --filter @files/api-oltp bench:1m",
+    "oltp:bench:sync": "pnpm --filter @files/api-oltp bench:sync",
+    "oltp:drill:pitr": "pnpm --filter @files/api-oltp drill:pitr"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",
