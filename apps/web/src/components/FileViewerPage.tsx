@@ -104,11 +104,14 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
             return;
           }
           const current = infoRef.current;
+          const nextCaps = [...(res.capabilities ?? [])].sort().join(',');
+          const curCaps = current ? [...(current.capabilities ?? [])].sort().join(',') : '';
           const accessChanged =
             !current ||
             current.effectiveRole !== res.effectiveRole ||
             current.canDownload !== res.canDownload ||
-            current.file.classification !== res.file.classification;
+            current.file.classification !== res.file.classification ||
+            curCaps !== nextCaps;
           if (!isNobitaNoteFile(res.file) || accessChanged) {
             setInfo(res);
           }
@@ -210,8 +213,10 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
   };
 
   if (isNobitaNoteFile(info.file)) {
+    const noteAccessKey = `${info.file.id}:${info.effectiveRole}:${info.canDownload ? 1 : 0}:${info.file.classification}:${[...(info.capabilities ?? [])].sort().join(',')}`;
     return (
       <NobitaNoteEditor
+        key={noteAccessKey}
         fileId={info.file.id}
         fileInfo={info}
         onClose={closeViewer}

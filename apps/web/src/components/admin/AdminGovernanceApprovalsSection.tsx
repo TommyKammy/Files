@@ -142,9 +142,11 @@ export function AdminGovernanceApprovalsSection({
     ? `${user.tenantId}:${user.id}:${user.role}:${user.userType}`
     : null;
   const prevUserScopeRef = useRef<string | null>(userScopeKey);
+  const scopeGenRef = useRef(0);
 
   const purgeGovernanceState = useCallback(
     (reason: 'unauthenticated' | 'forbidden') => {
+      scopeGenRef.current += 1;
       approvalsReqIdRef.current += 1;
       defsReqIdRef.current += 1;
       detailReqIdRef.current += 1;
@@ -178,6 +180,7 @@ export function AdminGovernanceApprovalsSection({
   useEffect(() => {
     if (prevUserScopeRef.current === userScopeKey) return;
     prevUserScopeRef.current = userScopeKey;
+    scopeGenRef.current += 1;
     approvalsReqIdRef.current += 1;
     defsReqIdRef.current += 1;
     detailReqIdRef.current += 1;
@@ -210,6 +213,7 @@ export function AdminGovernanceApprovalsSection({
   const loadApprovals = useCallback(
     async (explicitFilter?: StatusFilter) => {
       if (!allowed || authRevokedRef.current) return;
+      const scopeGen = scopeGenRef.current;
       const targetFilter = explicitFilter ?? statusFilterRef.current;
       const reqId = approvalsReqIdRef.current + 1;
       approvalsReqIdRef.current = reqId;
@@ -221,6 +225,7 @@ export function AdminGovernanceApprovalsSection({
         });
         if (
           authRevokedRef.current ||
+          scopeGenRef.current !== scopeGen ||
           approvalsReqIdRef.current !== reqId ||
           statusFilterRef.current !== targetFilter
         ) {
@@ -229,7 +234,13 @@ export function AdminGovernanceApprovalsSection({
         setApprovals(res.approvals);
         setApprovalsError(null);
       } catch (err) {
-        if (authRevokedRef.current || approvalsReqIdRef.current !== reqId) return;
+        if (
+          authRevokedRef.current ||
+          scopeGenRef.current !== scopeGen ||
+          approvalsReqIdRef.current !== reqId
+        ) {
+          return;
+        }
         const revoked = isAuthRevocationError(err);
         if (revoked) {
           purgeGovernanceState(revoked);
@@ -241,7 +252,11 @@ export function AdminGovernanceApprovalsSection({
             : '承認キューの取得に失敗しました。'
         );
       } finally {
-        if (!authRevokedRef.current && approvalsReqIdRef.current === reqId) {
+        if (
+          !authRevokedRef.current &&
+          scopeGenRef.current === scopeGen &&
+          approvalsReqIdRef.current === reqId
+        ) {
           setApprovalsLoading(false);
         }
       }
@@ -251,6 +266,7 @@ export function AdminGovernanceApprovalsSection({
 
   const loadDefinitions = useCallback(async () => {
     if (!allowed || authRevokedRef.current) return;
+    const scopeGen = scopeGenRef.current;
     const reqId = defsReqIdRef.current + 1;
     defsReqIdRef.current = reqId;
     setDefsLoading(true);
@@ -259,12 +275,24 @@ export function AdminGovernanceApprovalsSection({
         listGovernanceRules({ limit: 50 }),
         listGovernanceWorkflows({ limit: 50 }),
       ]);
-      if (authRevokedRef.current || defsReqIdRef.current !== reqId) return;
+      if (
+        authRevokedRef.current ||
+        scopeGenRef.current !== scopeGen ||
+        defsReqIdRef.current !== reqId
+      ) {
+        return;
+      }
       setRules(rulesRes.rules);
       setWorkflows(workflowsRes.workflows);
       setDefsError(null);
     } catch (err) {
-      if (authRevokedRef.current || defsReqIdRef.current !== reqId) return;
+      if (
+        authRevokedRef.current ||
+        scopeGenRef.current !== scopeGen ||
+        defsReqIdRef.current !== reqId
+      ) {
+        return;
+      }
       const revoked = isAuthRevocationError(err);
       if (revoked) {
         purgeGovernanceState(revoked);
@@ -276,7 +304,11 @@ export function AdminGovernanceApprovalsSection({
           : 'ルール・ワークフロー定義の取得に失敗しました。'
       );
     } finally {
-      if (!authRevokedRef.current && defsReqIdRef.current === reqId) {
+      if (
+        !authRevokedRef.current &&
+        scopeGenRef.current === scopeGen &&
+        defsReqIdRef.current === reqId
+      ) {
         setDefsLoading(false);
       }
     }
@@ -289,7 +321,7 @@ export function AdminGovernanceApprovalsSection({
     } else {
       void loadDefinitions();
     }
-  }, [allowed, activeTab, statusFilter, loadApprovals, loadDefinitions]);
+  }, [allowed, activeTab, statusFilter, userScopeKey, loadApprovals, loadDefinitions]);
 
   if (!allowed) return null;
 
@@ -312,6 +344,7 @@ export function AdminGovernanceApprovalsSection({
   ) {
     const opId = approval.operationId;
     if (authRevokedRef.current || busyOperationIdsRef.current.has(opId)) return;
+    const scopeGen = scopeGenRef.current;
     addBusyOperation(opId);
     setDecisionNotice(null);
     try {
@@ -319,7 +352,7 @@ export function AdminGovernanceApprovalsSection({
         decision,
         ...(reason ? { reason } : {}),
       });
-      if (authRevokedRef.current) return;
+      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
       setDecisionNotice(formatGovernanceDecisionSummary(bundle));
       if (detailOpenRef.current && detailOperationIdRef.current === bundle.operation.id) {
         setDetailBundle(bundle);
@@ -328,7 +361,7 @@ export function AdminGovernanceApprovalsSection({
         await loadApprovals(statusFilterRef.current);
       }
     } catch (err) {
-      if (authRevokedRef.current) return;
+      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
       const revoked = isAuthRevocationError(err);
       if (revoked) {
         purgeGovernanceState(revoked);
@@ -342,12 +375,15 @@ export function AdminGovernanceApprovalsSection({
             : '承認処理の実行に失敗しました。',
       });
     } finally {
-      if (!authRevokedRef.current) removeBusyOperation(opId);
+      if (!authRevokedRef.current && scopeGenRef.current === scopeGen) {
+        removeBusyOperation(opId);
+      }
     }
   }
 
   async function handleInspect(operationId: string) {
     if (authRevokedRef.current) return;
+    const scopeGen = scopeGenRef.current;
     const reqId = detailReqIdRef.current + 1;
     detailReqIdRef.current = reqId;
     detailOpenRef.current = true;
@@ -358,10 +394,22 @@ export function AdminGovernanceApprovalsSection({
     setDetailBundle(null);
     try {
       const bundle = await getGovernanceOperation(operationId);
-      if (authRevokedRef.current || detailReqIdRef.current !== reqId) return;
+      if (
+        authRevokedRef.current ||
+        scopeGenRef.current !== scopeGen ||
+        detailReqIdRef.current !== reqId
+      ) {
+        return;
+      }
       setDetailBundle(bundle);
     } catch (err) {
-      if (authRevokedRef.current || detailReqIdRef.current !== reqId) return;
+      if (
+        authRevokedRef.current ||
+        scopeGenRef.current !== scopeGen ||
+        detailReqIdRef.current !== reqId
+      ) {
+        return;
+      }
       const revoked = isAuthRevocationError(err);
       if (revoked) {
         purgeGovernanceState(revoked);
@@ -373,7 +421,11 @@ export function AdminGovernanceApprovalsSection({
           : '操作詳細の取得に失敗しました。'
       );
     } finally {
-      if (!authRevokedRef.current && detailReqIdRef.current === reqId) {
+      if (
+        !authRevokedRef.current &&
+        scopeGenRef.current === scopeGen &&
+        detailReqIdRef.current === reqId
+      ) {
         setDetailLoading(false);
       }
     }
@@ -381,11 +433,12 @@ export function AdminGovernanceApprovalsSection({
 
   async function handleCancelOperation(operationId: string) {
     if (authRevokedRef.current || busyOperationIdsRef.current.has(operationId)) return;
+    const scopeGen = scopeGenRef.current;
     addBusyOperation(operationId);
     setDecisionNotice(null);
     try {
       const bundle = await cancelGovernanceOperation(operationId);
-      if (authRevokedRef.current) return;
+      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
       setDecisionNotice(formatGovernanceDecisionSummary(bundle));
       if (detailOpenRef.current && detailOperationIdRef.current === bundle.operation.id) {
         setDetailBundle(bundle);
@@ -394,7 +447,7 @@ export function AdminGovernanceApprovalsSection({
         await loadApprovals(statusFilterRef.current);
       }
     } catch (err) {
-      if (authRevokedRef.current) return;
+      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
       const revoked = isAuthRevocationError(err);
       if (revoked) {
         purgeGovernanceState(revoked);
@@ -410,7 +463,9 @@ export function AdminGovernanceApprovalsSection({
         setDecisionNotice({ tone: 'error', text: message });
       }
     } finally {
-      if (!authRevokedRef.current) removeBusyOperation(operationId);
+      if (!authRevokedRef.current && scopeGenRef.current === scopeGen) {
+        removeBusyOperation(operationId);
+      }
     }
   }
 
