@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `d71d86d`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `595165f`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#35 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#36 完了）
 
-### 完了済み（PR #24〜#35）
+### 完了済み（PR #24〜#36）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -164,11 +164,20 @@
     - Case 1 Hotspot 50K P250: `COUNT+API` p95 `999.85 → 358.52 ms`（EXPLAIN `390.80 → 12.19 ms`, **32.1x**）、**Web BFF (`Case 1b`) p95 `17.57 ms`（p50 `13.90 ms`, 56.9x）**。
     - Case 4 `is:confidential`: `COUNT+API` p95 `1282.12 → 444.87 ms`（EXPLAIN `521.17 → 6.49 ms`, **80.3x**）、**Web BFF (`Case 4b`) p95 `14.15 ms`（p50 `12.26 ms`, 90.6x）**。
     - Case 6 AI Pending Queue: EXPLAIN `1.656 → 0.036 ms`（**46.0x**, hit `179 → 5`）、p95 `2.01 ms`。
-    - 残課題: Case 5 低選択率 `ILIKE`（`roadmap-q4` + `is:confidential`）では PG プランナが `idx_files_name_trgm` でなく `idx_files_classification_keyset_c` を選択し BFF p95 `695.62 ms`。
-  - **検証（最新 `main` @ `d71d86d`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/api-oltp` 単体 **12 ファイル / 52 テスト**・PG 18 統合 **12 ファイル / 51 テスト**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+    - 残課題: Case 5 低選択率 `ILIKE`（`roadmap-q4` + `is:confidential`）では PG プランナが `idx_files_name_trgm` でなく `idx_files_classification_keyset_c` を選択し BFF p95 `695.62 ms`（PR #36 `0012_trgm_search_definer` で解消済み）。
+- [x] **Migration `0012_trgm_search_definer` & FORCE RLS 下 `pg_trgm` 候補 ID ルックアップ ＋ 1M Case 5 再実測（PR #36 / `595165f`）**
+  - `0012_trgm_search_definer.ts`（`pg_trgm` + `btree_gin` 拡張、2 複合 GIN インデックス `idx_files_tenant_name_trgm` / `idx_folders_tenant_name_trgm`、最小権限 `files_search_index_owner` [`NOLOGIN NOSUPERUSER BYPASSRLS`・列レベル `SELECT` のみ] 所有のテナント固定 `SECURITY DEFINER` 候補 ID ルックアップ関数 2 種 `search_tenant_file_ids_trgm` / `search_tenant_folder_ids_trgm`: `app.tenant_id` 固定・`char_length >= 3`・`pg_catalog.chr(92)` エスケープ・上限 `1..10000` クランプ・`REVOKE ALL FROM PUBLIC`、`0001`〜`0012` 計 12 本・`FORCE RLS` 36 テーブル維持）を実装。
+  - `authorization-repository.ts` に Unicode code-point 長判定 `selectPrimaryTrigramTerm` と `TRGM_CANDIDATE_CAP = 5_000`（`StaleCursorError` 検証後 0 件ショートサーキット・`<= 5,000` `id = ANY(...)` 絞込・`> 5,000` フォールバック、外側は `FORCE RLS` + Closure ACL を完全維持）を追加。詳細・ロールバックは Runbook [oltp-backup-pitr-and-benchmark.md](runbooks/oltp-backup-pitr-and-benchmark.md) §3.5。
+  - **1M Before/After 実測（`postgres:18-alpine` 18.7 / シード `37.02s` / warmup 5・計測 30 / 正しさ & `FORCE RLS` 全 `PASS`）**:
+    - Case 5a（`roadmap-q4` `ILIKE`, `COUNT+API`）: p95 `1205.09 → 37.69 ms`（p50 `31.76 ms`、EXPLAIN `441.65 → 16.63 ms` [`cand 0.645 ms / hit 168` + `outer 15.982 ms / hit 4,781` = `hit 4,949`]、**32.0x / EXPLAIN 26.6x**）。
+    - Case 5c（`roadmap-q4` `ILIKE`, `BFF no-COUNT`）: p95 `695.62 (0011) → 22.38 ms`（p50 `18.04 ms`、**ベースライン比 53.8x / `0011` 比 31.1x**）。
+    - Case 5d（広範囲 `doc` `>5K` フォールバック, BFF）: p95 `83.67 ms`（p50 `55.44 ms`）。
+    - Case 5e（0 件 `nonexistent-q9` ショートサーキット, BFF）: p95 `2.11 ms`（p50 `1.87 ms`）。
+    - 他ケース維持: Case 1b p95 `18.48 ms`（EXPLAIN `9.62 ms`）、Case 4b p95 `14.32 ms`（EXPLAIN `6.46 ms`）、Case 6 p95 `1.96 ms`（EXPLAIN `0.035 ms`, hit `5`）、Case 2 p95 `4.21 ms`。
+  - **検証（最新 `main` @ `595165f`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・7 JSON Schema・CycloneDX 1.5 SBOM **99**、`@files/api-oltp` 単体 **13 ファイル / 54 テスト**（`trgm-search-term.test.ts` 追加）・PG 18 統合 **12 ファイル / 52 テスト**（`oltp-foundation` 11 件、`0001`〜`0012`、`FORCE RLS` 36 テーブル）、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
 
 ### 未完了バックログ（残課題）
 
 - [ ] **任意 Issue 2.5 — Tenant-Scoped CAS（`(tenant_id, sha256)` 重複排除）**: `storage_blobs` テーブルと GC（Legal Hold / Retention 連動）。
-- [ ] **Case 5 低選択率 `ILIKE` クエリ計画最適化（`idx_files_name_trgm` 活用）＆ O(1) `tenant_storage_stats`**: `MATERIALIZED` CTE 等による `pg_trgm` 確実利用と 1,000 万行級向け区分別集計カウンタ導入検討。
+- [ ] **1,000 万行級向け O(1) `tenant_storage_stats` 区分別集計カウンタ導入検討**: Case 7 全件区分集計（現行 100 万行で Parallel `Seq Scan` p95 `109.37 ms`）の将来スケール対策。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認。
