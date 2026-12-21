@@ -4242,5 +4242,240 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       const ownerCount = await countEffectiveOwners(tx, tenantId, 'folder', qFolderId, null);
       expect(ownerCount).toBe(1);
     });
+
+    // 5. Codex P2 (4996470474): renaming a note to a 245-char unsuffixed name returns 400 INVALID_NAME (not 500)
+    const longNoteRes = await app.request(`${API_ORIGIN}/api/notes`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folderId: qFolderId, name: `LongRename-${suffix}` }),
+    });
+    expect(longNoteRes.status).toBe(201);
+    const longNoteId = ((await longNoteRes.json()) as { file: { id: string } }).file.id;
+    const tooLongRename = await app.request(
+      `${API_ORIGIN}/api/files/${encodeURIComponent(longNoteId)}`,
+      {
+        method: 'PATCH',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'a'.repeat(245), expectedVersion: 1 }),
+      }
+    );
+    expect(tooLongRename.status).toBe(400);
+    expect(((await tooLongRename.json()) as { code?: string }).code).toBe('INVALID_NAME');
+
+    // 6. Codex P2 (4996470473): sole group owner with 2 active members cannot be deleted/demoted,
+    //    while a redundant direct owner grant backed by inherited ownership can be removed.
+    const ownerGroupId = `grp-sole-owner-${suffix}`;
+    const grpOwnerUserA = `bff-grp-oa-${suffix}`;
+    const grpOwnerUserB = `bff-grp-ob-${suffix}`;
+    const grpFolderId = `bff-grp-folder-${suffix}`;
+    const childInheritId = `bff-grp-child-${suffix}`;
+    const groupOwnerPermId = `perm-grp-owner-${suffix}`;
+    const redundantDirectPermId = `perm-child-redundant-${suffix}`;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values([
+          {
+            id: grpOwnerUserA,
+            tenant_id: tenantId,
+            email: `grp-oa-${suffix}@example.test`,
+            display_name: 'Group Owner A',
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          },
+          {
+            id: grpOwnerUserB,
+            tenant_id: tenantId,
+            email: `grp-ob-${suffix}@example.test`,
+            display_name: 'Group Owner B',
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('groups')
+        .values({
+          id: ownerGroupId,
+          tenant_id: tenantId,
+          name: `SoleOwnerGroup-${suffix}`,
+        })
+        .execute();
+      await tx
+        .insertInto('group_members')
+        .values([
+          { tenant_id: tenantId, group_id: ownerGroupId, user_id: grpOwnerUserA },
+          { tenant_id: tenantId, group_id: ownerGroupId, user_id: grpOwnerUserB },
+        ])
+        .execute();
+      await tx
+        .insertInto('folders')
+        .values([
+          {
+            id: grpFolderId,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: `GrpOwnerRoot-${suffix}`,
+            depth: 0,
+            classification: 'internal',
+            created_by: adminId,
+          },
+          {
+            id: childInheritId,
+            tenant_id: tenantId,
+            parent_id: grpFolderId,
+            name: `GrpOwnerChild-${suffix}`,
+            depth: 1,
+            classification: 'internal',
+            created_by: adminId,
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('folder_closures')
+        .values([
+          { tenant_id: tenantId, ancestor_id: grpFolderId, descendant_id: grpFolderId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: childInheritId, descendant_id: childInheritId, depth: 0 },
+          { tenant_id: tenantId, ancestor_id: grpFolderId, descendant_id: childInheritId, depth: 1 },
+        ])
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: groupOwnerPermId,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: grpFolderId,
+            grantee_type: 'group',
+            grantee_id: ownerGroupId,
+            role: 'owner',
+            granted_by: adminId,
+          },
+          {
+            id: redundantDirectPermId,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: childInheritId,
+            grantee_type: 'user',
+            grantee_id: grpOwnerUserA,
+            role: 'owner',
+            granted_by: adminId,
+          },
+        ])
+        .execute();
+    });
+
+    // Deleting or demoting sole group owner permission MUST fail with 409 LAST_OWNER_LOCKOUT
+    const grpOwnerACookie = await loginAs(grpOwnerUserA);
+    const delSoleGrpRes = await app.request(
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(groupOwnerPermId)}`,
+      { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN } }
+    );
+    expect(delSoleGrpRes.status).toBe(409);
+    expect(((await delSoleGrpRes.json()) as { code?: string }).code).toBe('LAST_OWNER_LOCKOUT');
+
+    const demoteSoleGrpRes = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: grpFolderId,
+        granteeType: 'group',
+        granteeId: ownerGroupId,
+        role: 'editor',
+      }),
+    });
+    expect(demoteSoleGrpRes.status).toBe(409);
+    expect(((await demoteSoleGrpRes.json()) as { code?: string }).code).toBe('LAST_OWNER_LOCKOUT');
+
+    // Deleting redundant direct owner grant on child folder succeeds because user retains inherited ownership
+    const delRedundantRes = await app.request(
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(redundantDirectPermId)}`,
+      { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN } }
+    );
+    expect(delRedundantRes.status).toBe(200);
+
+    // 7. Codex P2 (4996470472): overlapping upload PUT attempts use isolated staging keys;
+    //    a failing attempt must NOT delete a winning attempt's chunks.
+    const seenSessionKeys: string[] = [];
+    let failSecondAttempt = false;
+    const baseStore = createFsSyncObjectStore(storeDir);
+    const racingStore = {
+      putChunk: async (sessionKey: string, chunkIndex: number, bytes: Uint8Array) => {
+        seenSessionKeys.push(sessionKey);
+        if (failSecondAttempt && seenSessionKeys.length >= 2) {
+          throw new Error('simulated transient chunk write error');
+        }
+        return baseStore.putChunk(sessionKey, chunkIndex, bytes);
+      },
+      getChunk: (chunkKey: string) => baseStore.getChunk(chunkKey),
+      deleteSessionChunks: (sessionKey: string) => baseStore.deleteSessionChunks(sessionKey),
+      putObject: (objectKey: string, bytes: Uint8Array) => baseStore.putObject(objectKey, bytes),
+      deleteObject: (objectKey: string) => baseStore.deleteObject(objectKey),
+      getObjectSlice: (
+        objectKey: string,
+        offset: number,
+        length: number,
+        opts?: { ifMatchEtag?: string }
+      ) => baseStore.getObjectSlice(objectKey, offset, length, opts),
+    };
+    const raceApp = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore: racingStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        defaultTenantId: tenantId,
+        stateCookieKey: 'pr32-hardening-test-key-32-chars!!',
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const raceLoginRes = await raceApp.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: adminId }),
+    });
+    const raceCookie = `files_session_local=${encodeURIComponent(extractCookie(raceLoginRes, 'files_session_local')!)}`;
+    const payloadBytes = Buffer.from(`race-safe-upload-${suffix}`, 'utf8');
+    const initRes = await raceApp.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { Cookie: raceCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        folderId: qFolderId,
+        fileName: `race-${suffix}.txt`,
+        sizeBytes: payloadBytes.byteLength,
+        mimeType: 'text/plain',
+      }),
+    });
+    expect(initRes.status).toBe(200);
+    const initBody = (await initRes.json()) as { versionId: string; uploadUrl: string };
+    const putOk = await raceApp.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: raceCookie, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: payloadBytes,
+    });
+    expect(putOk.status).toBe(200);
+    failSecondAttempt = true;
+    const putFail = await raceApp.request(`${API_ORIGIN}${initBody.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: raceCookie, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: payloadBytes,
+    });
+    expect(putFail.status).toBe(500);
+    expect(seenSessionKeys.length).toBe(2);
+    expect(seenSessionKeys[0]).not.toBe(seenSessionKeys[1]);
+    expect(seenSessionKeys[0]).toContain(`${tenantId}/${initBody.versionId}/`);
+    expect(seenSessionKeys[1]).toContain(`${tenantId}/${initBody.versionId}/`);
+    const completeRes = await raceApp.request(`${API_ORIGIN}/api/files/upload-complete`, {
+      method: 'POST',
+      headers: { Cookie: raceCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ versionId: initBody.versionId }),
+    });
+    expect(completeRes.status).toBe(201);
   });
 });

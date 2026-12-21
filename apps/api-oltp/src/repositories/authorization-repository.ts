@@ -1012,8 +1012,13 @@ export async function countEffectiveOwners(
   tenantId: string,
   targetType: 'folder' | 'file',
   targetId: string,
-  folderIdForFile: string | null
+  folderIdForFile: string | null,
+  excludePermissionId?: string
 ): Promise<number> {
+  const excludeClause = excludePermissionId
+    ? sql`AND p.id <> ${excludePermissionId}`
+    : sql``;
+
   if (targetType === 'folder') {
     const res = await sql<{ cnt: string }>`
       SELECT COUNT(DISTINCT u.id)::text AS cnt
@@ -1029,6 +1034,7 @@ export async function countEffectiveOwners(
        WHERE p.tenant_id = ${tenantId}
          AND p.target_type = 'folder'
          AND p.role = 'owner'
+         ${excludeClause}
          AND p.target_id IN (
            SELECT fc.ancestor_id
              FROM folder_closures fc
@@ -1056,6 +1062,7 @@ export async function countEffectiveOwners(
        AND u.status = 'active'
      WHERE p.tenant_id = ${tenantId}
        AND p.role = 'owner'
+       ${excludeClause}
        AND (
          (p.target_type = 'file' AND p.target_id = ${targetId})
          OR (

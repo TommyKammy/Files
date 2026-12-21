@@ -372,6 +372,43 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     return out;
   };
 
+  const readPrefixBytes = async (res: Response, maxBytes: number): Promise<Uint8Array> => {
+    if (!res.body || maxBytes <= 0) {
+      await res.body?.cancel().catch(() => undefined);
+      return new Uint8Array(0);
+    }
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0]!;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const ch of chunks) {
+      out.set(ch, pos);
+      pos += ch.byteLength;
+    }
+    return out;
+  };
+
   const cancelBody = async (res: Response): Promise<void> => {
     await res.body?.cancel().catch(() => undefined);
   };
@@ -629,11 +666,14 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
         return readBoundedBytes(res, length, 'S3 Range 206 response');
       }
       if (res.status === 200) {
-        const body = await readBoundedBytes(
-          res,
-          offset + length,
-          'S3 full-body response to Range GET'
-        );
+        const requiredBytes = offset + length;
+        if (requiredBytes > MAX_WHOLE_OBJECT_BYTES) {
+          await cancelBody(res);
+          throw new Error(
+            `S3 full-body response to Range GET exceeded maximum allowed bytes (${MAX_WHOLE_OBJECT_BYTES})`
+          );
+        }
+        const body = await readPrefixBytes(res, requiredBytes);
         if (offset > body.byteLength) {
           return null;
         }

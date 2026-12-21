@@ -2925,17 +2925,18 @@ export function registerWebBffRoutes(
         };
       });
 
-      // Phase 2: write object chunks OUTSIDE PostgreSQL transaction & tenant advisory lock.
+      // Phase 2: write object chunks under an attempt-specific prefix OUTSIDE PostgreSQL transaction & lock.
       const fullSha256 = sha256Hex(bytes);
-      const sessionKey = `${user.tenantId}/${prep.sessionId}`;
-      sessionKeyForCleanup = sessionKey;
+      const attemptId = crypto.randomUUID();
+      const attemptSessionKey = `${user.tenantId}/${prep.sessionId}/${attemptId}`;
+      sessionKeyForCleanup = attemptSessionKey;
       const uploadedChunks: Record<string, { chunkKey: string; sha256: string; sizeBytes: number }> = {};
 
       for (let idx = 0; idx < prep.chunkCount; idx += 1) {
         const start = idx * prep.chunkSizeBytes;
         const end = Math.min(start + prep.chunkSizeBytes, bytes.byteLength);
         const slice = bytes.byteLength === 0 ? new Uint8Array(0) : bytes.subarray(start, end);
-        const chunkKey = await syncObjectStore.putChunk(sessionKey, idx, slice);
+        const chunkKey = await syncObjectStore.putChunk(attemptSessionKey, idx, slice);
         uploadedChunks[String(idx)] = {
           chunkKey,
           sha256: sha256Hex(slice),
@@ -2947,7 +2948,16 @@ export function registerWebBffRoutes(
       const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const session = await tx
           .selectFrom('sync_upload_sessions')
-          .select(['id', 'actor_id', 'status', 'expires_at', 'folder_id', 'file_id', 'authz_epoch'])
+          .select([
+            'id',
+            'actor_id',
+            'status',
+            'expires_at',
+            'folder_id',
+            'file_id',
+            'authz_epoch',
+            'uploaded_chunks_json',
+          ])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', sessionId)
           .forUpdate()
@@ -2980,6 +2990,22 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('FORBIDDEN', 403, 'Upload permission revoked');
         }
 
+        let previousAttemptKey: string | null = null;
+        const attemptPrefix = `_chunks/${user.tenantId}/${session.id}/`;
+        const prevChunks = session.uploaded_chunks_json;
+        if (prevChunks && typeof prevChunks === 'object') {
+          for (const entry of Object.values(prevChunks)) {
+            const key = entry?.chunkKey;
+            if (typeof key !== 'string' || !key.startsWith(attemptPrefix)) continue;
+            const rest = key.slice(attemptPrefix.length);
+            const slashIdx = rest.indexOf('/');
+            if (slashIdx > 0) {
+              previousAttemptKey = `${user.tenantId}/${session.id}/${rest.slice(0, slashIdx)}`;
+              break;
+            }
+          }
+        }
+
         await tx
           .updateTable('sync_upload_sessions')
           .set({
@@ -2991,10 +3017,13 @@ export function registerWebBffRoutes(
           .where('id', '=', session.id)
           .execute();
 
-        return { etag: fullSha256 };
+        return { etag: fullSha256, previousAttemptKey };
       });
       sessionKeyForCleanup = null;
-      return c.json(result, 200);
+      if (result.previousAttemptKey && result.previousAttemptKey !== attemptSessionKey) {
+        await syncObjectStore.deleteSessionChunks(result.previousAttemptKey).catch(() => undefined);
+      }
+      return c.json({ etag: result.etag }, 200);
     } catch (err) {
       if (sessionKeyForCleanup) {
         await syncObjectStore.deleteSessionChunks(sessionKeyForCleanup).catch(() => undefined);
@@ -3579,9 +3608,19 @@ export function registerWebBffRoutes(
           updated_at: Date;
         };
         const isNote = existing.mime_type === FILES_NOTE_MIME_TYPE;
-        const resolvedName = isNote ? normalizeNoteFileName(nextName) : nextName;
+        let resolvedName = nextName;
+        if (isNote) {
+          try {
+            resolvedName = normalizeNoteFileName(nextName);
+          } catch (err) {
+            if (err instanceof NoteValidationError) {
+              throw new OltpDomainError('INVALID_NAME', err.status, err.message);
+            }
+            throw err;
+          }
+        }
         if (!resolvedName) {
-          throw new OltpDomainError('INVALID_REQUEST', 400, 'Invalid note file name');
+          throw new OltpDomainError('INVALID_NAME', 400, 'Invalid note file name');
         }
         try {
           row = await tx
@@ -4759,14 +4798,15 @@ export function registerWebBffRoutes(
           );
         }
         if (existing?.role === 'owner' && requestedRole !== 'owner') {
-          const ownerCount = await countEffectiveOwners(
+          const remainingOwners = await countEffectiveOwners(
             tx,
             user.tenantId,
             targetType,
             targetId,
-            access.folderId
+            access.folderId,
+            existing.id
           );
-          if (ownerCount <= 1) {
+          if (remainingOwners < 1) {
             throw new OltpDomainError(
               'LAST_OWNER_LOCKOUT',
               409,
@@ -4924,14 +4964,15 @@ export function registerWebBffRoutes(
               'Only owner can revoke an owner permission'
             );
           }
-          const ownerCount = await countEffectiveOwners(
+          const remainingOwners = await countEffectiveOwners(
             tx,
             user.tenantId,
             perm.target_type,
             perm.target_id,
-            access.folderId
+            access.folderId,
+            permissionId
           );
-          if (ownerCount <= 1) {
+          if (remainingOwners < 1) {
             throw new OltpDomainError(
               'LAST_OWNER_LOCKOUT',
               409,
