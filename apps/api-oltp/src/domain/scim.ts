@@ -21,6 +21,8 @@ export interface ScimUserDbRow {
   external_idp_id: string | null;
   email: string;
   display_name: string;
+  given_name: string | null;
+  family_name: string | null;
   department: string | null;
   status: 'active' | 'suspended';
   created_at: Date;
@@ -35,11 +37,18 @@ export interface ScimGroupDbRow {
   created_at: Date;
 }
 
+export interface ScimUserName {
+  formatted?: string;
+  givenName?: string;
+  familyName?: string;
+}
+
 export interface ScimUserResource {
   schemas: string[];
   id: string;
   externalId?: string;
   userName: string;
+  name?: ScimUserName;
   displayName: string;
   emails: Array<{ value: string; type: 'work'; primary: true }>;
   active: boolean;
@@ -91,6 +100,11 @@ export function toScimUserResource(row: ScimUserDbRow): ScimUserResource {
     id: row.id,
     ...(row.external_idp_id ? { externalId: row.external_idp_id } : {}),
     userName: row.email,
+    name: {
+      formatted: row.display_name,
+      ...(row.given_name ? { givenName: row.given_name } : {}),
+      ...(row.family_name ? { familyName: row.family_name } : {}),
+    },
     displayName: row.display_name,
     emails: [{ value: row.email, type: 'work', primary: true }],
     active: row.status === 'active',
@@ -231,13 +245,21 @@ function extractEmailFromEmailsList(emails: unknown): string | null {
   return firstCandidate;
 }
 
+const MAX_NAME_PART_LENGTH = 120;
+
+function normalizeNamePart(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, MAX_NAME_PART_LENGTH) : null;
+}
+
 function extractDisplayNameFromParts(nameObj: unknown): string | null {
   if (!isRecord(nameObj)) return null;
   if (typeof nameObj.formatted === 'string' && nameObj.formatted.trim()) {
     return nameObj.formatted.trim();
   }
-  const given = typeof nameObj.givenName === 'string' ? nameObj.givenName.trim() : '';
-  const family = typeof nameObj.familyName === 'string' ? nameObj.familyName.trim() : '';
+  const given = normalizeNamePart(nameObj.givenName) ?? '';
+  const family = normalizeNamePart(nameObj.familyName) ?? '';
   return `${given} ${family}`.trim() || null;
 }
 
@@ -248,6 +270,8 @@ export interface NormalizedScimUserInput {
   externalIdpId: string | null;
   email: string;
   displayName: string;
+  givenName: string | null;
+  familyName: string | null;
   department: string | null;
   active?: boolean;
 }
@@ -256,6 +280,8 @@ export interface ScimUserPatchUpdates {
   externalIdpId?: string | null;
   email?: string;
   displayName?: string;
+  givenName?: string | null;
+  familyName?: string | null;
   department?: string | null;
   active?: boolean;
 }
@@ -287,6 +313,8 @@ export function normalizeScimUserPayload(raw: unknown): NormalizedScimUserInput 
   if (!email) {
     throw new Error('SCIM User payload requires valid userName or emails[].value');
   }
+  const givenName = isRecord(raw.name) ? normalizeNamePart(raw.name.givenName) : null;
+  const familyName = isRecord(raw.name) ? normalizeNamePart(raw.name.familyName) : null;
   const displayName =
     (typeof raw.displayName === 'string' && raw.displayName.trim()) ||
     extractDisplayNameFromParts(raw.name) ||
@@ -301,6 +329,8 @@ export function normalizeScimUserPayload(raw: unknown): NormalizedScimUserInput 
     externalIdpId,
     email,
     displayName,
+    givenName,
+    familyName,
     department,
     active,
   };
@@ -308,7 +338,6 @@ export function normalizeScimUserPayload(raw: unknown): NormalizedScimUserInput 
 
 function applyUserPatchPathValue(
   updates: ScimUserPatchUpdates,
-  nameParts: { given?: string; family?: string },
   op: string,
   path: string,
   value: unknown
@@ -366,16 +395,35 @@ function applyUserPatchPathValue(
           : null;
     return;
   }
-  if (lowerPath === 'name.formatted' && typeof value === 'string' && value.trim()) {
-    updates.displayName = updates.displayName ?? value.trim();
+  if (lowerPath === 'name') {
+    if (op === 'remove' || value === null) {
+      updates.givenName = null;
+      updates.familyName = null;
+      return;
+    }
+    if (isRecord(value)) {
+      if ('givenName' in value) {
+        updates.givenName = normalizeNamePart(value.givenName);
+      }
+      if ('familyName' in value) {
+        updates.familyName = normalizeNamePart(value.familyName);
+      }
+      if (typeof value.formatted === 'string' && value.formatted.trim()) {
+        updates.displayName = value.formatted.trim();
+      }
+    }
     return;
   }
-  if (lowerPath === 'name.givenname' && typeof value === 'string') {
-    nameParts.given = value.trim();
+  if (lowerPath === 'name.formatted' && op !== 'remove' && typeof value === 'string' && value.trim()) {
+    updates.displayName = value.trim();
     return;
   }
-  if (lowerPath === 'name.familyname' && typeof value === 'string') {
-    nameParts.family = value.trim();
+  if (lowerPath === 'name.givenname') {
+    updates.givenName = op === 'remove' || value === null ? null : normalizeNamePart(value);
+    return;
+  }
+  if (lowerPath === 'name.familyname') {
+    updates.familyName = op === 'remove' || value === null ? null : normalizeNamePart(value);
   }
 }
 
@@ -384,37 +432,56 @@ export function parseScimUserPatch(raw: unknown): ScimUserPatchUpdates {
     throw new Error('SCIM User PatchOp payload must contain an Operations array');
   }
   const updates: ScimUserPatchUpdates = {};
-  const nameParts: { given?: string; family?: string } = {};
 
   for (const item of raw.Operations) {
     if (!isRecord(item)) continue;
     const op = typeof item.op === 'string' ? item.op.trim().toLowerCase() : 'replace';
     const path = typeof item.path === 'string' ? item.path.trim() : '';
     if (path) {
-      applyUserPatchPathValue(updates, nameParts, op, path, item.value);
+      applyUserPatchPathValue(updates, op, path, item.value);
       continue;
     }
     if (isRecord(item.value)) {
+      const hasDisplayNameInOp =
+        op !== 'remove' &&
+        typeof item.value.displayName === 'string' &&
+        item.value.displayName.trim().length > 0;
       for (const [key, val] of Object.entries(item.value)) {
         if (key === SCIM_ENTERPRISE_USER_SCHEMA && isRecord(val)) {
           if ('department' in val) {
-            applyUserPatchPathValue(updates, nameParts, op, 'department', val.department);
+            applyUserPatchPathValue(updates, op, 'department', val.department);
           }
           continue;
         }
         if (key === 'name' && isRecord(val)) {
-          const combined = extractDisplayNameFromParts(val);
-          if (combined) updates.displayName = combined;
+          if (op === 'remove') {
+            updates.givenName = null;
+            updates.familyName = null;
+            continue;
+          }
+          if ('givenName' in val) {
+            updates.givenName = normalizeNamePart(val.givenName);
+          }
+          if ('familyName' in val) {
+            updates.familyName = normalizeNamePart(val.familyName);
+          }
+          if (!hasDisplayNameInOp) {
+            if (typeof val.formatted === 'string' && val.formatted.trim()) {
+              updates.displayName = val.formatted.trim();
+            } else {
+              const combined = extractDisplayNameFromParts(val);
+              if (combined) {
+                updates.displayName = combined;
+              }
+            }
+          }
           continue;
         }
-        applyUserPatchPathValue(updates, nameParts, op, key, val);
+        applyUserPatchPathValue(updates, op, key, val);
       }
     }
   }
 
-  if (!updates.displayName && (nameParts.given || nameParts.family)) {
-    updates.displayName = `${nameParts.given ?? ''} ${nameParts.family ?? ''}`.trim();
-  }
   return updates;
 }
 

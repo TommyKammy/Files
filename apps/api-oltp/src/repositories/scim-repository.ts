@@ -407,6 +407,8 @@ const USER_SELECT = [
   'external_idp_id',
   'email',
   'display_name',
+  'given_name',
+  'family_name',
   'department',
   'status',
   'created_at',
@@ -513,6 +515,8 @@ export async function scimCreateUser(
           external_idp_id: input.externalIdpId,
           email: input.email,
           display_name: input.displayName,
+          given_name: input.givenName,
+          family_name: input.familyName,
           department: input.department,
           role: 'member',
           user_type: 'member',
@@ -562,6 +566,10 @@ async function applyScimUserUpdateInTx(
 ): Promise<ScimUserDbRow> {
   const nextEmail = updates.email ?? existing.email;
   const nextDisplayName = updates.displayName ?? existing.display_name;
+  const nextGivenName =
+    updates.givenName !== undefined ? updates.givenName : existing.given_name;
+  const nextFamilyName =
+    updates.familyName !== undefined ? updates.familyName : existing.family_name;
   const nextDepartment =
     updates.department !== undefined ? updates.department : existing.department;
   const nextExternalId =
@@ -593,6 +601,8 @@ async function applyScimUserUpdateInTx(
         external_idp_id: nextExternalId,
         email: nextEmail,
         display_name: nextDisplayName,
+        given_name: nextGivenName,
+        family_name: nextFamilyName,
         department: nextDepartment,
         status: nextStatus,
         updated_at: now,

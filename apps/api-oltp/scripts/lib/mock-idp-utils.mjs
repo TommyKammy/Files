@@ -2,7 +2,6 @@ export const DEFAULT_MOCK_IDP_IMAGE =
   'ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14';
 
 export const DEFAULT_KNOWN_SCIM_GAPS = Object.freeze([
-  'Update persisted',
   'Deleted user is 404',
 ]);
 

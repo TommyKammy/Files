@@ -49,6 +49,8 @@ export interface UsersTable {
   external_idp_id: string | null;
   email: string;
   display_name: string;
+  given_name: string | null;
+  family_name: string | null;
   department: string | null;
   role: Generated<UserRole>;
   user_type: Generated<UserType>;

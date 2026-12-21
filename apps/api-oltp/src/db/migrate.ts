@@ -19,6 +19,7 @@ import * as migration0009 from './migrations/0009_ai_governance.js';
 import * as migration0010 from './migrations/0010_oidc_scim_sessions.js';
 import * as migration0011 from './migrations/0011_scale_indexes.js';
 import * as migration0012 from './migrations/0012_trgm_search_definer.js';
+import * as migration0013 from './migrations/0013_scim_user_name_fields.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -37,6 +38,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0010_oidc_scim_sessions': migration0010,
       '0011_scale_indexes': migration0011,
       '0012_trgm_search_definer': migration0012,
+      '0013_scim_user_name_fields': migration0013,
     };
   }
 }

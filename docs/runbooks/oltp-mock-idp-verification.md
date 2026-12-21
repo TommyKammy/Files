@@ -1,4 +1,4 @@
-# Runbook: `ssojet/mock-idp` OIDC / SCIM 2.0 実外部プロセス結合検証（Delta 1）
+# Runbook: `ssojet/mock-idp` OIDC / SCIM 2.0 実外部プロセス結合検証（Delta 1 / Delta 2）
 
 本ドキュメントは、隔離 Docker コンテナ（`ghcr.io/ssojet/mock-idp`）と隔離 PostgreSQL 18（`postgres:18-alpine`、`FORCE RLS` + 非スーパーユーザー実行ロール）および実起動 `apps/api-oltp`（`@hono/node-server`）を用いた **OIDC Authorization Code + PKCE (`S256`) / Fault Injection / SCIM 2.0 Outbound Push・Conformance 結合検証** の実行手順と Mac Studio 実測記録をまとめる。
 
@@ -37,7 +37,7 @@ pnpm oltp:verify:idp --json=mock-idp-verify-report.json
 - `mock-idp` イメージ（マルチアーキ `linux/amd64` + `linux/arm64` ダイジェスト固定）:
   - `ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14`（version `0.1.0`）
 - 実行構成: `MOCKIDP_DATA=`（インメモリ）・`MOCKIDP_API_TOKEN` 必須・**ループバック限定バインド**（`apps/api-oltp` は `127.0.0.1` のみ待受。macOS/Colima は `host.docker.internal` 経由、Linux は `--network host` + `MOCKIDP_ADDR=127.0.0.1:<port>`）・終了時コンテナ自動削除（残存コンテナ `0` 件確認済み）
-- 所要時間: **`3,062 ms`**
+- 所要時間: **`3,424 ms`**（Delta 2: `0013_scim_user_name_fields` 適用後）
 
 ---
 
@@ -69,36 +69,35 @@ pnpm oltp:verify:idp --json=mock-idp-verify-report.json
 | `tokenError` (`invalid_grant`) | `401` | `TOKEN_EXCHANGE_FAILED` | PASS |
 | `authError` (`access_denied`) | `401` | `access_denied` | PASS |
 
-### 3.3 Suite 5: SCIM 2.0 Conformance Suite 実測（Okta & Entra 両方言）
+### 3.3 Suite 5: SCIM 2.0 Conformance Suite 実測（Okta & Entra 両方言 — Delta 2 適用後）
 
 | 方言 | 合計チェック | PASS | WARN | 既知ギャップ FAIL | 予期せぬ FAIL | 判定 |
 |---|---:|---:|---:|---:|---:|---|
-| **Okta (`PUT` / `filter-path`)** | 24 | **22** | 0 | **2** | **0** | **PASS** |
-| **Entra ID (`PATCH` `"Replace"` / `"False"` / `value-array`)** | 24 | **22** | 0 | **2** | **0** | **PASS** |
+| **Okta (`PUT` / `filter-path`)** | 24 | **23** | 0 | **1** | **0** | **PASS** |
+| **Entra ID (`PATCH` `"Replace"` / `"False"` / `value-array`)** | 24 | **23** | 0 | **1** | **0** | **PASS** |
 
-**PASS した主要項目（両方言共通 22/24）**:
+**PASS した主要項目（両方言共通 23/24）**:
 - `GET /ServiceProviderConfig` (`200`)
 - `Filter with no match` (`200`, `totalResults: 0`, `ListResponse`)
 - `Create user` (`201`) / `Create echoes userName` / `Content-Type` (`application/scim+json; charset=utf-8`)
 - `Duplicate userName is 409`
 - `Get user by id` / `Filter by userName` / `userName filter ignores case` (`totalResults: 1`)
-- `Update user`（Okta `PUT` / Entra `PATCH` とも `200`）
+- `Update user`（Okta `PUT` / Entra `PATCH` とも `200`） / **`Update persisted` (`name.givenName === "Updated"`, Delta 2 / `0013` で解消済み)**
 - `Deactivate (PATCH active)`（Entra 文字列 `"False"` 受理） / `Deactivation persisted` (`active: false`)
 - `Unknown user is 404` / `404 uses the SCIM Error schema`
 - `Pagination (count=1)`
 - `Create group` / `Add member (PATCH)` / `Member persisted` / `Remove member (PATCH, filter-path | value-array)` / `Removal persisted` / `Delete group` (`204`)
 - `Delete user` (`204`)
 
-**既知ギャップ 2 項目（両方言共通、`unexpectedFailures: []`）**:
-1. **`Update persisted` (`name.givenName is <nil>`)**: `toScimUserResource` が `displayName` のみ返却し `name` オブジェクトを保持・返却しないため。
-2. **`Deleted user is 404` (`HTTP 200`)**: `scimDeleteUser` が監査・FK 保全のため論理停止（`status = 'suspended'`）として残す設計のため。
+**既知ギャップ 1 項目（両方言共通、`unexpectedFailures: []`）**:
+1. **`Deleted user is 404` (`HTTP 200`)**: `scimDeleteUser` が監査・FK 保全のため論理停止（`status = 'suspended'`）として残す設計のため。
 
 ---
 
-## 4. 実測で確定した運用知見・Delta 2 候補
+## 4. 実測で確定した運用知見・改修状況
 
-1. **【Delta 2 候補】SCIM `name.givenName` / `name.familyName` の永続化と返却**
-   - 現行 `users` テーブルは `display_name` のみ保持し、`toScimUserResource` に `name` フィールドが存在しない。実 Okta / Entra SCIM Validator の属性読み戻し整合に備え、`given_name` / `family_name` 列追加（または互換返却）を別 delta で検討する。
+1. **【解消済み — Delta 2 / Migration `0013_scim_user_name_fields`】SCIM `name.givenName` / `name.familyName` の永続化と返却**
+   - `users` テーブルに nullable な `given_name` / `family_name` 列を追加し、`toScimUserResource` で `name: { formatted, givenName?, familyName? }` を返却。部分的な `name.givenName` / `name.familyName` PATCH（および `Remove`）でも既存 `displayName` を意図せず上書きしないよう整備し、`Update persisted` を両方言で必須 PASS 化（`23/24 PASS`）済み。
 2. **【意図的設計維持】`DELETE /scim/v2/Users/:id` 後の論理停止仕様（`OBS-02`）**
    - 物理削除は監査履歴・ファイル所有者の整合を破壊するため禁止。Okta は `DELETE` を送らず `active: false` のみ送信する。必要が生じた場合のみ `scim_deleted_at` 列で SCIM 応答上の非露出化を別途検討する。
 3. **【実 Microsoft Entra ID テナント設定要件】Optional Claim `xms_edov` ＆ `objectId -> externalId` マッピング**

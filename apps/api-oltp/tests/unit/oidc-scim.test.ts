@@ -19,6 +19,7 @@ import {
   parseScimGroupPatch,
   parseScimPagination,
   parseScimUserPatch,
+  toScimUserResource,
 } from '../../src/domain/scim.js';
 import { resolveRetracedCrud } from '../../src/observability/retraced-publisher.js';
 
@@ -318,9 +319,47 @@ describe('OIDC / SCIM domain & security guards', () => {
       externalIdpId: 'ext-1',
       email: 'alice@example.com',
       displayName: 'Alice Smith',
+      givenName: 'Alice',
+      familyName: 'Smith',
       department: 'Security',
       active: true,
     });
+
+    const userResource = toScimUserResource({
+      id: 'u-1',
+      tenant_id: 't-1',
+      idp_issuer: 'https://idp.example',
+      external_idp_id: 'ext-1',
+      email: 'alice@example.com',
+      display_name: 'Alice Smith',
+      given_name: 'Alice',
+      family_name: 'Smith',
+      department: 'Security',
+      status: 'active',
+      created_at: new Date('2026-12-21T00:00:00.000Z'),
+      updated_at: new Date('2026-12-21T01:00:00.000Z'),
+    });
+    expect(userResource.name).toEqual({
+      formatted: 'Alice Smith',
+      givenName: 'Alice',
+      familyName: 'Smith',
+    });
+
+    const minimalResource = toScimUserResource({
+      id: 'u-2',
+      tenant_id: 't-1',
+      idp_issuer: null,
+      external_idp_id: null,
+      email: 'bob@example.com',
+      display_name: 'Bob',
+      given_name: null,
+      family_name: null,
+      department: null,
+      status: 'active',
+      created_at: new Date('2026-12-21T00:00:00.000Z'),
+      updated_at: new Date('2026-12-21T00:00:00.000Z'),
+    });
+    expect(minimalResource.name).toEqual({ formatted: 'Bob' });
 
     const userPatch = parseScimUserPatch({
       Operations: [
@@ -329,6 +368,74 @@ describe('OIDC / SCIM domain & security guards', () => {
       ],
     });
     expect(userPatch).toEqual({ active: false, displayName: 'Alice Updated' });
+
+    // Partial name.givenName PATCH must NOT overwrite displayName
+    expect(
+      parseScimUserPatch({
+        Operations: [{ op: 'Replace', path: 'name.givenName', value: 'Updated' }],
+      })
+    ).toEqual({ givenName: 'Updated' });
+
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          { op: 'Remove', path: 'name.familyName' },
+          { op: 'Replace', path: 'name.givenName', value: 'Alicia' },
+        ],
+      })
+    ).toEqual({ givenName: 'Alicia', familyName: null });
+
+    expect(
+      parseScimUserPatch({
+        Operations: [{ op: 'replace', path: 'name', value: { givenName: 'A', familyName: 'B' } }],
+      })
+    ).toEqual({ givenName: 'A', familyName: 'B' });
+
+    expect(
+      parseScimUserPatch({
+        Operations: [{ op: 'replace', value: { name: { givenName: 'C', familyName: 'D' } } }],
+      })
+    ).toEqual({ givenName: 'C', familyName: 'D', displayName: 'C D' });
+
+    expect(
+      parseScimUserPatch({
+        Operations: [{ op: 'remove', path: 'name' }],
+      })
+    ).toEqual({ givenName: null, familyName: null });
+
+    // Sequential name replacements apply in operation order (later op overwrites earlier formatted/displayName)
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          { op: 'replace', value: { name: { formatted: 'First Name', givenName: 'First' } } },
+          { op: 'replace', value: { name: { formatted: 'Final Name', givenName: 'Final' } } },
+        ],
+      })
+    ).toEqual({ givenName: 'Final', displayName: 'Final Name' });
+
+    // Same-operation displayName takes precedence over name.formatted regardless of key order
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          {
+            op: 'replace',
+            value: {
+              name: { formatted: 'Name Formatted', givenName: 'G' },
+              displayName: 'Explicit Display',
+            },
+          },
+        ],
+      })
+    ).toEqual({ givenName: 'G', displayName: 'Explicit Display' });
+
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          { op: 'replace', path: 'name.formatted', value: 'First Formatted' },
+          { op: 'replace', path: 'name.formatted', value: 'Final Formatted' },
+        ],
+      })
+    ).toEqual({ displayName: 'Final Formatted' });
 
     const group = normalizeScimGroupPayload({
       externalId: 'grp-ext-1',

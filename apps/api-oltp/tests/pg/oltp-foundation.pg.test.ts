@@ -82,6 +82,7 @@ describe.skipIf(!ADMIN_URL)(
           '0010_oidc_scim_sessions',
           '0011_scale_indexes',
           '0012_trgm_search_definer',
+          '0013_scim_user_name_fields',
         ]);
       }
 
