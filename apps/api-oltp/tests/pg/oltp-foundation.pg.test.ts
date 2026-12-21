@@ -2726,6 +2726,32 @@ describe.skipIf(!ADMIN_URL)(
         });
         expect(multiRes.items.map((i) => i.id)).toEqual([fileA]);
 
+        // Supplementary Unicode term (`📁a`: UTF-16 length 3, PG char_length 2) must
+        // fall back to outer ILIKE instead of short-circuiting to 0 rows.
+        const emojiFileId = `f-0012-emoji-${suffix}`;
+        await tx
+          .insertInto('files')
+          .values({
+            id: emojiFileId,
+            tenant_id: tenantA,
+            folder_id: folderA,
+            name: 'plan-📁alpha.pdf',
+            extension: 'pdf',
+            mime_type: 'application/pdf',
+            size_bytes: '100',
+            upload_state: 'active',
+            classification: 'confidential',
+            version: '1',
+            created_by: userA,
+            updated_by: userA,
+          })
+          .execute();
+        const emojiRes = await listAndSearchAuthorizedFiles(tx, user, {
+          query: '📁a',
+          limit: 50,
+        });
+        expect(emojiRes.items.map((i) => i.id)).toEqual([emojiFileId]);
+
         // Stale cursor on a 0-match search must STILL throw `StaleCursorError` (409).
         await expect(
           listAndSearchAuthorizedFiles(tx, user, {

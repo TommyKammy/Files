@@ -181,11 +181,14 @@ const TRGM_CANDIDATE_CAP = 5_000;
 
 export function selectPrimaryTrigramTerm(terms: readonly string[]): string | null {
   let best: string | null = null;
+  let bestCodePoints = 0;
   for (const raw of terms) {
     const trimmed = raw.trim();
-    if (trimmed.length < 3) continue;
-    if (best === null || trimmed.length > best.length) {
+    const codePoints = Array.from(trimmed).length;
+    if (codePoints < 3) continue;
+    if (best === null || codePoints > bestCodePoints) {
       best = trimmed;
+      bestCodePoints = codePoints;
     }
   }
   return best;

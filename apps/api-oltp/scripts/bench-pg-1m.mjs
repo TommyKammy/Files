@@ -762,6 +762,12 @@ async function main() {
       try {
         await client.query('BEGIN');
         await client.query("SELECT set_config('app.tenant_id', $1, true)", [DEFAULT_TENANT_ID]);
+        const candExplainRes = await client.query(
+          `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+           SELECT file_id FROM public.search_tenant_file_ids_trgm($1, $2)`,
+          ['roadmap-q4', 5001]
+        );
+        const candExplain = extractExplainMetrics(candExplainRes.rows[0]?.['QUERY PLAN']);
         const candRes = await client.query(
           'SELECT file_id FROM public.search_tenant_file_ids_trgm($1, $2)',
           ['roadmap-q4', 5001]
@@ -782,8 +788,28 @@ async function main() {
             LIMIT 51`,
           [DEFAULT_TENANT_ID, user5.id, candidateIds]
         );
+        const outerExplain = extractExplainMetrics(res.rows[0]?.['QUERY PLAN']);
         await client.query('COMMIT');
-        return extractExplainMetrics(res.rows[0]?.['QUERY PLAN']);
+        const totalExec = Number(
+          ((candExplain.executionTimeMs ?? 0) + (outerExplain.executionTimeMs ?? 0)).toFixed(3)
+        );
+        const totalPlan = Number(
+          ((candExplain.planningTimeMs ?? 0) + (outerExplain.planningTimeMs ?? 0)).toFixed(3)
+        );
+        const totalHit =
+          (candExplain.sharedHitBlocks ?? 0) + (outerExplain.sharedHitBlocks ?? 0);
+        const totalRead =
+          (candExplain.sharedReadBlocks ?? 0) + (outerExplain.sharedReadBlocks ?? 0);
+        return {
+          ...outerExplain,
+          planningTimeMs: totalPlan,
+          executionTimeMs: totalExec,
+          sharedHitBlocks: totalHit,
+          sharedReadBlocks: totalRead,
+          candidateExplain: candExplain,
+          outerExplain,
+          summary: `[cand exec=${candExplain.executionTimeMs}ms hit=${candExplain.sharedHitBlocks} | outer exec=${outerExplain.executionTimeMs}ms hit=${outerExplain.sharedHitBlocks}] ${outerExplain.summary}`,
+        };
       } catch (err) {
         await client.query('ROLLBACK').catch(() => {});
         throw err;

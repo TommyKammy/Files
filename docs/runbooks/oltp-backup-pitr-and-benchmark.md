@@ -120,16 +120,17 @@ pnpm --filter @files/api-oltp drill:pitr --json=pitr-report.json
 
 - **根本原因（PostgreSQL 18.7 実測）**: `texticlike`（`ILIKE`）・`textlike`（`LIKE`）・`ts_match_vq`（`@@`）・`arraycontains`（`@>`）はいずれも `proleakproof = false` であるため、`FORCE ROW LEVEL SECURITY` 下では `NOBYPASSRLS` 実行ロールから `pg_trgm` GIN インデックスへの pushdown がブロックされていた。
 - **解決方式（信頼境界維持）**: 既存の `files_outbox_backlog_owner`（`0004`）・`files_auth_lookup_owner`（`0010`）と同じパターンで、**列単位 `SELECT` のみを持つ最小権限 `NOLOGIN NOSUPERUSER BYPASSRLS` ロール `files_search_index_owner`** を新設し、`app.tenant_id` 固定・3 文字以上必須・`chr(92)` エスケープ・有界 `LIMIT`（上限 10,000）の fail-closed `SECURITY DEFINER` 候補 ID 検索関数（`search_tenant_file_ids_trgm` / `search_tenant_folder_ids_trgm`）＋複合 `btree_gin` + `pg_trgm` インデックス（`(tenant_id, name gin_trgm_ops)`）を導入。外側クエリで `FORCE RLS`・`queryFilter`・Closure Table 8-role ACL をすべて再適用するため `AC-09` 同値性は 100% 維持される（`test:pg:docker` **12 ファイル / 52 テスト PASS**）。
-- **1,000,000 ファイル実測結果（2026-12-21 / `postgres:18-alpine` 18.7 / シード `36.97s` / warmup 5・計測 30）**:
+- **1,000,000 ファイル実測結果（2026-12-21 / `postgres:18-alpine` 18.7 / シード `37.02s` / warmup 5・計測 30）**:
 
-| ケース | PR #34 Baseline p95 | After `0011` p95 | **After `0012` p95 (p50)** | EXPLAIN exec (ms) | 倍率 (Baseline 比) |
+| ケース | PR #34 Baseline p95 | After `0011` p95 | **After `0012` p95 (p50)** | EXPLAIN exec（候補＋外側合算） | 倍率 (Baseline 比) |
 |---|---:|---:|---:|---:|---:|
-| **Case 5a: `roadmap-q4` `ILIKE` (`COUNT+API`)** | 1205.090 ms | 1106.495 ms | **39.683 ms** (30.782) | 441.65 → **12.584** | **30.4x (EXPLAIN 35.1x)** |
-| **Case 5c: `roadmap-q4` `ILIKE` (`BFF no-COUNT`)** | (1205.090 ms) | 695.616 ms | **21.719 ms** (17.760) | 441.65 → **12.584** | **55.5x (`0011` 比 32.0x)** |
-| **Case 5d: Broad search `doc` (`>5K` fallback, BFF)** | n/a | n/a | **73.616 ms** (63.109) | n/a | フォールバック動作確認 |
-| **Case 5e: Zero-match `nonexistent-q9` (short-circuit, BFF)** | n/a | n/a | **2.055 ms** (1.870) | n/a | 短絡 `0` 件即返却 |
+| **Case 5a: `roadmap-q4` `ILIKE` (`COUNT+API`)** | 1205.090 ms | 1106.495 ms | **37.685 ms** (31.758) | 441.65 → **16.627 ms**（候補 `0.645` + 外側 `15.982`） | **32.0x (EXPLAIN 26.6x)** |
+| **Case 5c: `roadmap-q4` `ILIKE` (`BFF no-COUNT`)** | (1205.090 ms) | 695.616 ms | **22.381 ms** (18.043) | 441.65 → **16.627 ms**（候補 `0.645` + 外側 `15.982`） | **53.8x (`0011` 比 31.1x)** |
+| **Case 5d: Broad search `doc` (`>5K` fallback, BFF)** | n/a | n/a | **83.672 ms** (55.436) | n/a | フォールバック動作確認 |
+| **Case 5e: Zero-match `nonexistent-q9` (short-circuit, BFF)** | n/a | n/a | **2.107 ms** (1.867) | n/a | 短絡 `0` 件即返却 |
 
-- **その他主要ケース維持確認**: Case 1b p95 `18.318 ms`（EXPLAIN `8.899 ms`）、Case 4b p95 `14.584 ms`（EXPLAIN `7.041 ms`）、Case 6 AI Queue p95 `2.080 ms`（EXPLAIN `0.030 ms`, hit `5`）、Case 2 Depth 6 p95 `5.244 ms`（`co_owner`、`FORCE RLS` & 単体/一覧同値性全 `PASS`）。
+- **バッファ内訳（Case 5a/5c）**: 候補検索 `shared hit=168` + 外側 `shared hit=4,781` = 合算 `4,949`（`read=0`）。
+- **その他主要ケース維持確認**: Case 1b p95 `18.482 ms`（EXPLAIN `9.621 ms`）、Case 4b p95 `14.323 ms`（EXPLAIN `6.459 ms`）、Case 6 AI Queue p95 `1.957 ms`（EXPLAIN `0.035 ms`, hit `5`）、Case 2 Depth 6 p95 `4.209 ms`（`co_owner`、`FORCE RLS` & 単体/一覧同値性全 `PASS`）。
 - **ロールバック**: `0012_trgm_search_definer.ts` の `down()` は関数 2 個・複合 GIN インデックス 2 個のみを削除し、共有拡張（`pg_trgm`, `btree_gin`）および既存テーブル/`0011` インデックスを保持する。
 
 ---
