@@ -277,11 +277,15 @@ async function main() {
       'file.created'
     );
     const rpRes = await primaryAdminPool.query(
-      'SELECT pg_create_restore_point($1)::text AS lsn, now()::text AS target_ts',
+      'SELECT lsn::text AS lsn, pg_walfile_name(lsn) AS wal_file, now()::text AS target_ts FROM pg_create_restore_point($1) AS lsn',
       [RESTORE_POINT_NAME]
     );
     const restorePointLsn = rpRes.rows[0]?.lsn;
+    const restorePointWalFile = rpRes.rows[0]?.wal_file;
     const restorePointTs = rpRes.rows[0]?.target_ts;
+    if (!restorePointWalFile || !/^[0-9A-F]{24}$/.test(restorePointWalFile)) {
+      throw new Error(`Unexpected restore point WAL file name: ${JSON.stringify(restorePointWalFile)}`);
+    }
     await primaryAdminPool.query('SELECT pg_switch_wal()');
 
     // 6. Simulate T2 catastrophic operator error after restore point
@@ -315,26 +319,54 @@ async function main() {
       throw new Error(`Unexpected primary state after simulated disaster: ${JSON.stringify(primaryCheck)}`);
     }
 
-    // Wait until WAL segments are archived to /wal_archive
-    let walCount = 0;
-    for (let i = 0; i < 40; i += 1) {
-      const lsOut = runDocker([
-        'exec',
-        '-u',
-        'postgres',
-        primaryName,
-        'sh',
-        '-c',
-        'find /wal_archive -maxdepth 1 -type f | wc -l',
-      ]);
-      walCount = Number.parseInt(lsOut.stdout.trim(), 10) || 0;
-      if (walCount >= 2) break;
+    // Wait until the exact WAL segment containing `restorePointLsn` has finished archiving
+    // (confirmed by both the archive file and PostgreSQL's `.done` status marker, ignoring `.backup` history files).
+    let restorePointArchived = false;
+    let lastArchivedWal = null;
+    const archiveDeadline = Date.now() + 30_000;
+    while (Date.now() < archiveDeadline) {
+      const statRes = await primaryAdminPool.query(
+        'SELECT last_archived_wal FROM pg_stat_archiver'
+      );
+      lastArchivedWal = statRes.rows[0]?.last_archived_wal ?? null;
+
+      const checkOut = runDocker(
+        [
+          'exec',
+          '-u',
+          'postgres',
+          primaryName,
+          'sh',
+          '-c',
+          `test -f /wal_archive/${restorePointWalFile} && test -f "$PGDATA/pg_wal/archive_status/${restorePointWalFile}.done"`,
+        ],
+        { allowFail: true }
+      );
+      if (checkOut.status === 0) {
+        restorePointArchived = true;
+        break;
+      }
       await sleep(250);
     }
-    if (walCount < 2) {
-      throw new Error(`Expected >= 2 archived WAL segments, found ${walCount}`);
+    if (!restorePointArchived) {
+      throw new Error(
+        `Timed out waiting for restore-point WAL segment ${restorePointWalFile} (LSN ${restorePointLsn}) to finish archiving (last_archived_wal=${lastArchivedWal})`
+      );
     }
-    console.log(`[drill-pg-pitr] Archived ${walCount} WAL segments. Base backup=${baseBackupBytes} bytes.`);
+
+    const lsOut = runDocker([
+      'exec',
+      '-u',
+      'postgres',
+      primaryName,
+      'sh',
+      '-c',
+      "ls -1 /wal_archive | grep -Ec '^[0-9A-F]{24}$' || true",
+    ]);
+    const walCount = Number.parseInt(lsOut.stdout.trim(), 10) || 0;
+    console.log(
+      `[drill-pg-pitr] Confirmed restore-point WAL ${restorePointWalFile} archived (total WAL segments=${walCount}, last_archived_wal=${lastArchivedWal}). Base backup=${baseBackupBytes} bytes.`
+    );
 
     // 7. Start RTO timer & restore from base backup + archived WAL to named restore point
     console.log(`[drill-pg-pitr] Restoring PostgreSQL 18 to restore point '${RESTORE_POINT_NAME}'...`);
