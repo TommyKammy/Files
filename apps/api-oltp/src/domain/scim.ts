@@ -409,13 +409,13 @@ function applyUserPatchPathValue(
         updates.familyName = normalizeNamePart(value.familyName);
       }
       if (typeof value.formatted === 'string' && value.formatted.trim()) {
-        updates.displayName = updates.displayName ?? value.formatted.trim();
+        updates.displayName = value.formatted.trim();
       }
     }
     return;
   }
   if (lowerPath === 'name.formatted' && op !== 'remove' && typeof value === 'string' && value.trim()) {
-    updates.displayName = updates.displayName ?? value.trim();
+    updates.displayName = value.trim();
     return;
   }
   if (lowerPath === 'name.givenname') {
@@ -442,6 +442,10 @@ export function parseScimUserPatch(raw: unknown): ScimUserPatchUpdates {
       continue;
     }
     if (isRecord(item.value)) {
+      const hasDisplayNameInOp =
+        op !== 'remove' &&
+        typeof item.value.displayName === 'string' &&
+        item.value.displayName.trim().length > 0;
       for (const [key, val] of Object.entries(item.value)) {
         if (key === SCIM_ENTERPRISE_USER_SCHEMA && isRecord(val)) {
           if ('department' in val) {
@@ -461,12 +465,14 @@ export function parseScimUserPatch(raw: unknown): ScimUserPatchUpdates {
           if ('familyName' in val) {
             updates.familyName = normalizeNamePart(val.familyName);
           }
-          if (typeof val.formatted === 'string' && val.formatted.trim()) {
-            updates.displayName = updates.displayName ?? val.formatted.trim();
-          } else {
-            const combined = extractDisplayNameFromParts(val);
-            if (combined && !('displayName' in item.value)) {
-              updates.displayName = updates.displayName ?? combined;
+          if (!hasDisplayNameInOp) {
+            if (typeof val.formatted === 'string' && val.formatted.trim()) {
+              updates.displayName = val.formatted.trim();
+            } else {
+              const combined = extractDisplayNameFromParts(val);
+              if (combined) {
+                updates.displayName = combined;
+              }
             }
           }
           continue;

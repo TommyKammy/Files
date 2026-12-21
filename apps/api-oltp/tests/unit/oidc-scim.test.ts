@@ -403,6 +403,40 @@ describe('OIDC / SCIM domain & security guards', () => {
       })
     ).toEqual({ givenName: null, familyName: null });
 
+    // Sequential name replacements apply in operation order (later op overwrites earlier formatted/displayName)
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          { op: 'replace', value: { name: { formatted: 'First Name', givenName: 'First' } } },
+          { op: 'replace', value: { name: { formatted: 'Final Name', givenName: 'Final' } } },
+        ],
+      })
+    ).toEqual({ givenName: 'Final', displayName: 'Final Name' });
+
+    // Same-operation displayName takes precedence over name.formatted regardless of key order
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          {
+            op: 'replace',
+            value: {
+              name: { formatted: 'Name Formatted', givenName: 'G' },
+              displayName: 'Explicit Display',
+            },
+          },
+        ],
+      })
+    ).toEqual({ givenName: 'G', displayName: 'Explicit Display' });
+
+    expect(
+      parseScimUserPatch({
+        Operations: [
+          { op: 'replace', path: 'name.formatted', value: 'First Formatted' },
+          { op: 'replace', path: 'name.formatted', value: 'Final Formatted' },
+        ],
+      })
+    ).toEqual({ displayName: 'Final Formatted' });
+
     const group = normalizeScimGroupPayload({
       externalId: 'grp-ext-1',
       displayName: 'Engineering',
