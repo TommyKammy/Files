@@ -65,7 +65,12 @@ export function sanitizeFilesNoteMediaUrl(
   if (!match) {
     return null;
   }
-  const matchedFileId = decodeURIComponent(match[1] ?? '');
+  let matchedFileId = '';
+  try {
+    matchedFileId = decodeURIComponent(match[1] ?? '');
+  } catch {
+    return null;
+  }
   if (matchedFileId !== boundFileId) {
     return null;
   }

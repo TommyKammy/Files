@@ -37,18 +37,54 @@ async function uploadThroughFileChooser(
 function attachErrorCollectors(page: Page): {
   pageErrors: string[];
   serverErrors: string[];
+  getCspViolations: () => Promise<string[]>;
 } {
   const pageErrors: string[] = [];
   const serverErrors: string[] = [];
+  void page.addInitScript(() => {
+    const key = '__e2eCspViolations';
+    const win = window as unknown as Record<string, string[]>;
+    if (!Array.isArray(win[key])) win[key] = [];
+    document.addEventListener('securitypolicyviolation', (event) => {
+      win[key].push(`${event.violatedDirective}:${event.blockedURI || 'inline'}`);
+    });
+  });
   page.on('pageerror', (err) => {
     pageErrors.push(err.message);
   });
   page.on('response', (res) => {
-    if (res.status() >= 500 && !res.url().includes('/api/sync/ws-ticket')) {
+    if (
+      res.status() >= 500 &&
+      !(res.status() === 501 && res.url().includes('/api/sync/ws-ticket'))
+    ) {
       serverErrors.push(`${res.status()} ${res.url()}`);
     }
   });
-  return { pageErrors, serverErrors };
+  return {
+    pageErrors,
+    serverErrors,
+    getCspViolations: async () =>
+      page.evaluate(() => {
+        const win = window as unknown as Record<string, string[] | undefined>;
+        return win.__e2eCspViolations ?? [];
+      }),
+  };
+}
+
+async function expectClientCachesPurged(page: Page): Promise<void> {
+  await expect
+    .poll(async () =>
+      page.evaluate(async () => {
+        const hint = window.sessionStorage.getItem('files_sync_scope_v1');
+        let syncDbCount = 0;
+        if (typeof window.indexedDB?.databases === 'function') {
+          const dbs = await window.indexedDB.databases();
+          syncDbCount = dbs.filter((d) => d.name?.startsWith('files_sync_ws_v1:')).length;
+        }
+        return { hint, syncDbCount };
+      })
+    )
+    .toEqual({ hint: null, syncDbCount: 0 });
 }
 
 test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
@@ -85,6 +121,7 @@ test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
 
     expect(errors.pageErrors).toEqual([]);
     expect(errors.serverErrors).toEqual([]);
+    expect(await errors.getCspViolations()).toEqual([]);
   });
 
   test('開発ログイン → フォルダ作成・永続化 → 日本語ファイルアップロード・ダウンロード・検索', async ({
@@ -111,8 +148,13 @@ test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
     await expect(dialog).toBeVisible();
     await dialog.locator('#workspace-modal-name').fill(folderName);
     await dialog.locator('#workspace-modal-classification').selectOption('internal');
+    const createFolderResPromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/folders'
+    );
     await dialog.getByRole('button', { name: '保存', exact: true }).click();
     await expect(dialog).toBeHidden();
+    const createFolderRes = await createFolderResPromise;
+    expect(createFolderRes.status()).toBe(201);
 
     // 2. Reload to confirm PostgreSQL persistence (not optimistic state)
     await page.reload();
@@ -165,6 +207,7 @@ test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
 
     expect(errors.pageErrors).toEqual([]);
     expect(errors.serverErrors).toEqual([]);
+    expect(await errors.getCspViolations()).toEqual([]);
   });
 
   test('Closure Table ACL 境界（member は機密ルート不可視）と SCIM 即時サスペンド + ログアウト', async ({
@@ -255,6 +298,7 @@ test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
     await expect(
       scimPage.getByRole('heading', { name: 'Files ワークスペースへサインイン' })
     ).toBeVisible();
+    await expectClientCachesPurged(scimPage);
     await scimCtx.close();
 
     // 3. Explicit logout clears admin session
@@ -267,6 +311,7 @@ test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
     await expect(
       adminPage.getByRole('heading', { name: 'Files ワークスペースへサインイン' })
     ).toBeVisible();
+    await expectClientCachesPurged(adminPage);
     await adminCtx.close();
   });
 });

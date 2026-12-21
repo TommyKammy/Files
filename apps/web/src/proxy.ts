@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 const isDev = process.env.NODE_ENV === 'development';
+const allowHttpOrigin = process.env.E2E_ALLOW_HTTP_ORIGIN === '1';
 const enforceNonce = process.env.CSP_NONCE_MODE !== 'report';
 
 // Authenticated app routes get a per-request nonce. Public/static routes keep
@@ -68,7 +69,7 @@ function buildCsp(nonce: string | null) {
     "base-uri 'self'",
     "frame-ancestors 'none'",
     "manifest-src 'self'",
-    ...(isDev ? [] : ['upgrade-insecure-requests']),
+    ...(isDev || allowHttpOrigin ? [] : ['upgrade-insecure-requests']),
     'report-uri /api/csp-report',
   ].join('; ');
 }

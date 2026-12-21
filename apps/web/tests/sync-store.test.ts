@@ -229,6 +229,8 @@ test('WorkspaceSyncStore hydrates via SWR scope hint, catches up deltas, and pur
     },
   ];
 
+  let bootstrapSeq = 12;
+  let bootstrapRoots = [rootFolder];
   const store = new WorkspaceSyncStore({
     persistence,
     now: () => nowMs,
@@ -254,9 +256,9 @@ test('WorkspaceSyncStore hydrates via SWR scope hint, catches up deltas, and pur
     fetchBootstrap: async (): Promise<BootstrapResponse> => ({
       user: userA,
       policy: makePolicy('tenant-1'),
-      currentSeq: 12,
+      currentSeq: bootstrapSeq,
       purgedBeforeSeq: 0,
-      rootFolders: [rootFolder],
+      rootFolders: bootstrapRoots,
       pinnedFolders: [],
     }),
     fetchDelta: async () => {
@@ -295,9 +297,12 @@ test('WorkspaceSyncStore hydrates via SWR scope hint, catches up deltas, and pur
   assert.equal(store.hasCachedDirectory('grand-1'), false);
   assert.match(store.getSnapshot().activeDirectoryNotice ?? '', /アクセス権限/);
 
-  // 3. `resetRequired: true` invalidates working-set directories cleanly
+  // 3. `resetRequired: true` performs a full reset (clearing root/pinned cache) and rebootstraps cleanly
   await store.ensureDirectoryLoaded(null, { force: true }).catch(() => undefined);
   assert.equal(store.getDirectoryView(null).existsInCache, true);
+  const freshRoot = makeFolder('root-fresh', { name: 'Fresh Root' });
+  bootstrapSeq = 99;
+  bootstrapRoots = [freshRoot];
   deltaResponses.push({
     currentSeq: 99,
     nextSeq: 99,
@@ -309,7 +314,10 @@ test('WorkspaceSyncStore hydrates via SWR scope hint, catches up deltas, and pur
   store.setActiveFolder('missing-folder');
   await store.syncDelta();
   assert.equal(store.getSnapshot().syncSeq, 99);
-  assert.equal(store.getDirectoryView(null).isStale, true);
+  assert.deepEqual(
+    store.getDirectoryView(null).folders.map((f) => f.id),
+    ['root-fresh']
+  );
 
   // 4. `user.suspended` delta purges scoped cache completely
   deltaResponses.push({
@@ -1479,4 +1487,160 @@ test('[4990603462] emits permission.revoke when bootstrap detects authzEpoch cha
     seq: 30,
   });
   assert.equal(store.getSnapshot().authzEpoch, '3:3');
+});
+
+test('H-13: purgeCurrentScope skips saveOutbox during clearAll and fences delayed persist timers', async () => {
+  const userA = makeUser({ id: 'user-purge', tenantId: 'tenant-1' });
+  const root = makeFolder('root-purge');
+  let saveOutboxCalls = 0;
+  let saveSnapshotCalls = 0;
+  const persistence = new MemorySyncPersistence();
+  const baseSaveSnapshot = persistence.saveSnapshot.bind(persistence);
+  persistence.saveSnapshot = async (tenantId, userId, snapshot) => {
+    saveSnapshotCalls += 1;
+    await baseSaveSnapshot(tenantId, userId, snapshot);
+  };
+  const persistenceWithOutbox = Object.assign(persistence, {
+    saveOutbox: async () => {
+      saveOutboxCalls += 1;
+    },
+    loadOutbox: async () => [],
+  });
+
+  const store = new WorkspaceSyncStore({
+    persistence: persistenceWithOutbox,
+    fetchBootstrap: async (): Promise<BootstrapResponse> => ({
+      user: userA,
+      policy: makePolicy('tenant-1'),
+      rootFolders: [root],
+      pinnedFolders: [],
+      currentSeq: 5,
+      purgedBeforeSeq: 0,
+      authzEpoch: '1:1',
+    }),
+    fetchDelta: async (): Promise<SyncDeltaResponse> => ({
+      resetRequired: false,
+      currentSeq: 5,
+      purgedBeforeSeq: 0,
+      nextSeq: 5,
+      hasMore: false,
+      changes: [],
+      authzEpoch: '1:1',
+    }),
+    fetchFolderChildren: async (folderId): Promise<FolderChildrenResponse> => ({
+      folder: makeFolder(folderId),
+      effectiveRole: 'editor',
+      accessMode: 'full',
+      folders: [],
+      files: [],
+      breadcrumbs: [],
+      nextCursor: null,
+    }),
+    fetchRootFolders: async () => ({ folders: [root], nextCursor: null }),
+    enableRealtime: false,
+  });
+
+  await store.bootstrap();
+  store.upsertFolderInCache(makeFolder('pending-folder', { parent_id: 'root-purge' }));
+  // Reset counters right before purge to isolate purge side-effects
+  saveOutboxCalls = 0;
+  saveSnapshotCalls = 0;
+
+  await store.purgeCurrentScope();
+  // Wait longer than the 120ms persist debounce window
+  await new Promise((resolve) => setTimeout(resolve, 160));
+
+  assert.equal(store.getSnapshot().authStatus, 'unauthenticated');
+  assert.equal(saveOutboxCalls, 0);
+  assert.equal(saveSnapshotCalls, 0);
+  assert.equal(persistence.scopes.size, 0);
+});
+
+test('H-13: bootstrap identity switch clears outbox/undo and aborts if purged mid-purgeScope', async () => {
+  const userA = makeUser({ id: 'user-a', tenantId: 'tenant-1', email: 'a@example.test' });
+  const userB = makeUser({ id: 'user-b', tenantId: 'tenant-1', email: 'b@example.test' });
+  const rootA = makeFolder('root-a');
+  const rootB = makeFolder('root-b');
+  let resolvePurge!: () => void;
+  let notifyPurgeEntered!: () => void;
+  const purgeEntered = new Promise<void>((resolve) => {
+    notifyPurgeEntered = resolve;
+  });
+  let blockNextPurge = false;
+  let bootstrapCalls = 0;
+  const persistence = new MemorySyncPersistence();
+  const basePurge = persistence.purgeScope.bind(persistence);
+  persistence.purgeScope = async (tenantId, userId) => {
+    if (blockNextPurge) {
+      blockNextPurge = false;
+      notifyPurgeEntered();
+      await new Promise<void>((resolve) => {
+        resolvePurge = resolve;
+      });
+    }
+    await basePurge(tenantId, userId);
+  };
+
+  const store = new WorkspaceSyncStore({
+    persistence,
+    fetchBootstrap: async (): Promise<BootstrapResponse> => {
+      bootstrapCalls += 1;
+      const u = bootstrapCalls === 1 ? userA : userB;
+      return {
+        user: u,
+        policy: makePolicy('tenant-1'),
+        rootFolders: bootstrapCalls === 1 ? [rootA] : [rootB],
+        pinnedFolders: [],
+        currentSeq: bootstrapCalls,
+        purgedBeforeSeq: 0,
+        authzEpoch: '1:1',
+      };
+    },
+    fetchDelta: async (): Promise<SyncDeltaResponse> => ({
+      resetRequired: false,
+      currentSeq: 1,
+      purgedBeforeSeq: 0,
+      nextSeq: 1,
+      hasMore: false,
+      changes: [],
+      authzEpoch: '1:1',
+    }),
+    fetchFolderChildren: async (folderId): Promise<FolderChildrenResponse> => ({
+      folder: makeFolder(folderId),
+      effectiveRole: 'editor',
+      accessMode: 'full',
+      folders: [],
+      files: [],
+      breadcrumbs: [],
+      nextCursor: null,
+    }),
+    fetchRootFolders: async () => ({ folders: [], nextCursor: null }),
+    updateFolderFn: async (folderId, patch) => ({
+      folder: makeFolder(folderId, { name: patch.name ?? rootA.name }),
+    }),
+    outboxCoalesceMs: 5000,
+    enableRealtime: false,
+  });
+
+  await store.bootstrap();
+  const renameRes = store.optimisticRenameFolder(rootA, 'Renamed A');
+  assert.equal(renameRes.ok, true);
+  assert.equal(store.getSnapshot().canUndo, true);
+  assert.equal(store.getSnapshot().pendingMutationCount, 1);
+
+  blockNextPurge = true;
+  const switchBoot = store.bootstrap({ force: true });
+  await purgeEntered;
+  assert.equal(store.getSnapshot().canUndo, false);
+  assert.equal(store.getSnapshot().pendingMutationCount, 0);
+
+  // Trigger a concurrent session purge while purgeScope is awaiting
+  await store.purgeCurrentScope();
+  resolvePurge();
+  const switchedResult = await switchBoot;
+
+  assert.equal(switchedResult, null);
+  assert.equal(store.getSnapshot().authStatus, 'unauthenticated');
+  assert.equal(store.getSnapshot().user, null);
+  assert.equal(store.getDirectoryView(null).folders.length, 0);
 });

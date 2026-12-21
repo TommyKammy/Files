@@ -67,7 +67,10 @@ export default defineConfig({
     },
     {
       name: 'e2e-oltp-web',
-      command: `pnpm --filter @files/web exec next dev --port ${webPort}`,
+      command:
+        process.env.E2E_OLTP_USE_PROD_BUILD === '1'
+          ? `pnpm --filter @files/web exec next start --port ${webPort}`
+          : `pnpm --filter @files/web exec next dev --port ${webPort}`,
       url: webOrigin,
       timeout: 180_000,
       reuseExistingServer: false,
@@ -76,6 +79,9 @@ export default defineConfig({
         NEXT_DIST_DIR: '.next-e2e-oltp',
         LOCAL_API_ORIGIN: apiOrigin,
         NEXT_TELEMETRY_DISABLED: '1',
+        ...(process.env.E2E_OLTP_USE_PROD_BUILD === '1'
+          ? { E2E_ALLOW_HTTP_ORIGIN: '1' }
+          : {}),
       }),
     },
   ],

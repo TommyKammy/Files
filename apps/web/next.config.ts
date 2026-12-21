@@ -1,6 +1,26 @@
 import type { NextConfig } from 'next';
 
 const isDev = process.env.NODE_ENV === 'development';
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function resolveLocalApiOrigin(): string | null {
+  const raw = process.env.LOCAL_API_ORIGIN?.trim();
+  if (!raw) {
+    return isDev ? 'http://127.0.0.1:8787' : null;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!isDev && !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
 
 // CSP is generated per request in proxy.ts so authenticated app routes can
 // use nonces. These headers are static and remain safe for every response.
@@ -40,11 +60,10 @@ const nextConfig: NextConfig = {
     ];
   },
   async rewrites() {
-    if (process.env.NODE_ENV !== 'development') {
+    const apiOrigin = resolveLocalApiOrigin();
+    if (!apiOrigin) {
       return [];
     }
-
-    const apiOrigin = process.env.LOCAL_API_ORIGIN ?? 'http://127.0.0.1:8787';
 
     return [
       {

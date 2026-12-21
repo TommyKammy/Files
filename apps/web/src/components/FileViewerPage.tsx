@@ -1,13 +1,17 @@
 'use client';
 
 import { AlertTriangle, ArrowLeft, Download, Loader2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { ClassificationBadge } from '@/components/ClassificationBadge';
 import { NobitaNoteEditor } from '@/components/NobitaNoteEditor';
 import { SecurePreviewContent } from '@/components/SecurePreviewContent';
 import { WopiEditorFrame } from '@/components/WopiEditorFrame';
-import { getFileViewerInfo } from '@/lib/files-api';
+import {
+  ApiClientError,
+  getFileViewerInfo,
+  registerAuthPurgeHook,
+} from '@/lib/files-api';
 import { formatBytes } from '@/lib/formatters';
 import { isNobitaNoteFile } from '@/lib/nobita';
 import { useSecurePreview } from '@/lib/use-secure-preview';
@@ -20,6 +24,10 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
   const [info, setInfo] = useState<FileViewerInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const loadGenRef = useRef(0);
+  const recheckInFlightRef = useRef(false);
+  const infoRef = useRef<FileViewerInfo | null>(null);
+  infoRef.current = info;
 
   const closeViewer = useCallback(() => {
     const target = info?.file.folder_id
@@ -32,17 +40,31 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
   }, [info?.file.folder_id, router]);
 
   useEffect(() => {
+    return registerAuthPurgeHook(() => {
+      loadGenRef.current += 1;
+      setInfo(null);
+      setLoading(false);
+      setError('セッションが失効しました。再ログインしてください。');
+      if (typeof document !== 'undefined') {
+        document.title = 'Files';
+      }
+    });
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
+    const gen = ++loadGenRef.current;
     setLoading(true);
     setError(null);
     getFileViewerInfo(fileId)
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || gen !== loadGenRef.current) return;
         setInfo(res);
         document.title = `${res.file.name} — Files`;
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || gen !== loadGenRef.current) return;
+        setInfo(null);
         setError(
           err instanceof Error
             ? err.message
@@ -50,12 +72,77 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
         );
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && gen === loadGenRef.current) setLoading(false);
       });
     return () => {
       cancelled = true;
     };
   }, [fileId]);
+
+  // Passive re-check on tab focus/visibility so revoked access clears viewer metadata.
+  useEffect(() => {
+    if (!info) return;
+    let cancelled = false;
+    const recheck = () => {
+      if (
+        cancelled ||
+        !infoRef.current ||
+        recheckInFlightRef.current ||
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      const gen = loadGenRef.current;
+      recheckInFlightRef.current = true;
+      getFileViewerInfo(fileId)
+        .then((res) => {
+          if (cancelled || gen !== loadGenRef.current) return;
+          if (!canAccess({ capabilities: res.capabilities, effectiveRole: res.effectiveRole }, 'item.preview')) {
+            setInfo(null);
+            setError('このファイルを開く権限が失効しました。');
+            document.title = 'Files';
+            return;
+          }
+          const current = infoRef.current;
+          const nextCaps = [...(res.capabilities ?? [])].sort().join(',');
+          const curCaps = current ? [...(current.capabilities ?? [])].sort().join(',') : '';
+          const accessChanged =
+            !current ||
+            current.effectiveRole !== res.effectiveRole ||
+            current.canDownload !== res.canDownload ||
+            current.file.classification !== res.file.classification ||
+            curCaps !== nextCaps;
+          if (!isNobitaNoteFile(res.file) || accessChanged) {
+            setInfo(res);
+          }
+        })
+        .catch((err) => {
+          if (cancelled || gen !== loadGenRef.current) return;
+          if (
+            err instanceof ApiClientError &&
+            (err.status === 401 || err.status === 403 || err.status === 404)
+          ) {
+            setInfo(null);
+            setError(
+              err.status === 404
+                ? 'このファイルは削除または移動されました。'
+                : 'このファイルを開く権限が失効しました。'
+            );
+            document.title = 'Files';
+          }
+        })
+        .finally(() => {
+          recheckInFlightRef.current = false;
+        });
+    };
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [fileId, info]);
 
   if (loading) {
     return (
@@ -126,8 +213,10 @@ export function FileViewerPage({ fileId }: { fileId: string }) {
   };
 
   if (isNobitaNoteFile(info.file)) {
+    const noteAccessKey = `${info.file.id}:${info.effectiveRole}:${info.canDownload ? 1 : 0}:${info.file.classification}:${[...(info.capabilities ?? [])].sort().join(',')}`;
     return (
       <NobitaNoteEditor
+        key={noteAccessKey}
         fileId={info.file.id}
         fileInfo={info}
         onClose={closeViewer}

@@ -97,10 +97,12 @@ export async function hydrateScopeFromHint(
   if (ctx.state.hydratePromise) return ctx.state.hydratePromise;
 
   ctx.state.hydratePromise = (async () => {
+    const hydrateGen = ctx.state.cacheGeneration;
     const snapshot = await ctx.fns.persistence.loadScope(hint.tenantId, hint.userId);
     if (!snapshot) return false;
 
     // Guard against race if session was revoked or changed while IDB opened
+    if (ctx.state.cacheGeneration !== hydrateGen) return false;
     if (ctx.state.authStatus === 'unauthenticated') return false;
     if (ctx.state.sessionError) return false;
     if (
@@ -153,8 +155,21 @@ export async function adoptAuthenticatedUserSession(
     (previous.id !== nextUser.id || previous.tenantId !== nextUser.tenantId)
   ) {
     ctx.stopRealtime();
-    await ctx.fns.persistence.purgeScope(previous.tenantId, previous.id);
+    if (ctx.state.persistTimer) {
+      clearTimeout(ctx.state.persistTimer);
+      ctx.state.persistTimer = null;
+    }
     ctx.resetMemoryOnly();
+    ctx.outbox.clearAll();
+    ctx.clearToastsAndUndo();
+    ctx.collections.idAliasMap.clear();
+    ctx.state.outboxLoadedScopeKey = null;
+    ctx.emit();
+    const resetGen = ctx.state.cacheGeneration;
+    await ctx.fns.persistence.purgeScope(previous.tenantId, previous.id);
+    if (ctx.state.cacheGeneration !== resetGen) {
+      return;
+    }
   }
   ctx.state.user = nextUser;
   ctx.state.authStatus = 'authenticated';
@@ -173,17 +188,17 @@ export async function purgeCurrentScopeSession(
     ctx.state.persistTimer = null;
   }
 
-  ctx.outbox.clearAll();
-  ctx.clearToastsAndUndo();
-  ctx.collections.idAliasMap.clear();
-  ctx.state.outboxLoadedScopeKey = null;
-
   const curUser = ctx.state.user;
   const hint = ctx.fns.readHintFn();
   ctx.resetMemoryOnly();
   ctx.state.authStatus = 'unauthenticated';
   ctx.state.bootstrapDone = true;
   ctx.fns.writeHintFn(null);
+
+  ctx.outbox.clearAll();
+  ctx.clearToastsAndUndo();
+  ctx.collections.idAliasMap.clear();
+  ctx.state.outboxLoadedScopeKey = null;
   ctx.emit();
 
   const tasks: Array<Promise<void>> = [ctx.fns.persistence.purgeAllScopes()];

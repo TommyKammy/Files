@@ -98,6 +98,9 @@ export interface SyncStoreContextHost {
   purgeCurrentScope: () => Promise<void>;
   reportSessionError: (err: unknown) => void;
   reportSessionRevocation: (event: RealtimeSecurityRevocationEvent) => void;
+  stopRealtime: () => void;
+  clearToastsAndUndo: () => void;
+  clearIdentityState: () => void;
   startRealtime: () => void;
   syncDelta: () => Promise<void>;
   ensureDirectoryLoaded: (
@@ -330,6 +333,9 @@ export function buildDirectorySyncContext(
     emitSecurityRevocation: host.emitSecurityRevocation,
     purgeCurrentScope: host.purgeCurrentScope,
     reportSessionError: host.reportSessionError,
+    stopRealtime: host.stopRealtime,
+    clearToastsAndUndo: host.clearToastsAndUndo,
+    clearIdentityState: host.clearIdentityState,
     startRealtime: host.startRealtime,
     syncDelta: host.syncDelta,
     ensureDirectoryLoaded: host.ensureDirectoryLoaded,
@@ -600,6 +606,9 @@ export function buildPersistenceContext(
     persistence: host.fns.persistence,
     maxDirectories: host.fns.maxDirectories,
     now: host.fns.now,
+    get authStatus() {
+      return host.state.authStatus;
+    },
     get user() {
       return host.state.user;
     },

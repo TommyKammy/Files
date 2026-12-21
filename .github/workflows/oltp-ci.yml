@@ -83,3 +83,70 @@ jobs:
           pnpm --filter @files/api exec vitest run tests/comments-and-activity.test.ts tests/nobita-notes.test.ts tests/create-office-file.test.ts
           pnpm --filter @files/web typecheck
           pnpm --filter @files/web test
+
+  oltp-web-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: files_migrator
+          POSTGRES_PASSWORD: ci_migrator_password
+          POSTGRES_DB: files_oltp_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U files_migrator -d files_oltp_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck E2E suite
+        run: pnpm test:e2e:typecheck
+
+      - name: Build @files/api-oltp
+        run: pnpm --filter @files/api-oltp build
+
+      - name: Build @files/web (default production build)
+        run: pnpm --filter @files/web build
+
+      - name: Build @files/web for OLTP E2E (production build + loopback rewrites)
+        env:
+          NEXT_DIST_DIR: ".next-e2e-oltp"
+          LOCAL_API_ORIGIN: "http://127.0.0.1:18791"
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: pnpm --filter @files/web exec next build
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run OLTP Chromium E2E against production build & strict nonce CSP
+        env:
+          OLTP_PG_ADMIN_URL: postgres://files_migrator:ci_migrator_password@127.0.0.1:5432/files_oltp_e2e
+          E2E_OLTP_USE_PROD_BUILD: "1"
+          E2E_ALLOW_HTTP_ORIGIN: "1"
+        run: pnpm test:e2e:oltp
+
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-oltp
+          path: |
+            playwright-report-oltp
+            test-results-oltp
+          retention-days: 7

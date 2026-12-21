@@ -2,7 +2,7 @@
 
 import { ArrowLeft, Loader2, ShieldAlert } from 'lucide-react';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AppShellRail } from '@/components/AppShellRail';
 import { AdminGovernanceApprovalsSection } from '@/components/admin/AdminGovernanceApprovalsSection';
 import {
@@ -16,6 +16,9 @@ export function AdminGovernancePageClient() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [accessRevoked, setAccessRevoked] = useState(false);
+  const recheckInFlightRef = useRef(false);
+  const userRef = useRef<AuthUser | null>(null);
+  userRef.current = user;
 
   useEffect(() => {
     return registerAuthPurgeHook(() => {
@@ -45,6 +48,65 @@ export function AdminGovernancePageClient() {
       cancelled = true;
     };
   }, []);
+
+  // Re-verify session and admin role passively when tab regains focus/visibility.
+  useEffect(() => {
+    if (!user) return;
+    let cancelled = false;
+    const recheck = () => {
+      if (
+        cancelled ||
+        !userRef.current ||
+        recheckInFlightRef.current ||
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      recheckInFlightRef.current = true;
+      fetchCurrentUser()
+        .then((res) => {
+          if (cancelled) return;
+          const next = res.user;
+          if (
+            next.userType === 'guest' ||
+            (next.role !== 'sys_admin' && next.role !== 'sec_admin')
+          ) {
+            setUser(next);
+            setAccessRevoked(true);
+            return;
+          }
+          setAccessRevoked(false);
+          setUser((prev) =>
+            prev &&
+            prev.id === next.id &&
+            prev.tenantId === next.tenantId &&
+            prev.role === next.role &&
+            prev.userType === next.userType
+              ? prev
+              : next
+          );
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          if (err instanceof ApiClientError && err.status === 401) {
+            setUser(null);
+            setAccessRevoked(false);
+          } else if (err instanceof ApiClientError && err.status === 403) {
+            setAccessRevoked(true);
+          }
+        })
+        .finally(() => {
+          recheckInFlightRef.current = false;
+        });
+    };
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [user]);
 
   if (!authChecked) {
     return (
