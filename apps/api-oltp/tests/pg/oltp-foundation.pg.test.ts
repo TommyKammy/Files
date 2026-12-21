@@ -26,6 +26,7 @@ import {
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
   resolveTargetAccess,
+  StaleCursorError,
   type OltpAuthUser,
 } from '../../src/repositories/authorization-repository.js';
 import {
@@ -80,6 +81,7 @@ describe.skipIf(!ADMIN_URL)(
           '0009_ai_governance',
           '0010_oidc_scim_sessions',
           '0011_scale_indexes',
+          '0012_trgm_search_definer',
         ]);
       }
 
@@ -2490,6 +2492,253 @@ describe.skipIf(!ADMIN_URL)(
         expect(filesWithout.totalCount).toBeNull();
         expect(filesWithout.items).toEqual(filesWith.items);
         expect(filesWithout.nextCursor).toBe(filesWith.nextCursor);
+      });
+    });
+
+    it('0012_trgm_search_definer: enforces fail-closed tenant-pinned trigram search, column-level least privilege, literal escape equivalence, and stale-cursor 409', async () => {
+      const idxRes = await adminPool.query<{ indexname: string }>(
+        `SELECT indexname
+           FROM pg_indexes
+          WHERE schemaname = 'public'
+            AND indexname = ANY($1::text[])
+          ORDER BY indexname`,
+        [['idx_files_tenant_name_trgm', 'idx_folders_tenant_name_trgm']]
+      );
+      expect(idxRes.rows.map((r) => r.indexname)).toEqual([
+        'idx_files_tenant_name_trgm',
+        'idx_folders_tenant_name_trgm',
+      ]);
+
+      const rlsCountRes = await adminPool.query<{ total: number }>(
+        `SELECT COUNT(*)::int AS total
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind = 'r'
+            AND c.relrowsecurity = true
+            AND c.relforcerowsecurity = true`
+      );
+      expect(rlsCountRes.rows[0]?.total).toBe(36);
+
+      const ownerRes = await adminPool.query<{
+        rolcanlogin: boolean;
+        rolsuper: boolean;
+        rolbypassrls: boolean;
+      }>(
+        `SELECT rolcanlogin, rolsuper, rolbypassrls
+           FROM pg_roles
+          WHERE rolname = 'files_search_index_owner'`
+      );
+      expect(ownerRes.rows[0]).toEqual({
+        rolcanlogin: false,
+        rolsuper: false,
+        rolbypassrls: true,
+      });
+
+      const pubPrivRes = await adminPool.query<{
+        file_pub: boolean;
+        folder_pub: boolean;
+      }>(
+        `SELECT
+           has_function_privilege('public', 'public.search_tenant_file_ids_trgm(text,integer)', 'EXECUTE') AS file_pub,
+           has_function_privilege('public', 'public.search_tenant_folder_ids_trgm(text,integer)', 'EXECUTE') AS folder_pub`
+      );
+      expect(pubPrivRes.rows[0]).toEqual({ file_pub: false, folder_pub: false });
+
+      // Fail-closed: calling without `app.tenant_id` MUST return 0 rows.
+      const unsetRes = await appDbHandle.pool.query<{ file_id: string }>(
+        `SELECT file_id FROM public.search_tenant_file_ids_trgm('shared-secret-roadmap', 100)`
+      );
+      expect(unsetRes.rows).toEqual([]);
+
+      const suffix = crypto.randomUUID().slice(0, 8);
+      const tenantA = `t-0012-a-${suffix}`;
+      const tenantB = `t-0012-b-${suffix}`;
+      const userA = `u-0012-a-${suffix}`;
+      const userB = `u-0012-b-${suffix}`;
+      const folderA = `fld-0012-a-${suffix}`;
+      const folderB = `fld-0012-b-${suffix}`;
+      const fileA = `f-0012-a-${suffix}`;
+      const fileB = `f-0012-b-${suffix}`;
+      const filePct = `f-0012-pct-${suffix}`;
+      const filePctDecoy = `f-0012-decoy-${suffix}`;
+      const fileUnder = `f-0012-und-${suffix}`;
+      const fileUnderDecoy = `f-0012-udec-${suffix}`;
+
+      for (const [tid, uid, fid, targetFileId] of [
+        [tenantA, userA, folderA, fileA],
+        [tenantB, userB, folderB, fileB],
+      ] as const) {
+        await withTenantTransaction(appDbHandle.db, tid, async (tx) => {
+          await tx.insertInto('tenants').values({ id: tid, name: tid, slug: tid }).execute();
+          await tx
+            .insertInto('users')
+            .values({
+              id: uid,
+              tenant_id: tid,
+              email: `${uid}@example.test`,
+              display_name: uid,
+              role: 'member',
+              user_type: 'member',
+              status: 'active',
+            })
+            .execute();
+          await tx
+            .insertInto('folders')
+            .values({
+              id: fid,
+              tenant_id: tid,
+              parent_id: null,
+              name: `roadmap-folder-${tid}`,
+              depth: 0,
+              version: '1',
+              classification: 'confidential',
+              created_by: uid,
+            })
+            .execute();
+          await tx
+            .insertInto('folder_closures')
+            .values({ tenant_id: tid, ancestor_id: fid, descendant_id: fid, depth: 0 })
+            .execute();
+          await tx
+            .insertInto('permissions')
+            .values({
+              id: `p-${fid}`,
+              tenant_id: tid,
+              target_type: 'folder',
+              target_id: fid,
+              grantee_type: 'user',
+              grantee_id: uid,
+              role: 'owner',
+              granted_by: uid,
+            })
+            .execute();
+          await tx
+            .insertInto('files')
+            .values({
+              id: targetFileId,
+              tenant_id: tid,
+              folder_id: fid,
+              name: 'shared-secret-roadmap-q4.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '100',
+              upload_state: 'active',
+              classification: 'confidential',
+              version: '1',
+              created_by: uid,
+              updated_by: uid,
+            })
+            .execute();
+        });
+      }
+
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: filePct,
+              tenant_id: tenantA,
+              folder_id: folderA,
+              name: 'report-100%-final.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '100',
+              upload_state: 'active',
+              classification: 'confidential',
+              version: '1',
+              created_by: userA,
+              updated_by: userA,
+            },
+            {
+              id: filePctDecoy,
+              tenant_id: tenantA,
+              folder_id: folderA,
+              name: 'report-100x-final.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '100',
+              upload_state: 'active',
+              classification: 'confidential',
+              version: '1',
+              created_by: userA,
+              updated_by: userA,
+            },
+            {
+              id: fileUnder,
+              tenant_id: tenantA,
+              folder_id: folderA,
+              name: 'spec_v1_final.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '100',
+              upload_state: 'active',
+              classification: 'confidential',
+              version: '1',
+              created_by: userA,
+              updated_by: userA,
+            },
+            {
+              id: fileUnderDecoy,
+              tenant_id: tenantA,
+              folder_id: folderA,
+              name: 'specXv1Xfinal.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '100',
+              upload_state: 'active',
+              classification: 'confidential',
+              version: '1',
+              created_by: userA,
+              updated_by: userA,
+            },
+          ])
+          .execute();
+      });
+
+      const user = { id: userA, tenantId: tenantA, status: 'active' as const };
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        // Cross-tenant isolation: Tenant A sees only fileA (never fileB).
+        const candRes = await sql<{ file_id: string }>`
+          SELECT file_id
+            FROM public.search_tenant_file_ids_trgm('shared-secret-roadmap', 100)
+        `.execute(tx);
+        expect(candRes.rows.map((r) => r.file_id)).toEqual([fileA]);
+
+        // Literal `%` and `_` escaping equivalence.
+        const pctRes = await listAndSearchAuthorizedFiles(tx, user, {
+          query: '100%',
+          limit: 50,
+        });
+        expect(pctRes.items.map((i) => i.id)).toEqual([filePct]);
+
+        const underRes = await listAndSearchAuthorizedFiles(tx, user, {
+          query: 'spec_v1',
+          limit: 50,
+        });
+        expect(underRes.items.map((i) => i.id)).toEqual([fileUnder]);
+
+        // Multi-term search (`['roadmap', 'q4']`).
+        const multiRes = await listAndSearchAuthorizedFiles(tx, user, {
+          queryTerms: ['roadmap', 'q4'],
+          limit: 50,
+        });
+        expect(multiRes.items.map((i) => i.id)).toEqual([fileA]);
+
+        // Stale cursor on a 0-match search must STILL throw `StaleCursorError` (409).
+        await expect(
+          listAndSearchAuthorizedFiles(tx, user, {
+            query: 'no-such-term-xyz',
+            cursor: {
+              sortVal: 'a',
+              id: 'file-0',
+              authzEpoch: '999:999',
+              sortBy: 'name',
+              sortDir: 'asc',
+            },
+          })
+        ).rejects.toThrow(StaleCursorError);
       });
     });
   }

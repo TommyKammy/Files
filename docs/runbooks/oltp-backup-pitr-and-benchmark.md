@@ -113,8 +113,24 @@ pnpm --filter @files/api-oltp drill:pitr --json=pitr-report.json
 **解消済み / 残課題**:
 - **解消済み**: Case 1（`idx_files_keyset_c` + `idx_folders_deleted` により `Sort` 完全消滅、Web BFF p95 `17.57 ms`）、Case 4（`idx_files_classification_keyset_c` により 1M 行 `Seq Scan` 消滅、Web BFF p95 `14.15 ms`）、Case 6（`idx_ai_suggestions_pending_queue` により `EXPLAIN 0.036 ms`）。
 - **残課題（次期改善候補）**:
-  - **Case 5（低選択率 `ILIKE` + `is:confidential` + `ORDER BY ... LIMIT 51`）**: PostgreSQL プランナが `idx_files_name_trgm`（`pg_trgm` GIN）ではなく `idx_files_classification_keyset_c` による `LIMIT 51` 早期終了を過大評価して選択しているため、10 万件の `confidential` 行走査が残り `EXPLAIN 424.82 ms` / `BFF p95 695.62 ms` に留まった。次期 PR で `pg_trgm` を確実に活かすクエリ計画改善（テキスト検索候補の `MATERIALIZED` 抽出・統計見直し）または専用検索インデックス設計を検討する。
+  - **Case 5（低選択率 `ILIKE` + `is:confidential` + `ORDER BY ... LIMIT 51`）**: PostgreSQL プランナが `idx_files_name_trgm`（`pg_trgm` GIN）ではなく `idx_files_classification_keyset_c` による `LIMIT 51` 早期終了を過大評価して選択しているため、10 万件の `confidential` 行走査が残り `EXPLAIN 424.82 ms` / `BFF p95 695.62 ms` に留まった（→ **下記 §3.5 / Migration `0012` で解消済み**）。
   - **Case 7（全件区分集計）**: 1,000 万行級に向けて D1 同様の O(1) `tenant_storage_stats` カウンタ導入を検討。
+
+### 3.5 Migration `0012_trgm_search_definer` 適用後 Case 5 検索 Before/After 実測比較
+
+- **根本原因（PostgreSQL 18.7 実測）**: `texticlike`（`ILIKE`）・`textlike`（`LIKE`）・`ts_match_vq`（`@@`）・`arraycontains`（`@>`）はいずれも `proleakproof = false` であるため、`FORCE ROW LEVEL SECURITY` 下では `NOBYPASSRLS` 実行ロールから `pg_trgm` GIN インデックスへの pushdown がブロックされていた。
+- **解決方式（信頼境界維持）**: 既存の `files_outbox_backlog_owner`（`0004`）・`files_auth_lookup_owner`（`0010`）と同じパターンで、**列単位 `SELECT` のみを持つ最小権限 `NOLOGIN NOSUPERUSER BYPASSRLS` ロール `files_search_index_owner`** を新設し、`app.tenant_id` 固定・3 文字以上必須・`chr(92)` エスケープ・有界 `LIMIT`（上限 10,000）の fail-closed `SECURITY DEFINER` 候補 ID 検索関数（`search_tenant_file_ids_trgm` / `search_tenant_folder_ids_trgm`）＋複合 `btree_gin` + `pg_trgm` インデックス（`(tenant_id, name gin_trgm_ops)`）を導入。外側クエリで `FORCE RLS`・`queryFilter`・Closure Table 8-role ACL をすべて再適用するため `AC-09` 同値性は 100% 維持される（`test:pg:docker` **12 ファイル / 52 テスト PASS**）。
+- **1,000,000 ファイル実測結果（2026-12-21 / `postgres:18-alpine` 18.7 / シード `36.97s` / warmup 5・計測 30）**:
+
+| ケース | PR #34 Baseline p95 | After `0011` p95 | **After `0012` p95 (p50)** | EXPLAIN exec (ms) | 倍率 (Baseline 比) |
+|---|---:|---:|---:|---:|---:|
+| **Case 5a: `roadmap-q4` `ILIKE` (`COUNT+API`)** | 1205.090 ms | 1106.495 ms | **39.683 ms** (30.782) | 441.65 → **12.584** | **30.4x (EXPLAIN 35.1x)** |
+| **Case 5c: `roadmap-q4` `ILIKE` (`BFF no-COUNT`)** | (1205.090 ms) | 695.616 ms | **21.719 ms** (17.760) | 441.65 → **12.584** | **55.5x (`0011` 比 32.0x)** |
+| **Case 5d: Broad search `doc` (`>5K` fallback, BFF)** | n/a | n/a | **73.616 ms** (63.109) | n/a | フォールバック動作確認 |
+| **Case 5e: Zero-match `nonexistent-q9` (short-circuit, BFF)** | n/a | n/a | **2.055 ms** (1.870) | n/a | 短絡 `0` 件即返却 |
+
+- **その他主要ケース維持確認**: Case 1b p95 `18.318 ms`（EXPLAIN `8.899 ms`）、Case 4b p95 `14.584 ms`（EXPLAIN `7.041 ms`）、Case 6 AI Queue p95 `2.080 ms`（EXPLAIN `0.030 ms`, hit `5`）、Case 2 Depth 6 p95 `5.244 ms`（`co_owner`、`FORCE RLS` & 単体/一覧同値性全 `PASS`）。
+- **ロールバック**: `0012_trgm_search_definer.ts` の `down()` は関数 2 個・複合 GIN インデックス 2 個のみを削除し、共有拡張（`pg_trgm`, `btree_gin`）および既存テーブル/`0011` インデックスを保持する。
 
 ---
 

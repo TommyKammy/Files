@@ -18,6 +18,7 @@ import * as migration0008 from './migrations/0008_sync_engine.js';
 import * as migration0009 from './migrations/0009_ai_governance.js';
 import * as migration0010 from './migrations/0010_oidc_scim_sessions.js';
 import * as migration0011 from './migrations/0011_scale_indexes.js';
+import * as migration0012 from './migrations/0012_trgm_search_definer.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -35,6 +36,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0009_ai_governance': migration0009,
       '0010_oidc_scim_sessions': migration0010,
       '0011_scale_indexes': migration0011,
+      '0012_trgm_search_definer': migration0012,
     };
   }
 }
@@ -250,6 +252,37 @@ export async function provisionAppRuntimeRole(
       IF to_regprocedure('public.lookup_tenant_exists(text)') IS NOT NULL THEN
         EXECUTE 'ALTER FUNCTION public.lookup_tenant_exists(TEXT) OWNER TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.lookup_tenant_exists(TEXT) TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+    END
+    $$;
+  `);
+
+  // Provision a minimal NOLOGIN BYPASSRLS owner exclusively for the tenant-pinned
+  // `search_tenant_*_ids_trgm` candidate-ID functions so `ILIKE` substring search can
+  // leverage composite `(tenant_id, name gin_trgm_ops)` GIN indexes under `FORCE RLS`
+  // while exposing only column-level `SELECT` and zero cross-tenant visibility.
+  const searchIndexOwnerIdent = quoteIdent('files_search_index_owner');
+  await adminPool.query(`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'files_search_index_owner') THEN
+        EXECUTE 'CREATE ROLE ${searchIndexOwnerIdent.replace(/'/g, "''")} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS NOREPLICATION';
+      ELSE
+        EXECUTE 'ALTER ROLE ${searchIndexOwnerIdent.replace(/'/g, "''")} WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS NOREPLICATION';
+      END IF;
+      IF to_regclass('public.files') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT (id, tenant_id, name, deleted_at, upload_state) ON TABLE public.files TO ${searchIndexOwnerIdent.replace(/'/g, "''")}';
+      END IF;
+      IF to_regclass('public.folders') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT (id, tenant_id, name, deleted_at) ON TABLE public.folders TO ${searchIndexOwnerIdent.replace(/'/g, "''")}';
+      END IF;
+      IF to_regprocedure('public.search_tenant_file_ids_trgm(text,integer)') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.search_tenant_file_ids_trgm(TEXT, INTEGER) OWNER TO ${searchIndexOwnerIdent.replace(/'/g, "''")}';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.search_tenant_file_ids_trgm(TEXT, INTEGER) TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+      IF to_regprocedure('public.search_tenant_folder_ids_trgm(text,integer)') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.search_tenant_folder_ids_trgm(TEXT, INTEGER) OWNER TO ${searchIndexOwnerIdent.replace(/'/g, "''")}';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.search_tenant_folder_ids_trgm(TEXT, INTEGER) TO ' || ${quoteLiteral(roleIdent)};
       END IF;
     END
     $$;
