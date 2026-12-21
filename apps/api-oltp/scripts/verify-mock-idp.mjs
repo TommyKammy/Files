@@ -87,18 +87,19 @@ function startEphemeralPostgres() {
   };
 }
 
-function startMockIdpContainer({ imageRef, port, apiToken }) {
+function startMockIdpContainer({ imageRef, port, apiToken, useHostNetwork }) {
   const containerName = `files-mockidp-${crypto.randomBytes(4).toString('hex')}`;
   const baseUrl = `http://127.0.0.1:${port}`;
+  const networkArgs = useHostNetwork
+    ? ['--network', 'host', '-e', `MOCKIDP_ADDR=127.0.0.1:${port}`]
+    : ['--add-host=host.docker.internal:host-gateway', '-p', `127.0.0.1:${port}:7070`];
   const res = runDocker([
     'run',
     '-d',
     '--rm',
     '--name',
     containerName,
-    '--add-host=host.docker.internal:host-gateway',
-    '-p',
-    `127.0.0.1:${port}:7070`,
+    ...networkArgs,
     '-e',
     `MOCKIDP_BASE_URL=${baseUrl}`,
     '-e',
@@ -160,7 +161,7 @@ async function startNodeServer(app, port) {
     const server = serve(
       {
         fetch: app.fetch,
-        hostname: '0.0.0.0',
+        hostname: '127.0.0.1',
         port,
       },
       () => resolve(server)
@@ -277,6 +278,7 @@ async function main() {
   let dbHandle = null;
   let apiServer = null;
 
+  let primaryError = null;
   try {
     clearOidcCachesForTests();
 
@@ -289,13 +291,17 @@ async function main() {
 
     const [mockIdpPort, apiPort] = await Promise.all([getFreePort(), getFreePort()]);
     const mockApiToken = `mockidp_${crypto.randomBytes(16).toString('hex')}`;
+    const useHostNetwork = process.platform === 'linux';
     const appOrigin = `http://127.0.0.1:${apiPort}`;
-    const dockerScimBaseUrl = `http://host.docker.internal:${apiPort}/scim/v2`;
+    const dockerScimBaseUrl = useHostNetwork
+      ? `http://127.0.0.1:${apiPort}/scim/v2`
+      : `http://host.docker.internal:${apiPort}/scim/v2`;
 
     const mockInfo = startMockIdpContainer({
       imageRef,
       port: mockIdpPort,
       apiToken: mockApiToken,
+      useHostNetwork,
     });
     mockIdpContainerName = mockInfo.containerName;
     const mockBaseUrl = mockInfo.baseUrl;
@@ -1091,13 +1097,11 @@ async function main() {
       `Suite 5 (SCIM Conformance): PASS (Okta ${oktaConf.passedChecks.length}/${oktaConf.totalChecks} pass, ${oktaConf.knownGapFailures.length} known gaps, ${oktaConf.unexpectedFailures.length} unexpected; Entra ${entraConf.passedChecks.length}/${entraConf.totalChecks} pass, ${entraConf.knownGapFailures.length} known gaps, ${entraConf.unexpectedFailures.length} unexpected)`
     );
     console.log(`Total elapsed: ${report.elapsedMs} ms`);
+  } catch (err) {
+    primaryError = err;
+    throw err;
   } finally {
     report.elapsedMs = report.elapsedMs ?? Math.round(performance.now() - startedAt);
-    if (jsonOutPath) {
-      fs.mkdirSync(path.dirname(path.resolve(jsonOutPath)), { recursive: true });
-      fs.writeFileSync(jsonOutPath, JSON.stringify(report, null, 2), 'utf8');
-      console.log(`[verify-mock-idp] Report written to ${jsonOutPath}`);
-    }
     await closeNodeServer(apiServer).catch(() => {});
     if (dbHandle) {
       await dbHandle.db.destroy().catch(() => {});
@@ -1108,6 +1112,18 @@ async function main() {
     if (!keepContainers) {
       if (mockIdpContainerName) runDocker(['rm', '-f', mockIdpContainerName]);
       if (pgContainerName) runDocker(['rm', '-f', pgContainerName]);
+    }
+    if (jsonOutPath) {
+      try {
+        fs.mkdirSync(path.dirname(path.resolve(jsonOutPath)), { recursive: true });
+        fs.writeFileSync(jsonOutPath, JSON.stringify(report, null, 2), 'utf8');
+        console.log(`[verify-mock-idp] Report written to ${jsonOutPath}`);
+      } catch (writeErr) {
+        console.error(`[verify-mock-idp] Failed to write report to ${jsonOutPath}:`, writeErr);
+        if (!primaryError) {
+          throw writeErr;
+        }
+      }
     }
   }
 }

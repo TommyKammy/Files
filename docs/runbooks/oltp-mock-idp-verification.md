@@ -36,7 +36,7 @@ pnpm oltp:verify:idp --json=mock-idp-verify-report.json
 - Docker: `28.3.3`（Colima）
 - `mock-idp` イメージ（マルチアーキ `linux/amd64` + `linux/arm64` ダイジェスト固定）:
   - `ghcr.io/ssojet/mock-idp@sha256:d92068e81b94fe465953dc198080ce9005a53518a3e1637bb953349deab76f14`（version `0.1.0`）
-- 実行構成: `MOCKIDP_DATA=`（インメモリ）・`MOCKIDP_API_TOKEN` 必須・終了時コンテナ自動削除（残存コンテナ `0` 件確認済み）
+- 実行構成: `MOCKIDP_DATA=`（インメモリ）・`MOCKIDP_API_TOKEN` 必須・**ループバック限定バインド**（`apps/api-oltp` は `127.0.0.1` のみ待受。macOS/Colima は `host.docker.internal` 経由、Linux は `--network host` + `MOCKIDP_ADDR=127.0.0.1:<port>`）・終了時コンテナ自動削除（残存コンテナ `0` 件確認済み）
 - 所要時間: **`3,062 ms`**
 
 ---
