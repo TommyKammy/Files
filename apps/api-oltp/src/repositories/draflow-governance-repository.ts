@@ -3138,3 +3138,80 @@ export async function listGovernanceApprovals(
   const rows = (await query.execute()) as DbApprovalRow[];
   return { approvals: rows.map(mapApprovalRow) };
 }
+
+export async function listGovernanceRules(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email'>,
+  filters?: { limit?: number }
+): Promise<{ rules: GovernanceRuleRecord[] } | GovernanceDeniedResult> {
+  const admin = await checkGovernanceAdminInTx(tx, user.tenantId, user.id);
+  if (!admin) {
+    return {
+      denied: true,
+      status: 403,
+      code: 'FORBIDDEN',
+      message: 'Active non-guest sec_admin or sys_admin required to list governance rules',
+    };
+  }
+  const limit = Math.min(Math.max(filters?.limit ?? 50, 1), 100);
+  const rows = await tx
+    .selectFrom('governance_rule_definitions')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .orderBy('created_at', 'desc')
+    .orderBy('revision', 'desc')
+    .limit(limit)
+    .execute();
+  return {
+    rules: rows.map((row) => ({
+      ruleId: row.rule_id,
+      revision: row.revision,
+      contentDigest: row.content_digest,
+      definition: row.definition_json as unknown as RuleDefinition,
+      createdBy: row.created_by,
+      createdAt: toIso(row.created_at),
+    })),
+  };
+}
+
+export async function listGovernanceWorkflows(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email'>,
+  filters?: { limit?: number }
+): Promise<{ workflows: GovernanceWorkflowRecord[] } | GovernanceDeniedResult> {
+  const admin = await checkGovernanceAdminInTx(tx, user.tenantId, user.id);
+  if (!admin) {
+    return {
+      denied: true,
+      status: 403,
+      code: 'FORBIDDEN',
+      message: 'Active non-guest sec_admin or sys_admin required to list governance workflows',
+    };
+  }
+  const limit = Math.min(Math.max(filters?.limit ?? 50, 1), 100);
+  const rows = await tx
+    .selectFrom('governance_workflow_definitions')
+    .selectAll()
+    .where('tenant_id', '=', user.tenantId)
+    .orderBy('created_at', 'desc')
+    .orderBy('revision', 'desc')
+    .limit(limit)
+    .execute();
+  return {
+    workflows: rows.map((row) => ({
+      definitionId: row.definition_id,
+      revision: row.revision,
+      name: row.name,
+      triggerEvent: row.trigger_event,
+      pinnedRuleId: row.pinned_rule_id,
+      pinnedRuleRevision: row.pinned_rule_revision,
+      approvalPolicyId: row.approval_policy_id,
+      approvalPolicyRevision: row.approval_policy_revision,
+      autoCommitWhenUnmatched: Boolean(row.auto_commit_when_unmatched),
+      contentDigest: row.content_digest,
+      active: Boolean(row.active),
+      createdBy: row.created_by,
+      createdAt: toIso(row.created_at),
+    })),
+  };
+}

@@ -143,6 +143,29 @@ describe('Telemetry sanitization & metric cardinality guards (OBS-03 / AC-28)', 
     expect(normalizeHttpRoute('GET', '/api/notes/note-1/attachments/att-9')).toBe(
       '/api/notes/:fileId/attachments/:attachmentId'
     );
+    expect(normalizeHttpRoute('GET', '/api/governance/rules?limit=50')).toBe(
+      '/api/governance/rules'
+    );
+    expect(normalizeHttpRoute('POST', '/api/governance/rules')).toBe('/api/governance/rules');
+    expect(normalizeHttpRoute('GET', '/api/governance/workflows?limit=25')).toBe(
+      '/api/governance/workflows'
+    );
+    expect(normalizeHttpRoute('POST', '/api/governance/workflows')).toBe(
+      '/api/governance/workflows'
+    );
+    expect(normalizeHttpRoute('POST', '/api/governance/events')).toBe('/api/governance/events');
+    expect(normalizeHttpRoute('GET', '/api/governance/operations/op-123')).toBe(
+      '/api/governance/operations/:operationId'
+    );
+    expect(normalizeHttpRoute('POST', '/api/governance/operations/op-123/cancel')).toBe(
+      '/api/governance/operations/:operationId/cancel'
+    );
+    expect(normalizeHttpRoute('GET', '/api/governance/approvals?status=pending')).toBe(
+      '/api/governance/approvals'
+    );
+    expect(normalizeHttpRoute('POST', '/api/governance/approvals/req-456/decide')).toBe(
+      '/api/governance/approvals/:requestId/decide'
+    );
 
     const labels = sanitizeMetricLabels({
       'http.route': '/v1/oltp/audit/events',
