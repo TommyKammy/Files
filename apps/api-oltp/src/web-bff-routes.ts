@@ -1212,6 +1212,7 @@ export function registerWebBffRoutes(
           parentId: null,
           limit: 200,
           cursor: rootCursor,
+          includeTotalCount: false,
         });
         allRootItems.push(...rootsPage.items);
         rootNextCursor = rootsPage.nextCursor;
@@ -1596,6 +1597,7 @@ export function registerWebBffRoutes(
           cursor,
           sortBy: effectiveSortBy,
           sortDir: effectiveSortDir,
+          includeTotalCount: false,
         });
         const updatedMap = await loadFolderUpdatedAtMap(
           tx,
@@ -1739,6 +1741,7 @@ export function registerWebBffRoutes(
             cursor: decodedCursor.innerCursor,
             sortBy: folderSortBy,
             sortDir: folderSortDir,
+            includeTotalCount: false,
           });
           const folderUpdatedMap = await loadFolderUpdatedAtMap(
             tx,
@@ -1765,6 +1768,7 @@ export function registerWebBffRoutes(
                 limit: remaining,
                 sortBy,
                 sortDir,
+                includeTotalCount: false,
               });
               files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
               if (filesList.nextCursor !== null) {
@@ -1781,6 +1785,7 @@ export function registerWebBffRoutes(
                 limit: 1,
                 sortBy,
                 sortDir,
+                includeTotalCount: false,
               });
               if (probe.items.length > 0) {
                 nextCursor = encodeDirCursor({
@@ -1800,6 +1805,7 @@ export function registerWebBffRoutes(
             cursor: decodedCursor.innerCursor,
             sortBy,
             sortDir,
+            includeTotalCount: false,
           });
           files = await loadFileItemsForAuthorizedList(tx, user.tenantId, filesList.items);
           if (filesList.nextCursor !== null) {
@@ -3944,6 +3950,7 @@ export function registerWebBffRoutes(
               maxSize,
               limit: batchLimit,
               cursor: searchCursor,
+              includeTotalCount: false,
             });
             if (page.items.length === 0) {
               moreAfterPage = false;
@@ -4040,6 +4047,7 @@ export function registerWebBffRoutes(
               fullAccessOnly: true,
               limit: batchLimit,
               cursor: folderCursor,
+              includeTotalCount: false,
             });
             if (list.items.length === 0) {
               moreFoldersAfterPage = false;

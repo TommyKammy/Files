@@ -79,6 +79,7 @@ describe.skipIf(!ADMIN_URL)(
           '0008_sync_engine',
           '0009_ai_governance',
           '0010_oidc_scim_sessions',
+          '0011_scale_indexes',
         ]);
       }
 
@@ -476,7 +477,11 @@ describe.skipIf(!ADMIN_URL)(
           let fileCursor: string | null = null;
           let expectedTotalFiles = -1;
           do {
-            const page = await listAndSearchAuthorizedFiles(tx, user, {
+            const page: {
+              items: Array<{ id: string }>;
+              totalCount: number;
+              nextCursor: string | null;
+            } = await listAndSearchAuthorizedFiles(tx, user, {
               limit: 2,
               cursor: decodeKeysetCursor(fileCursor),
             });
@@ -524,7 +529,15 @@ describe.skipIf(!ADMIN_URL)(
           let folderCursor: string | null = null;
           let expectedTotalFolders = -1;
           do {
-            const page = await listAuthorizedFolders(tx, user, {
+            const page: {
+              items: Array<{
+                id: string;
+                accessMode: 'full' | 'path';
+                effectiveRole: ResourceRole | null;
+              }>;
+              totalCount: number;
+              nextCursor: string | null;
+            } = await listAuthorizedFolders(tx, user, {
               limit: 2,
               cursor: decodeKeysetCursor(folderCursor),
             });
@@ -1441,7 +1454,11 @@ describe.skipIf(!ADMIN_URL)(
         const seenFolders: string[] = [];
         let fCursor: string | null = null;
         for (let guard = 0; guard < 10; guard += 1) {
-          const page = await listAuthorizedFolders(tx, adminUser, {
+          const page: {
+            items: Array<{ name: string }>;
+            totalCount: number;
+            nextCursor: string | null;
+          } = await listAuthorizedFolders(tx, adminUser, {
             parentId: uniRoot.folderId,
             limit: 1,
             cursor: decodeKeysetCursor(fCursor),
@@ -1456,7 +1473,11 @@ describe.skipIf(!ADMIN_URL)(
         const seenFiles: string[] = [];
         let flCursor: string | null = null;
         for (let guard = 0; guard < 10; guard += 1) {
-          const page = await listAndSearchAuthorizedFiles(tx, adminUser, {
+          const page: {
+            items: Array<{ name: string }>;
+            totalCount: number;
+            nextCursor: string | null;
+          } = await listAndSearchAuthorizedFiles(tx, adminUser, {
             folderId: uniRoot.folderId,
             limit: 1,
             cursor: decodeKeysetCursor(flCursor),
@@ -2311,6 +2332,165 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(await parentRestoreRes.json()).toMatchObject({ allowed: true, deleted: true });
+    });
+
+    it('0011_scale_indexes: creates scale indexes, preserves 36 FORCE RLS tables, and supports includeTotalCount: false', async () => {
+      const idxRes = await adminPool.query<{ indexname: string }>(
+        `SELECT indexname
+           FROM pg_indexes
+          WHERE schemaname = 'public'
+            AND indexname = ANY($1::text[])
+          ORDER BY indexname`,
+        [
+          [
+            'idx_ai_suggestions_pending_queue',
+            'idx_files_classification_keyset_c',
+            'idx_files_keyset_c',
+            'idx_files_name_trgm',
+            'idx_folders_deleted',
+            'idx_folders_keyset_c',
+            'idx_folders_name_trgm',
+          ],
+        ]
+      );
+      expect(idxRes.rows.map((r) => r.indexname)).toEqual([
+        'idx_ai_suggestions_pending_queue',
+        'idx_files_classification_keyset_c',
+        'idx_files_keyset_c',
+        'idx_files_name_trgm',
+        'idx_folders_deleted',
+        'idx_folders_keyset_c',
+        'idx_folders_name_trgm',
+      ]);
+
+      const rlsCountRes = await adminPool.query<{ total: number }>(
+        `SELECT COUNT(*)::int AS total
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relkind = 'r'
+            AND c.relrowsecurity = true
+            AND c.relforcerowsecurity = true`
+      );
+      expect(rlsCountRes.rows[0]?.total).toBe(36);
+
+      const tenantId = `t-0011-${crypto.randomUUID().slice(0, 8)}`;
+      const userId = `u-0011-${crypto.randomUUID().slice(0, 8)}`;
+      const folderId = `fld-0011-${crypto.randomUUID().slice(0, 8)}`;
+      const fileIds = [
+        `f-0011-a-${crypto.randomUUID().slice(0, 6)}`,
+        `f-0011-b-${crypto.randomUUID().slice(0, 6)}`,
+      ];
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantId, name: 'ScaleIdx Tenant', slug: tenantId })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values({
+            id: userId,
+            tenant_id: tenantId,
+            email: `${userId}@example.test`,
+            display_name: 'ScaleIdx User',
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          })
+          .execute();
+        await tx
+          .insertInto('folders')
+          .values({
+            id: folderId,
+            tenant_id: tenantId,
+            parent_id: null,
+            name: 'AlphaFolder',
+            depth: 0,
+            version: '1',
+            classification: 'confidential',
+            created_by: userId,
+          })
+          .execute();
+        await tx
+          .insertInto('folder_closures')
+          .values({ tenant_id: tenantId, ancestor_id: folderId, descendant_id: folderId, depth: 0 })
+          .execute();
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: `p-0011-${crypto.randomUUID().slice(0, 8)}`,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: folderId,
+            grantee_type: 'user',
+            grantee_id: userId,
+            role: 'owner',
+            granted_by: userId,
+          })
+          .execute();
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: fileIds[0]!,
+              tenant_id: tenantId,
+              folder_id: folderId,
+              name: 'alpha-roadmap-q4.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: '100',
+              upload_state: 'active',
+              classification: 'confidential',
+              version: '1',
+              created_by: userId,
+              updated_by: userId,
+            },
+            {
+              id: fileIds[1]!,
+              tenant_id: tenantId,
+              folder_id: folderId,
+              name: 'beta-report.txt',
+              extension: 'txt',
+              mime_type: 'text/plain',
+              size_bytes: '200',
+              upload_state: 'active',
+              classification: 'internal',
+              version: '1',
+              created_by: userId,
+              updated_by: userId,
+            },
+          ])
+          .execute();
+      });
+
+      const user = { id: userId, tenantId, status: 'active' as const };
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const fWith = await listAuthorizedFolders(tx, user, { parentId: null, limit: 1 });
+        const fWithout = await listAuthorizedFolders(tx, user, {
+          parentId: null,
+          limit: 1,
+          includeTotalCount: false,
+        });
+        expect(fWith.totalCount).toBe(1);
+        expect(fWithout.totalCount).toBeNull();
+        expect(fWithout.items).toEqual(fWith.items);
+        expect(fWithout.nextCursor).toBe(fWith.nextCursor);
+
+        const filesWith = await listAndSearchAuthorizedFiles(tx, user, {
+          folderId,
+          limit: 1,
+        });
+        const filesWithout = await listAndSearchAuthorizedFiles(tx, user, {
+          folderId,
+          limit: 1,
+          includeTotalCount: false,
+        });
+        expect(filesWith.totalCount).toBe(2);
+        expect(filesWithout.totalCount).toBeNull();
+        expect(filesWithout.items).toEqual(filesWith.items);
+        expect(filesWithout.nextCursor).toBe(filesWith.nextCursor);
+      });
     });
   }
 );
