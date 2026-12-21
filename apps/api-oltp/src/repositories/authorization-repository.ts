@@ -1012,15 +1012,29 @@ export async function countEffectiveOwners(
   tenantId: string,
   targetType: 'folder' | 'file',
   targetId: string,
-  folderIdForFile: string | null
+  folderIdForFile: string | null,
+  excludePermissionId?: string
 ): Promise<number> {
+  const excludeClause = excludePermissionId
+    ? sql`AND p.id <> ${excludePermissionId}`
+    : sql``;
+
   if (targetType === 'folder') {
     const res = await sql<{ cnt: string }>`
-      SELECT COUNT(*)::text AS cnt
+      SELECT COUNT(DISTINCT u.id)::text AS cnt
         FROM permissions p
+        LEFT JOIN group_members gm
+          ON p.grantee_type = 'group'
+         AND gm.tenant_id = p.tenant_id
+         AND gm.group_id = p.grantee_id
+        JOIN users u
+          ON u.tenant_id = p.tenant_id
+         AND u.id = CASE WHEN p.grantee_type = 'user' THEN p.grantee_id ELSE gm.user_id END
+         AND u.status = 'active'
        WHERE p.tenant_id = ${tenantId}
          AND p.target_type = 'folder'
          AND p.role = 'owner'
+         ${excludeClause}
          AND p.target_id IN (
            SELECT fc.ancestor_id
              FROM folder_closures fc
@@ -1036,10 +1050,19 @@ export async function countEffectiveOwners(
   }
 
   const res = await sql<{ cnt: string }>`
-    SELECT COUNT(*)::text AS cnt
+    SELECT COUNT(DISTINCT u.id)::text AS cnt
       FROM permissions p
+      LEFT JOIN group_members gm
+        ON p.grantee_type = 'group'
+       AND gm.tenant_id = p.tenant_id
+       AND gm.group_id = p.grantee_id
+      JOIN users u
+        ON u.tenant_id = p.tenant_id
+       AND u.id = CASE WHEN p.grantee_type = 'user' THEN p.grantee_id ELSE gm.user_id END
+       AND u.status = 'active'
      WHERE p.tenant_id = ${tenantId}
        AND p.role = 'owner'
+       ${excludeClause}
        AND (
          (p.target_type = 'file' AND p.target_id = ${targetId})
          OR (

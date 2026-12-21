@@ -104,6 +104,9 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files/search',
   '/v1/oltp/files/:fileId/governance',
   '/v1/oltp/files/:fileId/delivery-ticket',
+  '/v1/oltp/files/:fileId/ai-classify',
+  '/v1/oltp/files/:fileId/classification',
+  '/v1/oltp/ai/suggestions/:suggestionId/decide',
   '/v1/oltp/internal/delivery/reauthorize',
   '/v1/oltp/timeline',
   '/v1/oltp/timeline/items/:itemType/:itemId',
@@ -247,6 +250,15 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
     return '/v1/oltp/internal/delivery/reauthorize';
   }
   if (pathOnly === '/v1/oltp/timeline') return '/v1/oltp/timeline';
+  if (/^\/v1\/oltp\/files\/[^/]+\/ai-classify$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/ai-classify';
+  }
+  if (/^\/v1\/oltp\/files\/[^/]+\/classification$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/classification';
+  }
+  if (/^\/v1\/oltp\/ai\/suggestions\/[^/]+\/decide$/.test(pathOnly)) {
+    return '/v1/oltp/ai/suggestions/:suggestionId/decide';
+  }
   if (/^\/v1\/oltp\/timeline\/items\/(?:file|folder)\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/timeline/items/:itemType/:itemId';
   }

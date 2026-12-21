@@ -163,6 +163,39 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
     expect(await bundle.headObject('tenants/t1/files/doc.txt')).toBeNull();
   });
 
+  it('serves partial getObjectSlice when storage returns HTTP 200 full body and cancels remainder', async () => {
+    let streamCancelled = false;
+    const bundle = createS3ObjectStore({
+      endpoint: 'http://127.0.0.1:19000',
+      bucket: 'files-unit',
+      region: 'us-east-1',
+      accessKeyId: 'ak',
+      secretAccessKey: 'sk',
+      forcePathStyle: true,
+      fetchFn: (async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(Buffer.from('01234', 'utf8'));
+            controller.enqueue(Buffer.from('56789', 'utf8'));
+            controller.close();
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'content-length': '10', 'content-type': 'application/octet-stream' },
+        });
+      }) as typeof fetch,
+    });
+
+    const slice = await bundle.syncObjectStore.getObjectSlice('tenants/t1/files/full.txt', 2, 3);
+    expect(slice).not.toBeNull();
+    expect(Buffer.from(slice!).toString('utf8')).toBe('234');
+    expect(streamCancelled).toBe(true);
+  });
+
   it('rejects insecure non-loopback HTTP, mixed FS+S3, partial S3, and unknown backend envs', () => {
     expect(() =>
       createS3ObjectStore({

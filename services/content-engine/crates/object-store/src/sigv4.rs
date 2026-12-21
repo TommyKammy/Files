@@ -123,20 +123,28 @@ pub struct SignS3Params<'a> {
     pub unix_secs: u64,
 }
 
+fn trim_all_header_value(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn sign_s3_request(params: &SignS3Params<'_>) -> SignedS3Headers {
     let (amz_date, date_stamp) = format_amz_date(params.unix_secs);
     let canonical_query = canonical_query_string(params.query);
+    let normalized_token = params
+        .session_token
+        .map(trim_all_header_value)
+        .filter(|s| !s.is_empty());
 
     let mut headers: Vec<(&str, String)> = vec![
-        ("host", params.host_header.trim().to_string()),
+        ("host", trim_all_header_value(params.host_header)),
         ("x-amz-content-sha256", params.payload_sha256.to_string()),
         ("x-amz-date", amz_date.clone()),
     ];
     if let Some(range) = params.range_header {
-        headers.push(("range", range.trim().to_string()));
+        headers.push(("range", trim_all_header_value(range)));
     }
-    if let Some(token) = params.session_token {
-        headers.push(("x-amz-security-token", token.trim().to_string()));
+    if let Some(ref token) = normalized_token {
+        headers.push(("x-amz-security-token", token.clone()));
     }
     headers.sort_by(|a, b| a.0.cmp(b.0));
 
@@ -179,7 +187,7 @@ pub fn sign_s3_request(params: &SignS3Params<'_>) -> SignedS3Headers {
         amz_date,
         content_sha256: params.payload_sha256.to_string(),
         authorization,
-        security_token: params.session_token.map(|s| s.to_string()),
+        security_token: normalized_token,
     }
 }
 

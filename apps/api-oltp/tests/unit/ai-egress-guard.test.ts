@@ -108,9 +108,37 @@ describe('AI-01 / AI-02 / AI-03 external-model egress guard', () => {
         isQuarantined: false,
         isDeleted: false,
         includesExcerpt: true,
+        excerptSource: 'server_verified',
         tenantPolicy: { ...BASE_POLICY, allowPublicExternalCloud: true },
       })
     ).toBe('approved_public');
+
+    // Caller-supplied (unverified) excerpt MUST stay local_closed even on public files (`H-3`)
+    expect(
+      classifyAiDataScope({
+        fileClassification: 'public',
+        ancestorFloorClassification: 'unset',
+        isQuarantined: false,
+        isDeleted: false,
+        includesExcerpt: true,
+        excerptSource: 'caller_supplied',
+        tenantPolicy: { ...BASE_POLICY, allowPublicExternalCloud: true },
+      })
+    ).toBe('confidential_local_only');
+
+    // IPv6 address outside ULA fc00::/7 (`fc::1` == `00fc::1`) must NOT be accepted as local_closed (`H-5`)
+    expect(() =>
+      validateAiRegistryConfig({
+        routes: [
+          {
+            id: 'bad-ipv6-ula',
+            zone: 'local_closed',
+            baseUrl: 'http://[fc::1]:11434/v1',
+            model: 'llama3',
+          },
+        ],
+      })
+    ).toThrow();
 
     for (const bad of [
       { isQuarantined: true, isDeleted: false, mode: 'content_excerpt' as const },

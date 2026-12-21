@@ -180,6 +180,7 @@ export function createContentEngineSyncInspector(
   ): Promise<{ body: Record<string, unknown>; headers: Headers }> => {
     const response = await fetchFn(`${baseUrl}${endpointPath}`, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         authorization: `Bearer ${internalToken}`,
         'content-type': 'application/json',
@@ -188,7 +189,12 @@ export function createContentEngineSyncInspector(
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`content engine ${endpointPath} returned disallowed redirect HTTP ${response.status}`);
+    }
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new ContentEngineHttpError(response.status, endpointPath);
     }
     const parsed: unknown = await response.json();

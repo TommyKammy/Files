@@ -121,6 +121,7 @@ import {
   generateRandomToken,
   getOidcStateCookieName,
   getSessionCookieName,
+  isOidcProviderAllowedForTenant,
   parseCookieValue,
   sanitizeReturnTo,
   sha256Base64Url,
@@ -634,7 +635,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'Requested OIDC provider is not configured', code: 'OIDC_PROVIDER_NOT_FOUND' }, 400);
     }
     const tenantId = (c.req.query('tenant') ?? oidc.defaultTenantId ?? '').trim();
-    if (!tenantId || !(await tenantExists(db, tenantId))) {
+    if (!tenantId || !isOidcProviderAllowedForTenant(provider, tenantId, oidc.defaultTenantId)) {
+      return c.json(
+        { error: 'OIDC provider is not permitted for the requested tenant', code: 'OIDC_TENANT_NOT_ALLOWED' },
+        403
+      );
+    }
+    if (!(await tenantExists(db, tenantId))) {
       return c.json({ error: 'Unknown tenant', code: 'UNKNOWN_TENANT' }, 400);
     }
 
@@ -736,6 +743,12 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!provider) {
       return jsonWithClear({ error: 'OIDC provider configuration not found', code: 'OIDC_PROVIDER_NOT_FOUND' }, 400);
     }
+    if (!isOidcProviderAllowedForTenant(provider, statePayload.tenantId, oidc.defaultTenantId)) {
+      return jsonWithClear(
+        { error: 'OIDC provider is not permitted for this tenant', code: 'OIDC_TENANT_NOT_ALLOWED' },
+        403
+      );
+    }
 
     const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
     const correlationId = c.get('correlationId');
@@ -836,9 +849,22 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       );
     }
 
+    const previousSessionToken = readSessionCookie(c);
+    if (previousSessionToken) {
+      await revokeSessionByToken(
+        db,
+        previousSessionToken,
+        { ipAddress, correlationId },
+        { boss, auditCapacityPolicy }
+      );
+    }
     const sessionCookieName = getSessionCookieName(c.req.url, oidc.allowInsecureLocalCookies);
     const secure = shouldUseSecureHostCookie(c.req.url, oidc.allowInsecureLocalCookies);
-    clearHeaders.set('Location', sanitizeReturnTo(statePayload.returnTo));
+    clearHeaders.set('Location', `${oidc.appOrigin}${sanitizeReturnTo(statePayload.returnTo)}`);
+    const otherSessionCookies = [SESSION_COOKIE, LOCAL_DEV_SESSION_COOKIE].filter(
+      (name) => name !== sessionCookieName
+    );
+    appendClearCookieHeaders(clearHeaders, otherSessionCookies, c.req.url);
     clearHeaders.append(
       'Set-Cookie',
       formatCookie(sessionCookieName, loginResult.rawSessionToken, {
@@ -854,6 +880,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'private, no-store',
     });
+    const rawToken = readSessionCookie(c);
     if (oidc) {
       const csrf = verifyCsrfOrigin({
         method: c.req.method,
@@ -867,8 +894,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           headers,
         });
       }
+    } else if (rawToken) {
+      const reqOrigin = c.req.header('origin');
+      if (!reqOrigin || reqOrigin !== new URL(c.req.url).origin) {
+        return new Response(
+          JSON.stringify({ error: 'Cross-site logout rejected', code: 'CSRF_ORIGIN_MISMATCH' }),
+          { status: 403, headers }
+        );
+      }
     }
-    const rawToken = readSessionCookie(c);
     await revokeSessionByToken(
       db,
       rawToken,
@@ -3650,8 +3684,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           fileId,
           operationId,
           excerpt: typeof body.excerpt === 'string' ? body.excerpt : null,
+          excerptSource: 'caller_supplied',
           preferredRouteId:
             typeof body.preferredRouteId === 'string' ? body.preferredRouteId : undefined,
+          allowExternalPreferredRoute: isTenantAdmin(user),
           actorIp: c.req.header('x-forwarded-for') ?? undefined,
           correlationId: c.get('correlationId'),
         },

@@ -1440,4 +1440,175 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     );
     expect(p2RecoveredLedger).toEqual([{ outcome: 'failed' }]);
   });
+
+  it('Phase 5 H-4 / M-1 regressions: discards stale suggestion on ancestor escalation or disabled policy, and blocks accepting suggestion on quarantined file', async () => {
+    const ownerUser = {
+      id: ownerA,
+      tenantId: tenantA,
+      email: 'owner@aigov.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const runtime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      (async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    suggestedLabel: 'internal',
+                    confidence: 0.99,
+                    reason: 'Regression test suggestion',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        )) as typeof fetch
+    );
+
+    const escFolderId = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: ownerA,
+        actorEmail: 'owner@aigov.test',
+        parentId: null,
+        name: `Escalate-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+    const escFileId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('files')
+        .values({
+          id: escFileId,
+          tenant_id: tenantA,
+          folder_id: escFolderId,
+          name: 'esc.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '32',
+          upload_state: 'active',
+          classification: 'internal',
+          version: '1',
+          created_by: ownerA,
+          updated_by: ownerA,
+          deleted_at: null,
+        })
+        .execute();
+    });
+
+    // 1. Ancestor classification escalation between Phase 1 and Phase 3 -> 409 STALE_CONTEXT
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: escFileId, operationId: `op-h4-esc-${crypto.randomUUID().slice(0, 8)}` },
+        {
+          aiRuntime: runtime,
+          onBeforeFinalCommit: async () => {
+            await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+              await tx
+                .updateTable('folders')
+                .set({ classification: 'confidential' })
+                .where('tenant_id', '=', tenantA)
+                .where('id', '=', escFolderId)
+                .execute();
+            });
+          },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'STALE_CONTEXT', status: 409 });
+
+    // 2. Policy disabled between Phase 1 and Phase 3 -> 409 STALE_CONTEXT
+    const disFileId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('files')
+        .values({
+          id: disFileId,
+          tenant_id: tenantA,
+          folder_id: normalFolderId,
+          name: 'dis.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '32',
+          upload_state: 'active',
+          classification: 'internal',
+          version: '1',
+          created_by: ownerA,
+          updated_by: ownerA,
+          deleted_at: null,
+        })
+        .execute();
+    });
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        ownerUser,
+        { fileId: disFileId, operationId: `op-h4-dis-${crypto.randomUUID().slice(0, 8)}` },
+        {
+          aiRuntime: runtime,
+          onBeforeFinalCommit: async () => {
+            await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+              await tx
+                .updateTable('tenant_policies')
+                .set({ ai_classification_mode: 'disabled' })
+                .where('tenant_id', '=', tenantA)
+                .execute();
+            });
+          },
+        }
+      )
+    ).rejects.toMatchObject({ code: 'STALE_CONTEXT', status: 409 });
+
+    // Restore policy mode and create a pending suggestion, then quarantine the file before accept (`M-1`)
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .updateTable('tenant_policies')
+        .set({ ai_classification_mode: 'content_excerpt', ai_auto_apply_threshold: 1.0 })
+        .where('tenant_id', '=', tenantA)
+        .execute();
+    });
+
+    const app = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      aiRuntime: runtime,
+    });
+    const sugRes = await app.request(`/v1/oltp/files/${disFileId}/ai-classify`, {
+      method: 'POST',
+      headers: authHeaders(tenantA, ownerA),
+      body: JSON.stringify({ operationId: `op-m1-quar-${crypto.randomUUID().slice(0, 8)}` }),
+    });
+    expect(sugRes.status).toBe(201);
+    const sug = (await sugRes.json()) as { id: string; status: string };
+    expect(sug.status).toBe('pending_review');
+
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('file_tags')
+        .values({
+          tenant_id: tenantA,
+          file_id: disFileId,
+          tag: 'quarantined',
+          applied_by: ownerA,
+        })
+        .execute();
+    });
+
+    const acceptQuarRes = await app.request(`/v1/oltp/ai/suggestions/${sug.id}/decide`, {
+      method: 'POST',
+      headers: authHeaders(tenantA, ownerA),
+      body: JSON.stringify({ decision: 'accept' }),
+    });
+    expect(acceptQuarRes.status).toBe(403);
+    expect(((await acceptQuarRes.json()) as { code?: string }).code).toBe('FILE_QUARANTINED');
+  });
 });

@@ -398,10 +398,10 @@ async function loadActiveMemberUser(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string
-): Promise<OltpAuthUser | null> {
+): Promise<(OltpAuthUser & { displayName?: string }) | null> {
   const row = await tx
     .selectFrom('users')
-    .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
+    .select(['id', 'tenant_id', 'email', 'display_name', 'role', 'user_type', 'status'])
     .where('tenant_id', '=', tenantId)
     .where('id', '=', userId)
     .executeTakeFirst();
@@ -412,6 +412,7 @@ async function loadActiveMemberUser(
     id: row.id,
     tenantId: row.tenant_id,
     email: row.email,
+    displayName: row.display_name,
     role: row.role,
     userType: row.user_type,
     status: row.status,
@@ -1994,7 +1995,8 @@ export async function triggerGovernanceEvent(
       eventType: 'governance.approval_requested',
       actorKind: 'service',
       actorId: requester.id,
-      actorLabel: requester.email,
+      actorLabel:
+        (requester as OltpAuthUser & { displayName?: string }).displayName || requester.id,
       summary: `ガバナンス承認を申請しました (${purpose})`,
       sourceName: 'draflow',
       sourceEventId: `approval_requested:${approvalId}`,
@@ -2550,7 +2552,7 @@ export async function decideGovernanceApproval(
     eventType: 'governance.approval_decided',
     actorKind: 'user',
     actorId: admin.id,
-    actorLabel: admin.email,
+    actorLabel: (admin as OltpAuthUser & { displayName?: string }).displayName || admin.id,
     summary:
       input.decision === 'approved'
         ? `ガバナンス申請を承認しました (${operation.purpose})`
@@ -3023,7 +3025,7 @@ export async function cancelGovernanceOperation(
     eventType: 'governance.operation_canceled',
     actorKind: 'user',
     actorId: caller.id,
-    actorLabel: caller.email,
+    actorLabel: (caller as OltpAuthUser & { displayName?: string }).displayName || caller.id,
     summary: `ガバナンス申請を取り消しました (${operation.purpose})`,
     sourceName: 'draflow',
     sourceEventId: `operation_canceled:${operation.id}`,

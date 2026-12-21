@@ -111,7 +111,9 @@ impl ServerConfig {
             "CONTENT_ENGINE_MAX_CONCURRENCY",
             DEFAULT_MAX_CONCURRENCY,
         )?;
-        let object_store = parse_object_store_config(vars, allow_non_loopback)?;
+        let s3_allow_insecure_http =
+            parse_bool_env(vars, "CONTENT_ENGINE_S3_ALLOW_INSECURE_HTTP", false)?;
+        let object_store = parse_object_store_config(vars, s3_allow_insecure_http)?;
 
         let cfg = Self {
             bind,
@@ -195,6 +197,7 @@ fn parse_object_store_config(
         .filter(|s| !s.is_empty())
         .map(String::as_str);
     let s3_region = non_empty_env(vars, "CONTENT_ENGINE_S3_REGION");
+    let s3_connect_proxy = non_empty_env(vars, "CONTENT_ENGINE_S3_CONNECT_PROXY");
     let s3_force_path_style_raw = non_empty_env(vars, "CONTENT_ENGINE_S3_FORCE_PATH_STYLE");
     let s3_timeout_raw = non_empty_env(vars, "CONTENT_ENGINE_S3_TIMEOUT_MS");
 
@@ -204,6 +207,7 @@ fn parse_object_store_config(
         || s3_secret_key.is_some()
         || s3_session_token.is_some()
         || s3_region.is_some()
+        || s3_connect_proxy.is_some()
         || s3_force_path_style_raw.is_some()
         || s3_timeout_raw.is_some();
 
@@ -296,6 +300,7 @@ fn parse_object_store_config(
 
             let s3_cfg = S3Config {
                 endpoint,
+                connect_proxy: s3_connect_proxy.map(str::to_string),
                 bucket,
                 region,
                 access_key_id,

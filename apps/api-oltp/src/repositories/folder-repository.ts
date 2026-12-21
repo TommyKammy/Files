@@ -163,6 +163,7 @@ export interface CreateFolderInput {
   tenantId: string;
   actorId: string;
   actorEmail?: string;
+  actorDisplayName?: string;
   actorIp?: string;
   parentId: string | null;
   name: string;
@@ -361,7 +362,7 @@ export async function createFolder(
     audience: 'participants',
     actorKind: 'user',
     actorId: input.actorId,
-    actorLabel: input.actorEmail ?? input.actorId,
+    actorLabel: input.actorDisplayName ?? input.actorId,
     summary: `フォルダ「${trimmedName}」を作成しました`,
     sourceName: 'files-oltp',
     sourceEventId: operationId,
@@ -420,6 +421,7 @@ export interface MoveFolderInput {
   tenantId: string;
   actorId: string;
   actorEmail?: string;
+  actorDisplayName?: string;
   actorIp?: string;
   folderId: string;
   targetParentId: string | null;
@@ -783,7 +785,7 @@ export async function moveFolderSubtree(
     audience: 'participants',
     actorKind: 'user',
     actorId: input.actorId,
-    actorLabel: input.actorEmail ?? input.actorId,
+    actorLabel: input.actorDisplayName ?? input.actorId,
     summary: `フォルダ「${source.name}」を移動しました`,
     sourceName: 'files-oltp',
     sourceEventId: operationId,

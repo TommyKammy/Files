@@ -10,6 +10,7 @@ import {
   AiProviderUnavailableError,
   classifyAiDataScope,
   evaluateAutoApplyPolicy,
+  isRouteAllowedForScope,
   type AiDataScope,
   type AiDestinationZone,
   type AiModelRuntime,
@@ -307,7 +308,9 @@ export async function classifyFileWithAiGuard(
     fileId: string;
     operationId: string;
     excerpt?: string | null;
+    excerptSource?: 'server_verified' | 'caller_supplied';
     preferredRouteId?: string;
+    allowExternalPreferredRoute?: boolean;
     actorIp?: string;
     correlationId?: string;
   },
@@ -511,6 +514,7 @@ export async function classifyFileWithAiGuard(
       isQuarantined: false,
       isDeleted: false,
       includesExcerpt,
+      excerptSource: input.excerptSource,
       tenantPolicy,
     });
 
@@ -674,6 +678,7 @@ export async function classifyFileWithAiGuard(
       tenantPolicy: phase1.tenantPolicy,
       context: phase1.context,
       preferredRouteId: input.preferredRouteId,
+      allowExternalPreferredRoute: input.allowExternalPreferredRoute,
     });
   } catch (err) {
     const mappedError =
@@ -815,6 +820,26 @@ export async function classifyFileWithAiGuard(
       ? await resolveAncestorFloorInTx(tx, activeNow.tenantId, fileNow.folder_id)
       : null;
 
+    const policyNow = await loadTenantAiPolicyInTx(tx, activeNow.tenantId);
+    const usedRoute = deps.aiRuntime?.registry.routes.find((r) => r.id === dispatchResult.routeId);
+    const dataScopeNow =
+      fileNow && ancestorNow
+        ? classifyAiDataScope({
+            fileClassification: fileNow.classification,
+            ancestorFloorClassification: ancestorNow.floor,
+            isQuarantined: quarantinedNow,
+            isDeleted: fileNow.deleted_at !== null || ancestorNow.deletedAncestor,
+            includesExcerpt: Boolean(phase1.context.excerpt),
+            excerptSource: input.excerptSource,
+            tenantPolicy: policyNow,
+          })
+        : 'prohibited_unknown';
+    const policyTightened =
+      policyNow.mode === 'disabled' ||
+      !usedRoute ||
+      !isRouteAllowedForScope(dataScopeNow, usedRoute, policyNow);
+    const ancestorChanged = !ancestorNow || ancestorNow.floor !== phase1.ancestorFloor;
+
     const authzRevoked =
       !accessNow?.exists ||
       !can(accessNow.capabilities, 'classification.edit') ||
@@ -827,7 +852,9 @@ export async function classifyFileWithAiGuard(
       ancestorNow.deletedAncestor ||
       fileNow.upload_state !== 'active' ||
       quarantinedNow ||
-      fileNow.version !== phase1.fileVersion;
+      fileNow.version !== phase1.fileVersion ||
+      ancestorChanged ||
+      policyTightened;
 
     if (authzRevoked || fileChanged) {
       await tx
@@ -870,7 +897,6 @@ export async function classifyFileWithAiGuard(
       };
     }
 
-    const policyNow = await loadTenantAiPolicyInTx(tx, activeNow.tenantId);
     const autoEval = evaluateAutoApplyPolicy({
       currentClassification: fileNow.classification,
       ancestorFloorClassification: ancestorNow.floor,
@@ -1127,7 +1153,7 @@ export async function decideAiClassificationSuggestion(
 
     const fileRow = await tx
       .selectFrom('files')
-      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at'])
+      .select(['id', 'folder_id', 'classification', 'version', 'upload_state', 'deleted_at'])
       .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', suggestion.file_id)
       .forUpdate()
@@ -1150,8 +1176,20 @@ export async function decideAiClassificationSuggestion(
       );
     }
 
-    if (!fileRow || fileRow.deleted_at !== null || access.deletedAt !== null) {
+    if (
+      !fileRow ||
+      fileRow.deleted_at !== null ||
+      fileRow.upload_state !== 'active' ||
+      access.deletedAt !== null
+    ) {
       throw new OltpDomainError('NOT_FOUND', 404, 'Target file not found');
+    }
+    if (await isFileQuarantinedInTx(tx, activeUser.tenantId, fileRow.id)) {
+      throw new OltpDomainError(
+        'FILE_QUARANTINED',
+        403,
+        'Quarantined files cannot be reclassified via AI suggestion'
+      );
     }
     const ancestor = await resolveAncestorFloorInTx(
       tx,

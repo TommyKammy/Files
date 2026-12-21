@@ -164,6 +164,8 @@ pub fn validate_tenant_object_key<'a>(
     if tenant_id.is_empty()
         || tenant_id == "."
         || tenant_id == ".."
+        || tenant_id.eq_ignore_ascii_case("tenants")
+        || tenant_id.eq_ignore_ascii_case("_chunks")
         || tenant_id.contains('/')
         || tenant_id.contains('\\')
         || tenant_id.bytes().any(|b| b <= 0x20 || b == 0x7f)
@@ -172,12 +174,14 @@ pub fn validate_tenant_object_key<'a>(
     }
 
     let segments = validate_object_key(object_key)?;
-    if segments[0] == "_chunks" {
+    if segments[0].eq_ignore_ascii_case("_chunks") {
         return Err(ObjectStoreError::TenantMismatch);
     }
     let is_tenants_prefixed =
         segments.len() >= 3 && segments[0] == "tenants" && segments[1] == tenant_id;
-    let is_direct_prefixed = segments.len() >= 2 && segments[0] == tenant_id;
+    let is_direct_prefixed = segments.len() >= 2
+        && !segments[0].eq_ignore_ascii_case("tenants")
+        && segments[0] == tenant_id;
 
     if !is_tenants_prefixed && !is_direct_prefixed {
         return Err(ObjectStoreError::TenantMismatch);

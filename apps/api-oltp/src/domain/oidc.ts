@@ -29,6 +29,8 @@ export interface OidcProviderConfig {
   authorizationEndpoint?: string;
   tokenEndpoint?: string;
   expectedEntraTenantId?: string;
+  tenantId?: string;
+  allowedTenantIds?: string[];
   sysAdminGroups?: string[];
   secAdminGroups?: string[];
   allowLoopbackHttp?: boolean;
@@ -226,6 +228,9 @@ export function sanitizeReturnTo(raw: string | undefined | null): string {
   try {
     const resolved = new URL(trimmed, 'https://files.invalid');
     if (resolved.origin !== 'https://files.invalid') return '/workspace';
+    if (!resolved.pathname.startsWith('/') || resolved.pathname.startsWith('//')) {
+      return '/workspace';
+    }
     return `${resolved.pathname}${resolved.search}${resolved.hash}`;
   } catch {
     return '/workspace';
@@ -236,11 +241,35 @@ export function isSsoEmailDomainAllowed(
   email: string,
   allowedDomains: readonly string[]
 ): boolean {
-  if (allowedDomains.length === 0) return true;
+  if (allowedDomains.length === 0) return false;
   const atIdx = email.lastIndexOf('@');
   if (atIdx <= 0 || atIdx === email.length - 1) return false;
   const domain = email.slice(atIdx + 1).trim().toLowerCase();
   return allowedDomains.some((raw) => raw.trim().toLowerCase().replace(/^@/, '') === domain);
+}
+
+/**
+ * Enforce strict binding between an OIDC provider and the requested tenant (`C-1`).
+ * Fail-closed: if neither `tenantId`, `allowedTenantIds`, nor `defaultTenantId` binds the provider,
+ * deny access instead of allowing arbitrary cross-tenant JIT login.
+ */
+export function isOidcProviderAllowedForTenant(
+  provider: OidcProviderConfig,
+  tenantId: string,
+  defaultTenantId?: string
+): boolean {
+  const target = tenantId.trim();
+  if (!target) return false;
+  if (provider.tenantId && provider.tenantId.trim().length > 0) {
+    return provider.tenantId.trim() === target;
+  }
+  if (provider.allowedTenantIds && provider.allowedTenantIds.length > 0) {
+    return provider.allowedTenantIds.map((t) => t.trim()).includes(target);
+  }
+  if (defaultTenantId && defaultTenantId.trim().length > 0) {
+    return defaultTenantId.trim() === target;
+  }
+  return false;
 }
 
 export function isOriginAllowed(
@@ -319,7 +348,12 @@ export function parseCookieValue(cookieHeader: string | undefined, name: string)
     const key = part.slice(0, idx).trim();
     if (key === name) {
       const value = part.slice(idx + 1).trim();
-      return value ? decodeURIComponent(value) : undefined;
+      if (!value) return undefined;
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return undefined;
+      }
     }
   }
   return undefined;
@@ -457,6 +491,7 @@ export function createOidcConfigFromEnv(
     }
   }
 
+  const defaultTenantId = env.DEFAULT_TENANT_ID?.trim() || undefined;
   if (env.OKTA_ISSUER?.trim() && env.OKTA_CLIENT_ID?.trim()) {
     providers.push({
       id: 'okta',
@@ -464,6 +499,7 @@ export function createOidcConfigFromEnv(
       issuer: env.OKTA_ISSUER.trim(),
       audience: env.OKTA_CLIENT_ID.trim(),
       clientSecret: env.OKTA_CLIENT_SECRET?.trim() || undefined,
+      tenantId: env.OKTA_TENANT_ID?.trim() || defaultTenantId,
       sysAdminGroups: env.OKTA_SYS_ADMIN_GROUPS?.split(',').map((s) => s.trim()).filter(Boolean),
       secAdminGroups: env.OKTA_SEC_ADMIN_GROUPS?.split(',').map((s) => s.trim()).filter(Boolean),
       allowLoopbackHttp: allowInsecureLocalCookies,
@@ -480,6 +516,7 @@ export function createOidcConfigFromEnv(
       clientSecret: env.ENTRA_CLIENT_SECRET?.trim() || undefined,
       jwksUri: `https://login.microsoftonline.com/${tenant}/discovery/v2.0/keys`,
       expectedEntraTenantId: tenant,
+      tenantId: env.ENTRA_FILES_TENANT_ID?.trim() || defaultTenantId,
       sysAdminGroups: env.ENTRA_SYS_ADMIN_GROUPS?.split(',').map((s) => s.trim()).filter(Boolean),
       secAdminGroups: env.ENTRA_SEC_ADMIN_GROUPS?.split(',').map((s) => s.trim()).filter(Boolean),
     });
@@ -491,7 +528,7 @@ export function createOidcConfigFromEnv(
     stateCookieKey,
     appOrigin,
     sessionTtlSeconds: Number.isFinite(ttlRaw) ? ttlRaw : undefined,
-    defaultTenantId: env.DEFAULT_TENANT_ID?.trim() || undefined,
+    defaultTenantId,
     allowInsecureLocalCookies,
   });
 }
@@ -506,6 +543,7 @@ interface JwtPayload {
   iss?: string;
   sub?: string;
   aud?: string | string[];
+  azp?: string;
   exp?: number;
   nbf?: number;
   nonce?: string;
@@ -513,6 +551,7 @@ interface JwtPayload {
   tid?: string;
   email?: string;
   email_verified?: boolean;
+  xms_edov?: string | number | boolean;
   preferred_username?: string;
   upn?: string;
   name?: string;
@@ -634,8 +673,22 @@ export async function fetchOidcDiscovery(
     'OIDC discovery',
     fetchFn
   );
+  if (doc.issuer) {
+    const docIssuer = doc.issuer.replace(/\/$/, '');
+    if (docIssuer !== normalizedIssuer) {
+      throw new OidcVerificationError(
+        'UNTRUSTED_DISCOVERY_ISSUER',
+        'OIDC discovery issuer does not match configured provider issuer'
+      );
+    }
+  } else {
+    throw new OidcVerificationError(
+      'MISSING_DISCOVERY_ISSUER',
+      'OIDC discovery document missing required issuer claim'
+    );
+  }
   const validatedDoc: OidcDiscoveryDocument = {
-    issuer: doc.issuer,
+    issuer: normalizedIssuer,
     authorization_endpoint: doc.authorization_endpoint
       ? validateEndpointUrl(doc.authorization_endpoint, 'authorization_endpoint', provider.allowLoopbackHttp)
       : undefined,
@@ -676,11 +729,21 @@ function findMatchingJwk(
   );
 }
 
+const jwksDocumentCache = new Map<string, { keys: JwkKey[]; expiresAtMs: number }>();
+
 async function fetchJwksKeys(
   provider: OidcProviderConfig,
   fetchFn: typeof globalThis.fetch,
   bypassCache: boolean
 ): Promise<JwkKey[]> {
+  const normalizedIssuer = provider.issuer.replace(/\/$/, '');
+  const now = Date.now();
+  if (!bypassCache) {
+    const cached = jwksDocumentCache.get(normalizedIssuer);
+    if (cached && cached.expiresAtMs > now) {
+      return cached.keys;
+    }
+  }
   let jwksUri = provider.jwksUri;
   if (!jwksUri) {
     const discovery = await fetchOidcDiscovery(provider, fetchFn, bypassCache);
@@ -698,7 +761,12 @@ async function fetchJwksKeys(
   if (!Array.isArray(jwksDoc.keys)) {
     throw new OidcVerificationError('INVALID_JWKS', 'JWKS keys array missing');
   }
-  return jwksDoc.keys as JwkKey[];
+  const keys = jwksDoc.keys as JwkKey[];
+  jwksDocumentCache.set(normalizedIssuer, {
+    keys,
+    expiresAtMs: now + MEMORY_CACHE_TTL_MS,
+  });
+  return keys;
 }
 
 async function resolveVerificationKey(
@@ -821,6 +889,12 @@ export async function verifyOidcIdToken(
   if (!audiences.includes(provider.audience)) {
     throw new OidcVerificationError('INVALID_AUDIENCE', 'ID token audience mismatch');
   }
+  if (
+    (audiences.length > 1 && payload.azp !== provider.audience) ||
+    (payload.azp !== undefined && payload.azp !== provider.audience)
+  ) {
+    throw new OidcVerificationError('INVALID_AZP', 'ID token authorized party (azp) mismatch');
+  }
 
   if (
     provider.provider === 'entra_id' &&
@@ -846,7 +920,9 @@ export async function verifyOidcIdToken(
     throw new OidcVerificationError('INVALID_SIGNATURE', 'ID token signature verification failed');
   }
 
-  const externalIdpId = (payload.oid ?? payload.sub ?? '').trim();
+  const externalIdpId = (
+    provider.provider === 'entra_id' ? (payload.oid ?? payload.sub ?? '') : (payload.sub ?? '')
+  ).trim();
   if (!externalIdpId) {
     throw new OidcVerificationError('MISSING_SUBJECT', 'ID token missing sub/oid claim');
   }
@@ -858,11 +934,14 @@ export async function verifyOidcIdToken(
     throw new OidcVerificationError('MISSING_EMAIL', 'ID token missing valid email claim');
   }
 
+  // Strictly prevent Entra ID nOAuth account takeover: require explicit email_verified === true
+  // or Microsoft's verified-domain claim xms_edov (never treat missing email_verified as verified).
   const emailVerified =
     payload.email_verified === true ||
     (provider.provider === 'entra_id' &&
       payload.email_verified !== false &&
-      Boolean(payload.tid && payload.tid === provider.expectedEntraTenantId));
+      Boolean(payload.tid && payload.tid === provider.expectedEntraTenantId) &&
+      (payload.xms_edov === '1' || payload.xms_edov === 1 || payload.xms_edov === true));
 
   const combinedName = `${payload.given_name?.trim() ?? ''} ${payload.family_name?.trim() ?? ''}`.trim();
   const displayName = (payload.name?.trim() || combinedName || rawEmail).slice(0, 200);

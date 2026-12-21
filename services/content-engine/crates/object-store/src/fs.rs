@@ -43,6 +43,16 @@ fn open_validated_file(
     let mut candidate = root_dir.to_path_buf();
     for seg in segments {
         candidate.push(seg);
+        let seg_meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ObjectStoreError::NotFound);
+            }
+            Err(e) => return Err(ObjectStoreError::Io(e.to_string())),
+        };
+        if seg_meta.file_type().is_symlink() {
+            return Err(ObjectStoreError::InvalidKey);
+        }
     }
 
     let canonical = match std::fs::canonicalize(&candidate) {
@@ -57,15 +67,28 @@ fn open_validated_file(
         return Err(ObjectStoreError::InvalidKey);
     }
 
-    let meta = std::fs::metadata(&canonical).map_err(|e| ObjectStoreError::Io(e.to_string()))?;
+    let pre_meta =
+        std::fs::symlink_metadata(&canonical).map_err(|e| ObjectStoreError::Io(e.to_string()))?;
+    if pre_meta.file_type().is_symlink() {
+        return Err(ObjectStoreError::InvalidKey);
+    }
+    if !pre_meta.is_file() {
+        return Err(ObjectStoreError::NotFound);
+    }
+    if pre_meta.len() > max_bytes {
+        return Err(ObjectStoreError::TooLarge(max_bytes));
+    }
+
+    let file = std::fs::File::open(&canonical).map_err(|e| ObjectStoreError::Io(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ObjectStoreError::Io(e.to_string()))?;
     if !meta.is_file() {
         return Err(ObjectStoreError::NotFound);
     }
     if meta.len() > max_bytes {
         return Err(ObjectStoreError::TooLarge(max_bytes));
     }
-
-    let file = std::fs::File::open(&canonical).map_err(|e| ObjectStoreError::Io(e.to_string()))?;
     Ok((file, meta.len()))
 }
 

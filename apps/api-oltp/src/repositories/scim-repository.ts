@@ -234,15 +234,20 @@ export async function rotateScimToken(
     if (!existing) {
       throw new OltpDomainError('SCIM_TOKEN_NOT_FOUND', 404, 'SCIM token not found');
     }
-
-    if (!existing.revoked_at) {
-      await tx
-        .updateTable('scim_tokens')
-        .set({ revoked_at: now })
-        .where('tenant_id', '=', active.tenantId)
-        .where('id', '=', existing.id)
-        .execute();
+    if (existing.revoked_at) {
+      throw new OltpDomainError(
+        'SCIM_TOKEN_ALREADY_REVOKED',
+        409,
+        'Cannot rotate an already revoked SCIM token'
+      );
     }
+
+    await tx
+      .updateTable('scim_tokens')
+      .set({ revoked_at: now })
+      .where('tenant_id', '=', active.tenantId)
+      .where('id', '=', existing.id)
+      .execute();
 
     const nextId = crypto.randomUUID();
     const inserted = await tx
@@ -511,7 +516,7 @@ export async function scimCreateUser(
           department: input.department,
           role: 'member',
           user_type: 'member',
-          status: input.active ? 'active' : 'suspended',
+          status: input.active === false ? 'suspended' : 'active',
         })
         .returning([...USER_SELECT])
         .executeTakeFirstOrThrow();
@@ -567,8 +572,17 @@ async function applyScimUserUpdateInTx(
       : updates.active
         ? 'active'
         : 'suspended';
+  if (existing.idp_issuer !== null && existing.idp_issuer !== scim.idpIssuer) {
+    throw new OltpDomainError(
+      'SCIM_ISSUER_MISMATCH',
+      403,
+      'Cannot modify user bound to a different identity provider issuer'
+    );
+  }
   const now = new Date();
-  const isSuspending = nextStatus === 'suspended';
+  const externalIdChanged =
+    updates.externalIdpId !== undefined && updates.externalIdpId !== existing.external_idp_id;
+  const isNewlySuspending = nextStatus === 'suspended' && existing.status !== 'suspended';
 
   let updated: ScimUserDbRow;
   try {
@@ -600,9 +614,9 @@ async function applyScimUserUpdateInTx(
   }
 
   let revokedSessions = 0;
-  if (isSuspending) {
+  if (isNewlySuspending || externalIdChanged) {
     revokedSessions = await revokeAllUserSessionsInTx(tx, scim.tenantId, existing.id, now);
-    if (existing.status !== 'suspended') {
+    if (isNewlySuspending) {
       await lockTenantSyncFeed(tx, scim.tenantId);
       await tx
         .insertInto('sync_changes')
@@ -631,7 +645,7 @@ async function applyScimUserUpdateInTx(
     action:
       auditAction === 'scim.user_deleted'
         ? 'scim.user_deleted'
-        : isSuspending && existing.status !== 'suspended'
+        : isNewlySuspending
           ? 'scim.user_suspended'
           : 'scim.user_updated',
     targetType: 'user',
