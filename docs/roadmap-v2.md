@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `1fa29de`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `9c5f574`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#31 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#33 完了）
 
-### 完了済み（PR #24〜#31）
+### 完了済み（PR #24〜#33）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -140,7 +140,18 @@
 - [x] **Item 1c-3 — Draflow ガバナンス／承認 UI の Web BFF 配線・Chromium E2E（PR #31 / `1fa29de`）**
   - `apps/api-oltp` に Cookie 認証 + CSRF `Origin` + `Cache-Control: private, no-store` の `/api/governance/*` 9 ルート（`listGovernanceRules` / `listGovernanceWorkflows` 含む）、`files.name` / `users.display_name` 射影（生メールアドレス非露出）、`telemetry-sanitizer.ts` 7 ルートテンプレート登録を実装。
   - `apps/web` に `/admin/governance`（`await connection()` CSP nonce 整合・`member`/`guest` fail-closed `governance-access-denied`）、`AdminGovernanceApprovalsSection`（Light-DOM tablist/tabpanel、スクロール可能セマンティックテーブル、ネイティブ `<ModalShell>` 詳細・`ruleEvidence`）、`registerAuthPurgeHook` + 401/403 即時状態消去、承認/キャンセル中フィルタ切替レース防止（`statusFilterRef` / `activeTabRef`）を実装。
-  - **検証（最新 `main` @ `1fa29de`）**: `AC-36`, `AC-37`, `AC-38`, `AC-41`, `SEC-01`, `ARC-01`, `OBS-01`（`@files/api-oltp` 単体 **11 ファイル / 48 テスト**、実 PG 18 統合 **12 ファイル / 48 テスト**（`web-bff.pg.test.ts` 14 テスト）、`@files/web` 単体 **356/356 PASS**、Chromium Playwright E2E `pnpm test:e2e:oltp` **11/11 PASS** — `oltp-cutover` 3 + `oltp-draflow-governance` 3 + `oltp-nobita-notes` 2 + `oltp-timelinekit` 3）。
+  - **検証（PR #31 / `1fa29de`）**: `AC-36`, `AC-37`, `AC-38`, `AC-41`, `SEC-01`, `ARC-01`, `OBS-01`（`@files/api-oltp` 単体 **11 ファイル / 48 テスト**、実 PG 18 統合 **12 ファイル / 48 テスト**（`web-bff.pg.test.ts` 14 テスト）、`@files/web` 単体 **356/356 PASS**、Chromium Playwright E2E `pnpm test:e2e:oltp` **11/11 PASS** — `oltp-cutover` 3 + `oltp-draflow-governance` 3 + `oltp-nobita-notes` 2 + `oltp-timelinekit` 3）。
+- [x] **Phase 5 独立レビュー追補① — バックエンド & Rust セキュリティ・整合性ハードニング（PR #32 / `e651f59`）**
+  - `C-1`, `C-2a`, `H-1`〜`H-12`, `M-1`〜`M-4` を解消（新規外部依存ゼロ・DB マイグレーション追加なし）。
+  - `upload-put` の試行単位ステージングプレフィックス（`<tenantId>/<sessionId>/<attemptId>`）＋原子的スワップ＆試行単位クリーンアップ、`countEffectiveOwners(..., excludePermissionId?)` による最後の有効 `owner` 保護、`PATCH /api/files/:fileId` の `NoteValidationError` → `400 INVALID_NAME`、S3 Range GET HTTP 200 全文応答時の有界プレフィックス読込（`readPrefixBytes` + ストリームキャンセル）を実装。
+  - OIDC `/auth/callback`・Cookie/CSRF/SCIM・AI ガード・Web BFF 認可/移動/epoch 整合・Rust `object-store`/`content-engine`/`data-plane-gateway`/`files-sync` 境界ハードニングを実施。
+  - **検証（PR #32 / `e651f59`）**: Rust **8 クレート / 23 スイート / 144 テスト**（`cargo clippy -- -D warnings` 0 件警告）・7 JSON Schemas・CycloneDX 1.5 SBOM **99 コンポーネント**、`@files/api-oltp` 単体 **11 ファイル / 49 テスト**、実 PG 18 + FORCE RLS 統合 **12 ファイル / 50 テスト**（`web-bff.pg.test.ts` 15 件、`ai-governance.pg.test.ts` 4 件、実 3 Rust バイナリ + SigV4 S3 E2E 含む）。
+- [x] **Phase 5 独立レビュー追補② — フロントエンド世代フェンシング・UI 競合ガード・CI OLTP E2E ゲート（PR #33 / `9c5f574`）**
+  - `H-13`, `H-14`, `M-5` を解消（新規外部依存ゼロ・DB マイグレーション追加なし）。
+  - `H-13`: `sync-idb.ts` `purgeGeneration` フェンス・`clearAllObjectStores` 先行消去・1500ms 有界 `onblocked` タイムアウト、`sync-store` `resetMemoryOnly` / `unauthenticated` 先行適用・`authStatus`/`cacheGeneration` 永続化ガード・identity 切替 `emit()`＆非同期後世代チェック・`resetRequired: true` 強制再ブートストラップ。
+  - `M-5`: `nobita.ts` 安全デコード、`AdminGovernanceApprovalsSection`（`busyOperationIds` Set・`detailOpenRef`/`detailOperationIdRef`・`userScopeKey` リセット＆再読込・`scopeGenRef` ミューテーションフェンス）、`AdminGovernancePageClient`/`FileViewerPage` フォーカス/可視復帰再検証＆`noteAccessKey` リマウント、`NobitaNoteEditor`/`TimelineKitPanel`/`timeline-provider` 401/403/404 ドラフト破棄＆`registerAuthPurgeHook` / `runAuthPurgeHooks()`。
+  - `H-14`: `next.config.ts` loopback 限定 `LOCAL_API_ORIGIN` 本番 rewrite、`proxy.ts` `E2E_ALLOW_HTTP_ORIGIN=1`（`'unsafe-eval'` なしの厳格 per-request nonce `script-src 'self' 'nonce-...' 'strict-dynamic'`）、`playwright.oltp.config.ts` `E2E_OLTP_USE_PROD_BUILD=1`、全 4 `e2e/oltp-*.spec.ts` で 0 `securitypolicyviolation` アサート＆SCIM サスペンド/ログアウト後 `sessionStorage`＋`files_sync_ws_v1:*` IDB 実消去検証、`.github/workflows/oltp-ci.yml` に **`oltp-web-e2e`** CI ジョブを新設。
+  - **検証（最新 `main` @ `9c5f574`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, **`oltp-web-e2e`**）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/api-oltp` 単体 **11 ファイル / 49 テスト**・PG 18 統合 **12 ファイル / 50 テスト**、`@files/web` 単体 **358/358 PASS**、既定プロダクションビルド + `.next-e2e-oltp` プロダクションビルド PASS、厳格 per-request nonce CSP 下 Chromium Playwright E2E `pnpm test:e2e:oltp` **11/11 PASS**（0 `securitypolicyviolation`、SCIM/ログアウト後 `sessionStorage` + IDB 実消去確認）。
 
 ### 未完了バックログ（残課題）
 
