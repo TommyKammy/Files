@@ -11,10 +11,7 @@ describe('mock-idp-utils', () => {
     expect(DEFAULT_MOCK_IDP_IMAGE).toMatch(
       /^ghcr\.io\/ssojet\/mock-idp@sha256:[a-f0-9]{64}$/
     );
-    expect(DEFAULT_KNOWN_SCIM_GAPS).toEqual([
-      'Update persisted',
-      'Deleted user is 404',
-    ]);
+    expect(DEFAULT_KNOWN_SCIM_GAPS).toEqual(['Deleted user is 404']);
   });
 
   it('extracts decoded Set-Cookie values from Response Headers', () => {
@@ -41,7 +38,7 @@ describe('mock-idp-utils', () => {
       checks: [
         { name: 'GET /ServiceProviderConfig', result: 'pass' },
         { name: 'Content-Type', result: 'warn', detail: 'ok' },
-        { name: 'Update persisted', result: 'fail', detail: 'name.givenName is <nil>' },
+        { name: 'Update persisted', result: 'pass', detail: 'name.givenName is Updated' },
         { name: 'Deleted user is 404', result: 'fail', detail: 'HTTP 200' },
       ],
     });
@@ -49,23 +46,23 @@ describe('mock-idp-utils', () => {
     expect(classified.ok).toBe(true);
     expect(classified.flavor).toBe('entra');
     expect(classified.totalChecks).toBe(4);
-    expect(classified.passedChecks).toHaveLength(1);
+    expect(classified.passedChecks).toHaveLength(2);
     expect(classified.warnedChecks).toHaveLength(1);
-    expect(classified.knownGapFailures).toHaveLength(2);
+    expect(classified.knownGapFailures).toHaveLength(1);
     expect(classified.unexpectedFailures).toHaveLength(0);
   });
 
-  it('fails classification on unexpected failures or empty check lists', () => {
+  it('fails classification on unexpected failures including Update persisted or empty check lists', () => {
     const withUnexpected = classifyScimConformanceRun({
       flavor: 'okta',
       checks: [
         { name: 'Create user', result: 'pass' },
-        { name: 'Duplicate userName is 409', result: 'fail', detail: 'HTTP 500' },
+        { name: 'Update persisted', result: 'fail', detail: 'name.givenName is <nil>' },
       ],
     });
     expect(withUnexpected.ok).toBe(false);
     expect(withUnexpected.unexpectedFailures.map((c) => c.name)).toEqual([
-      'Duplicate userName is 409',
+      'Update persisted',
     ]);
 
     const empty = classifyScimConformanceRun({ flavor: 'okta', checks: [] });

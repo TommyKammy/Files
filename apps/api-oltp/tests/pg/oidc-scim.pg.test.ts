@@ -13,6 +13,7 @@ import {
   type OidcConfig,
 } from '../../src/domain/oidc.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
+import { createScimToken } from '../../src/repositories/scim-repository.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
 const APP_ROLE = 'files_app_oidc_scim';
@@ -865,5 +866,111 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
     expect(((await rotateRevokedRes.json()) as { code?: string }).code).toBe(
       'SCIM_TOKEN_ALREADY_REVOKED'
     );
+
+    // 7. Delta 2 (0013_scim_user_name_fields): persist & return SCIM name.givenName / familyName
+    const nameTok = await createScimToken(
+      dbHandle.db,
+      {
+        id: adminA,
+        tenantId: tenantA,
+        email: 'admin@example.test',
+        role: 'sys_admin',
+        userType: 'member',
+        status: 'active',
+      },
+      { name: 'scim-name-test', idpIssuer: IDP_ISSUER }
+    );
+    const createNamedRes = await app.request(`${APP_ORIGIN}/scim/v2/Users`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${nameTok.token}`,
+        'Content-Type': 'application/scim+json',
+      },
+      body: JSON.stringify({
+        userName: 'diana@example.test',
+        displayName: 'Diana Prince',
+        name: { givenName: 'Diana', familyName: 'Prince' },
+        active: true,
+      }),
+    });
+    expect(createNamedRes.status).toBe(201);
+    const diana = (await createNamedRes.json()) as {
+      id: string;
+      displayName: string;
+      name?: { formatted?: string; givenName?: string; familyName?: string };
+    };
+    expect(diana.name).toEqual({
+      formatted: 'Diana Prince',
+      givenName: 'Diana',
+      familyName: 'Prince',
+    });
+
+    // Entra-style partial PATCH on name.givenName keeps familyName & displayName
+    const patchGivenRes = await app.request(`${APP_ORIGIN}/scim/v2/Users/${diana.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${nameTok.token}`,
+        'Content-Type': 'application/scim+json',
+      },
+      body: JSON.stringify({
+        Operations: [{ op: 'Replace', path: 'name.givenName', value: 'Updated' }],
+      }),
+    });
+    expect(patchGivenRes.status).toBe(200);
+    const dianaPatched = (await patchGivenRes.json()) as {
+      displayName: string;
+      name?: { formatted?: string; givenName?: string; familyName?: string };
+    };
+    expect(dianaPatched.displayName).toBe('Diana Prince');
+    expect(dianaPatched.name).toEqual({
+      formatted: 'Diana Prince',
+      givenName: 'Updated',
+      familyName: 'Prince',
+    });
+
+    // Remove name.familyName clears only familyName
+    const removeFamilyRes = await app.request(`${APP_ORIGIN}/scim/v2/Users/${diana.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${nameTok.token}`,
+        'Content-Type': 'application/scim+json',
+      },
+      body: JSON.stringify({
+        Operations: [{ op: 'Remove', path: 'name.familyName' }],
+      }),
+    });
+    expect(removeFamilyRes.status).toBe(200);
+    const dianaRemoved = (await removeFamilyRes.json()) as {
+      name?: { formatted?: string; givenName?: string; familyName?: string };
+    };
+    expect(dianaRemoved.name).toEqual({
+      formatted: 'Diana Prince',
+      givenName: 'Updated',
+    });
+
+    // Okta-style PUT full replacement persists updated givenName & familyName
+    const putNamedRes = await app.request(`${APP_ORIGIN}/scim/v2/Users/${diana.id}`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${nameTok.token}`,
+        'Content-Type': 'application/scim+json',
+      },
+      body: JSON.stringify({
+        userName: 'diana@example.test',
+        displayName: 'Diana Wayne',
+        name: { givenName: 'Diana', familyName: 'Wayne' },
+        active: true,
+      }),
+    });
+    expect(putNamedRes.status).toBe(200);
+    const dianaPut = (await putNamedRes.json()) as {
+      displayName: string;
+      name?: { formatted?: string; givenName?: string; familyName?: string };
+    };
+    expect(dianaPut.name).toEqual({
+      formatted: 'Diana Wayne',
+      givenName: 'Diana',
+      familyName: 'Wayne',
+    });
   });
 });
