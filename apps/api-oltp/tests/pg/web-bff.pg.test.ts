@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { RULE_SCHEMA, SEMANTICS_STRICT_1 } from '@draflow/rules';
 import { sql } from 'kysely';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -3677,5 +3678,391 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(syncAllRows.map((r) => r.action)).toEqual(
       expect.arrayContaining(['file.synced', 'file.version_finalized', 'file.deleted'])
     );
+  });
+
+  it('[Phase 5 1c-3] Web BFF Draflow governance routes enforce authz, CSRF, display_name projection, approval commit/return/cancel, and AC-37 host re-authorization', async () => {
+    const syncObjectStore = createFsSyncObjectStore(storeDir);
+    const app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const loginAs = async (userId: string): Promise<string> => {
+      const loginRes = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(loginRes.status).toBe(200);
+      return `files_session_local=${encodeURIComponent(extractCookie(loginRes, 'files_session_local')!)}`;
+    };
+
+    const adminCookie = await loginAs(adminId);
+    const memberCookie = await loginAs(memberId);
+
+    // 1. CSRF Origin mismatch & member denied on rule publish/list
+    const ruleId = `bff-gov-rule-${suffix}`;
+    const workflowId = `bff-gov-wf-${suffix}`;
+    const rulePayload = {
+      schema: RULE_SCHEMA,
+      schemaVersion: 1,
+      id: ruleId,
+      revision: 1,
+      semanticsVersion: SEMANTICS_STRICT_1,
+      title: `BFF Share Rule ${suffix}`,
+      inputSchema: {
+        id: 'gov-input',
+        revision: 1,
+        fields: {
+          classification: { type: 'string', required: true, nullable: false },
+          dlpMatchCount: { type: 'number', required: false, nullable: true, integer: true },
+        },
+      },
+      when: {
+        any: [
+          { field: 'classification', op: 'eq', value: 'confidential' },
+          { field: 'dlpMatchCount', op: 'gte', value: 1 },
+        ],
+      },
+    };
+
+    const csrfRuleRes = await app.request(`${API_ORIGIN}/api/governance/rules`, {
+      method: 'POST',
+      headers: {
+        Cookie: adminCookie,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ rule: rulePayload }),
+    });
+    expect(csrfRuleRes.status).toBe(403);
+
+    const memberRuleRes = await app.request(`${API_ORIGIN}/api/governance/rules`, {
+      method: 'POST',
+      headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rule: rulePayload }),
+    });
+    expect(memberRuleRes.status).toBe(403);
+
+    const memberRuleListRes = await app.request(`${API_ORIGIN}/api/governance/rules`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberRuleListRes.status).toBe(403);
+
+    // 2. Admin publishes immutable rule (201), duplicate revision (409), lists rules (200)
+    const pubRuleRes = await app.request(`${API_ORIGIN}/api/governance/rules`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rule: rulePayload }),
+    });
+    expect(pubRuleRes.status).toBe(201);
+    expect(pubRuleRes.headers.get('cache-control')).toBe('private, no-store');
+
+    const dupRuleRes = await app.request(`${API_ORIGIN}/api/governance/rules`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rule: rulePayload }),
+    });
+    expect(dupRuleRes.status).toBe(409);
+
+    const listRulesRes = await app.request(`${API_ORIGIN}/api/governance/rules?limit=50`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(listRulesRes.status).toBe(200);
+    const rulesJson = (await listRulesRes.json()) as {
+      rules: Array<{ ruleId: string; revision: number }>;
+    };
+    expect(rulesJson.rules.some((r) => r.ruleId === ruleId && r.revision === 1)).toBe(true);
+
+    // 3. Admin publishes pinned workflow & lists workflows
+    const wfRes = await app.request(`${API_ORIGIN}/api/governance/workflows`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        definitionId: workflowId,
+        revision: 1,
+        name: `BFF Share Approval ${suffix}`,
+        triggerEvent: 'file.share_requested',
+        pinnedRuleId: ruleId,
+        pinnedRuleRevision: 1,
+        approvalPolicyId: `bff-pol-${suffix}`,
+        approvalPolicyRevision: 1,
+      }),
+    });
+    expect(wfRes.status).toBe(201);
+
+    const memberWfListRes = await app.request(`${API_ORIGIN}/api/governance/workflows`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberWfListRes.status).toBe(403);
+
+    const listWfsRes = await app.request(`${API_ORIGIN}/api/governance/workflows?limit=50`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(listWfsRes.status).toBe(200);
+    const wfsJson = (await listWfsRes.json()) as {
+      workflows: Array<{ definitionId: string; pinnedRuleId: string; pinnedRuleRevision: number }>;
+    };
+    expect(
+      wfsJson.workflows.some(
+        (w) =>
+          w.definitionId === workflowId &&
+          w.pinnedRuleId === ruleId &&
+          w.pinnedRuleRevision === 1
+      )
+    ).toBe(true);
+
+    // 4. Create isolated confidential root folder & upload target file; grant member editor
+    const folderRes = await app.request(`${API_ORIGIN}/api/folders`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parentId: null,
+        name: `Gov1c3-${suffix}`,
+        classification: 'confidential',
+      }),
+    });
+    expect(folderRes.status).toBe(201);
+    const folderId = ((await folderRes.json()) as { folder: { id: string } }).folder.id;
+
+    const permRes = await app.request(`${API_ORIGIN}/api/permissions`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetType: 'folder',
+        targetId: folderId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'editor',
+      }),
+    });
+    expect(permRes.status).toBe(201);
+    const memberPermId = ((await permRes.json()) as { id: string }).id;
+
+    const uploadTarget = async (fileName: string): Promise<string> => {
+      const bytes = Buffer.from(`secret content for ${fileName}`, 'utf8');
+      const initRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          folderId,
+          fileName,
+          mimeType: 'text/plain',
+          sizeBytes: bytes.byteLength,
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const init = (await initRes.json()) as {
+        fileId: string;
+        versionId: string;
+        uploadUrl: string;
+      };
+      const putUrl = init.uploadUrl.startsWith('http')
+        ? init.uploadUrl
+        : `${API_ORIGIN}${init.uploadUrl}`;
+      const putRes = await app.request(putUrl, {
+        method: 'PUT',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+        body: bytes,
+      });
+      expect(putRes.status).toBe(200);
+      const completeRes = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileId: init.fileId, versionId: init.versionId }),
+      });
+      expect(completeRes.status).toBe(201);
+      return ((await completeRes.json()) as { file: { id: string } }).file.id;
+    };
+
+    const fileApproveId = await uploadTarget(`contract-approve-${suffix}.txt`);
+    const fileReturnId = await uploadTarget(`contract-return-${suffix}.txt`);
+    const fileCancelId = await uploadTarget(`contract-cancel-${suffix}.txt`);
+    const fileRevokeId = await uploadTarget(`contract-revoke-${suffix}.txt`);
+
+    const triggerShare = async (fileId: string, idemKey: string) => {
+      const res = await app.request(`${API_ORIGIN}/api/governance/events`, {
+        method: 'POST',
+        headers: {
+          Cookie: memberCookie,
+          Origin: APP_ORIGIN,
+          'Content-Type': 'application/json',
+          'Idempotency-Key': idemKey,
+        },
+        body: JSON.stringify({
+          triggerEvent: 'file.share_requested',
+          targetFileId: fileId,
+          purpose: 'share_allow',
+          definitionId: workflowId,
+          definitionRevision: 1,
+          actionPayload: { scope: 'external_partner', expiresInHours: 48 },
+          eventFacts: { classification: 'confidential' },
+        }),
+      });
+      expect(res.status).toBe(201);
+      return (await res.json()) as {
+        operation: { id: string; status: string };
+        approval: { id: string; status: string };
+      };
+    };
+
+    const opApprove = await triggerShare(fileApproveId, `bff-gov-approve-${suffix}`);
+    const opReturn = await triggerShare(fileReturnId, `bff-gov-return-${suffix}`);
+    const opCancel = await triggerShare(fileCancelId, `bff-gov-cancel-${suffix}`);
+    const opRevoke = await triggerShare(fileRevokeId, `bff-gov-revoke-${suffix}`);
+
+    expect(opApprove.operation.status).toBe('pending_approval');
+
+    // Before approval, file_share_grants MUST be empty
+    const grantsBefore = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('file_share_grants')
+        .selectAll()
+        .where('tenant_id', '=', tenantId)
+        .where('file_id', 'in', [fileApproveId, fileReturnId, fileCancelId, fileRevokeId])
+        .execute()
+    );
+    expect(grantsBefore).toHaveLength(0);
+
+    // 5. Member denied from approvals queue; admin sees enriched targetName & display_name (no raw email)
+    const memberApprovalsRes = await app.request(`${API_ORIGIN}/api/governance/approvals`, {
+      headers: { Cookie: memberCookie },
+    });
+    expect(memberApprovalsRes.status).toBe(403);
+
+    const adminApprovalsRes = await app.request(
+      `${API_ORIGIN}/api/governance/approvals?status=pending&limit=50`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(adminApprovalsRes.status).toBe(200);
+    expect(adminApprovalsRes.headers.get('cache-control')).toBe('private, no-store');
+    const approvalsBody = await adminApprovalsRes.text();
+    expect(approvalsBody).not.toContain('member@bff.test');
+    const approvalsJson = JSON.parse(approvalsBody) as {
+      approvals: Array<{
+        id: string;
+        operationId: string;
+        targetName: string | null;
+        requestedByName: string | null;
+      }>;
+    };
+    const approveRow = approvalsJson.approvals.find((a) => a.id === opApprove.approval.id);
+    expect(approveRow?.targetName).toBe(`contract-approve-${suffix}.txt`);
+    expect(approveRow?.requestedByName).toBe('BFF Member');
+
+    // Operation detail also carries targetName & requestedByName
+    const opDetailRes = await app.request(
+      `${API_ORIGIN}/api/governance/operations/${encodeURIComponent(opApprove.operation.id)}`,
+      { headers: { Cookie: adminCookie } }
+    );
+    expect(opDetailRes.status).toBe(200);
+    const opDetailJson = (await opDetailRes.json()) as {
+      operation: { targetName: string | null; requestedByName: string | null };
+    };
+    expect(opDetailJson.operation.targetName).toBe(`contract-approve-${suffix}.txt`);
+    expect(opDetailJson.operation.requestedByName).toBe('BFF Member');
+
+    // 6. Approve -> committed + file_share_grants created
+    const approveDecideRes = await app.request(
+      `${API_ORIGIN}/api/governance/approvals/${encodeURIComponent(opApprove.approval.id)}/decide`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved' }),
+      }
+    );
+    expect(approveDecideRes.status).toBe(200);
+    const approveDecideJson = (await approveDecideRes.json()) as {
+      operation: { status: string };
+      approval: { status: string; receiptDigest: string | null };
+    };
+    expect(approveDecideJson.operation.status).toBe('committed');
+    expect(approveDecideJson.approval.status).toBe('approved');
+    expect(approveDecideJson.approval.receiptDigest).toBeTruthy();
+
+    const grantsAfterApprove = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('file_share_grants')
+        .selectAll()
+        .where('tenant_id', '=', tenantId)
+        .where('file_id', '=', fileApproveId)
+        .execute()
+    );
+    expect(grantsAfterApprove).toHaveLength(1);
+
+    // 7. Reject with reason=returned -> rejected & no share grant
+    const returnRes = await app.request(
+      `${API_ORIGIN}/api/governance/approvals/${encodeURIComponent(opReturn.approval.id)}/decide`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'rejected', reason: 'returned' }),
+      }
+    );
+    expect(returnRes.status).toBe(200);
+    const returnJson = (await returnRes.json()) as {
+      operation: { status: string };
+      approval: { status: string; decisionReason: string | null };
+    };
+    expect(returnJson.operation.status).toBe('rejected');
+    expect(returnJson.approval.decisionReason).toBe('returned');
+
+    // 8. Requester cancels pending operation -> canceled
+    const cancelRes = await app.request(
+      `${API_ORIGIN}/api/governance/operations/${encodeURIComponent(opCancel.operation.id)}/cancel`,
+      {
+        method: 'POST',
+        headers: { Cookie: memberCookie, Origin: APP_ORIGIN },
+      }
+    );
+    expect(cancelRes.status).toBe(200);
+    const cancelJson = (await cancelRes.json()) as { operation: { status: string } };
+    expect(cancelJson.operation.status).toBe('canceled');
+
+    // 9. AC-37 host final re-authorization: revoke member permission before approval -> refused & no grant
+    const revokeRes = await app.request(
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
+    expect(revokeRes.status).toBe(200);
+
+    const revokedApproveRes = await app.request(
+      `${API_ORIGIN}/api/governance/approvals/${encodeURIComponent(opRevoke.approval.id)}/decide`,
+      {
+        method: 'POST',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision: 'approved' }),
+      }
+    );
+    expect(revokedApproveRes.status).toBe(200);
+    const revokedApproveJson = (await revokedApproveRes.json()) as {
+      operation: { status: string; failureCode: string | null };
+      approval: { status: string; receiptDigest: string | null };
+    };
+    expect(revokedApproveJson.approval.status).toBe('approved');
+    expect(revokedApproveJson.approval.receiptDigest).toBeTruthy();
+    expect(revokedApproveJson.operation.status).toBe('refused');
+    expect(revokedApproveJson.operation.failureCode).toBeTruthy();
+
+    const grantsAfterRevoke = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('file_share_grants')
+        .selectAll()
+        .where('tenant_id', '=', tenantId)
+        .where('file_id', 'in', [fileReturnId, fileCancelId, fileRevokeId])
+        .execute()
+    );
+    expect(grantsAfterRevoke).toHaveLength(0);
   });
 });

@@ -966,6 +966,17 @@ export function AdminComplianceSettingsSection({
       </section>
       )}
       {showRetention && <AdminLegalHoldsSection canManage={canManage} />}
+      {showRetention && (
+        <div className="rounded-xl border border-[#e7e7ea] bg-white px-4 py-3 text-xs text-[#3c3f46]">
+          <span className="font-medium text-[#111214]">Draflow 承認ワークフロー: </span>
+          <a
+            href="/admin/governance"
+            className="font-medium text-[#5e6ad2] underline underline-offset-2 hover:text-[#4f5ac2]"
+          >
+            ガバナンス承認キュー・ルール・ワークフローを開く
+          </a>
+        </div>
+      )}
     </div>
   );
 }

@@ -3,7 +3,11 @@ import type { Context, Hono } from 'hono';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import { withTenantTransaction } from './db/connection.js';
-import type { OltpDatabase } from './db/types.js';
+import type { GovernanceApprovalStatus, OltpDatabase } from './db/types.js';
+import {
+  MAX_GOVERNANCE_RULE_BYTES,
+  MAX_GOVERNANCE_WORKFLOW_BYTES,
+} from './domain/draflow-governance.js';
 import {
   can,
   capabilitiesForRole,
@@ -50,7 +54,18 @@ import {
   type OltpAuthUser,
 } from './repositories/authorization-repository.js';
 import { issueDeliveryTicket } from './repositories/delivery-repository.js';
-import { carryForwardFileObjectMappingInTx } from './repositories/draflow-governance-repository.js';
+import {
+  cancelGovernanceOperation,
+  carryForwardFileObjectMappingInTx,
+  decideGovernanceApproval,
+  getGovernanceOperation,
+  listGovernanceApprovals,
+  listGovernanceRules,
+  listGovernanceWorkflows,
+  publishGovernanceRule,
+  publishGovernanceWorkflow,
+  triggerGovernanceEvent,
+} from './repositories/draflow-governance-repository.js';
 import {
   buildCreateFolderPayloadHash,
   buildMoveFolderPayloadHash,
@@ -5513,6 +5528,456 @@ export function registerWebBffRoutes(
           'Cache-Control': 'private, no-store',
         },
       });
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Draflow Governance & Approval Workflow Web BFF (`AC-36`..`AC-38`, `AC-41`)
+  // -------------------------------------------------------------------------
+  app.get('/api/governance/rules', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const rawLimit = c.req.query('limit');
+    const limit = rawLimit && /^[1-9][0-9]*$/.test(rawLimit.trim())
+      ? Number.parseInt(rawLimit.trim(), 10)
+      : undefined;
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listGovernanceRules(tx, user, { limit })
+      );
+      if ('denied' in res) {
+        return c.json({ error: res.message, code: res.code }, res.status);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/governance/rules', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_GOVERNANCE_RULE_BYTES + 4_096) {
+      return c.json(
+        {
+          error: `Rule request body exceeds maximum size (${MAX_GOVERNANCE_RULE_BYTES} bytes)`,
+          code: 'PAYLOAD_TOO_LARGE',
+        },
+        413
+      );
+    }
+    let body: { rule?: unknown } | null = null;
+    try {
+      body = JSON.parse(rawText) as { rule?: unknown } | null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || body.rule === undefined) {
+      return c.json({ error: 'rule payload is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        publishGovernanceRule(
+          tx,
+          user,
+          {
+            rule: body.rule,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/governance/workflows', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const rawLimit = c.req.query('limit');
+    const limit = rawLimit && /^[1-9][0-9]*$/.test(rawLimit.trim())
+      ? Number.parseInt(rawLimit.trim(), 10)
+      : undefined;
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listGovernanceWorkflows(tx, user, { limit })
+      );
+      if ('denied' in res) {
+        return c.json({ error: res.message, code: res.code }, res.status);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/governance/workflows', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const rawText = await c.req.text();
+    if (Buffer.byteLength(rawText, 'utf8') > MAX_GOVERNANCE_WORKFLOW_BYTES + 8_192) {
+      return c.json(
+        {
+          error: `Workflow request body exceeds maximum size (${MAX_GOVERNANCE_WORKFLOW_BYTES} bytes)`,
+          code: 'PAYLOAD_TOO_LARGE',
+        },
+        413
+      );
+    }
+    let body: Record<string, unknown> | null = null;
+    try {
+      body = JSON.parse(rawText) as Record<string, unknown> | null;
+    } catch {
+      body = null;
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        publishGovernanceWorkflow(
+          tx,
+          user,
+          {
+            definitionId: body.definitionId,
+            revision: body.revision,
+            name: body.name,
+            triggerEvent: body.triggerEvent,
+            pinnedRuleId: body.pinnedRuleId,
+            pinnedRuleRevision: body.pinnedRuleRevision,
+            approvalPolicyId: body.approvalPolicyId,
+            approvalPolicyRevision: body.approvalPolicyRevision,
+            autoCommitWhenUnmatched: body.autoCommitWhenUnmatched,
+            workflow: body.workflow,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 413 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/governance/events', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const idempotencyKey =
+      c.req.header('idempotency-key') ??
+      (typeof body.idempotencyKey === 'string' ? body.idempotencyKey : undefined);
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        triggerGovernanceEvent(
+          tx,
+          user,
+          {
+            idempotencyKey,
+            triggerEvent: body.triggerEvent,
+            targetFileId: body.targetFileId,
+            purpose: body.purpose,
+            actionPayload: body.actionPayload,
+            eventFacts: body.eventFacts,
+            definitionId: body.definitionId,
+            definitionRevision: body.definitionRevision,
+            approvalTtlSeconds: body.approvalTtlSeconds,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, result.replayed ? 200 : 201);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/governance/operations/:operationId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const operationId = c.req.param('operationId');
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const bundle = await getGovernanceOperation(tx, user, operationId);
+        if ('denied' in bundle) return bundle;
+        const [fileRow, userRow] = await Promise.all([
+          tx
+            .selectFrom('files')
+            .select(['id', 'name'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', bundle.operation.targetId)
+            .executeTakeFirst(),
+          tx
+            .selectFrom('users')
+            .select(['id', 'display_name'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', bundle.operation.requestedBy)
+            .executeTakeFirst(),
+        ]);
+        return {
+          ...bundle,
+          operation: {
+            ...bundle.operation,
+            targetName: fileRow?.name ?? null,
+            requestedByName: userRow?.display_name ?? null,
+          },
+        };
+      });
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/governance/operations/:operationId/cancel', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const operationId = c.req.param('operationId');
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        cancelGovernanceOperation(
+          tx,
+          user,
+          {
+            operationId,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/governance/approvals', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const rawStatus = c.req.query('status');
+    const validStatuses = new Set<GovernanceApprovalStatus>([
+      'pending',
+      'approved',
+      'rejected',
+      'expired',
+      'canceled',
+    ]);
+    let status: GovernanceApprovalStatus | undefined;
+    if (rawStatus !== undefined && rawStatus !== '') {
+      if (!validStatuses.has(rawStatus as GovernanceApprovalStatus)) {
+        return c.json({ error: 'Invalid status filter', code: 'INVALID_REQUEST' }, 400);
+      }
+      status = rawStatus as GovernanceApprovalStatus;
+    }
+    const rawLimit = c.req.query('limit');
+    const limit = rawLimit && /^[1-9][0-9]*$/.test(rawLimit.trim())
+      ? Number.parseInt(rawLimit.trim(), 10)
+      : undefined;
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const listed = await listGovernanceApprovals(tx, user, { status, limit });
+        if ('denied' in listed) return listed;
+        if (listed.approvals.length === 0) return listed;
+
+        const fileIds = [...new Set(listed.approvals.map((a) => a.targetId))];
+        const userIds = [
+          ...new Set(
+            listed.approvals.flatMap((a) =>
+              a.decidedBy ? [a.requestedBy, a.decidedBy] : [a.requestedBy]
+            )
+          ),
+        ];
+        const [fileRows, userRows] = await Promise.all([
+          tx
+            .selectFrom('files')
+            .select(['id', 'name'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', 'in', fileIds)
+            .execute(),
+          tx
+            .selectFrom('users')
+            .select(['id', 'display_name'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', 'in', userIds)
+            .execute(),
+        ]);
+        const fileMap = new Map(fileRows.map((f) => [f.id, f.name]));
+        const userMap = new Map(userRows.map((u) => [u.id, u.display_name]));
+
+        return {
+          approvals: listed.approvals.map((a) => ({
+            ...a,
+            targetName: fileMap.get(a.targetId) ?? null,
+            requestedByName: userMap.get(a.requestedBy) ?? null,
+            decidedByName: a.decidedBy ? (userMap.get(a.decidedBy) ?? null) : null,
+          })),
+        };
+      });
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/governance/approvals/:requestId/decide', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const requestId = c.req.param('requestId');
+    const body = (await c.req.json().catch(() => null)) as {
+      decision?: unknown;
+      reason?: unknown;
+    } | null;
+    if (!body || (body.decision !== 'approved' && body.decision !== 'rejected')) {
+      return c.json(
+        { error: 'decision must be "approved" or "rejected"', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const decision = body.decision;
+    if (body.reason !== undefined && body.reason !== null && body.reason !== 'returned') {
+      return c.json(
+        { error: 'reason may only be "returned" when rejecting', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const reason = body.reason === 'returned' ? 'returned' : undefined;
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        decideGovernanceApproval(
+          tx,
+          user,
+          {
+            requestId,
+            decision,
+            reason,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if ('denied' in result) {
+        return c.json({ error: result.message, code: result.code }, result.status);
+      }
+      if (result.expired) {
+        return c.json(
+          {
+            error: 'Approval request expired before decision',
+            code: 'APPROVAL_EXPIRED',
+            ...result,
+          },
+          409
+        );
+      }
+      return c.json(result, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(

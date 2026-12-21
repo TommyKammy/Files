@@ -68,6 +68,13 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/notes/:fileId/versions/:versionNum/restore',
   '/api/notes/:fileId/attachments',
   '/api/notes/:fileId/attachments/:attachmentId',
+  '/api/governance/rules',
+  '/api/governance/workflows',
+  '/api/governance/events',
+  '/api/governance/operations/:operationId',
+  '/api/governance/operations/:operationId/cancel',
+  '/api/governance/approvals',
+  '/api/governance/approvals/:requestId/decide',
   '/api/permissions',
   '/api/permissions/:permissionId',
   '/api/principals/search',
@@ -365,6 +372,19 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
     return '/api/notes/:fileId';
   }
   if (pathOnly === '/api/notes') return '/api/notes';
+  if (pathOnly === '/api/governance/rules') return '/api/governance/rules';
+  if (pathOnly === '/api/governance/workflows') return '/api/governance/workflows';
+  if (pathOnly === '/api/governance/events') return '/api/governance/events';
+  if (/^\/api\/governance\/operations\/[^/]+\/cancel$/.test(pathOnly)) {
+    return '/api/governance/operations/:operationId/cancel';
+  }
+  if (/^\/api\/governance\/operations\/[^/]+$/.test(pathOnly)) {
+    return '/api/governance/operations/:operationId';
+  }
+  if (/^\/api\/governance\/approvals\/[^/]+\/decide$/.test(pathOnly)) {
+    return '/api/governance/approvals/:requestId/decide';
+  }
+  if (pathOnly === '/api/governance/approvals') return '/api/governance/approvals';
   if (pathOnly === '/api/permissions') return '/api/permissions';
   if (/^\/api\/permissions\/[^/]+$/.test(pathOnly)) {
     return '/api/permissions/:permissionId';
