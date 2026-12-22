@@ -1261,6 +1261,43 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const workerEmpty = new CasGcWorker({ db: dbHandle.db, boss, store: baseStore });
     expect(await workerEmpty.computeNextScheduleSeconds(emptyTenantId)).toBeNull();
 
+    // 1b. P2 5011355186: Outstanding processing lease schedules wakeup at lease expiry (and 10s if expired)
+    const leaseTombstoneId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, emptyTenantId, (tx) =>
+      tx.insertInto('storage_blob_deletions').values({
+        id: leaseTombstoneId,
+        tenant_id: emptyTenantId,
+        store_kind: 'sync',
+        sha256: '3'.repeat(64),
+        object_key: `tenants/${emptyTenantId}/blobs/33/33/${'3'.repeat(64)}/lease-check`,
+        size_bytes: '10',
+        status: 'processing',
+        attempts: 0,
+        lease_token: crypto.randomUUID(),
+        lease_expires_at: new Date(Date.now() + 45_000),
+      }).execute()
+    );
+    const activeLeaseDelay = await workerEmpty.computeNextScheduleSeconds(emptyTenantId);
+    expect(activeLeaseDelay).not.toBeNull();
+    expect(activeLeaseDelay!).toBeGreaterThanOrEqual(1);
+    expect(activeLeaseDelay!).toBeLessThanOrEqual(60);
+
+    await withTenantTransaction(dbHandle.db, emptyTenantId, (tx) =>
+      tx
+        .updateTable('storage_blob_deletions')
+        .set({ lease_expires_at: new Date(Date.now() - 5_000) })
+        .where('tenant_id', '=', emptyTenantId)
+        .where('id', '=', leaseTombstoneId)
+        .execute()
+    );
+    expect(await workerEmpty.computeNextScheduleSeconds(emptyTenantId)).toBe(10);
+
+    // Clean up synthetic lease row so emptyTenantId remains clean
+    await withTenantTransaction(dbHandle.db, emptyTenantId, (tx) =>
+      tx.deleteFrom('storage_blob_deletions').where('tenant_id', '=', emptyTenantId).where('id', '=', leaseTombstoneId).execute()
+    );
+    expect(await workerEmpty.computeNextScheduleSeconds(emptyTenantId)).toBeNull();
+
     // 2. P2 5011282904: Durable note_attachment tombstone survives unconfigured/failing store & drains later
     const noteId2 = crypto.randomUUID();
     const attKey2 = `tenants/${tenantA}/note-attachments/${noteId2}/att-2.png`;

@@ -112,22 +112,67 @@ export class CasGcWorker {
                  store_kind = 'sync'
                  OR (store_kind = 'note_attachment' AND ${canDeleteNoteAtt}::boolean = true)
                )
-               AND status IN ('pending', 'failed')
-               AND attempts < ${MAX_TOMBSTONE_DELETE_ATTEMPTS}
+               AND (
+                 (status IN ('pending', 'failed') AND attempts < ${MAX_TOMBSTONE_DELETE_ATTEMPTS})
+                 OR (status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
+               )
           ) AS has_retryable_tombstone,
           (
             SELECT CASE
-              WHEN MIN(gc_eligible_at) IS NULL THEN NULL
+              WHEN LEAST(
+                (
+                  SELECT MIN(gc_eligible_at)
+                    FROM storage_blobs
+                   WHERE tenant_id = ${tenantId}
+                     AND ref_count = 0
+                     AND gc_eligible_at IS NOT NULL
+                     AND gc_eligible_at > now()
+                ),
+                (
+                  SELECT MIN(lease_expires_at)
+                    FROM storage_blob_deletions
+                   WHERE tenant_id = ${tenantId}
+                     AND (
+                       store_kind = 'sync'
+                       OR (store_kind = 'note_attachment' AND ${canDeleteNoteAtt}::boolean = true)
+                     )
+                     AND status = 'processing'
+                     AND lease_expires_at IS NOT NULL
+                     AND lease_expires_at > now()
+                )
+              ) IS NULL THEN NULL
               ELSE GREATEST(
                 1,
-                CEIL(EXTRACT(EPOCH FROM (MIN(gc_eligible_at) - now())))
+                CEIL(
+                  EXTRACT(
+                    EPOCH FROM (
+                      LEAST(
+                        (
+                          SELECT MIN(gc_eligible_at)
+                            FROM storage_blobs
+                           WHERE tenant_id = ${tenantId}
+                             AND ref_count = 0
+                             AND gc_eligible_at IS NOT NULL
+                             AND gc_eligible_at > now()
+                        ),
+                        (
+                          SELECT MIN(lease_expires_at)
+                            FROM storage_blob_deletions
+                           WHERE tenant_id = ${tenantId}
+                             AND (
+                               store_kind = 'sync'
+                               OR (store_kind = 'note_attachment' AND ${canDeleteNoteAtt}::boolean = true)
+                             )
+                             AND status = 'processing'
+                             AND lease_expires_at IS NOT NULL
+                             AND lease_expires_at > now()
+                        )
+                      ) - now()
+                    )
+                  )
+                )
               )::text
             END
-              FROM storage_blobs
-             WHERE tenant_id = ${tenantId}
-               AND ref_count = 0
-               AND gc_eligible_at IS NOT NULL
-               AND gc_eligible_at > now()
           ) AS next_eligible_delay_secs
       `.execute(tx);
       return pending.rows[0];
