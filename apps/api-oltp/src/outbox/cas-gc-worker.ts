@@ -10,7 +10,7 @@ import {
   runTenantCasGcCycle,
   type CasGcCycleResult,
 } from '../repositories/cas-repository.js';
-import type { SyncObjectStore } from '../repositories/sync-object-store.js';
+import type { NoteAttachmentStore, SyncObjectStore } from '../repositories/sync-object-store.js';
 
 export interface CasGcJobPayload {
   tenantId: string;
@@ -20,6 +20,7 @@ export interface CasGcWorkerOptions {
   db: Kysely<OltpDatabase>;
   boss: PgBoss;
   store: SyncObjectStore;
+  noteAttachmentStore?: Pick<NoteAttachmentStore, 'deleteObject'>;
   pollingIntervalSeconds?: number;
   batchSize?: number;
   telemetry?: OltpTelemetry;
@@ -35,6 +36,7 @@ export class CasGcWorker {
   private readonly db: Kysely<OltpDatabase>;
   private readonly boss: PgBoss;
   private readonly store: SyncObjectStore;
+  private readonly noteAttachmentStore?: Pick<NoteAttachmentStore, 'deleteObject'>;
   private readonly pollingIntervalSeconds: number;
   private readonly batchSize: number;
   private readonly telemetry?: OltpTelemetry;
@@ -46,6 +48,7 @@ export class CasGcWorker {
     this.db = options.db;
     this.boss = options.boss;
     this.store = options.store;
+    this.noteAttachmentStore = options.noteAttachmentStore;
     this.pollingIntervalSeconds = options.pollingIntervalSeconds ?? 5;
     this.batchSize = Math.max(1, options.batchSize ?? 1);
     this.telemetry = options.telemetry;
@@ -85,6 +88,7 @@ export class CasGcWorker {
   }
 
   async computeNextScheduleSeconds(tenantId: string): Promise<number | null> {
+    const canDeleteNoteAtt = Boolean(this.noteAttachmentStore?.deleteObject);
     const check = await withTenantTransaction(this.db, tenantId, async (tx) => {
       const pending = await sql<{
         has_eligible_now: boolean;
@@ -104,14 +108,21 @@ export class CasGcWorker {
             SELECT 1
               FROM storage_blob_deletions
              WHERE tenant_id = ${tenantId}
+               AND (
+                 store_kind = 'sync'
+                 OR (store_kind = 'note_attachment' AND ${canDeleteNoteAtt}::boolean = true)
+               )
                AND status IN ('pending', 'failed')
                AND attempts < ${MAX_TOMBSTONE_DELETE_ATTEMPTS}
           ) AS has_retryable_tombstone,
           (
-            SELECT GREATEST(
-              1,
-              CEIL(EXTRACT(EPOCH FROM (MIN(gc_eligible_at) - now())))
-            )::text
+            SELECT CASE
+              WHEN MIN(gc_eligible_at) IS NULL THEN NULL
+              ELSE GREATEST(
+                1,
+                CEIL(EXTRACT(EPOCH FROM (MIN(gc_eligible_at) - now())))
+              )::text
+            END
               FROM storage_blobs
              WHERE tenant_id = ${tenantId}
                AND ref_count = 0
@@ -153,6 +164,7 @@ export class CasGcWorker {
         ignoreGracePeriod: options?.ignoreGracePeriod,
         auditCapacityPolicy: this.auditCapacityPolicy,
         signal: this.stopController.signal,
+        noteAttachmentStore: this.noteAttachmentStore,
       },
       this.boss
     );

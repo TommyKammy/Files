@@ -138,6 +138,89 @@ export function formatPurgeProtectionMessage(result: PurgeProtectionResult): str
 }
 
 /**
+ * Checks whether moving a folder subtree (`includeSelf: false`) or an individual file
+ * (`includeSelf: true`) from `fromFolderId` to `toFolderId` would detach any folder
+ * carrying an active folder-scoped Legal Hold or enabled Retention Policy.
+ */
+export async function checkDetachedFolderProtectionsInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  input: {
+    fromFolderId: string;
+    toFolderId: string | null;
+    includeSelf: boolean;
+  }
+): Promise<PurgeProtectionResult> {
+  const minDepth = input.includeSelf ? 0 : 1;
+
+  const detachedHold = await sql<{ id: string; name: string }>`
+    SELECT lh.id, lh.name
+      FROM folder_closures fc_old
+      JOIN legal_holds lh
+        ON lh.tenant_id = fc_old.tenant_id
+       AND lh.status = 'active'
+       AND lh.target_type = 'folder'
+       AND lh.target_id = fc_old.ancestor_id
+     WHERE fc_old.tenant_id = ${tenantId}
+       AND fc_old.descendant_id = ${input.fromFolderId}
+       AND fc_old.depth >= ${minDepth}
+       AND (
+         ${input.toFolderId}::text IS NULL
+         OR fc_old.ancestor_id NOT IN (
+           SELECT fc_new.ancestor_id
+             FROM folder_closures fc_new
+            WHERE fc_new.tenant_id = ${tenantId}
+              AND fc_new.descendant_id = ${input.toFolderId ?? ''}
+         )
+       )
+     ORDER BY lh.created_at ASC
+     LIMIT 1
+  `.execute(tx);
+  if (detachedHold.rows[0]) {
+    return {
+      blocked: true,
+      reason: 'legal_hold',
+      holdId: detachedHold.rows[0].id,
+      holdName: detachedHold.rows[0].name,
+    };
+  }
+
+  const detachedRetention = await sql<{ id: string; name: string }>`
+    SELECT rp.id, rp.name
+      FROM folder_closures fc_old
+      JOIN retention_policies rp
+        ON rp.tenant_id = fc_old.tenant_id
+       AND rp.enabled = true
+       AND rp.target_type = 'folder'
+       AND rp.target_value = fc_old.ancestor_id
+     WHERE fc_old.tenant_id = ${tenantId}
+       AND fc_old.descendant_id = ${input.fromFolderId}
+       AND fc_old.depth >= ${minDepth}
+       AND (
+         ${input.toFolderId}::text IS NULL
+         OR fc_old.ancestor_id NOT IN (
+           SELECT fc_new.ancestor_id
+             FROM folder_closures fc_new
+            WHERE fc_new.tenant_id = ${tenantId}
+              AND fc_new.descendant_id = ${input.toFolderId ?? ''}
+         )
+       )
+     ORDER BY rp.created_at ASC
+     LIMIT 1
+  `.execute(tx);
+  if (detachedRetention.rows[0]) {
+    return {
+      blocked: true,
+      reason: 'retention_policy',
+      policyId: detachedRetention.rows[0].id,
+      policyName: detachedRetention.rows[0].name,
+    };
+  }
+
+  return { blocked: false, reason: null };
+}
+
+/**
  * Evaluates whether a file or folder is protected from permanent purge by an
  * active legal hold (direct, ancestor folder, descendant, or creator user) or
  * an active retention policy whose retention window has not yet elapsed.

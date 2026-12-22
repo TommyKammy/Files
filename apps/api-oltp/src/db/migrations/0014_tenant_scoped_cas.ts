@@ -33,6 +33,8 @@ export async function up(db: Kysely<unknown>): Promise<void> {
     CREATE TABLE IF NOT EXISTS storage_blob_deletions (
       id TEXT PRIMARY KEY,
       tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      store_kind TEXT NOT NULL DEFAULT 'sync'
+        CHECK (store_kind IN ('sync', 'note_attachment')),
       sha256 TEXT NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
       object_key TEXT NOT NULL CHECK (length(object_key) BETWEEN 1 AND 1024),
       size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
@@ -142,6 +144,32 @@ export async function up(db: Kysely<unknown>): Promise<void> {
       WHERE blob_sha256 IS NULL
   `.execute(db);
 
+  // Preserve consumed daily AI budget ledger rows when a file is permanently purged
+  // using PostgreSQL 15+ column-list `ON DELETE SET NULL (file_id)` (`tenant_id` stays intact).
+  await sql`
+    DO $$
+    DECLARE
+      fk_name TEXT;
+    BEGIN
+      FOR fk_name IN
+        SELECT conname
+          FROM pg_constraint
+         WHERE conrelid = 'public.ai_usage_ledger'::regclass
+           AND confrelid = 'public.files'::regclass
+           AND contype = 'f'
+      LOOP
+        EXECUTE format('ALTER TABLE public.ai_usage_ledger DROP CONSTRAINT %I', fk_name);
+      END LOOP;
+      ALTER TABLE public.ai_usage_ledger ALTER COLUMN file_id DROP NOT NULL;
+      ALTER TABLE public.ai_usage_ledger
+        ADD CONSTRAINT fk_ai_usage_ledger_file
+        FOREIGN KEY (tenant_id, file_id)
+        REFERENCES public.files (tenant_id, id)
+        ON DELETE SET NULL (file_id);
+    END
+    $$;
+  `.execute(db);
+
   await sql`
     CREATE OR REPLACE FUNCTION public.sync_storage_blob_ref_count()
     RETURNS trigger
@@ -225,6 +253,22 @@ export async function up(db: Kysely<unknown>): Promise<void> {
 }
 
 export async function down(db: Kysely<unknown>): Promise<void> {
+  await sql`
+    DO $$
+    BEGIN
+      IF to_regclass('public.ai_usage_ledger') IS NOT NULL THEN
+        ALTER TABLE public.ai_usage_ledger DROP CONSTRAINT IF EXISTS fk_ai_usage_ledger_file;
+        DELETE FROM public.ai_usage_ledger WHERE file_id IS NULL;
+        ALTER TABLE public.ai_usage_ledger ALTER COLUMN file_id SET NOT NULL;
+        ALTER TABLE public.ai_usage_ledger
+          ADD CONSTRAINT ai_usage_ledger_tenant_id_file_id_fkey
+          FOREIGN KEY (tenant_id, file_id)
+          REFERENCES public.files (tenant_id, id)
+          ON DELETE CASCADE;
+      END IF;
+    END
+    $$;
+  `.execute(db);
   await sql`DROP TRIGGER IF EXISTS trg_file_objects_sync_blob_ref_count ON file_objects`.execute(db);
   await sql`DROP FUNCTION IF EXISTS public.sync_storage_blob_ref_count()`.execute(db);
   await sql`DROP INDEX IF EXISTS idx_file_objects_tenant_legacy_object_key`.execute(db);

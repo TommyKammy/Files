@@ -33,7 +33,7 @@ import {
   formatPurgeProtectionMessage,
   type PurgeProtectionResult,
 } from './legal-hold-repository.js';
-import type { SyncObjectStore } from './sync-object-store.js';
+import type { NoteAttachmentStore, SyncObjectStore } from './sync-object-store.js';
 
 export const MAX_TOMBSTONE_DELETE_ATTEMPTS = 10;
 export const MAX_DUPLICATE_FILES_PER_GROUP = 50;
@@ -420,13 +420,20 @@ export async function purgeTrashedFileInTx(
   // Capture Nobita native note attachment keys BEFORE `DELETE FROM files` cascades `note_attachments`.
   const noteAttachmentRows = await tx
     .selectFrom('note_attachments')
-    .select('object_key')
+    .select(['object_key', 'content_sha256', 'size_bytes'])
     .where('tenant_id', '=', user.tenantId)
     .where('file_id', '=', fileRow.id)
     .execute();
-  const noteAttachmentKeysToDelete = [
-    ...new Set(noteAttachmentRows.map((r) => r.object_key)),
-  ];
+  const noteAttachmentByKey = new Map<string, { sha256: string; sizeBytes: string }>();
+  for (const r of noteAttachmentRows) {
+    if (!noteAttachmentByKey.has(r.object_key)) {
+      noteAttachmentByKey.set(r.object_key, {
+        sha256: r.content_sha256.toLowerCase(),
+        sizeBytes: String(r.size_bytes),
+      });
+    }
+  }
+  const noteAttachmentKeysToDelete = [...noteAttachmentByKey.keys()];
 
   const dereferencedBlobSha256s = [
     ...new Set(
@@ -461,8 +468,8 @@ export async function purgeTrashedFileInTx(
     .where('id', '=', fileRow.id)
     .execute();
 
-  // Durably record tombstones for unreferenced legacy (non-CAS) object keys so Phase 2 GC
-  // guarantees deletion even across crashes or unconfigured stores.
+  // Durably record tombstones for unreferenced legacy (non-CAS) object keys AND Nobita
+  // note attachment keys so Phase 2 GC guarantees deletion even across crashes or unconfigured stores.
   const legacyObjectKeysToDelete: string[] = [];
   if (candidateLegacyKeys.length > 0) {
     const stillReferenced = await tx
@@ -483,6 +490,7 @@ export async function purgeTrashedFileInTx(
           .values({
             id: crypto.randomUUID(),
             tenant_id: user.tenantId,
+            store_kind: 'sync',
             sha256: safeSha,
             object_key: key,
             size_bytes: meta.sizeBytes,
@@ -499,6 +507,29 @@ export async function purgeTrashedFileInTx(
     }
   }
 
+  for (const attKey of noteAttachmentKeysToDelete) {
+    const meta = noteAttachmentByKey.get(attKey)!;
+    const safeSha = /^[0-9a-f]{64}$/.test(meta.sha256) ? meta.sha256 : '0'.repeat(64);
+    await tx
+      .insertInto('storage_blob_deletions')
+      .values({
+        id: crypto.randomUUID(),
+        tenant_id: user.tenantId,
+        store_kind: 'note_attachment',
+        sha256: safeSha,
+        object_key: attKey,
+        size_bytes: meta.sizeBytes,
+        status: 'pending',
+        attempts: 0,
+        lease_token: null,
+        lease_expires_at: null,
+        last_error: null,
+        deleted_at: null,
+      })
+      .onConflict((oc) => oc.column('object_key').doNothing())
+      .execute();
+  }
+
   let gcScheduledCount = 0;
   if (dereferencedBlobSha256s.length > 0) {
     const eligibleNow = await tx
@@ -511,9 +542,14 @@ export async function purgeTrashedFileInTx(
     gcScheduledCount = eligibleNow.length;
   }
 
-  if (boss && (gcScheduledCount > 0 || legacyObjectKeysToDelete.length > 0)) {
+  if (
+    boss &&
+    (gcScheduledCount > 0 ||
+      legacyObjectKeysToDelete.length > 0 ||
+      noteAttachmentKeysToDelete.length > 0)
+  ) {
     let startAfter = 0;
-    if (legacyObjectKeysToDelete.length === 0) {
+    if (legacyObjectKeysToDelete.length === 0 && noteAttachmentKeysToDelete.length === 0) {
       const policy = await tx
         .selectFrom('tenant_policies')
         .select('cas_gc_grace_seconds')
@@ -732,6 +768,7 @@ export async function reclaimEligibleCasBlobsInTx(
       .values({
         id: tombstoneId,
         tenant_id: tenantId,
+        store_kind: 'sync',
         sha256: deletedRow.sha256,
         object_key: deletedRow.object_key,
         size_bytes: String(deletedRow.size_bytes),
@@ -821,17 +858,29 @@ export interface DrainDeletionsResult {
  */
 export async function drainStorageBlobDeletions(
   db: Kysely<OltpDatabase>,
-  store: SyncObjectStore,
+  store: SyncObjectStore | undefined,
   tenantId: string,
-  options?: { limit?: number; leaseMs?: number; signal?: AbortSignal }
+  options?: {
+    limit?: number;
+    leaseMs?: number;
+    signal?: AbortSignal;
+    noteAttachmentStore?: Pick<NoteAttachmentStore, 'deleteObject'>;
+  }
 ): Promise<DrainDeletionsResult> {
   const limit = Math.min(Math.max(Math.floor(options?.limit ?? 100), 1), 500);
   const leaseMs = Math.max(100, Math.floor(options?.leaseMs ?? DEFAULT_TOMBSTONE_LEASE_MS));
   const leaseToken = crypto.randomUUID();
+  const canDeleteSync = Boolean(store);
+  const canDeleteNoteAtt = Boolean(options?.noteAttachmentStore?.deleteObject);
+
+  if (!canDeleteSync && !canDeleteNoteAtt) {
+    return { deletedCount: 0, failedCount: 0, deadLetteredCount: 0, deletedBytes: 0 };
+  }
 
   const claimed = await withTenantTransaction(db, tenantId, async (tx) => {
     const res = await sql<{
       id: string;
+      store_kind: 'sync' | 'note_attachment';
       object_key: string;
       size_bytes: string;
       attempts: number;
@@ -840,6 +889,10 @@ export async function drainStorageBlobDeletions(
         SELECT id
           FROM storage_blob_deletions
          WHERE tenant_id = ${tenantId}
+           AND (
+             (store_kind = 'sync' AND ${canDeleteSync}::boolean = true)
+             OR (store_kind = 'note_attachment' AND ${canDeleteNoteAtt}::boolean = true)
+           )
            AND (
              (status IN ('pending', 'failed') AND attempts < ${MAX_TOMBSTONE_DELETE_ATTEMPTS})
              OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at < now())
@@ -855,7 +908,7 @@ export async function drainStorageBlobDeletions(
         FROM to_claim tc
        WHERE d.tenant_id = ${tenantId}
          AND d.id = tc.id
-      RETURNING d.id, d.object_key, d.size_bytes::text AS size_bytes, d.attempts
+      RETURNING d.id, d.store_kind, d.object_key, d.size_bytes::text AS size_bytes, d.attempts
     `.execute(tx);
     return res.rows;
   });
@@ -889,7 +942,45 @@ export async function drainStorageBlobDeletions(
 
     const row = claimed[i]!;
     try {
-      await store.deleteObject(row.object_key);
+      if (row.store_kind === 'note_attachment') {
+        if (!options?.noteAttachmentStore?.deleteObject) {
+          await withTenantTransaction(db, tenantId, (tx) =>
+            tx
+              .updateTable('storage_blob_deletions')
+              .set({
+                status: 'pending',
+                lease_token: null,
+                lease_expires_at: null,
+              })
+              .where('tenant_id', '=', tenantId)
+              .where('id', '=', row.id)
+              .where('status', '=', 'processing')
+              .where('lease_token', '=', leaseToken)
+              .execute()
+          ).catch(() => undefined);
+          continue;
+        }
+        await options.noteAttachmentStore.deleteObject(row.object_key);
+      } else {
+        if (!store) {
+          await withTenantTransaction(db, tenantId, (tx) =>
+            tx
+              .updateTable('storage_blob_deletions')
+              .set({
+                status: 'pending',
+                lease_token: null,
+                lease_expires_at: null,
+              })
+              .where('tenant_id', '=', tenantId)
+              .where('id', '=', row.id)
+              .where('status', '=', 'processing')
+              .where('lease_token', '=', leaseToken)
+              .execute()
+          ).catch(() => undefined);
+          continue;
+        }
+        await store.deleteObject(row.object_key);
+      }
       const updated = await withTenantTransaction(db, tenantId, (tx) =>
         tx
           .updateTable('storage_blob_deletions')
@@ -966,12 +1057,14 @@ export async function runTenantCasGcCycle(
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
     signal?: AbortSignal;
+    noteAttachmentStore?: Pick<NoteAttachmentStore, 'deleteObject'>;
   },
   boss?: PgBoss
 ): Promise<CasGcCycleResult> {
   const preDrain = await drainStorageBlobDeletions(db, store, tenantId, {
     limit: options?.limit,
     signal: options?.signal,
+    noteAttachmentStore: options?.noteAttachmentStore,
   });
 
   if (options?.signal?.aborted) {
@@ -996,6 +1089,7 @@ export async function runTenantCasGcCycle(
     const postDrain = await drainStorageBlobDeletions(db, store, tenantId, {
       limit: options?.limit,
       signal: options?.signal,
+      noteAttachmentStore: options?.noteAttachmentStore,
     });
     phase2 = {
       deletedCount: preDrain.deletedCount + postDrain.deletedCount,

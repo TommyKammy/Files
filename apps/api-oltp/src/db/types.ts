@@ -497,9 +497,12 @@ export type StorageBlobDeletionStatus =
   | 'failed'
   | 'dead_letter';
 
+export type StorageBlobDeletionStoreKind = 'sync' | 'note_attachment';
+
 export interface StorageBlobDeletionsTable {
   id: string;
   tenant_id: string;
+  store_kind: Generated<StorageBlobDeletionStoreKind>;
   sha256: string;
   object_key: string;
   size_bytes: string;
@@ -615,7 +618,7 @@ export interface AiUsageLedgerTable {
   tenant_id: string;
   operation_id: string;
   actor_id: string;
-  file_id: string;
+  file_id: string | null;
   data_scope:
     | 'approved_public'
     | 'internal_cloud_allowed'

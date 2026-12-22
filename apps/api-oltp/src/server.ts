@@ -261,6 +261,7 @@ export async function startServer(): Promise<void> {
         db: dbHandle.db,
         boss,
         store: objectStores.syncObjectStore,
+        noteAttachmentStore: objectStores.noteAttachmentStore,
         telemetry,
         auditCapacityPolicy,
       });

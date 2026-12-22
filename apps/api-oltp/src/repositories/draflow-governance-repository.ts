@@ -15,6 +15,7 @@ import type { ResolvedRuleDefinition, RuleDefinition } from '@draflow/rules';
 import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import { lockTenantSyncFeed } from './sync-repository.js';
+import { checkDetachedFolderProtectionsInTx } from './legal-hold-repository.js';
 import type {
   FileShareScope,
   GovernanceApprovalStatus,
@@ -1170,6 +1171,22 @@ async function executeHostBusinessCommitInTx(
           reason: `${destCheck.code}: ${destCheck.reason}`,
         };
       }
+      if (fileRow.folder_id && targetFolderId !== fileRow.folder_id) {
+        const detached = await checkDetachedFolderProtectionsInTx(tx, tenantId, {
+          fromFolderId: fileRow.folder_id,
+          toFolderId: targetFolderId,
+          includeSelf: true,
+        });
+        if (detached.blocked) {
+          return {
+            status: 'refused',
+            reason:
+              detached.reason === 'legal_hold'
+                ? `LEGAL_HOLD_ACTIVE: Cannot move file out of active legal hold「${detached.holdName ?? ''}」`
+                : `RETENTION_POLICY_ACTIVE: Cannot move file out of active retention policy「${detached.policyName ?? ''}」`,
+          };
+        }
+      }
       const destFloor = await computeDestinationClassificationFloor(
         tx,
         tenantId,
@@ -1345,6 +1362,22 @@ async function executeHostBusinessCommitInTx(
             status: 'refused',
             reason: `${destCheck.code}: ${destCheck.reason}`,
           };
+        }
+        if (fileRow.folder_id && targetFolderId !== fileRow.folder_id) {
+          const detached = await checkDetachedFolderProtectionsInTx(tx, tenantId, {
+            fromFolderId: fileRow.folder_id,
+            toFolderId: targetFolderId,
+            includeSelf: true,
+          });
+          if (detached.blocked) {
+            return {
+              status: 'refused',
+              reason:
+                detached.reason === 'legal_hold'
+                  ? `LEGAL_HOLD_ACTIVE: Cannot move file out of active legal hold「${detached.holdName ?? ''}」`
+                  : `RETENTION_POLICY_ACTIVE: Cannot move file out of active retention policy「${detached.policyName ?? ''}」`,
+            };
+          }
         }
       }
       const nextVersion = BigInt(fileRow.version) + 1n;

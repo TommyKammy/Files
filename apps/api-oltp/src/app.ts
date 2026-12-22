@@ -88,6 +88,7 @@ import {
 } from './repositories/draflow-governance-repository.js';
 import type { GovernanceApprovalStatus, LegalHoldStatus } from './db/types.js';
 import {
+  drainStorageBlobDeletions,
   getTenantStorageStatsInTx,
   isCasBlobCommittedInDb,
   listAuthorizedDuplicateFilesInTx,
@@ -2252,15 +2253,16 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           outcome.status
         );
       }
-      if (noteAttachmentStore?.deleteObject && outcome.noteAttachmentKeysToDelete.length > 0) {
-        for (const attachmentKey of outcome.noteAttachmentKeysToDelete) {
-          await noteAttachmentStore.deleteObject(attachmentKey).catch(() => undefined);
-        }
-      }
-      if (syncObjectStore && outcome.legacyObjectKeysToDelete.length > 0) {
-        for (const legacyKey of outcome.legacyObjectKeysToDelete) {
-          await syncObjectStore.deleteObject(legacyKey).catch(() => undefined);
-        }
+      if (
+        (outcome.legacyObjectKeysToDelete.length > 0 ||
+          outcome.noteAttachmentKeysToDelete.length > 0) &&
+        (syncObjectStore || noteAttachmentStore?.deleteObject)
+      ) {
+        // Immediate best-effort drain using durable fenced tombstones committed inside the purge TX.
+        // Any failure or unconfigured store remains queued in `storage_blob_deletions` for CasGcWorker retry.
+        await drainStorageBlobDeletions(db, syncObjectStore, user.tenantId, {
+          noteAttachmentStore,
+        }).catch(() => undefined);
       }
       return c.json(
         {
@@ -2396,6 +2398,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           actorId: user.id,
           correlationId: c.get('correlationId'),
           auditCapacityPolicy,
+          noteAttachmentStore,
         },
         boss
       );

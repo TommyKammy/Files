@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { RULE_SCHEMA, SEMANTICS_STRICT_1 } from '@draflow/rules';
 import { Pool } from 'pg';
 import { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -23,7 +24,12 @@ import {
   registerOrReuseCasBlobInTx,
   runTenantCasGcCycle,
 } from '../../src/repositories/cas-repository.js';
-import { carryForwardFileObjectMappingInTx } from '../../src/repositories/draflow-governance-repository.js';
+import {
+  carryForwardFileObjectMappingInTx,
+  publishGovernanceRule,
+  publishGovernanceWorkflow,
+  triggerGovernanceEvent,
+} from '../../src/repositories/draflow-governance-repository.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import {
   createFsNoteAttachmentStore,
@@ -380,6 +386,15 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
 
   afterAll(async () => {
     await boss?.stop({ graceful: true, timeout: 5_000 }).catch(() => undefined);
+    // Prevent leftover pg-boss jobs from this suite from interfering with subsequent
+    // test files (e.g. `retraced-otel.pg.test.ts`) sharing the same ephemeral PG instance.
+    if (adminPool && tenantA && tenantB) {
+      await adminPool
+        .query(`DELETE FROM pgboss.job WHERE data->>'tenantId' = ANY($1::text[])`, [
+          [tenantA, tenantB],
+        ])
+        .catch(() => undefined);
+    }
     await dbHandle?.close().catch(() => undefined);
     await adminPool?.end().catch(() => undefined);
     if (storeDir) {
@@ -1235,5 +1250,242 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
         })
       ).status
     ).toBe(400);
+  });
+
+  it('Codex PR #39 regressions: NULL schedule returns null, durable note_attachment tombstone retry, Draflow move/quarantine Hold guard, and AI ledger preservation on purge', async () => {
+    // 1. P2 5011282889: Clean tenant with zero blobs/tombstones returns null (NOT 1)
+    const emptyTenantId = `t-cas-empty-${crypto.randomUUID().slice(0, 8)}`;
+    await withTenantTransaction(dbHandle.db, emptyTenantId, (tx) =>
+      tx.insertInto('tenants').values({ id: emptyTenantId, name: 'Empty', slug: emptyTenantId }).execute()
+    );
+    const workerEmpty = new CasGcWorker({ db: dbHandle.db, boss, store: baseStore });
+    expect(await workerEmpty.computeNextScheduleSeconds(emptyTenantId)).toBeNull();
+
+    // 2. P2 5011282904: Durable note_attachment tombstone survives unconfigured/failing store & drains later
+    const noteId2 = crypto.randomUUID();
+    const attKey2 = `tenants/${tenantA}/note-attachments/${noteId2}/att-2.png`;
+    const realNoteAttStore = createFsNoteAttachmentStore(path.join(storeDir, 'note-attachments'));
+    await realNoteAttStore.putObject(attKey2, Buffer.from('retry-png'), 'image/png');
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx.insertInto('files').values({
+        id: noteId2,
+        tenant_id: tenantA,
+        folder_id: folderA1,
+        name: 'DurableAtt.nobita.json',
+        extension: 'json',
+        mime_type: 'application/vnd.files.nobita+json',
+        size_bytes: '64',
+        upload_state: 'active',
+        classification: 'internal',
+        version: '1',
+        created_by: ownerA.id,
+        updated_by: ownerA.id,
+        deleted_at: new Date(),
+      }).execute();
+      await tx.insertInto('note_attachments').values({
+        id: crypto.randomUUID(),
+        tenant_id: tenantA,
+        file_id: noteId2,
+        file_name: 'att-2.png',
+        mime_type: 'image/png',
+        size_bytes: '9',
+        content_sha256: sha256Hex(Buffer.from('retry-png')),
+        object_key: attKey2,
+        uploaded_by: ownerA.id,
+      }).execute();
+    });
+    const appNoAttStore = createOltpApp({
+      db: dbHandle.db,
+      boss,
+      syncObjectStore: countingStore.store,
+      allowTestHeaderAuth: true,
+    });
+    expect(
+      (await appNoAttStore.request(`/v1/oltp/files/${noteId2}/purge`, { method: 'DELETE', headers: authHeaders(ownerA) })).status
+    ).toBe(200);
+    // Physical bytes & pending durable tombstone still exist because noteAttachmentStore was unconfigured
+    expect(await realNoteAttStore.getObject(attKey2)).not.toBeNull();
+    const pendingAttTombstone = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('storage_blob_deletions')
+        .select(['store_kind', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('object_key', '=', attKey2)
+        .executeTakeFirstOrThrow()
+    );
+    expect(pendingAttTombstone.store_kind).toBe('note_attachment');
+    expect(pendingAttTombstone.status).toBe('pending');
+    // Now drain with realNoteAttStore -> physical object deleted and tombstone marked 'deleted'
+    await drainStorageBlobDeletions(dbHandle.db, baseStore, tenantA, {
+      noteAttachmentStore: realNoteAttStore,
+    });
+    expect(await realNoteAttStore.getObject(attKey2)).toBeNull();
+    const doneAttTombstone = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('storage_blob_deletions')
+        .select('status')
+        .where('tenant_id', '=', tenantA)
+        .where('object_key', '=', attKey2)
+        .executeTakeFirstOrThrow()
+    );
+    expect(doneAttTombstone.status).toBe('deleted');
+
+    // 3. P2 5011282917: Purging a file preserves ai_usage_ledger row with file_id = NULL (no budget refund)
+    const aiFile = await uploadFileViaSync(ownerA, folderA1, 'ai-budget.txt', Buffer.from('ai-ledger-' + crypto.randomUUID()));
+    const ledgerId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx.insertInto('ai_usage_ledger').values({
+        id: ledgerId,
+        tenant_id: tenantA,
+        operation_id: crypto.randomUUID(),
+        actor_id: ownerA.id,
+        file_id: aiFile.fileId,
+        data_scope: 'internal_cloud_allowed',
+        destination_zone: 'local_closed',
+        route_id: 'local-default',
+        outcome: 'allowed',
+      }).execute();
+      await tx.updateTable('files').set({ deleted_at: new Date() }).where('tenant_id', '=', tenantA).where('id', '=', aiFile.fileId).execute();
+    });
+    expect(
+      (await app.request(`/v1/oltp/files/${aiFile.fileId}/purge`, { method: 'DELETE', headers: authHeaders(ownerA) })).status
+    ).toBe(200);
+    const preservedLedger = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_usage_ledger')
+        .select(['id', 'file_id', 'outcome'])
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', ledgerId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(preservedLedger.file_id).toBeNull();
+    expect(preservedLedger.outcome).toBe('allowed');
+
+    // 4. P1 5011282911: Draflow move & quarantine cannot move a file out of a held folder
+    const protectedDir = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: null,
+        name: `df-held-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+    const destDir = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: null,
+        name: `df-dest-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+    const dfFile = await uploadFileViaSync(adminA, protectedDir, 'df-protected.txt', Buffer.from('df-held-' + crypto.randomUUID()));
+    const dfHoldRes = await app.request('/v1/oltp/governance/legal-holds', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ name: 'Draflow Hold', targetType: 'folder', targetId: protectedDir }),
+    });
+    const dfHoldId = ((await dfHoldRes.json()) as { legalHold: { id: string } }).legalHold.id;
+
+    const ruleId = `r-cas-${crypto.randomUUID().slice(0, 6)}`;
+    const wfMoveId = `wf-cas-move-${crypto.randomUUID().slice(0, 6)}`;
+    const wfQuarId = `wf-cas-quar-${crypto.randomUUID().slice(0, 6)}`;
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await publishGovernanceRule(tx, adminA, {
+        rule: {
+          schema: RULE_SCHEMA,
+          schemaVersion: 1,
+          id: ruleId,
+          revision: 1,
+          semanticsVersion: SEMANTICS_STRICT_1,
+          title: 'Always require review on confidential',
+          inputSchema: {
+            id: 'gov-input',
+            revision: 1,
+            fields: {
+              classification: { type: 'string', required: true, nullable: false },
+            },
+          },
+          when: {
+            all: [{ field: 'classification', op: 'eq', value: 'confidential' }],
+          },
+        },
+      });
+      await publishGovernanceWorkflow(tx, adminA, {
+        definitionId: wfMoveId,
+        revision: 1,
+        name: 'Move workflow',
+        triggerEvent: 'file.uploaded',
+        pinnedRuleId: ruleId,
+        pinnedRuleRevision: 1,
+        approvalPolicyId: 'pol-1',
+        approvalPolicyRevision: 1,
+        autoCommitWhenUnmatched: true,
+      });
+      await publishGovernanceWorkflow(tx, adminA, {
+        definitionId: wfQuarId,
+        revision: 1,
+        name: 'Quarantine workflow',
+        triggerEvent: 'dlp.scan_completed',
+        pinnedRuleId: ruleId,
+        pinnedRuleRevision: 1,
+        approvalPolicyId: 'pol-1',
+        approvalPolicyRevision: 1,
+        autoCommitWhenUnmatched: true,
+      });
+    });
+
+    // Run unmatched auto-commit move out of held folder -> refused!
+    const moveOp = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      triggerGovernanceEvent(tx, adminA, {
+        idempotencyKey: `idem-move-${crypto.randomUUID()}`,
+        triggerEvent: 'file.uploaded',
+        definitionId: wfMoveId,
+        definitionRevision: 1,
+        targetFileId: dfFile.fileId,
+        purpose: 'move',
+        actionPayload: { targetFolderId: destDir },
+        eventFacts: { classification: 'public' },
+      })
+    );
+    expect('denied' in moveOp).toBe(false);
+    if ('operation' in moveOp) {
+      expect(moveOp.operation.status).toBe('refused');
+      expect(moveOp.operation.failureReason).toContain('LEGAL_HOLD_ACTIVE');
+    }
+
+    // Run unmatched auto-commit quarantine moving out of held folder -> refused!
+    const quarOp = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      triggerGovernanceEvent(tx, adminA, {
+        idempotencyKey: `idem-quar-${crypto.randomUUID()}`,
+        triggerEvent: 'dlp.scan_completed',
+        definitionId: wfQuarId,
+        definitionRevision: 1,
+        targetFileId: dfFile.fileId,
+        purpose: 'quarantine',
+        actionPayload: { targetFolderId: destDir, reasonCode: 'dlp_test' },
+        eventFacts: { classification: 'public' },
+      })
+    );
+    expect('denied' in quarOp).toBe(false);
+    if ('operation' in quarOp) {
+      expect(quarOp.operation.status).toBe('refused');
+      expect(quarOp.operation.failureReason).toContain('LEGAL_HOLD_ACTIVE');
+    }
+
+    const dfFileNow = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.selectFrom('files').select('folder_id').where('tenant_id', '=', tenantA).where('id', '=', dfFile.fileId).executeTakeFirstOrThrow()
+    );
+    expect(dfFileNow.folder_id).toBe(protectedDir);
+
+    await app.request(`/v1/oltp/governance/legal-holds/${dfHoldId}/release`, {
+      method: 'POST',
+      headers: authHeaders(adminA),
+    });
   });
 });
