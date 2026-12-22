@@ -93,6 +93,7 @@ import {
   isCasBlobCommittedInDb,
   listAuthorizedDuplicateFilesInTx,
   purgeTrashedFileInTx,
+  reconcileTenantStorageStatsInTx,
   runTenantCasGcCycle,
 } from './repositories/cas-repository.js';
 import {
@@ -2302,6 +2303,40 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       );
       return c.json(stats, 200);
     } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/storage/stats/reconcile', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    if (!isTenantAdmin(user)) {
+      return c.json(
+        { error: 'Forbidden: tenant admin role required', code: 'FORBIDDEN' },
+        403
+      );
+    }
+    try {
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        reconcileTenantStorageStatsInTx(tx, user.tenantId, {
+          actor: user,
+          actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || undefined,
+          correlationId: c.get('correlationId'),
+          auditCapacityPolicy,
+          boss,
+        })
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },

@@ -106,6 +106,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files/:fileId/purge',
   '/v1/oltp/files/:fileId/delivery-ticket',
   '/v1/oltp/storage/stats',
+  '/v1/oltp/storage/stats/reconcile',
   '/v1/oltp/storage/duplicates',
   '/v1/oltp/storage/gc/run',
   '/v1/oltp/files/:fileId/ai-classify',
@@ -259,6 +260,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (pathOnly === '/v1/oltp/storage/stats') {
     return '/v1/oltp/storage/stats';
+  }
+  if (pathOnly === '/v1/oltp/storage/stats/reconcile') {
+    return '/v1/oltp/storage/stats/reconcile';
   }
   if (pathOnly === '/v1/oltp/storage/duplicates') {
     return '/v1/oltp/storage/duplicates';

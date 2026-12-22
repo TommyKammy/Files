@@ -210,6 +210,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'user_updated':
     case 'user_suspended':
     case 'group_updated':
+    case 'stats_reconciled':
       return 'u';
     case 'delete':
     case 'deleted':
