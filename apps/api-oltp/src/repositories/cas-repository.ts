@@ -1,0 +1,1272 @@
+import crypto from 'node:crypto';
+import type { PgBoss } from 'pg-boss';
+import { sql, type Kysely, type Transaction } from 'kysely';
+import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
+import type { OltpDatabase } from '../db/types.js';
+import { can, isTenantAdmin } from '../domain/capabilities.js';
+import {
+  buildCasBlobObjectKey,
+  computeDeduplicationStats,
+  DEFAULT_CAS_GC_GRACE_SECONDS,
+  normalizeCasSha256,
+  OLTP_CAS_GC_QUEUE,
+} from '../domain/cas.js';
+import {
+  assertAuditCapacityAvailable,
+  enqueueOutboxEvent,
+  recordAuditLog,
+  type OutboxCapacityPolicy,
+} from '../outbox/outbox-service.js';
+import {
+  filePreviewAuthorizedSql,
+  folderHasNoDeletedAncestorSql,
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './authorization-repository.js';
+import {
+  lockTenantFolderHierarchy,
+  lockTenantSyncFeed,
+  OltpDomainError,
+} from './folder-repository.js';
+import {
+  checkPurgeProtectionInTx,
+  formatPurgeProtectionMessage,
+  type PurgeProtectionResult,
+} from './legal-hold-repository.js';
+import type { SyncObjectStore } from './sync-object-store.js';
+
+export const MAX_TOMBSTONE_DELETE_ATTEMPTS = 10;
+export const MAX_DUPLICATE_FILES_PER_GROUP = 50;
+const DEFAULT_TOMBSTONE_LEASE_MS = 60_000;
+
+function sha256EqualsConstantTime(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Checks whether a CAS `object_key` is committed in `storage_blobs`.
+ * Used by outer post-transaction `catch` handlers on ambiguous `COMMIT` errors
+ * to avoid deleting a live committed shared CAS blob.
+ */
+export async function isCasBlobCommittedInDb(
+  db: Kysely<OltpDatabase>,
+  tenantId: string,
+  objectKey: string
+): Promise<boolean> {
+  const row = await withTenantTransaction(db, tenantId, (tx) =>
+    tx
+      .selectFrom('storage_blobs')
+      .select('sha256')
+      .where('tenant_id', '=', tenantId)
+      .where('object_key', '=', objectKey)
+      .executeTakeFirst()
+  );
+  return Boolean(row);
+}
+
+export interface RegisterCasBlobResult {
+  objectKey: string;
+  blobSha256: string;
+  deduplicated: boolean;
+  /** Set ONLY when this call newly registered the winning blob row and wrote the object. */
+  newlyWrittenObjectKey?: string;
+  /** Set ONLY when a concurrent upload won the race; caller must delete this unreferenced object. */
+  orphanObjectKey?: string;
+}
+
+/**
+ * Registers or reuses a tenant-scoped CAS blob keyed by `(tenant_id, sha256)`.
+ * Cross-tenant deduplication is strictly forbidden (`SEC-01` / PoO side-channel defense).
+ *
+ * Does NOT increment `ref_count` directly: the caller's subsequent `INSERT INTO file_objects`
+ * (with `blob_sha256 = result.blobSha256`) atomically increments `ref_count` and clears
+ * `gc_eligible_at` via the `trg_file_objects_sync_blob_ref_count` trigger.
+ */
+export async function registerOrReuseCasBlobInTx(
+  tx: Transaction<OltpDatabase>,
+  store: SyncObjectStore,
+  input: {
+    tenantId: string;
+    sha256: string;
+    bytes: Uint8Array;
+  }
+): Promise<RegisterCasBlobResult> {
+  const safeSha = normalizeCasSha256(input.sha256);
+  const actualSha = crypto.createHash('sha256').update(input.bytes).digest('hex');
+  if (!sha256EqualsConstantTime(actualSha, safeSha)) {
+    throw new OltpDomainError(
+      'SHA256_MISMATCH',
+      422,
+      'CAS blob payload SHA-256 did not match expected digest'
+    );
+  }
+
+  // Fast path: lock existing blob row in tenant scope so concurrent GC cannot delete it.
+  const existing = await tx
+    .selectFrom('storage_blobs')
+    .select(['object_key', 'size_bytes'])
+    .where('tenant_id', '=', input.tenantId)
+    .where('sha256', '=', safeSha)
+    .forUpdate()
+    .executeTakeFirst();
+
+  if (existing) {
+    if (Number(existing.size_bytes) !== input.bytes.byteLength) {
+      throw new OltpDomainError(
+        'CAS_INTEGRITY_ERROR',
+        500,
+        'Existing CAS blob size mismatch for matching SHA-256'
+      );
+    }
+    await tx
+      .updateTable('storage_blobs')
+      .set({
+        gc_eligible_at: null,
+        updated_at: new Date(),
+      })
+      .where('tenant_id', '=', input.tenantId)
+      .where('sha256', '=', safeSha)
+      .execute();
+
+    return {
+      objectKey: existing.object_key,
+      blobSha256: safeSha,
+      deduplicated: true,
+    };
+  }
+
+  // Miss path: write to a fresh UUID-suffixed CAS object key, then atomically upsert row.
+  const candidateObjectKey = buildCasBlobObjectKey(
+    input.tenantId,
+    safeSha,
+    crypto.randomUUID()
+  );
+  await store.putObject(candidateObjectKey, input.bytes);
+
+  let row: { object_key: string; size_bytes: string };
+  try {
+    const upserted = await sql<{ object_key: string; size_bytes: string }>`
+      INSERT INTO storage_blobs (tenant_id, sha256, size_bytes, object_key, ref_count, gc_eligible_at)
+      VALUES (${input.tenantId}, ${safeSha}, ${String(input.bytes.byteLength)}, ${candidateObjectKey}, 0, NULL)
+      ON CONFLICT (tenant_id, sha256)
+      DO UPDATE SET
+        gc_eligible_at = NULL,
+        updated_at = now()
+      RETURNING object_key, size_bytes::text AS size_bytes
+    `.execute(tx);
+    row = upserted.rows[0]!;
+  } catch (err) {
+    await store.deleteObject(candidateObjectKey).catch(() => undefined);
+    throw err;
+  }
+
+  if (row.object_key === candidateObjectKey) {
+    return {
+      objectKey: candidateObjectKey,
+      blobSha256: safeSha,
+      deduplicated: false,
+      newlyWrittenObjectKey: candidateObjectKey,
+    };
+  }
+
+  // Concurrent upload won the INSERT race; verify size and mark our candidate key for cleanup.
+  if (Number(row.size_bytes) !== input.bytes.byteLength) {
+    await store.deleteObject(candidateObjectKey).catch(() => undefined);
+    throw new OltpDomainError(
+      'CAS_INTEGRITY_ERROR',
+      500,
+      'Existing CAS blob size mismatch for matching SHA-256'
+    );
+  }
+  return {
+    objectKey: row.object_key,
+    blobSha256: safeSha,
+    deduplicated: true,
+    orphanObjectKey: candidateObjectKey,
+  };
+}
+
+/**
+ * Evaluates whether `userId` holds an `owner` grant (which carries `trash.purge`)
+ * directly on `folderId` or any ancestor folder in `folder_closures`, INCLUDING
+ * soft-deleted folders so non-admin folder owners can purge trashed folder contents.
+ */
+async function hasTrashedFolderPurgeGrantInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string,
+  folderId: string
+): Promise<boolean> {
+  const res = await sql<{ allowed: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+        FROM folder_closures fc
+        JOIN permissions p
+          ON p.tenant_id = fc.tenant_id
+         AND p.target_type = 'folder'
+         AND p.target_id = fc.ancestor_id
+       WHERE fc.tenant_id = ${tenantId}
+         AND fc.descendant_id = ${folderId}
+         AND p.role IN ('owner', 'co_owner')
+         AND (
+           (p.grantee_type = 'user' AND p.grantee_id = ${userId})
+           OR (
+             p.grantee_type = 'group'
+             AND EXISTS (
+               SELECT 1
+                 FROM group_members gm
+                WHERE gm.tenant_id = fc.tenant_id
+                  AND gm.group_id = p.grantee_id
+                  AND gm.user_id = ${userId}
+             )
+           )
+         )
+    ) AS allowed
+  `.execute(tx);
+  return Boolean(res.rows[0]?.allowed);
+}
+
+export type PurgeTrashedFileResult =
+  | {
+      purged: true;
+      fileId: string;
+      dereferencedBlobCount: number;
+      dereferencedBlobSha256s: string[];
+      legacyObjectKeysToDelete: string[];
+      noteAttachmentKeysToDelete: string[];
+      gcScheduledCount: number;
+    }
+  | {
+      purged: false;
+      blocked: true;
+      status: 423;
+      code: 'LEGAL_HOLD_ACTIVE' | 'RETENTION_POLICY_ACTIVE';
+      message: string;
+      protection: PurgeProtectionResult;
+    };
+
+/**
+ * Permanently purges a trashed file after enforcing active-user, visibility/authz BEFORE
+ * trash state (no existence/trash-state oracle), `trash.purge` (including trashed-ancestor
+ * folder `owner`/`co_owner`), quarantine, Legal Hold, and Retention Policy checks.
+ */
+export async function purgeTrashedFileInTx(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    fileId: string;
+    actorIp?: string;
+    correlationId?: string;
+    now?: Date;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<PurgeTrashedFileResult> {
+  const now = input.now ?? new Date();
+  const userRow = await tx
+    .selectFrom('users')
+    .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
+    .where('tenant_id', '=', caller.tenantId)
+    .where('id', '=', caller.id)
+    .executeTakeFirst();
+  if (!userRow || userRow.status !== 'active') {
+    throw new OltpDomainError('USER_INACTIVE', 403, 'User is inactive or does not exist');
+  }
+  const user: OltpAuthUser = {
+    id: userRow.id,
+    tenantId: userRow.tenant_id,
+    email: userRow.email,
+    role: userRow.role,
+    userType: userRow.user_type,
+    status: userRow.status,
+  };
+
+  await lockTenantFolderHierarchy(tx, user.tenantId);
+
+  const fileRow = await tx
+    .selectFrom('files')
+    .select(['id', 'folder_id', 'name', 'classification', 'size_bytes', 'deleted_at'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .forUpdate()
+    .executeTakeFirst();
+  if (!fileRow) {
+    throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+  }
+
+  const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+  const isTrashed = fileRow.deleted_at !== null || (access?.deletedAt ?? null) !== null;
+  const isAdmin = isTenantAdmin(user);
+  const hasFolderTrashPurge =
+    isTrashed && !isAdmin && fileRow.folder_id !== null
+      ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id)
+      : false;
+
+  const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
+  if (!hasVisibility) {
+    // Return 404 before checking trash state or purge capability to prevent existence oracles (`SEC-01`).
+    throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+  }
+
+  const canPurge =
+    isAdmin ||
+    (access?.accessMode === 'full' && can(access.capabilities, 'trash.purge')) ||
+    hasFolderTrashPurge;
+  if (!canPurge) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: trash.purge capability required');
+  }
+
+  if (!isTrashed) {
+    throw new OltpDomainError(
+      'FILE_NOT_IN_TRASH',
+      409,
+      'File must be moved to trash before permanent purge'
+    );
+  }
+
+  const quarantined = await tx
+    .selectFrom('file_tags')
+    .select('tag')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileRow.id)
+    .where('tag', '=', 'quarantined')
+    .executeTakeFirst();
+  if (quarantined && !isAdmin) {
+    throw new OltpDomainError(
+      'FILE_QUARANTINED',
+      403,
+      'Quarantined files can only be purged by a tenant administrator'
+    );
+  }
+
+  const protection = await checkPurgeProtectionInTx(tx, user.tenantId, 'file', fileRow.id, {
+    now,
+  });
+  if (protection.blocked) {
+    const code =
+      protection.reason === 'retention_policy'
+        ? 'RETENTION_POLICY_ACTIVE'
+        : 'LEGAL_HOLD_ACTIVE';
+    const message = formatPurgeProtectionMessage(protection);
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = {
+      tenantId: user.tenantId,
+      targetType: 'file',
+      targetId: fileRow.id,
+      actorId: user.id,
+      classification: fileRow.classification,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'trash.purge_blocked',
+      targetType: 'file',
+      targetId: fileRow.id,
+      status: 'blocked',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        reason: protection.reason,
+        holdId: protection.holdId ?? null,
+        holdName: protection.holdName ?? null,
+        policyId: protection.policyId ?? null,
+        policyName: protection.policyName ?? null,
+        retainUntil: protection.retainUntil ?? null,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'trash.purge_blocked',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          fileId: fileRow.id,
+          reason: protection.reason,
+          status: 'blocked',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+    return {
+      purged: false,
+      blocked: true,
+      status: 423,
+      code,
+      message,
+      protection,
+    };
+  }
+
+  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
+
+  const objectRows = await tx
+    .selectFrom('file_objects')
+    .select(['object_key', 'blob_sha256', 'content_sha256', 'size_bytes'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileRow.id)
+    .execute();
+
+  // Capture Nobita native note attachment keys BEFORE `DELETE FROM files` cascades `note_attachments`.
+  const noteAttachmentRows = await tx
+    .selectFrom('note_attachments')
+    .select('object_key')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', fileRow.id)
+    .execute();
+  const noteAttachmentKeysToDelete = [
+    ...new Set(noteAttachmentRows.map((r) => r.object_key)),
+  ];
+
+  const dereferencedBlobSha256s = [
+    ...new Set(
+      objectRows
+        .map((r) => r.blob_sha256)
+        .filter((s): s is string => typeof s === 'string' && s.length === 64)
+    ),
+  ];
+  const legacyByKey = new Map<string, { sha256: string; sizeBytes: string }>();
+  for (const r of objectRows) {
+    if (r.blob_sha256 === null && !legacyByKey.has(r.object_key)) {
+      legacyByKey.set(r.object_key, {
+        sha256: r.content_sha256.toLowerCase(),
+        sizeBytes: String(r.size_bytes),
+      });
+    }
+  }
+  const candidateLegacyKeys = [...legacyByKey.keys()];
+
+  // Remove direct file-level permissions (no FK from `permissions` to `files`).
+  await tx
+    .deleteFrom('permissions')
+    .where('tenant_id', '=', user.tenantId)
+    .where('target_type', '=', 'file')
+    .where('target_id', '=', fileRow.id)
+    .execute();
+
+  // Deleting `files` cascades to `file_objects`, triggering `sync_storage_blob_ref_count()`.
+  await tx
+    .deleteFrom('files')
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', fileRow.id)
+    .execute();
+
+  // Durably record tombstones for unreferenced legacy (non-CAS) object keys so Phase 2 GC
+  // guarantees deletion even across crashes or unconfigured stores.
+  const legacyObjectKeysToDelete: string[] = [];
+  if (candidateLegacyKeys.length > 0) {
+    const stillReferenced = await tx
+      .selectFrom('file_objects')
+      .select('object_key')
+      .where('tenant_id', '=', user.tenantId)
+      .where('blob_sha256', 'is', null)
+      .where('object_key', 'in', candidateLegacyKeys)
+      .execute();
+    const stillReferencedSet = new Set(stillReferenced.map((r) => r.object_key));
+    for (const key of candidateLegacyKeys) {
+      if (!stillReferencedSet.has(key)) {
+        legacyObjectKeysToDelete.push(key);
+        const meta = legacyByKey.get(key)!;
+        const safeSha = /^[0-9a-f]{64}$/.test(meta.sha256) ? meta.sha256 : '0'.repeat(64);
+        await tx
+          .insertInto('storage_blob_deletions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: user.tenantId,
+            sha256: safeSha,
+            object_key: key,
+            size_bytes: meta.sizeBytes,
+            status: 'pending',
+            attempts: 0,
+            lease_token: null,
+            lease_expires_at: null,
+            last_error: null,
+            deleted_at: null,
+          })
+          .onConflict((oc) => oc.column('object_key').doNothing())
+          .execute();
+      }
+    }
+  }
+
+  let gcScheduledCount = 0;
+  if (dereferencedBlobSha256s.length > 0) {
+    const eligibleNow = await tx
+      .selectFrom('storage_blobs')
+      .select(['sha256', 'gc_eligible_at'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('sha256', 'in', dereferencedBlobSha256s)
+      .where('ref_count', '=', '0')
+      .execute();
+    gcScheduledCount = eligibleNow.length;
+  }
+
+  if (boss && (gcScheduledCount > 0 || legacyObjectKeysToDelete.length > 0)) {
+    let startAfter = 0;
+    if (legacyObjectKeysToDelete.length === 0) {
+      const policy = await tx
+        .selectFrom('tenant_policies')
+        .select('cas_gc_grace_seconds')
+        .where('tenant_id', '=', user.tenantId)
+        .executeTakeFirst();
+      startAfter = Math.max(0, policy?.cas_gc_grace_seconds ?? DEFAULT_CAS_GC_GRACE_SECONDS);
+    }
+    await boss.send(
+      OLTP_CAS_GC_QUEUE,
+      { tenantId: user.tenantId },
+      {
+        db: kyselyTxAsBossDb(tx),
+        startAfter,
+        singletonKey: `cas-gc:${user.tenantId}`,
+        retryLimit: 3,
+        expireInSeconds: 120,
+      }
+    );
+  }
+
+  await lockTenantSyncFeed(tx, user.tenantId);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: user.tenantId,
+      entity_type: 'file',
+      entity_id: fileRow.id,
+      folder_id: fileRow.folder_id,
+      action: 'file.purged',
+      payload_json: {},
+    })
+    .execute();
+
+  const operationId = crypto.randomUUID();
+  const scopeSnapshot = {
+    tenantId: user.tenantId,
+    targetType: 'file',
+    targetId: fileRow.id,
+    actorId: user.id,
+    classification: fileRow.classification,
+    capturedAt: now.toISOString(),
+  };
+  await recordAuditLog(tx, {
+    tenantId: user.tenantId,
+    operationId,
+    actorId: user.id,
+    actorEmail: user.email,
+    actorIp: input.actorIp,
+    action: 'file.purged',
+    targetType: 'file',
+    targetId: fileRow.id,
+    status: 'allowed',
+    scopeSnapshot,
+    correlationId: input.correlationId ?? null,
+    metadata: {
+      dereferencedBlobCount: dereferencedBlobSha256s.length,
+      gcScheduledCount,
+      legacyObjectKeyCount: legacyObjectKeysToDelete.length,
+      noteAttachmentCount: noteAttachmentKeysToDelete.length,
+    },
+  });
+  await enqueueOutboxEvent(
+    tx,
+    {
+      tenantId: user.tenantId,
+      operationId,
+      eventType: 'file.purged',
+      sink: 'retraced',
+      scopeSnapshot,
+      payload: {
+        actorId: user.id,
+        fileId: fileRow.id,
+        gcScheduledCount,
+        status: 'purged',
+      },
+    },
+    boss,
+    { capacityPolicy: input.auditCapacityPolicy }
+  );
+
+  return {
+    purged: true,
+    fileId: fileRow.id,
+    dereferencedBlobCount: dereferencedBlobSha256s.length,
+    dereferencedBlobSha256s,
+    legacyObjectKeysToDelete,
+    noteAttachmentKeysToDelete,
+    gcScheduledCount,
+  };
+}
+
+export interface ReclaimCasBlobsResult {
+  reclaimedCount: number;
+  reclaimedBytes: number;
+  healedCount: number;
+  skippedLegacyRefCount: number;
+  tombstoneIds: string[];
+}
+
+/**
+ * Phase 1 of two-phase race-free CAS GC: locks eligible `storage_blobs` (`ref_count = 0`),
+ * checks audit capacity before deleting, verifies zero references exist in `file_objects`,
+ * deletes the `storage_blobs` rows, and persists tombstones in `storage_blob_deletions`.
+ */
+export async function reclaimEligibleCasBlobsInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  options?: {
+    limit?: number;
+    now?: Date;
+    ignoreGracePeriod?: boolean;
+    actorId?: string | null;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<ReclaimCasBlobsResult> {
+  const limit = Math.min(Math.max(Math.floor(options?.limit ?? 100), 1), 500);
+  const nowParam = options?.now ?? null;
+  const ignoreGrace = Boolean(options?.ignoreGracePeriod);
+
+  // Use PostgreSQL `now()` when `options.now` is omitted to avoid app-vs-DB clock skew (`H-5`).
+  const candidates = await sql<{
+    sha256: string;
+    object_key: string;
+    size_bytes: string;
+  }>`
+    SELECT sha256, object_key, size_bytes::text AS size_bytes
+      FROM storage_blobs
+     WHERE tenant_id = ${tenantId}
+       AND ref_count = 0
+       AND (
+         ${ignoreGrace}::boolean = true
+         OR (
+           gc_eligible_at IS NOT NULL
+           AND gc_eligible_at <= COALESCE(${nowParam}::timestamptz, now())
+         )
+       )
+     ORDER BY gc_eligible_at ASC NULLS FIRST, sha256 ASC
+     LIMIT ${limit}
+     FOR UPDATE SKIP LOCKED
+  `.execute(tx);
+
+  if (candidates.rows.length === 0) {
+    return {
+      reclaimedCount: 0,
+      reclaimedBytes: 0,
+      healedCount: 0,
+      skippedLegacyRefCount: 0,
+      tombstoneIds: [],
+    };
+  }
+
+  // Fail closed on audit capacity BEFORE scanning/deleting up to `limit` blobs (`M-5`).
+  await assertAuditCapacityAvailable(tx, tenantId, options?.auditCapacityPolicy);
+
+  const effectiveNow = options?.now ?? new Date();
+  let reclaimedCount = 0;
+  let reclaimedBytes = 0;
+  let healedCount = 0;
+  let skippedLegacyRefCount = 0;
+  const tombstoneIds: string[] = [];
+
+  for (const candidate of candidates.rows) {
+    // Defense-in-depth: confirm no `file_objects` row still references this blob via FK column.
+    const refCountRes = await sql<{ cnt: string }>`
+      SELECT COUNT(*)::text AS cnt
+        FROM file_objects
+       WHERE tenant_id = ${tenantId}
+         AND blob_sha256 = ${candidate.sha256}
+    `.execute(tx);
+    const actualRefs = Number(refCountRes.rows[0]?.cnt ?? 0);
+    if (actualRefs > 0) {
+      await tx
+        .updateTable('storage_blobs')
+        .set({
+          ref_count: String(actualRefs),
+          gc_eligible_at: null,
+          updated_at: effectiveNow,
+        })
+        .where('tenant_id', '=', tenantId)
+        .where('sha256', '=', candidate.sha256)
+        .execute();
+      healedCount += 1;
+      continue;
+    }
+
+    // Defense-in-depth: confirm no legacy (non-CAS) row references the same `object_key`
+    // (backed by partial index `idx_file_objects_tenant_legacy_object_key`).
+    const legacyRef = await tx
+      .selectFrom('file_objects')
+      .select('file_id')
+      .where('tenant_id', '=', tenantId)
+      .where('blob_sha256', 'is', null)
+      .where('object_key', '=', candidate.object_key)
+      .executeTakeFirst();
+    if (legacyRef) {
+      skippedLegacyRefCount += 1;
+      continue;
+    }
+
+    const deletedRow = await tx
+      .deleteFrom('storage_blobs')
+      .where('tenant_id', '=', tenantId)
+      .where('sha256', '=', candidate.sha256)
+      .where('ref_count', '=', '0')
+      .returning(['sha256', 'object_key', 'size_bytes'])
+      .executeTakeFirst();
+    if (!deletedRow) {
+      continue;
+    }
+
+    const tombstoneId = crypto.randomUUID();
+    const inserted = await tx
+      .insertInto('storage_blob_deletions')
+      .values({
+        id: tombstoneId,
+        tenant_id: tenantId,
+        sha256: deletedRow.sha256,
+        object_key: deletedRow.object_key,
+        size_bytes: String(deletedRow.size_bytes),
+        status: 'pending',
+        attempts: 0,
+        lease_token: null,
+        lease_expires_at: null,
+        last_error: null,
+        deleted_at: null,
+      })
+      .onConflict((oc) => oc.column('object_key').doNothing())
+      .returning('id')
+      .executeTakeFirst();
+
+    if (inserted) {
+      tombstoneIds.push(inserted.id);
+    }
+    reclaimedCount += 1;
+    reclaimedBytes += Number(deletedRow.size_bytes);
+  }
+
+  if (reclaimedCount > 0) {
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = {
+      tenantId,
+      targetType: 'storage_gc',
+      targetId: tenantId,
+      ...(options?.actorId ? { actorId: options.actorId } : {}),
+      capturedAt: effectiveNow.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId,
+      operationId,
+      actorId: options?.actorId ?? null,
+      action: 'storage.blob.gc_scheduled',
+      targetType: 'storage_gc',
+      targetId: tenantId,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: options?.correlationId ?? null,
+      metadata: {
+        reclaimedCount,
+        reclaimedBytes,
+        healedCount,
+        skippedLegacyRefCount,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId,
+        operationId,
+        eventType: 'storage.blob.gc_scheduled',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          reclaimedCount,
+          reclaimedBytes,
+        },
+      },
+      boss,
+      { capacityPolicy: options?.auditCapacityPolicy }
+    );
+  }
+
+  return {
+    reclaimedCount,
+    reclaimedBytes,
+    healedCount,
+    skippedLegacyRefCount,
+    tombstoneIds,
+  };
+}
+
+export interface DrainDeletionsResult {
+  deletedCount: number;
+  failedCount: number;
+  deadLetteredCount: number;
+  deletedBytes: number;
+}
+
+/**
+ * Phase 2 of two-phase race-free CAS GC: atomically claims tombstones via
+ * `FOR UPDATE SKIP LOCKED` with a fencing `lease_token`, deletes physical objects
+ * OUTSIDE DB transactions, and commits fenced status updates (`deleted` / `failed` / `dead_letter`).
+ * Prevents status regression (`deleted` -> `failed`) and double-counting under concurrency (`C-2`).
+ */
+export async function drainStorageBlobDeletions(
+  db: Kysely<OltpDatabase>,
+  store: SyncObjectStore,
+  tenantId: string,
+  options?: { limit?: number; leaseMs?: number; signal?: AbortSignal }
+): Promise<DrainDeletionsResult> {
+  const limit = Math.min(Math.max(Math.floor(options?.limit ?? 100), 1), 500);
+  const leaseMs = Math.max(100, Math.floor(options?.leaseMs ?? DEFAULT_TOMBSTONE_LEASE_MS));
+  const leaseToken = crypto.randomUUID();
+
+  const claimed = await withTenantTransaction(db, tenantId, async (tx) => {
+    const res = await sql<{
+      id: string;
+      object_key: string;
+      size_bytes: string;
+      attempts: number;
+    }>`
+      WITH to_claim AS (
+        SELECT id
+          FROM storage_blob_deletions
+         WHERE tenant_id = ${tenantId}
+           AND (
+             (status IN ('pending', 'failed') AND attempts < ${MAX_TOMBSTONE_DELETE_ATTEMPTS})
+             OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at < now())
+           )
+         ORDER BY created_at ASC, id ASC
+         LIMIT ${limit}
+         FOR UPDATE SKIP LOCKED
+      )
+      UPDATE storage_blob_deletions d
+         SET status = 'processing',
+             lease_token = ${leaseToken},
+             lease_expires_at = now() + (${leaseMs}::text || ' milliseconds')::interval
+        FROM to_claim tc
+       WHERE d.tenant_id = ${tenantId}
+         AND d.id = tc.id
+      RETURNING d.id, d.object_key, d.size_bytes::text AS size_bytes, d.attempts
+    `.execute(tx);
+    return res.rows;
+  });
+
+  let deletedCount = 0;
+  let failedCount = 0;
+  let deadLetteredCount = 0;
+  let deletedBytes = 0;
+
+  for (let i = 0; i < claimed.length; i += 1) {
+    if (options?.signal?.aborted) {
+      const remainingIds = claimed.slice(i).map((r) => r.id);
+      if (remainingIds.length > 0) {
+        await withTenantTransaction(db, tenantId, (tx) =>
+          tx
+            .updateTable('storage_blob_deletions')
+            .set({
+              status: 'pending',
+              lease_token: null,
+              lease_expires_at: null,
+            })
+            .where('tenant_id', '=', tenantId)
+            .where('id', 'in', remainingIds)
+            .where('status', '=', 'processing')
+            .where('lease_token', '=', leaseToken)
+            .execute()
+        ).catch(() => undefined);
+      }
+      break;
+    }
+
+    const row = claimed[i]!;
+    try {
+      await store.deleteObject(row.object_key);
+      const updated = await withTenantTransaction(db, tenantId, (tx) =>
+        tx
+          .updateTable('storage_blob_deletions')
+          .set({
+            status: 'deleted',
+            attempts: sql<number>`attempts + 1`,
+            lease_token: null,
+            lease_expires_at: null,
+            last_error: null,
+            deleted_at: new Date(),
+          })
+          .where('tenant_id', '=', tenantId)
+          .where('id', '=', row.id)
+          .where('status', '=', 'processing')
+          .where('lease_token', '=', leaseToken)
+          .returning('id')
+          .executeTakeFirst()
+      );
+      if (updated) {
+        deletedCount += 1;
+        deletedBytes += Number(row.size_bytes);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const nextAttempts = row.attempts + 1;
+      const exhausted = nextAttempts >= MAX_TOMBSTONE_DELETE_ATTEMPTS;
+      const updated = await withTenantTransaction(db, tenantId, (tx) =>
+        tx
+          .updateTable('storage_blob_deletions')
+          .set({
+            status: exhausted ? 'dead_letter' : 'failed',
+            attempts: sql<number>`attempts + 1`,
+            lease_token: null,
+            lease_expires_at: null,
+            last_error: msg.slice(0, 500),
+          })
+          .where('tenant_id', '=', tenantId)
+          .where('id', '=', row.id)
+          .where('status', '=', 'processing')
+          .where('lease_token', '=', leaseToken)
+          .returning('id')
+          .executeTakeFirst()
+      ).catch(() => undefined);
+      if (updated) {
+        failedCount += 1;
+        if (exhausted) {
+          deadLetteredCount += 1;
+        }
+      }
+    }
+  }
+
+  return { deletedCount, failedCount, deadLetteredCount, deletedBytes };
+}
+
+export interface CasGcCycleResult {
+  phase1: ReclaimCasBlobsResult;
+  phase2: DrainDeletionsResult;
+}
+
+/**
+ * Runs Phase 2 first (so already-committed tombstones drain independently of any outbox
+ * capacity halt), then Phase 1, then drains any newly created tombstones immediately.
+ */
+export async function runTenantCasGcCycle(
+  db: Kysely<OltpDatabase>,
+  store: SyncObjectStore,
+  tenantId: string,
+  options?: {
+    limit?: number;
+    now?: Date;
+    ignoreGracePeriod?: boolean;
+    actorId?: string | null;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    signal?: AbortSignal;
+  },
+  boss?: PgBoss
+): Promise<CasGcCycleResult> {
+  const preDrain = await drainStorageBlobDeletions(db, store, tenantId, {
+    limit: options?.limit,
+    signal: options?.signal,
+  });
+
+  if (options?.signal?.aborted) {
+    return {
+      phase1: {
+        reclaimedCount: 0,
+        reclaimedBytes: 0,
+        healedCount: 0,
+        skippedLegacyRefCount: 0,
+        tombstoneIds: [],
+      },
+      phase2: preDrain,
+    };
+  }
+
+  const phase1 = await withTenantTransaction(db, tenantId, (tx) =>
+    reclaimEligibleCasBlobsInTx(tx, tenantId, options, boss)
+  );
+
+  let phase2 = preDrain;
+  if (phase1.tombstoneIds.length > 0 && !options?.signal?.aborted) {
+    const postDrain = await drainStorageBlobDeletions(db, store, tenantId, {
+      limit: options?.limit,
+      signal: options?.signal,
+    });
+    phase2 = {
+      deletedCount: preDrain.deletedCount + postDrain.deletedCount,
+      failedCount: preDrain.failedCount + postDrain.failedCount,
+      deadLetteredCount: preDrain.deadLetteredCount + postDrain.deadLetteredCount,
+      deletedBytes: preDrain.deletedBytes + postDrain.deletedBytes,
+    };
+  }
+
+  return { phase1, phase2 };
+}
+
+export interface TenantStorageStatsDto {
+  quotaBytes: number;
+  logicalBytes: number;
+  trashedLogicalBytes: number;
+  casLogicalBytes: number;
+  physicalBlobBytes: number;
+  gcPendingBytes: number;
+  tombstonePendingBytes: number;
+  activeFileCount: number;
+  trashedFileCount: number;
+  activeBlobCount: number;
+  gcPendingBlobCount: number;
+  savedBytes: number;
+  dedupRatio: number;
+}
+
+export async function getTenantStorageStatsInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<TenantStorageStatsDto> {
+  const tenantRow = await tx
+    .selectFrom('tenants')
+    .select('storage_quota_bytes')
+    .where('id', '=', tenantId)
+    .executeTakeFirstOrThrow();
+
+  const ancestorActivePred = folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false);
+  const fileAgg = await sql<{
+    active_bytes: string;
+    trashed_bytes: string;
+    active_count: string;
+    trashed_count: string;
+  }>`
+    SELECT
+      COALESCE(SUM(fl.size_bytes) FILTER (
+        WHERE fl.upload_state = 'active'
+          AND fl.deleted_at IS NULL
+          AND (fl.folder_id IS NULL OR ${ancestorActivePred})
+      ), 0)::text AS active_bytes,
+      COALESCE(SUM(fl.size_bytes) FILTER (
+        WHERE fl.upload_state = 'active'
+          AND (
+            fl.deleted_at IS NOT NULL
+            OR (fl.folder_id IS NOT NULL AND NOT ${ancestorActivePred})
+          )
+      ), 0)::text AS trashed_bytes,
+      COUNT(*) FILTER (
+        WHERE fl.upload_state = 'active'
+          AND fl.deleted_at IS NULL
+          AND (fl.folder_id IS NULL OR ${ancestorActivePred})
+      )::text AS active_count,
+      COUNT(*) FILTER (
+        WHERE fl.upload_state = 'active'
+          AND (
+            fl.deleted_at IS NOT NULL
+            OR (fl.folder_id IS NOT NULL AND NOT ${ancestorActivePred})
+          )
+      )::text AS trashed_count
+    FROM files fl
+    WHERE fl.tenant_id = ${tenantId}
+  `.execute(tx);
+
+  // Compare CAS-backed `file_objects` directly against `storage_blobs` so legacy non-CAS files,
+  // Nobita notes, and multi-version files yield accurate `savedBytes` / `dedupRatio` (`H-9`).
+  const casLogicalAgg = await sql<{ cas_logical_bytes: string }>`
+    SELECT COALESCE(SUM(size_bytes), 0)::text AS cas_logical_bytes
+      FROM file_objects
+     WHERE tenant_id = ${tenantId}
+       AND blob_sha256 IS NOT NULL
+  `.execute(tx);
+
+  const blobAgg = await sql<{
+    active_bytes: string;
+    gc_pending_bytes: string;
+    active_count: string;
+    gc_pending_count: string;
+  }>`
+    SELECT
+      COALESCE(SUM(size_bytes) FILTER (WHERE ref_count > 0), 0)::text AS active_bytes,
+      COALESCE(SUM(size_bytes) FILTER (WHERE ref_count = 0), 0)::text AS gc_pending_bytes,
+      COUNT(*) FILTER (WHERE ref_count > 0)::text AS active_count,
+      COUNT(*) FILTER (WHERE ref_count = 0)::text AS gc_pending_count
+    FROM storage_blobs
+    WHERE tenant_id = ${tenantId}
+  `.execute(tx);
+
+  const tombstoneAgg = await sql<{ pending_bytes: string }>`
+    SELECT COALESCE(SUM(size_bytes), 0)::text AS pending_bytes
+      FROM storage_blob_deletions
+     WHERE tenant_id = ${tenantId}
+       AND status IN ('pending', 'processing', 'failed')
+  `.execute(tx);
+
+  const logicalBytes = Number(fileAgg.rows[0]?.active_bytes ?? 0);
+  const trashedLogicalBytes = Number(fileAgg.rows[0]?.trashed_bytes ?? 0);
+  const activeFileCount = Number(fileAgg.rows[0]?.active_count ?? 0);
+  const trashedFileCount = Number(fileAgg.rows[0]?.trashed_count ?? 0);
+  const casLogicalBytes = Number(casLogicalAgg.rows[0]?.cas_logical_bytes ?? 0);
+  const physicalBlobBytes = Number(blobAgg.rows[0]?.active_bytes ?? 0);
+  const gcPendingBytes = Number(blobAgg.rows[0]?.gc_pending_bytes ?? 0);
+  const activeBlobCount = Number(blobAgg.rows[0]?.active_count ?? 0);
+  const gcPendingBlobCount = Number(blobAgg.rows[0]?.gc_pending_count ?? 0);
+  const tombstonePendingBytes = Number(tombstoneAgg.rows[0]?.pending_bytes ?? 0);
+
+  const { savedBytes, dedupRatio } = computeDeduplicationStats({
+    logicalBytes: casLogicalBytes,
+    physicalBlobBytes,
+  });
+
+  return {
+    quotaBytes: Number(tenantRow.storage_quota_bytes),
+    logicalBytes,
+    trashedLogicalBytes,
+    casLogicalBytes,
+    physicalBlobBytes,
+    gcPendingBytes,
+    tombstonePendingBytes,
+    activeFileCount,
+    trashedFileCount,
+    activeBlobCount,
+    gcPendingBlobCount,
+    savedBytes,
+    dedupRatio,
+  };
+}
+
+export interface DuplicateFileItemDto {
+  id: string;
+  folderId: string | null;
+  name: string;
+  sizeBytes: number;
+  version: string;
+  updatedAt: string;
+}
+
+export interface DuplicateGroupDto {
+  sha256: string;
+  sizeBytes: number;
+  count: number;
+  reclaimableBytes: number;
+  files: DuplicateFileItemDto[];
+}
+
+/**
+ * Lists exact-match duplicate files visible to the caller.
+ * Filters strictly through `filePreviewAuthorizedSql` (and hides quarantined files
+ * from non-admin callers) BEFORE grouping by SHA-256 (`SEC-01`).
+ */
+export async function listAuthorizedDuplicateFilesInTx(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  options?: { limit?: number }
+): Promise<DuplicateGroupDto[]> {
+  if (caller.status !== 'active') {
+    return [];
+  }
+  const limit = Math.min(Math.max(Math.floor(options?.limit ?? 50), 1), 200);
+  const authPred = filePreviewAuthorizedSql('fl', caller.id);
+  const quarantineFilter = isTenantAdmin(caller)
+    ? sql``
+    : sql`AND NOT EXISTS (
+            SELECT 1
+              FROM file_tags ft
+             WHERE ft.tenant_id = fl.tenant_id
+               AND ft.file_id = fl.id
+               AND ft.tag = 'quarantined'
+          )`;
+
+  const rows = await sql<{
+    sha256: string;
+    size_bytes: string;
+    cnt: string;
+    id: string;
+    folder_id: string | null;
+    name: string;
+    version: string;
+    updated_at: Date;
+  }>`
+    WITH authorized_files AS (
+      SELECT
+        lower(fo.content_sha256) AS sha256,
+        fo.size_bytes::bigint AS size_bytes,
+        fl.id,
+        fl.folder_id,
+        fl.name,
+        fl.version::text AS version,
+        fl.updated_at
+      FROM files fl
+      JOIN file_objects fo
+        ON fo.tenant_id = fl.tenant_id
+       AND fo.file_id = fl.id
+       AND fo.file_version = fl.version
+      WHERE fl.tenant_id = ${caller.tenantId}
+        AND fl.deleted_at IS NULL
+        AND fl.upload_state = 'active'
+        AND ${authPred}
+        ${quarantineFilter}
+    ),
+    dup_hashes AS (
+      SELECT sha256, MAX(size_bytes) AS size_bytes, COUNT(*) AS cnt
+        FROM authorized_files
+       GROUP BY sha256
+      HAVING COUNT(*) >= 2
+       ORDER BY (MAX(size_bytes) * (COUNT(*) - 1)) DESC, sha256 ASC
+       LIMIT ${limit}
+    ),
+    ranked_files AS (
+      SELECT
+        af.sha256,
+        dh.size_bytes,
+        dh.cnt,
+        af.id,
+        af.folder_id,
+        af.name,
+        af.version,
+        af.updated_at,
+        ROW_NUMBER() OVER (PARTITION BY af.sha256 ORDER BY af.updated_at DESC, af.id ASC) AS rn
+      FROM authorized_files af
+      JOIN dup_hashes dh
+        ON dh.sha256 = af.sha256
+    )
+    SELECT
+      sha256,
+      size_bytes::text AS size_bytes,
+      cnt::text AS cnt,
+      id,
+      folder_id,
+      name,
+      version,
+      updated_at
+    FROM ranked_files
+    WHERE rn <= ${MAX_DUPLICATE_FILES_PER_GROUP}
+    ORDER BY (size_bytes * (cnt - 1)) DESC, sha256 ASC, updated_at DESC, id ASC
+  `.execute(tx);
+
+  const byHash = new Map<string, DuplicateGroupDto>();
+  for (const r of rows.rows) {
+    const sizeBytes = Number(r.size_bytes);
+    const totalCount = Number(r.cnt);
+    let group = byHash.get(r.sha256);
+    if (!group) {
+      group = {
+        sha256: r.sha256,
+        sizeBytes,
+        count: totalCount,
+        reclaimableBytes: sizeBytes * Math.max(0, totalCount - 1),
+        files: [],
+      };
+      byHash.set(r.sha256, group);
+    }
+    group.files.push({
+      id: r.id,
+      folderId: r.folder_id,
+      name: r.name,
+      sizeBytes,
+      version: r.version,
+      updatedAt: r.updated_at.toISOString(),
+    });
+  }
+
+  return [...byHash.values()];
+}

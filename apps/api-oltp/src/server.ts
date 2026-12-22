@@ -14,7 +14,9 @@ import {
   createRetracedPublisher,
   type RetracedPublisher,
 } from './observability/retraced-publisher.js';
+import { OLTP_CAS_GC_QUEUE } from './domain/cas.js';
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
+import { CasGcWorker } from './outbox/cas-gc-worker.js';
 import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
 import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
 import { createAiModelRuntimeFromEnv } from './domain/ai-egress-guard.js';
@@ -204,8 +206,16 @@ export async function startServer(): Promise<void> {
         }
       : async () => ({ status: 'retry', reason: 'sink_unconfigured' });
 
-  const startWorker = process.env.OLTP_OUTBOX_WORKER_ENABLED !== 'false';
+  const startOutboxWorker = process.env.OLTP_OUTBOX_WORKER_ENABLED !== 'false';
+  const startCasGcWorker = process.env.OLTP_CAS_GC_WORKER_ENABLED !== 'false';
   const supervise = process.env.OLTP_PG_BOSS_SUPERVISE !== 'false';
+
+  const dataPlane = createDataPlaneConfigFromEnv();
+  const objectStores = createOltpObjectStoresFromEnv();
+  const syncContentInspector = createSyncContentInspectorFromEnv();
+  const aiRuntime = createAiModelRuntimeFromEnv();
+  const oidc = createOidcConfigFromEnv();
+
   const boss = new PgBoss({
     connectionString: databaseUrl,
     migrate: false,
@@ -217,32 +227,53 @@ export async function startServer(): Promise<void> {
     telemetry.log('error', 'pgboss.error', { fields: { error: err.message } });
   });
 
-  await boss.start();
-
   let worker: OutboxWorker | null = null;
-  if (startWorker) {
-    const existingQueue = await boss.getQueue(OLTP_OUTBOX_QUEUE);
-    if (!existingQueue) {
-      throw new Error(
-        `Required pg-boss queue "${OLTP_OUTBOX_QUEUE}" is not provisioned; run OLTP migrations before starting server`
-      );
-    }
-    worker = new OutboxWorker({
-      db: dbHandle.db,
-      boss,
-      telemetry,
-      sinks: {
-        retraced: retracedSink,
-      },
-    });
-    await worker.start();
-  }
+  let casGcWorker: CasGcWorker | null = null;
+  try {
+    await boss.start();
 
-  const dataPlane = createDataPlaneConfigFromEnv();
-  const objectStores = createOltpObjectStoresFromEnv();
-  const syncContentInspector = createSyncContentInspectorFromEnv();
-  const aiRuntime = createAiModelRuntimeFromEnv();
-  const oidc = createOidcConfigFromEnv();
+    if (startOutboxWorker) {
+      const existingQueue = await boss.getQueue(OLTP_OUTBOX_QUEUE);
+      if (!existingQueue) {
+        throw new Error(
+          `Required pg-boss queue "${OLTP_OUTBOX_QUEUE}" is not provisioned; run OLTP migrations before starting server`
+        );
+      }
+      worker = new OutboxWorker({
+        db: dbHandle.db,
+        boss,
+        telemetry,
+        sinks: {
+          retraced: retracedSink,
+        },
+      });
+      await worker.start();
+    }
+
+    if (startCasGcWorker && objectStores?.syncObjectStore) {
+      const existingCasQueue = await boss.getQueue(OLTP_CAS_GC_QUEUE);
+      if (!existingCasQueue) {
+        throw new Error(
+          `Required pg-boss queue "${OLTP_CAS_GC_QUEUE}" is not provisioned; run OLTP migrations before starting server`
+        );
+      }
+      casGcWorker = new CasGcWorker({
+        db: dbHandle.db,
+        boss,
+        store: objectStores.syncObjectStore,
+        telemetry,
+        auditCapacityPolicy,
+      });
+      await casGcWorker.start();
+    }
+  } catch (err) {
+    if (casGcWorker) await casGcWorker.stop().catch(() => undefined);
+    if (worker) await worker.stop().catch(() => undefined);
+    await boss.stop({ graceful: true, timeout: 5_000 }).catch(() => undefined);
+    await telemetry.shutdown(3_000).catch(() => undefined);
+    await dbHandle.close().catch(() => undefined);
+    throw err;
+  }
   const allowInsecureLocalCookies =
     process.env.OIDC_ALLOW_INSECURE_LOCAL_COOKIES === 'true' ||
     process.env.OLTP_ALLOW_INSECURE_LOCAL_COOKIES === 'true';
@@ -300,6 +331,9 @@ export async function startServer(): Promise<void> {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    if (casGcWorker) {
+      await casGcWorker.stop();
+    }
     if (worker) {
       await worker.stop();
     }

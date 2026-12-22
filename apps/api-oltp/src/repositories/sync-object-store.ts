@@ -170,7 +170,13 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
 
     async deleteObject(objectKey: string): Promise<void> {
       const { absPath } = await resolveSafeTarget(objectKey);
-      await fs.rm(absPath, { force: true }).catch(() => undefined);
+      try {
+        await fs.unlink(absPath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      }
     },
 
     async getObjectSlice(

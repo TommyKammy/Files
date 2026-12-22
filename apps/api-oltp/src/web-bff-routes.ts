@@ -77,6 +77,7 @@ import {
   type CreateFolderResult,
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
+import { isCasBlobCommittedInDb } from './repositories/cas-repository.js';
 import {
   createScimToken,
   listScimTokens,
@@ -2514,7 +2515,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 403 | 404 | 409 | 423
         );
       }
       throw err;
@@ -3065,6 +3066,7 @@ export function registerWebBffRoutes(
     }
 
     let writtenObjectKey: string | undefined;
+    let orphanObjectKey: string | undefined;
     try {
       const committed = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const outcome = await commitSyncUpload(tx, user, syncObjectStore, boss, {
@@ -3076,6 +3078,7 @@ export function registerWebBffRoutes(
           requireDownloadCapability: false,
         });
         writtenObjectKey = outcome.writtenObjectKey;
+        orphanObjectKey = outcome.orphanObjectKey;
         if (outcome.result.status !== 'committed') {
           return {
             status: 'conflict' as const,
@@ -3116,6 +3119,9 @@ export function registerWebBffRoutes(
       if (committed.cleanupSessionKey) {
         await syncObjectStore.deleteSessionChunks(committed.cleanupSessionKey).catch(() => undefined);
       }
+      if (orphanObjectKey) {
+        await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
+      }
       if (committed.status !== 'committed') {
         return c.json(
           { error: 'File upload conflicted with an existing version', code: 'FILE_CONFLICT' },
@@ -3125,7 +3131,18 @@ export function registerWebBffRoutes(
       return c.json(committed.payload, 201);
     } catch (err) {
       if (writtenObjectKey) {
-        await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+        // Guard against ambiguous COMMIT errors: only delete if DB confirms the blob row is NOT committed (`C-3`).
+        const stillCommitted = await isCasBlobCommittedInDb(
+          db,
+          user.tenantId,
+          writtenObjectKey
+        ).catch(() => true);
+        if (!stillCommitted) {
+          await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+        }
+      }
+      if (orphanObjectKey) {
+        await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
       }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {

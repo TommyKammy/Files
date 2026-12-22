@@ -199,6 +199,8 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'classification_suggestion_rejected':
     case 'classification_updated':
     case 'role_sync':
+    case 'released':
+    case 'purge_blocked':
     case 'sso_domain_blocked':
     case 'login_suspended_blocked':
     case 'account_link_conflict':
@@ -213,6 +215,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'deleted':
     case 'purge':
     case 'purged':
+    case 'gc_scheduled':
     case 'revoke':
     case 'revoked':
     case 'cancel':

@@ -1014,7 +1014,7 @@ export async function carryForwardFileObjectMappingInTx(
 ): Promise<void> {
   const prevObj = await tx
     .selectFrom('file_objects')
-    .select(['object_key', 'content_sha256', 'size_bytes'])
+    .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes'])
     .where('tenant_id', '=', tenantId)
     .where('file_id', '=', fileId)
     .where('file_version', '=', previousVersion)
@@ -1030,6 +1030,7 @@ export async function carryForwardFileObjectMappingInTx(
       file_version: nextVersion,
       object_key: prevObj.object_key,
       content_sha256: prevObj.content_sha256,
+      blob_sha256: prevObj.blob_sha256,
       size_bytes: prevObj.size_bytes,
       created_by: actorId,
     })

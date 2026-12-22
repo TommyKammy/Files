@@ -547,6 +547,70 @@ export async function moveFolderSubtree(
   const targetFloorRank = CLASSIFICATION_RANK[targetFloor];
   const applyClassificationFloor = targetFloorRank > 0;
 
+  // Prevent bypassing folder-scoped Legal Holds or Retention Policies by moving a
+  // subfolder out from under a protected ancestor (`SEC-01` / `OBS-02`).
+  const detachedHold = await sql<{ id: string; name: string }>`
+    SELECT lh.id, lh.name
+      FROM folder_closures fc_old
+      JOIN legal_holds lh
+        ON lh.tenant_id = fc_old.tenant_id
+       AND lh.status = 'active'
+       AND lh.target_type = 'folder'
+       AND lh.target_id = fc_old.ancestor_id
+     WHERE fc_old.tenant_id = ${input.tenantId}
+       AND fc_old.descendant_id = ${input.folderId}
+       AND fc_old.depth > 0
+       AND (
+         ${input.targetParentId}::text IS NULL
+         OR fc_old.ancestor_id NOT IN (
+           SELECT fc_new.ancestor_id
+             FROM folder_closures fc_new
+            WHERE fc_new.tenant_id = ${input.tenantId}
+              AND fc_new.descendant_id = ${input.targetParentId ?? ''}
+         )
+       )
+     ORDER BY lh.created_at ASC
+     LIMIT 1
+  `.execute(tx);
+  if (detachedHold.rows[0]) {
+    throw new OltpDomainError(
+      'LEGAL_HOLD_ACTIVE',
+      423,
+      `Cannot move folder out of active legal hold「${detachedHold.rows[0].name}」`
+    );
+  }
+
+  const detachedRetention = await sql<{ id: string; name: string }>`
+    SELECT rp.id, rp.name
+      FROM folder_closures fc_old
+      JOIN retention_policies rp
+        ON rp.tenant_id = fc_old.tenant_id
+       AND rp.enabled = true
+       AND rp.target_type = 'folder'
+       AND rp.target_value = fc_old.ancestor_id
+     WHERE fc_old.tenant_id = ${input.tenantId}
+       AND fc_old.descendant_id = ${input.folderId}
+       AND fc_old.depth > 0
+       AND (
+         ${input.targetParentId}::text IS NULL
+         OR fc_old.ancestor_id NOT IN (
+           SELECT fc_new.ancestor_id
+             FROM folder_closures fc_new
+            WHERE fc_new.tenant_id = ${input.tenantId}
+              AND fc_new.descendant_id = ${input.targetParentId ?? ''}
+         )
+       )
+     ORDER BY rp.created_at ASC
+     LIMIT 1
+  `.execute(tx);
+  if (detachedRetention.rows[0]) {
+    throw new OltpDomainError(
+      'RETENTION_POLICY_ACTIVE',
+      423,
+      `Cannot move folder out of active retention policy「${detachedRetention.rows[0].name}」`
+    );
+  }
+
   // Detach old proper ancestors from every node in the moving subtree,
   // keeping internal closure paths intact.
   await sql`
@@ -686,7 +750,7 @@ export async function moveFolderSubtree(
     for (const rf of raisedFiles.rows) {
       const prevObj = await tx
         .selectFrom('file_objects')
-        .select(['object_key', 'content_sha256', 'size_bytes'])
+        .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes'])
         .where('tenant_id', '=', input.tenantId)
         .where('file_id', '=', rf.id)
         .where('file_version', '=', rf.prev_version)
@@ -700,6 +764,7 @@ export async function moveFolderSubtree(
             file_version: rf.next_version,
             object_key: prevObj.object_key,
             content_sha256: prevObj.content_sha256,
+            blob_sha256: prevObj.blob_sha256,
             size_bytes: prevObj.size_bytes,
             created_by: input.actorId,
           })
