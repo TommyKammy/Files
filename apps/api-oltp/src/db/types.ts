@@ -27,6 +27,7 @@ export interface TenantPoliciesTable {
   require_watermark_confidential: Generated<boolean>;
   max_link_expiration_days: Generated<number>;
   trash_retention_days: Generated<number>;
+  cas_gc_grace_seconds: Generated<number>;
   version: Generated<string>;
   siem_hmac_key_encrypted: string | null;
   ai_classification_mode: Generated<'disabled' | 'metadata_only' | 'content_excerpt'>;
@@ -472,9 +473,78 @@ export interface FileObjectsTable {
   file_version: string;
   object_key: string;
   content_sha256: string;
+  blob_sha256: Generated<string | null>;
   size_bytes: string;
   created_by: string;
   created_at: Generated<Date>;
+}
+
+export interface StorageBlobsTable {
+  tenant_id: string;
+  sha256: string;
+  size_bytes: string;
+  object_key: string;
+  ref_count: Generated<string>;
+  gc_eligible_at: Date | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export type StorageBlobDeletionStatus =
+  | 'pending'
+  | 'processing'
+  | 'deleted'
+  | 'failed'
+  | 'dead_letter';
+
+export type StorageBlobDeletionStoreKind = 'sync' | 'note_attachment';
+
+export interface StorageBlobDeletionsTable {
+  id: string;
+  tenant_id: string;
+  store_kind: Generated<StorageBlobDeletionStoreKind>;
+  sha256: string;
+  object_key: string;
+  size_bytes: string;
+  status: Generated<StorageBlobDeletionStatus>;
+  attempts: Generated<number>;
+  lease_token: string | null;
+  lease_expires_at: Date | null;
+  last_error: string | null;
+  created_at: Generated<Date>;
+  deleted_at: Date | null;
+}
+
+export type LegalHoldTargetType = 'folder' | 'file' | 'user';
+export type LegalHoldStatus = 'active' | 'released';
+
+export interface LegalHoldsTable {
+  id: string;
+  tenant_id: string;
+  name: string;
+  reason: string | null;
+  target_type: LegalHoldTargetType;
+  target_id: string;
+  status: Generated<LegalHoldStatus>;
+  created_by: string;
+  released_by: string | null;
+  released_at: Date | null;
+  created_at: Generated<Date>;
+}
+
+export type RetentionPolicyTargetType = 'folder' | 'classification';
+
+export interface RetentionPoliciesTable {
+  id: string;
+  tenant_id: string;
+  name: string;
+  target_type: RetentionPolicyTargetType;
+  target_value: string;
+  retention_days: number;
+  enabled: Generated<boolean>;
+  created_by: string;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
 }
 
 export type SyncEntityType = 'folder' | 'file' | 'permission' | 'user';
@@ -548,7 +618,7 @@ export interface AiUsageLedgerTable {
   tenant_id: string;
   operation_id: string;
   actor_id: string;
-  file_id: string;
+  file_id: string | null;
   data_scope:
     | 'approved_public'
     | 'internal_cloud_allowed'
@@ -617,6 +687,10 @@ export interface OltpDatabase {
   file_tags: FileTagsTable;
   file_share_grants: FileShareGrantsTable;
   file_objects: FileObjectsTable;
+  storage_blobs: StorageBlobsTable;
+  storage_blob_deletions: StorageBlobDeletionsTable;
+  legal_holds: LegalHoldsTable;
+  retention_policies: RetentionPoliciesTable;
   sync_changes: SyncChangesTable;
   tenant_sync_horizons: TenantSyncHorizonsTable;
   sync_upload_sessions: SyncUploadSessionsTable;

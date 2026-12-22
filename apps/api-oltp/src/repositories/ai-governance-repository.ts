@@ -36,6 +36,10 @@ import {
 } from './authorization-repository.js';
 import { carryForwardFileObjectMappingInTx } from './draflow-governance-repository.js';
 import { OltpDomainError } from './folder-repository.js';
+import {
+  checkDetachedClassificationRetentionInTx,
+  formatPurgeProtectionMessage,
+} from './legal-hold-repository.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
 
 export interface AiGovernanceDeps {
@@ -807,7 +811,7 @@ export async function classifyFileWithAiGuard(
       const activeNow = await ensureActiveUserInTx(tx, phase1.activeUser);
       const fileNow = await tx
         .selectFrom('files')
-        .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state'])
+        .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state', 'created_at'])
         .where('tenant_id', '=', activeNow.tenantId)
         .where('id', '=', input.fileId)
         .forUpdate()
@@ -904,9 +908,20 @@ export async function classifyFileWithAiGuard(
       confidence: dispatchResult.confidence,
       autoApplyThreshold: policyNow.autoApplyThreshold,
     });
+    let canAutoApply = autoEval.canAutoApply;
+    if (canAutoApply && autoEval.effectiveSuggestedLabel !== fileNow.classification) {
+      const detached = await checkDetachedClassificationRetentionInTx(tx, activeNow.tenantId, {
+        fromClassification: fileNow.classification,
+        toClassification: autoEval.effectiveSuggestedLabel,
+        createdAt: fileNow.created_at,
+      });
+      if (detached.blocked) {
+        canAutoApply = false;
+      }
+    }
 
     const suggestionId = crypto.randomUUID();
-    const status: 'auto_applied' | 'pending_review' = autoEval.canAutoApply
+    const status: 'auto_applied' | 'pending_review' = canAutoApply
       ? 'auto_applied'
       : 'pending_review';
     const now = new Date();
@@ -928,8 +943,8 @@ export async function classifyFileWithAiGuard(
         model_name: dispatchResult.model,
         status,
         requested_by: activeNow.id,
-        decided_by: autoEval.canAutoApply ? activeNow.id : null,
-        decided_at: autoEval.canAutoApply ? now : null,
+        decided_by: canAutoApply ? activeNow.id : null,
+        decided_at: canAutoApply ? now : null,
       })
       .onConflict((oc) => oc.columns(['tenant_id', 'operation_id']).doNothing())
       .returning([
@@ -1004,7 +1019,7 @@ export async function classifyFileWithAiGuard(
       .where('id', '=', phase1.ledgerId)
       .execute();
 
-    if (autoEval.canAutoApply) {
+    if (canAutoApply) {
       const updatedFile = await tx
         .updateTable('files')
         .set({
@@ -1062,11 +1077,11 @@ export async function classifyFileWithAiGuard(
       actorEmail: activeNow.email,
       actorIp: input.actorIp,
       correlationId: input.correlationId,
-      action: autoEval.canAutoApply
+      action: canAutoApply
         ? 'ai.classification_auto_applied'
         : 'ai.classification_suggested',
       status: 'allowed',
-      classification: autoEval.canAutoApply
+      classification: canAutoApply
         ? autoEval.effectiveSuggestedLabel
         : fileNow.classification,
       metadata: {
@@ -1153,7 +1168,7 @@ export async function decideAiClassificationSuggestion(
 
     const fileRow = await tx
       .selectFrom('files')
-      .select(['id', 'folder_id', 'classification', 'version', 'upload_state', 'deleted_at'])
+      .select(['id', 'folder_id', 'classification', 'version', 'upload_state', 'deleted_at', 'created_at'])
       .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', suggestion.file_id)
       .forUpdate()
@@ -1217,6 +1232,22 @@ export async function decideAiClassificationSuggestion(
           'CLASSIFICATION_FLOOR_VIOLATION',
           409,
           `Cannot classify file below ancestor folder floor "${ancestor.floor}"`
+        );
+      }
+      const detachedRetention = await checkDetachedClassificationRetentionInTx(
+        tx,
+        activeUser.tenantId,
+        {
+          fromClassification: fileRow.classification,
+          toClassification: suggestion.suggested_label,
+          createdAt: fileRow.created_at,
+        }
+      );
+      if (detachedRetention.blocked) {
+        throw new OltpDomainError(
+          'RETENTION_POLICY_ACTIVE',
+          423,
+          formatPurgeProtectionMessage(detachedRetention)
         );
       }
 
@@ -1336,7 +1367,7 @@ export async function manualClassifyFile(
     const activeUser = await ensureActiveUserInTx(tx, user);
     const fileRow = await tx
       .selectFrom('files')
-      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state'])
+      .select(['id', 'folder_id', 'classification', 'version', 'deleted_at', 'upload_state', 'created_at'])
       .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', input.fileId)
       .forUpdate()
@@ -1378,6 +1409,22 @@ export async function manualClassifyFile(
         'CLASSIFICATION_FLOOR_VIOLATION',
         409,
         `Cannot classify file below ancestor folder floor "${ancestor.floor}"`
+      );
+    }
+    const detachedRetention = await checkDetachedClassificationRetentionInTx(
+      tx,
+      activeUser.tenantId,
+      {
+        fromClassification: fileRow.classification,
+        toClassification: input.classification,
+        createdAt: fileRow.created_at,
+      }
+    );
+    if (detachedRetention.blocked) {
+      throw new OltpDomainError(
+        'RETENTION_POLICY_ACTIVE',
+        423,
+        formatPurgeProtectionMessage(detachedRetention)
       );
     }
 

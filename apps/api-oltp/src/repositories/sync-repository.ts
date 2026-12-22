@@ -31,6 +31,7 @@ import {
   ContentInspectorObjectNotFoundError,
 } from './sync-content-inspector.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
+import { registerOrReuseCasBlobInTx } from './cas-repository.js';
 
 const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
   'application/pdf',
@@ -1368,6 +1369,7 @@ export type CommitSyncUploadResult =
       sha256: string;
       sizeBytes: number;
       seq: string;
+      deduplicated: boolean;
     }
   | {
       status: 'conflict';
@@ -1393,6 +1395,7 @@ export async function commitSyncUpload(
   result: CommitSyncUploadResult;
   cleanupSessionKey: string | null;
   writtenObjectKey?: string;
+  orphanObjectKey?: string;
 }> {
   const user = await ensureActiveUser(tx, caller);
   const session = await tx
@@ -1620,9 +1623,16 @@ export async function commitSyncUpload(
   const fileId = currentFile?.id ?? crypto.randomUUID();
   const nextVersion = currentFile ? (BigInt(currentFile.version) + 1n).toString() : '1';
   const classification: ClassificationLabel = currentFile?.classification ?? folderRow.classification;
-  const objectKey = `${user.tenantId}/${fileId}/v${nextVersion}/${actualSha}.bin`;
 
-  await store.putObject(objectKey, assembled);
+  // Tenant-scoped CAS: register or reuse `(tenant_id, sha256)` blob safely.
+  // `newlyWrittenObjectKey` is only set if THIS call won the INSERT race and wrote the object;
+  // `orphanObjectKey` is set if a concurrent upload won and our candidate key must be cleaned up.
+  const cas = await registerOrReuseCasBlobInTx(tx, store, {
+    tenantId: user.tenantId,
+    sha256: actualSha,
+    bytes: assembled,
+  });
+  const objectKey = cas.objectKey;
 
   try {
     if (currentFile) {
@@ -1668,6 +1678,7 @@ export async function commitSyncUpload(
         file_version: nextVersion,
         object_key: objectKey,
         content_sha256: actualSha,
+        blob_sha256: cas.blobSha256,
         size_bytes: String(totalSize),
         created_by: user.id,
       })
@@ -1723,6 +1734,7 @@ export async function commitSyncUpload(
         sizeBytes: totalSize,
         sha256: actualSha,
         seq: String(changeRow.seq),
+        deduplicated: cas.deduplicated,
       },
     });
     await enqueueOutboxEvent(
@@ -1773,12 +1785,21 @@ export async function commitSyncUpload(
         sha256: actualSha,
         sizeBytes: totalSize,
         seq: String(changeRow.seq),
+        deduplicated: cas.deduplicated,
       },
       cleanupSessionKey,
-      writtenObjectKey: objectKey,
+      writtenObjectKey: cas.newlyWrittenObjectKey,
+      orphanObjectKey: cas.orphanObjectKey,
     };
   } catch (err) {
-    await store.deleteObject(objectKey).catch(() => undefined);
+    // Only delete an object newly written by this call or our losing race candidate —
+    // never delete a shared existing CAS blob!
+    if (cas.newlyWrittenObjectKey) {
+      await store.deleteObject(cas.newlyWrittenObjectKey).catch(() => undefined);
+    }
+    if (cas.orphanObjectKey) {
+      await store.deleteObject(cas.orphanObjectKey).catch(() => undefined);
+    }
     throw err;
   }
 }

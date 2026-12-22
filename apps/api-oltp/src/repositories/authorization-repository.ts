@@ -221,7 +221,7 @@ function granteeMatchSql(alias: string, tenantCol: string, userId: string) {
   )`;
 }
 
-function folderHasNoDeletedAncestorSql(
+export function folderHasNoDeletedAncestorSql(
   folderIdExpr: string,
   tenantIdExpr: string,
   strictOnly: boolean
@@ -294,7 +294,7 @@ function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
   )`;
 }
 
-function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
+export function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
   const fl = sql.raw(fileAlias);
   return sql<boolean>`(
     (${fl}.folder_id IS NULL OR ${folderHasNoDeletedAncestorSql(`${fileAlias}.folder_id`, `${fileAlias}.tenant_id`, false)})

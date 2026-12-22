@@ -15,6 +15,10 @@ import type { ResolvedRuleDefinition, RuleDefinition } from '@draflow/rules';
 import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import { lockTenantSyncFeed } from './sync-repository.js';
+import {
+  checkDetachedClassificationRetentionInTx,
+  checkDetachedFolderProtectionsInTx,
+} from './legal-hold-repository.js';
 import type {
   FileShareScope,
   GovernanceApprovalStatus,
@@ -1014,7 +1018,7 @@ export async function carryForwardFileObjectMappingInTx(
 ): Promise<void> {
   const prevObj = await tx
     .selectFrom('file_objects')
-    .select(['object_key', 'content_sha256', 'size_bytes'])
+    .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes'])
     .where('tenant_id', '=', tenantId)
     .where('file_id', '=', fileId)
     .where('file_version', '=', previousVersion)
@@ -1030,6 +1034,7 @@ export async function carryForwardFileObjectMappingInTx(
       file_version: nextVersion,
       object_key: prevObj.object_key,
       content_sha256: prevObj.content_sha256,
+      blob_sha256: prevObj.blob_sha256,
       size_bytes: prevObj.size_bytes,
       created_by: actorId,
     })
@@ -1117,7 +1122,7 @@ async function executeHostBusinessCommitInTx(
 
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state'])
+    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state', 'created_at'])
     .where('tenant_id', '=', tenantId)
     .where('id', '=', operation.target_id)
     .forUpdate()
@@ -1169,6 +1174,23 @@ async function executeHostBusinessCommitInTx(
           reason: `${destCheck.code}: ${destCheck.reason}`,
         };
       }
+      if (fileRow.folder_id && targetFolderId !== fileRow.folder_id) {
+        const detached = await checkDetachedFolderProtectionsInTx(tx, tenantId, {
+          fromFolderId: fileRow.folder_id,
+          toFolderId: targetFolderId,
+          includeSelf: true,
+          movingItemCreatedAt: fileRow.created_at,
+        });
+        if (detached.blocked) {
+          return {
+            status: 'refused',
+            reason:
+              detached.reason === 'legal_hold'
+                ? `LEGAL_HOLD_ACTIVE: Cannot move file out of active legal hold「${detached.holdName ?? ''}」`
+                : `RETENTION_POLICY_ACTIVE: Cannot move file out of active retention policy「${detached.policyName ?? ''}」`,
+          };
+        }
+      }
       const destFloor = await computeDestinationClassificationFloor(
         tx,
         tenantId,
@@ -1178,6 +1200,23 @@ async function executeHostBusinessCommitInTx(
         fileRow.classification,
         destFloor
       );
+      if (nextClassification !== fileRow.classification) {
+        const detachedClassRetention = await checkDetachedClassificationRetentionInTx(
+          tx,
+          tenantId,
+          {
+            fromClassification: fileRow.classification,
+            toClassification: nextClassification,
+            createdAt: fileRow.created_at,
+          }
+        );
+        if (detachedClassRetention.blocked) {
+          return {
+            status: 'refused',
+            reason: `RETENTION_POLICY_ACTIVE: Cannot reclassify file out of active retention policy「${detachedClassRetention.policyName ?? ''}」`,
+          };
+        }
+      }
       const nextVersion = BigInt(fileRow.version) + 1n;
       await tx
         .updateTable('files')
@@ -1343,6 +1382,40 @@ async function executeHostBusinessCommitInTx(
           return {
             status: 'refused',
             reason: `${destCheck.code}: ${destCheck.reason}`,
+          };
+        }
+        if (fileRow.folder_id && targetFolderId !== fileRow.folder_id) {
+          const detached = await checkDetachedFolderProtectionsInTx(tx, tenantId, {
+            fromFolderId: fileRow.folder_id,
+            toFolderId: targetFolderId,
+            includeSelf: true,
+            movingItemCreatedAt: fileRow.created_at,
+          });
+          if (detached.blocked) {
+            return {
+              status: 'refused',
+              reason:
+                detached.reason === 'legal_hold'
+                  ? `LEGAL_HOLD_ACTIVE: Cannot move file out of active legal hold「${detached.holdName ?? ''}」`
+                  : `RETENTION_POLICY_ACTIVE: Cannot move file out of active retention policy「${detached.policyName ?? ''}」`,
+            };
+          }
+        }
+      }
+      if (fileRow.classification !== 'confidential') {
+        const detachedClassRetention = await checkDetachedClassificationRetentionInTx(
+          tx,
+          tenantId,
+          {
+            fromClassification: fileRow.classification,
+            toClassification: 'confidential',
+            createdAt: fileRow.created_at,
+          }
+        );
+        if (detachedClassRetention.blocked) {
+          return {
+            status: 'refused',
+            reason: `RETENTION_POLICY_ACTIVE: Cannot reclassify file out of active retention policy「${detachedClassRetention.policyName ?? ''}」`,
           };
         }
       }

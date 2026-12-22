@@ -14,6 +14,10 @@ import {
   recordAuditLog,
 } from '../outbox/outbox-service.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
+import {
+  checkDetachedFolderProtectionsInTx,
+  checkDetachedSubtreeClassificationRetentionInTx,
+} from './legal-hold-repository.js';
 
 export const MAX_FOLDER_DEPTH = 20;
 
@@ -547,6 +551,46 @@ export async function moveFolderSubtree(
   const targetFloorRank = CLASSIFICATION_RANK[targetFloor];
   const applyClassificationFloor = targetFloorRank > 0;
 
+  // Prevent bypassing folder-scoped Legal Holds or Retention Policies by moving a
+  // subfolder out from under a protected ancestor (`SEC-01` / `OBS-02`).
+  const detached = await checkDetachedFolderProtectionsInTx(tx, input.tenantId, {
+    fromFolderId: input.folderId,
+    toFolderId: input.targetParentId,
+    includeSelf: false,
+  });
+  if (detached.blocked) {
+    if (detached.reason === 'legal_hold') {
+      throw new OltpDomainError(
+        'LEGAL_HOLD_ACTIVE',
+        423,
+        `Cannot move folder out of active legal hold「${detached.holdName ?? ''}」`
+      );
+    }
+    throw new OltpDomainError(
+      'RETENTION_POLICY_ACTIVE',
+      423,
+      `Cannot move folder out of active retention policy「${detached.policyName ?? ''}」`
+    );
+  }
+
+  if (applyClassificationFloor) {
+    const detachedClassRetention = await checkDetachedSubtreeClassificationRetentionInTx(
+      tx,
+      input.tenantId,
+      {
+        rootFolderId: input.folderId,
+        targetClassification: targetFloor,
+      }
+    );
+    if (detachedClassRetention.blocked) {
+      throw new OltpDomainError(
+        'RETENTION_POLICY_ACTIVE',
+        423,
+        `Cannot move folder because escalating classification to "${targetFloor}" would detach active retention policy「${detachedClassRetention.policyName ?? ''}」`
+      );
+    }
+  }
+
   // Detach old proper ancestors from every node in the moving subtree,
   // keeping internal closure paths intact.
   await sql`
@@ -686,7 +730,7 @@ export async function moveFolderSubtree(
     for (const rf of raisedFiles.rows) {
       const prevObj = await tx
         .selectFrom('file_objects')
-        .select(['object_key', 'content_sha256', 'size_bytes'])
+        .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes'])
         .where('tenant_id', '=', input.tenantId)
         .where('file_id', '=', rf.id)
         .where('file_version', '=', rf.prev_version)
@@ -700,6 +744,7 @@ export async function moveFolderSubtree(
             file_version: rf.next_version,
             object_key: prevObj.object_key,
             content_sha256: prevObj.content_sha256,
+            blob_sha256: prevObj.blob_sha256,
             size_bytes: prevObj.size_bytes,
             created_by: input.actorId,
           })

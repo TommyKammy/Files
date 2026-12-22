@@ -103,7 +103,11 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files',
   '/v1/oltp/files/search',
   '/v1/oltp/files/:fileId/governance',
+  '/v1/oltp/files/:fileId/purge',
   '/v1/oltp/files/:fileId/delivery-ticket',
+  '/v1/oltp/storage/stats',
+  '/v1/oltp/storage/duplicates',
+  '/v1/oltp/storage/gc/run',
   '/v1/oltp/files/:fileId/ai-classify',
   '/v1/oltp/files/:fileId/classification',
   '/v1/oltp/ai/suggestions/:suggestionId/decide',
@@ -115,6 +119,10 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/timeline/submissions/:submissionId',
   '/v1/oltp/governance/tenant-policy',
   '/v1/oltp/governance/dlp-rules/:ruleId',
+  '/v1/oltp/governance/legal-holds',
+  '/v1/oltp/governance/legal-holds/:holdId/release',
+  '/v1/oltp/governance/retention-policies',
+  '/v1/oltp/governance/retention-policies/:policyId',
   '/v1/oltp/governance/rules',
   '/v1/oltp/governance/workflows',
   '/v1/oltp/governance/events',
@@ -243,8 +251,20 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/v1\/oltp\/files\/[^/]+\/governance$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/governance';
   }
+  if (/^\/v1\/oltp\/files\/[^/]+\/purge$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/purge';
+  }
   if (/^\/v1\/oltp\/files\/[^/]+\/delivery-ticket$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/delivery-ticket';
+  }
+  if (pathOnly === '/v1/oltp/storage/stats') {
+    return '/v1/oltp/storage/stats';
+  }
+  if (pathOnly === '/v1/oltp/storage/duplicates') {
+    return '/v1/oltp/storage/duplicates';
+  }
+  if (pathOnly === '/v1/oltp/storage/gc/run') {
+    return '/v1/oltp/storage/gc/run';
   }
   if (pathOnly === '/v1/oltp/internal/delivery/reauthorize') {
     return '/v1/oltp/internal/delivery/reauthorize';
@@ -274,6 +294,18 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/v1\/oltp\/governance\/dlp-rules\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/governance/dlp-rules/:ruleId';
+  }
+  if (pathOnly === '/v1/oltp/governance/legal-holds') {
+    return '/v1/oltp/governance/legal-holds';
+  }
+  if (/^\/v1\/oltp\/governance\/legal-holds\/[^/]+\/release$/.test(pathOnly)) {
+    return '/v1/oltp/governance/legal-holds/:holdId/release';
+  }
+  if (pathOnly === '/v1/oltp/governance/retention-policies') {
+    return '/v1/oltp/governance/retention-policies';
+  }
+  if (/^\/v1\/oltp\/governance\/retention-policies\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/governance/retention-policies/:policyId';
   }
   if (pathOnly === '/v1/oltp/governance/rules') {
     return '/v1/oltp/governance/rules';

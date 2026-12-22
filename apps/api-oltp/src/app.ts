@@ -86,7 +86,24 @@ import {
   publishGovernanceWorkflow,
   triggerGovernanceEvent,
 } from './repositories/draflow-governance-repository.js';
-import type { GovernanceApprovalStatus } from './db/types.js';
+import type { GovernanceApprovalStatus, LegalHoldStatus } from './db/types.js';
+import {
+  drainStorageBlobDeletions,
+  getTenantStorageStatsInTx,
+  isCasBlobCommittedInDb,
+  listAuthorizedDuplicateFilesInTx,
+  purgeTrashedFileInTx,
+  runTenantCasGcCycle,
+} from './repositories/cas-repository.js';
+import {
+  createLegalHoldInTx,
+  createRetentionPolicyInTx,
+  deleteRetentionPolicyInTx,
+  listLegalHoldsInTx,
+  listRetentionPoliciesInTx,
+  releaseLegalHoldInTx,
+  updateRetentionPolicyInTx,
+} from './repositories/legal-hold-repository.js';
 import {
   createFilesNote,
   getAuthorizedNoteAttachment,
@@ -1678,7 +1695,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(outcome.created, outcome.created.replayed ? 200 : 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 423);
       }
       throw err;
     }
@@ -1848,7 +1865,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(outcome.moved);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 423);
       }
       throw err;
     }
@@ -2206,6 +2223,440 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       );
     }
     return sendReadEnforcementResult(result.enforcement);
+  });
+
+  app.delete('/v1/oltp/files/:fileId/purge', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const fileId = c.req.param('fileId');
+    try {
+      const outcome = await withTenantTransaction(db, user.tenantId, (tx) =>
+        purgeTrashedFileInTx(
+          tx,
+          user,
+          {
+            fileId,
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      if (!outcome.purged) {
+        return c.json(
+          {
+            error: outcome.message,
+            code: outcome.code,
+            protection: outcome.protection,
+          },
+          outcome.status
+        );
+      }
+      if (
+        (outcome.legacyObjectKeysToDelete.length > 0 ||
+          outcome.noteAttachmentKeysToDelete.length > 0) &&
+        (syncObjectStore || noteAttachmentStore?.deleteObject)
+      ) {
+        // Immediate best-effort drain using durable fenced tombstones committed inside the purge TX.
+        // Any failure or unconfigured store remains queued in `storage_blob_deletions` for CasGcWorker retry.
+        await drainStorageBlobDeletions(db, syncObjectStore, user.tenantId, {
+          noteAttachmentStore,
+        }).catch(() => undefined);
+      }
+      return c.json(
+        {
+          purged: true,
+          fileId: outcome.fileId,
+          dereferencedBlobCount: outcome.dereferencedBlobCount,
+          gcScheduledCount: outcome.gcScheduledCount,
+        },
+        200
+      );
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 422 | 423 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/storage/stats', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    if (!isTenantAdmin(user)) {
+      return c.json(
+        { error: 'Forbidden: tenant admin role required', code: 'FORBIDDEN' },
+        403
+      );
+    }
+    try {
+      const stats = await withTenantTransaction(db, user.tenantId, (tx) =>
+        getTenantStorageStatsInTx(tx, user.tenantId)
+      );
+      return c.json(stats, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/storage/duplicates', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const limitRaw = c.req.query('limit');
+    if (limitRaw !== undefined && !/^\d+$/.test(limitRaw)) {
+      return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
+    }
+    const limit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      return c.json({ error: 'Invalid limit (1..200)', code: 'INVALID_LIMIT' }, 400);
+    }
+    try {
+      const groups = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listAuthorizedDuplicateFilesInTx(tx, user, { limit })
+      );
+      return c.json({ groups }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/storage/gc/run', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    if (!isTenantAdmin(user)) {
+      return c.json(
+        { error: 'Forbidden: tenant admin role required', code: 'FORBIDDEN' },
+        403
+      );
+    }
+    if (!syncObjectStore) {
+      return c.json(
+        { error: 'Sync object store is not configured', code: 'SYNC_STORE_UNCONFIGURED' },
+        503
+      );
+    }
+    const rawText = await c.req.text();
+    let parsedBody: Record<string, unknown> = {};
+    if (rawText.trim().length > 0) {
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        return c.json({ error: 'Invalid JSON payload', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+        return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+      }
+      parsedBody = decoded as Record<string, unknown>;
+    }
+    let limit: number | undefined;
+    if (parsedBody.limit !== undefined) {
+      if (
+        typeof parsedBody.limit !== 'number' ||
+        !Number.isSafeInteger(parsedBody.limit) ||
+        parsedBody.limit < 1 ||
+        parsedBody.limit > 500
+      ) {
+        return c.json({ error: 'limit must be an integer between 1 and 500', code: 'INVALID_REQUEST' }, 400);
+      }
+      limit = parsedBody.limit;
+    }
+    if (
+      parsedBody.ignoreGracePeriod !== undefined &&
+      typeof parsedBody.ignoreGracePeriod !== 'boolean'
+    ) {
+      return c.json({ error: 'ignoreGracePeriod must be a boolean', code: 'INVALID_REQUEST' }, 400);
+    }
+    const ignoreGracePeriod = parsedBody.ignoreGracePeriod === true;
+    try {
+      const result = await runTenantCasGcCycle(
+        db,
+        syncObjectStore,
+        user.tenantId,
+        {
+          limit,
+          ignoreGracePeriod,
+          actorId: user.id,
+          correlationId: c.get('correlationId'),
+          auditCapacityPolicy,
+          noteAttachmentStore,
+        },
+        boss
+      );
+      return c.json(result, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/legal-holds', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const statusRaw = c.req.query('status')?.trim();
+    if (statusRaw && statusRaw !== 'active' && statusRaw !== 'released') {
+      return c.json({ error: 'Invalid status filter', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const legalHolds = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listLegalHoldsInTx(tx, user, statusRaw ? { status: statusRaw as LegalHoldStatus } : undefined)
+      );
+      return c.json({ legalHolds }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/legal-holds', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      reason?: unknown;
+      targetType?: unknown;
+      targetId?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const legalHold = await withTenantTransaction(db, user.tenantId, (tx) =>
+        createLegalHoldInTx(
+          tx,
+          user,
+          {
+            name: body.name,
+            reason: body.reason,
+            targetType: body.targetType,
+            targetId: body.targetId,
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json({ legalHold }, 201);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/legal-holds/:holdId/release', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const holdId = c.req.param('holdId');
+    try {
+      const legalHold = await withTenantTransaction(db, user.tenantId, (tx) =>
+        releaseLegalHoldInTx(
+          tx,
+          user,
+          {
+            holdId,
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json({ legalHold }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/retention-policies', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    try {
+      const retentionPolicies = await withTenantTransaction(db, user.tenantId, (tx) =>
+        listRetentionPoliciesInTx(tx, user)
+      );
+      return c.json({ retentionPolicies }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/retention-policies', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      targetType?: unknown;
+      targetValue?: unknown;
+      retentionDays?: unknown;
+      enabled?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const retentionPolicy = await withTenantTransaction(db, user.tenantId, (tx) =>
+        createRetentionPolicyInTx(
+          tx,
+          user,
+          {
+            name: body.name,
+            targetType: body.targetType,
+            targetValue: body.targetValue,
+            retentionDays: body.retentionDays,
+            enabled: body.enabled,
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json({ retentionPolicy }, 201);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/v1/oltp/governance/retention-policies/:policyId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const policyId = c.req.param('policyId');
+    const body = (await c.req.json().catch(() => null)) as {
+      name?: unknown;
+      retentionDays?: unknown;
+      enabled?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const retentionPolicy = await withTenantTransaction(db, user.tenantId, (tx) =>
+        updateRetentionPolicyInTx(
+          tx,
+          user,
+          {
+            policyId,
+            name: body.name,
+            retentionDays: body.retentionDays,
+            enabled: body.enabled,
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json({ retentionPolicy }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/v1/oltp/governance/retention-policies/:policyId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const policyId = c.req.param('policyId');
+    try {
+      const res = await withTenantTransaction(db, user.tenantId, (tx) =>
+        deleteRetentionPolicyInTx(
+          tx,
+          user,
+          {
+            policyId,
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
+            correlationId: c.get('correlationId'),
+            auditCapacityPolicy,
+          },
+          boss
+        )
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        throw err;
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
   });
 
   app.get('/v1/oltp/audit/events', async (c) => {
@@ -3537,6 +3988,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const user = c.get('authUser');
     const sessionId = c.req.param('sessionId');
     let writtenObjectKey: string | undefined;
+    let orphanObjectKey: string | undefined;
     try {
       const { result, cleanupSessionKey, writtenObjectKey: savedKey } =
         await withTenantTransaction(db, user.tenantId, async (tx) => {
@@ -3547,11 +3999,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             auditCapacityPolicy,
           });
           writtenObjectKey = out.writtenObjectKey;
+          orphanObjectKey = out.orphanObjectKey;
           return out;
         });
       void savedKey;
       if (cleanupSessionKey) {
         await syncObjectStore.deleteSessionChunks(cleanupSessionKey).catch(() => undefined);
+      }
+      if (orphanObjectKey) {
+        await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
       }
       if (result.status === 'conflict') {
         return c.json(result, 409);
@@ -3559,7 +4015,18 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(result, 200);
     } catch (err) {
       if (writtenObjectKey) {
-        await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+        // Guard against ambiguous COMMIT errors: only delete if DB confirms the blob row is NOT committed (`C-3`).
+        const stillCommitted = await isCasBlobCommittedInDb(
+          db,
+          user.tenantId,
+          writtenObjectKey
+        ).catch(() => true);
+        if (!stillCommitted) {
+          await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
+        }
+      }
+      if (orphanObjectKey) {
+        await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
       }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
@@ -3733,7 +4200,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 423 | 500
         );
       }
       throw err;
@@ -3783,7 +4250,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 423 | 500
         );
       }
       throw err;
