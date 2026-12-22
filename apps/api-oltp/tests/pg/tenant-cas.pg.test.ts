@@ -1880,4 +1880,190 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       );
     }
   });
+
+  it('allows moving expired content out of folder-scoped retention policies while blocking unexpired content (Codex P2)', async () => {
+    const retainedRoot = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: null,
+        name: `ret-exp-root-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+    const destRoot = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: null,
+        name: `ret-exp-dest-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+    const expiredSubdir = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: retainedRoot,
+        name: 'expired-sub',
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+    const freshSubdir = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: retainedRoot,
+        name: 'fresh-sub',
+        classification: 'internal',
+      });
+      return f.folderId;
+    });
+
+    const expiredFile = await uploadFileViaSync(
+      adminA,
+      retainedRoot,
+      'expired-60d.txt',
+      Buffer.from('exp-' + crypto.randomUUID(), 'utf8')
+    );
+    const freshFile = await uploadFileViaSync(
+      adminA,
+      retainedRoot,
+      'fresh-1d.txt',
+      Buffer.from('fresh-' + crypto.randomUUID(), 'utf8')
+    );
+
+    const sixtyDaysAgo = new Date(Date.now() - 60 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .updateTable('folders')
+        .set({ created_at: sixtyDaysAgo })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', expiredSubdir)
+        .execute();
+      await tx
+        .updateTable('files')
+        .set({ created_at: sixtyDaysAgo })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', expiredFile.fileId)
+        .execute();
+    });
+
+    const policyRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({
+        name: 'Folder 30d',
+        targetType: 'folder',
+        targetValue: retainedRoot,
+        retentionDays: 30,
+      }),
+    });
+    expect(policyRes.status).toBe(201);
+    const policyId = ((await policyRes.json()) as { retentionPolicy: { id: string } })
+      .retentionPolicy.id;
+
+    try {
+      // Unexpired subfolder is still blocked (423)
+      const freshSubMove = await app.request(`/v1/oltp/folders/${freshSubdir}/move`, {
+        method: 'POST',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ targetParentId: destRoot }),
+      });
+      expect(freshSubMove.status).toBe(423);
+
+      // Expired empty subfolder CAN be moved out (200)
+      const expiredSubMove = await app.request(`/v1/oltp/folders/${expiredSubdir}/move`, {
+        method: 'POST',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ targetParentId: destRoot }),
+      });
+      expect(expiredSubMove.status).toBe(200);
+
+      // Draflow file moves: expired allowed, unexpired refused
+      const ruleId = `r-exp-${crypto.randomUUID().slice(0, 6)}`;
+      const wfId = `wf-exp-move-${crypto.randomUUID().slice(0, 6)}`;
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await publishGovernanceRule(tx, adminA, {
+          rule: {
+            schema: RULE_SCHEMA,
+            schemaVersion: 1,
+            id: ruleId,
+            revision: 1,
+            semanticsVersion: SEMANTICS_STRICT_1,
+            title: 'Unmatched exp rule',
+            inputSchema: {
+              id: 'gov-input',
+              revision: 1,
+              fields: {
+                classification: { type: 'string', required: true, nullable: false },
+              },
+            },
+            when: {
+              all: [{ field: 'classification', op: 'eq', value: 'confidential' }],
+            },
+          },
+        });
+        await publishGovernanceWorkflow(tx, adminA, {
+          definitionId: wfId,
+          revision: 1,
+          name: 'Expired move wf',
+          triggerEvent: 'file.uploaded',
+          pinnedRuleId: ruleId,
+          pinnedRuleRevision: 1,
+          approvalPolicyId: 'pol-1',
+          approvalPolicyRevision: 1,
+          autoCommitWhenUnmatched: true,
+        });
+      });
+
+      const freshOp = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        triggerGovernanceEvent(tx, adminA, {
+          idempotencyKey: `idem-fresh-${crypto.randomUUID()}`,
+          triggerEvent: 'file.uploaded',
+          definitionId: wfId,
+          definitionRevision: 1,
+          targetFileId: freshFile.fileId,
+          purpose: 'move',
+          actionPayload: { targetFolderId: destRoot },
+          eventFacts: { classification: 'public' },
+        })
+      );
+      expect('denied' in freshOp).toBe(false);
+      if ('operation' in freshOp) {
+        expect(freshOp.operation.status).toBe('refused');
+        expect(freshOp.operation.failureReason).toContain('RETENTION_POLICY_ACTIVE');
+      }
+
+      const expiredOp = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        triggerGovernanceEvent(tx, adminA, {
+          idempotencyKey: `idem-exp-${crypto.randomUUID()}`,
+          triggerEvent: 'file.uploaded',
+          definitionId: wfId,
+          definitionRevision: 1,
+          targetFileId: expiredFile.fileId,
+          purpose: 'move',
+          actionPayload: { targetFolderId: destRoot },
+          eventFacts: { classification: 'public' },
+        })
+      );
+      expect('denied' in expiredOp).toBe(false);
+      if ('operation' in expiredOp) {
+        expect(expiredOp.operation.status).toBe('committed');
+      }
+    } finally {
+      await app.request(`/v1/oltp/governance/retention-policies/${policyId}`, {
+        method: 'PATCH',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ enabled: false }),
+      });
+    }
+  });
 });

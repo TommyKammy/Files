@@ -1179,6 +1179,7 @@ async function executeHostBusinessCommitInTx(
           fromFolderId: fileRow.folder_id,
           toFolderId: targetFolderId,
           includeSelf: true,
+          movingItemCreatedAt: fileRow.created_at,
         });
         if (detached.blocked) {
           return {
@@ -1388,6 +1389,7 @@ async function executeHostBusinessCommitInTx(
             fromFolderId: fileRow.folder_id,
             toFolderId: targetFolderId,
             includeSelf: true,
+            movingItemCreatedAt: fileRow.created_at,
           });
           if (detached.blocked) {
             return {

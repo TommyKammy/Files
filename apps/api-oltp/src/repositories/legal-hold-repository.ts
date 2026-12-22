@@ -141,7 +141,8 @@ export function formatPurgeProtectionMessage(result: PurgeProtectionResult): str
 /**
  * Checks whether moving a folder subtree (`includeSelf: false`) or an individual file
  * (`includeSelf: true`) from `fromFolderId` to `toFolderId` would detach any folder
- * carrying an active folder-scoped Legal Hold or enabled Retention Policy.
+ * carrying an active folder-scoped Legal Hold or an enabled Retention Policy that still
+ * protects unexpired content in the moving file or subtree.
  */
 export async function checkDetachedFolderProtectionsInTx(
   tx: Transaction<OltpDatabase>,
@@ -150,9 +151,12 @@ export async function checkDetachedFolderProtectionsInTx(
     fromFolderId: string;
     toFolderId: string | null;
     includeSelf: boolean;
+    movingItemCreatedAt?: Date;
+    now?: Date;
   }
 ): Promise<PurgeProtectionResult> {
   const minDepth = input.includeSelf ? 0 : 1;
+  const nowIso = (input.now ?? new Date()).toISOString();
 
   const detachedHold = await sql<{ id: string; name: string }>`
     SELECT lh.id, lh.name
@@ -186,6 +190,37 @@ export async function checkDetachedFolderProtectionsInTx(
     };
   }
 
+  const unexpiredContentPredicate = input.includeSelf
+    ? input.movingItemCreatedAt && Number.isFinite(input.movingItemCreatedAt.getTime())
+      ? sql`AND ${nowIso}::timestamptz < (${input.movingItemCreatedAt.toISOString()}::timestamptz + (rp.retention_days * interval '24 hours'))`
+      : sql``
+    : sql`AND (
+            EXISTS (
+              SELECT 1
+                FROM folders f
+               WHERE f.tenant_id = ${tenantId}
+                 AND f.id IN (
+                   SELECT sub.descendant_id
+                     FROM folder_closures sub
+                    WHERE sub.tenant_id = ${tenantId}
+                      AND sub.ancestor_id = ${input.fromFolderId}
+                 )
+                 AND ${nowIso}::timestamptz < (f.created_at + (rp.retention_days * interval '24 hours'))
+            )
+            OR EXISTS (
+              SELECT 1
+                FROM files fl
+               WHERE fl.tenant_id = ${tenantId}
+                 AND fl.folder_id IN (
+                   SELECT sub.descendant_id
+                     FROM folder_closures sub
+                    WHERE sub.tenant_id = ${tenantId}
+                      AND sub.ancestor_id = ${input.fromFolderId}
+                 )
+                 AND ${nowIso}::timestamptz < (fl.created_at + (rp.retention_days * interval '24 hours'))
+            )
+          )`;
+
   const detachedRetention = await sql<{ id: string; name: string }>`
     SELECT rp.id, rp.name
       FROM folder_closures fc_old
@@ -206,6 +241,7 @@ export async function checkDetachedFolderProtectionsInTx(
               AND fc_new.descendant_id = ${input.toFolderId ?? ''}
          )
        )
+       ${unexpiredContentPredicate}
      ORDER BY rp.created_at ASC
      LIMIT 1
   `.execute(tx);
