@@ -254,20 +254,11 @@ export class CasGcWorker {
     });
 
     if (options?.reschedule !== false) {
-      const aborted = this.stopController.signal.aborted;
-      const nextDelaySecs = aborted
+      const nextDelaySecs = this.stopController.signal.aborted
         ? await this.computeNextScheduleSeconds(tenantId).catch(() => 5)
-        : await this.computeNextScheduleSeconds(tenantId).catch(() => null);
+        : await this.computeNextScheduleSeconds(tenantId);
       if (nextDelaySecs !== null) {
-        try {
-          await this.enqueueTenantGcJob(tenantId, nextDelaySecs);
-        } catch (err) {
-          // On shutdown abort, surface enqueue failure so pg-boss retries the current job
-          // rather than acknowledging it as completed with stranded DB work.
-          if (aborted) {
-            throw err;
-          }
-        }
+        await this.enqueueTenantGcJob(tenantId, nextDelaySecs);
       }
     }
     return result;

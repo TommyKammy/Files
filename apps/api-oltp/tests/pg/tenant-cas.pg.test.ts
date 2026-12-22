@@ -1834,6 +1834,39 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
         await expect(failWorker.processTenant(tenantB)).rejects.toThrow(
           'simulated enqueue failure'
         );
+
+        // Normal (non-shutdown) cycle also propagates schedule lookup & enqueue failures
+        const normalFailBossWorker = new CasGcWorker({
+          db: dbHandle.db,
+          boss: failingBoss,
+          store: {
+            ...baseStore,
+            async deleteObject() {
+              throw new Error('transient store error');
+            },
+          },
+          pollingIntervalSeconds: 60,
+        });
+        await expect(normalFailBossWorker.processTenant(tenantB)).rejects.toThrow(
+          'simulated enqueue failure'
+        );
+
+        const normalScheduleErrWorker = new CasGcWorker({
+          db: dbHandle.db,
+          boss,
+          store: baseStore,
+          pollingIntervalSeconds: 60,
+        });
+        const origCompute = normalScheduleErrWorker.computeNextScheduleSeconds.bind(
+          normalScheduleErrWorker
+        );
+        normalScheduleErrWorker.computeNextScheduleSeconds = async () => {
+          throw new Error('simulated schedule query failure');
+        };
+        await expect(normalScheduleErrWorker.processTenant(tenantB)).rejects.toThrow(
+          'simulated schedule query failure'
+        );
+        normalScheduleErrWorker.computeNextScheduleSeconds = origCompute;
       } finally {
         await adminPool.end();
       }
