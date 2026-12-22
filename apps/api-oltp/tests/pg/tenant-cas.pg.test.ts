@@ -1078,6 +1078,13 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
         granted_by: ownerA.id,
       }).execute();
     });
+    const epochBeforeNotePurge = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('tenants')
+        .select('authz_epoch')
+        .where('id', '=', tenantA)
+        .executeTakeFirstOrThrow()
+    );
     expect(
       (await app.request(`/v1/oltp/files/${noteId}/purge`, { method: 'DELETE', headers: authHeaders(ownerA) })).status
     ).toBe(200);
@@ -1086,6 +1093,16 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       tx.selectFrom('permissions').select('id').where('tenant_id', '=', tenantA).where('target_type', '=', 'file').where('target_id', '=', noteId).execute()
     );
     expect(leftoverPerms).toHaveLength(0);
+    const epochAfterNotePurge = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('tenants')
+        .select('authz_epoch')
+        .where('id', '=', tenantA)
+        .executeTakeFirstOrThrow()
+    );
+    expect(BigInt(epochAfterNotePurge.authz_epoch)).toBeGreaterThan(
+      BigInt(epochBeforeNotePurge.authz_epoch)
+    );
 
     // M-1: Legacy non-CAS file purge writes durable tombstone
     const legacyFileId = crypto.randomUUID();

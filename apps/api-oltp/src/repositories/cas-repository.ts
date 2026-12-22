@@ -453,13 +453,22 @@ export async function purgeTrashedFileInTx(
   }
   const candidateLegacyKeys = [...legacyByKey.keys()];
 
-  // Remove direct file-level permissions (no FK from `permissions` to `files`).
-  await tx
+  // Remove direct file-level permissions (no FK from `permissions` to `files`) and
+  // advance tenant `authz_epoch` so clients holding stale direct-grant caches reset cleanly.
+  const deletedDirectPerms = await tx
     .deleteFrom('permissions')
     .where('tenant_id', '=', user.tenantId)
     .where('target_type', '=', 'file')
     .where('target_id', '=', fileRow.id)
+    .returning('id')
     .execute();
+  if (deletedDirectPerms.length > 0) {
+    await tx
+      .updateTable('tenants')
+      .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: new Date() })
+      .where('id', '=', user.tenantId)
+      .execute();
+  }
 
   // Deleting `files` cascades to `file_objects`, triggering `sync_storage_blob_ref_count()`.
   await tx
