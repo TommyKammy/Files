@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `0a69b59`, `2026-12-21`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `97850a3`, `2026-12-22`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#38 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#39 完了）
 
-### 完了済み（PR #24〜#38）
+### 完了済み（PR #24〜#39）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -181,10 +181,14 @@
   - `0013_scim_user_name_fields.ts`（`users` に nullable `given_name` / `family_name` 列追加、`down()` は両列のみ削除、`0001`〜`0013` 計 13 本・`FORCE RLS` 36 テーブル維持）を実装。
   - `domain/scim.ts`・`repositories/scim-repository.ts` で `toScimUserResource` に `name: { formatted, givenName?, familyName? }` を返却し、`POST`/`PUT`/`PATCH`（`name.givenName`/`name.familyName`/`name`/pathless/`Remove`・連続オペレーション順序適用・同一オペレーション内 `displayName` 優先・部分 PATCH 時 `displayName` 非上書き）に対応。`mock-idp-utils.mjs` で `Update persisted` を必須 PASS 化。
   - **`pnpm oltp:verify:idp` 実測（Mac Studio / `3,424 ms` / 残存コンテナ `0` 件）**: Suite 1（Okta OIDC PKCE）、Suite 2（JWKS `rotate-keys` + 12/12 OIDC Fault）、Suite 3（Entra nOAuth `409`・未検証 JIT `403 EMAIL_NOT_VERIFIED`・事前バインド `oid` `302`/GUID `sys_admin`）、Suite 4（Okta/Entra SCIM Outbound `failed = 0`・無効化直後 `401`・`user.suspended`・`oid` 維持）全 **`PASS`**。Suite 5（SCIM Conformance）**Okta `23/24 PASS` / Entra `23/24 PASS`**（既知ギャップ `1` [`Deleted user is 404`]・予期せぬ失敗 **`0`**）。
-  - **検証（最新 `main` @ `0a69b59`）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・7 JSON Schema・CycloneDX 1.5 SBOM **99**、`@files/api-oltp` 単体 **14 ファイル / 58 テスト**（`mock-idp-utils.test.ts` 追加）・PG 18 統合 **12 ファイル / 52 テスト**（`0001`〜`0013`、`FORCE RLS` 36 テーブル）、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+  - **検証（PR #38 時点）**: CI **4 ジョブ全緑**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Rust **8 クレート / 23 スイート / 144 テスト**・7 JSON Schema・CycloneDX 1.5 SBOM **99**、`@files/api-oltp` 単体 **14 ファイル / 58 テスト**（`mock-idp-utils.test.ts` 追加）・PG 18 統合 **12 ファイル / 52 テスト**（`0001`〜`0013`、`FORCE RLS` 36 テーブル）、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+- [x] **任意 Issue 2.5 — Tenant-Scoped CAS・Legal Hold / Retention 保護・2 フェーズ GC（Migration `0014_tenant_scoped_cas`, PR #39 / `97850a3`）**
+  - `0014_tenant_scoped_cas.ts`（`storage_blobs`, `storage_blob_deletions` [`store_kind: 'sync' | 'note_attachment'`, `lease_token`/`lease_expires_at`], `legal_holds`, `retention_policies` の 4 テーブルを追加し **`0001`〜`0014` 計 14 本・`FORCE RLS` 36 → 40 テーブル**；`tenant_policies.cas_gc_grace_seconds`、`file_objects.blob_sha256` + `ON DELETE NO ACTION` 複合 FK `fk_file_objects_storage_blob`・部分インデックス 2 本、`SECURITY INVOKER` トリガ `sync_storage_blob_ref_count()`、`ai_usage_ledger` PG 15+ 列指定 `ON DELETE SET NULL (file_id)` による完全削除後の日次 AI 予算保持）を実装（新規 npm/Cargo 依存ゼロ）。
+  - `domain/cas.ts`（`OLTP_CAS_GC_QUEUE = 'oltp.cas.gc'`, `policy: 'stately'`, キー `tenants/<tenantId>/blobs/<ab>/<cd>/<sha256>/<blobId>` `<= 1024` UTF-8 bytes）、`repositories/cas-repository.ts`、`repositories/legal-hold-repository.ts`、`outbox/cas-gc-worker.ts`、`server.ts`（`OLTP_CAS_GC_WORKER_ENABLED` + 起動時クリーンアップ）、`app.ts`（Legal Hold / Retention Policy / `DELETE /v1/oltp/files/:fileId/purge` / `GET /v1/oltp/storage/duplicates` / `GET /v1/oltp/storage/stats` / `POST /v1/oltp/storage/gc/run` 等 11 ルート）、`telemetry-sanitizer.ts`（8 テンプレート）、`retraced-publisher.ts` を追加・配線。
+  - **セキュリティ・整合性**: `(tenant_id, sha256)` 厳格テナント分離（クロステナント重複排除禁止 / PoO 防御）、曖昧 commit 時 `isCasBlobCommittedInDb` ロールバック保護、重複一覧の `filePreviewAuthorizedSql` 取得前認可 & 隔離除外、Legal Hold（file/folder/user）および Retention Policy（classification/folder）による完全削除遮断（`423`）、フォルダ移動 / Draflow ファイル移動・隔離 / 分類変更・昇格（`manualClassifyFile`, `decideAiClassificationSuggestion`, `classifyFileWithAiGuard`, `moveFolderSubtree`, `PATCH /api/folders/:folderId`）の離脱ガード（フォルダ保持ポリシーは期限内コンテンツのみ対象）、フェンス付きリース・最大 10 回再試行（`dead_letter`）・シャットダウン abort 時継続ジョブ永続化 & 通常サイクル失敗伝播を備えた 2 フェーズ GC、直接ファイル権限削除時の `tenants.authz_epoch` 更新を実装。
+  - **検証（最新 `main` @ `97850a3`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**、`@files/api-oltp` 単体 **15 ファイル / 63 テスト**（`cas.test.ts` +5）・PG 18 統合 **13 ファイル / 61 テスト**（`tenant-cas.pg.test.ts` +9、`0001`〜`0014`、`FORCE RLS` 40 テーブル）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **任意 Issue 2.5 — Tenant-Scoped CAS（`(tenant_id, sha256)` 重複排除）**: `storage_blobs` テーブルと GC（Legal Hold / Retention 連動）。
 - [ ] **1,000 万行級向け O(1) `tenant_storage_stats` 区分別集計カウンタ導入検討**: Case 7 全件区分集計（現行 100 万行で Parallel `Seq Scan` p95 `109.37 ms`）の将来スケール対策。
-- [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認。
+- [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた CAS / Legal Hold Web UI・フォルダ一括完全削除 API）。
