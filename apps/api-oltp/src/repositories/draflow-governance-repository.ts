@@ -15,7 +15,10 @@ import type { ResolvedRuleDefinition, RuleDefinition } from '@draflow/rules';
 import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import { lockTenantSyncFeed } from './sync-repository.js';
-import { checkDetachedFolderProtectionsInTx } from './legal-hold-repository.js';
+import {
+  checkDetachedClassificationRetentionInTx,
+  checkDetachedFolderProtectionsInTx,
+} from './legal-hold-repository.js';
 import type {
   FileShareScope,
   GovernanceApprovalStatus,
@@ -1119,7 +1122,7 @@ async function executeHostBusinessCommitInTx(
 
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state'])
+    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state', 'created_at'])
     .where('tenant_id', '=', tenantId)
     .where('id', '=', operation.target_id)
     .forUpdate()
@@ -1196,6 +1199,23 @@ async function executeHostBusinessCommitInTx(
         fileRow.classification,
         destFloor
       );
+      if (nextClassification !== fileRow.classification) {
+        const detachedClassRetention = await checkDetachedClassificationRetentionInTx(
+          tx,
+          tenantId,
+          {
+            fromClassification: fileRow.classification,
+            toClassification: nextClassification,
+            createdAt: fileRow.created_at,
+          }
+        );
+        if (detachedClassRetention.blocked) {
+          return {
+            status: 'refused',
+            reason: `RETENTION_POLICY_ACTIVE: Cannot reclassify file out of active retention policy「${detachedClassRetention.policyName ?? ''}」`,
+          };
+        }
+      }
       const nextVersion = BigInt(fileRow.version) + 1n;
       await tx
         .updateTable('files')
@@ -1378,6 +1398,23 @@ async function executeHostBusinessCommitInTx(
                   : `RETENTION_POLICY_ACTIVE: Cannot move file out of active retention policy「${detached.policyName ?? ''}」`,
             };
           }
+        }
+      }
+      if (fileRow.classification !== 'confidential') {
+        const detachedClassRetention = await checkDetachedClassificationRetentionInTx(
+          tx,
+          tenantId,
+          {
+            fromClassification: fileRow.classification,
+            toClassification: 'confidential',
+            createdAt: fileRow.created_at,
+          }
+        );
+        if (detachedClassRetention.blocked) {
+          return {
+            status: 'refused',
+            reason: `RETENTION_POLICY_ACTIVE: Cannot reclassify file out of active retention policy「${detachedClassRetention.policyName ?? ''}」`,
+          };
         }
       }
       const nextVersion = BigInt(fileRow.version) + 1n;

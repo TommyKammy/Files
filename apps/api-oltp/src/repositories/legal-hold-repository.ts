@@ -8,6 +8,7 @@ import type {
   RetentionPolicyTargetType,
 } from '../db/types.js';
 import {
+  CLASSIFICATION_RANK,
   isTenantAdmin,
   type ClassificationLabel,
 } from '../domain/capabilities.js';
@@ -217,6 +218,175 @@ export async function checkDetachedFolderProtectionsInTx(
     };
   }
 
+  return { blocked: false, reason: null };
+}
+
+/**
+ * Checks whether changing a file's or folder's classification from `fromClassification`
+ * to `toClassification` would detach an active, unexpired classification-scoped retention
+ * policy without an equal-or-longer enabled policy covering `toClassification`.
+ */
+export async function checkDetachedClassificationRetentionInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  input: {
+    fromClassification: ClassificationLabel;
+    toClassification: ClassificationLabel;
+    createdAt: Date;
+    now?: Date;
+  }
+): Promise<PurgeProtectionResult> {
+  if (input.fromClassification === input.toClassification) {
+    return { blocked: false, reason: null };
+  }
+  const createdMs = input.createdAt.getTime();
+  if (!Number.isFinite(createdMs)) {
+    return { blocked: false, reason: null };
+  }
+  const nowMs = (input.now ?? new Date()).getTime();
+
+  const sourcePolicies = await tx
+    .selectFrom('retention_policies')
+    .select(['id', 'name', 'retention_days'])
+    .where('tenant_id', '=', tenantId)
+    .where('enabled', '=', true)
+    .where('target_type', '=', 'classification')
+    .where('target_value', '=', input.fromClassification)
+    .orderBy('retention_days', 'desc')
+    .orderBy('created_at', 'asc')
+    .execute();
+
+  if (sourcePolicies.length === 0) {
+    return { blocked: false, reason: null };
+  }
+
+  const longestActive = sourcePolicies.find(
+    (policy) => nowMs < createdMs + policy.retention_days * MS_PER_DAY
+  );
+  if (!longestActive) {
+    return { blocked: false, reason: null };
+  }
+
+  const destPolicy = await tx
+    .selectFrom('retention_policies')
+    .select('retention_days')
+    .where('tenant_id', '=', tenantId)
+    .where('enabled', '=', true)
+    .where('target_type', '=', 'classification')
+    .where('target_value', '=', input.toClassification)
+    .orderBy('retention_days', 'desc')
+    .executeTakeFirst();
+
+  if (destPolicy && destPolicy.retention_days >= longestActive.retention_days) {
+    return { blocked: false, reason: null };
+  }
+
+  return {
+    blocked: true,
+    reason: 'retention_policy',
+    policyId: longestActive.id,
+    policyName: longestActive.name,
+    retainUntil: new Date(createdMs + longestActive.retention_days * MS_PER_DAY).toISOString(),
+  };
+}
+
+/**
+ * Checks whether escalating the classification of folders and files within the subtree rooted
+ * at `rootFolderId` to `targetClassification` would detach any active, unexpired
+ * classification-scoped retention policy lacking an equal-or-longer enabled policy on
+ * `targetClassification`.
+ */
+export async function checkDetachedSubtreeClassificationRetentionInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  input: {
+    rootFolderId: string;
+    targetClassification: ClassificationLabel;
+    excludeRootFolder?: boolean;
+    onlyActive?: boolean;
+  }
+): Promise<PurgeProtectionResult> {
+  const targetRank = CLASSIFICATION_RANK[input.targetClassification];
+  const activeFolderFilter = input.onlyActive ? sql`AND f.deleted_at IS NULL` : sql``;
+  const activeFileFilter = input.onlyActive ? sql`AND fl.deleted_at IS NULL` : sql``;
+  const excludeRootFilter = input.excludeRootFolder
+    ? sql`AND fc.descendant_id <> ${input.rootFolderId}`
+    : sql``;
+
+  const detached = await sql<{ id: string; name: string }>`
+    SELECT rp.id, rp.name
+      FROM retention_policies rp
+     WHERE rp.tenant_id = ${tenantId}
+       AND rp.enabled = true
+       AND rp.target_type = 'classification'
+       AND (
+         EXISTS (
+           SELECT 1
+             FROM folders f
+            WHERE f.tenant_id = ${tenantId}
+              ${activeFolderFilter}
+              AND f.id IN (
+                SELECT fc.descendant_id
+                  FROM folder_closures fc
+                 WHERE fc.tenant_id = ${tenantId}
+                   AND fc.ancestor_id = ${input.rootFolderId}
+                   ${excludeRootFilter}
+              )
+              AND f.classification = rp.target_value
+              AND (
+                CASE f.classification
+                  WHEN 'confidential' THEN 3
+                  WHEN 'internal' THEN 2
+                  WHEN 'public' THEN 1
+                  ELSE 0
+                END
+              ) < ${targetRank}
+              AND now() < (f.created_at + (rp.retention_days * interval '24 hours'))
+         )
+         OR EXISTS (
+           SELECT 1
+             FROM files fl
+            WHERE fl.tenant_id = ${tenantId}
+              ${activeFileFilter}
+              AND fl.folder_id IN (
+                SELECT fc.descendant_id
+                  FROM folder_closures fc
+                 WHERE fc.tenant_id = ${tenantId}
+                   AND fc.ancestor_id = ${input.rootFolderId}
+              )
+              AND fl.classification = rp.target_value
+              AND (
+                CASE fl.classification
+                  WHEN 'confidential' THEN 3
+                  WHEN 'internal' THEN 2
+                  WHEN 'public' THEN 1
+                  ELSE 0
+                END
+              ) < ${targetRank}
+              AND now() < (fl.created_at + (rp.retention_days * interval '24 hours'))
+         )
+       )
+       AND NOT EXISTS (
+         SELECT 1
+           FROM retention_policies rp_dest
+          WHERE rp_dest.tenant_id = ${tenantId}
+            AND rp_dest.enabled = true
+            AND rp_dest.target_type = 'classification'
+            AND rp_dest.target_value = ${input.targetClassification}
+            AND rp_dest.retention_days >= rp.retention_days
+       )
+     ORDER BY rp.retention_days DESC, rp.created_at ASC
+     LIMIT 1
+  `.execute(tx);
+
+  if (detached.rows[0]) {
+    return {
+      blocked: true,
+      reason: 'retention_policy',
+      policyId: detached.rows[0].id,
+      policyName: detached.rows[0].name,
+    };
+  }
   return { blocked: false, reason: null };
 }
 

@@ -1525,4 +1525,326 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       headers: authHeaders(adminA),
     });
   });
+
+  it('blocks reclassification and escalation that detach active classification retention policies (Codex P1)', async () => {
+    const internalDir = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: null,
+        name: `class-ret-int-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'public',
+      });
+      return f.folderId;
+    });
+    const confidentialDir = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const f = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA.id,
+        actorEmail: adminA.email,
+        parentId: null,
+        name: `class-ret-conf-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'confidential',
+      });
+      return f.folderId;
+    });
+    const testFile = await uploadFileViaSync(
+      adminA,
+      internalDir,
+      'retained-internal.txt',
+      Buffer.from('class-ret-' + crypto.randomUUID(), 'utf8')
+    );
+    // Elevate file to `internal` inside a `public` folder so downgrading to `public`
+    // is not masked by the ancestor classification floor check (409).
+    const elevateRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
+      method: 'PATCH',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({ classification: 'internal' }),
+    });
+    expect(elevateRes.status).toBe(200);
+    testFile.version = ((await elevateRes.json()) as { version: string }).version;
+
+    const intPolicyRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: authHeaders(adminA),
+      body: JSON.stringify({
+        name: 'Internal 365d',
+        targetType: 'classification',
+        targetValue: 'internal',
+        retentionDays: 365,
+      }),
+    });
+    expect(intPolicyRes.status).toBe(201);
+    const intPolicyId = ((await intPolicyRes.json()) as { retentionPolicy: { id: string } })
+      .retentionPolicy.id;
+
+    try {
+      // 1. Manual reclassification down to public -> 423
+      const downRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
+        method: 'PATCH',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ classification: 'public' }),
+      });
+      expect(downRes.status).toBe(423);
+      expect(((await downRes.json()) as { code: string }).code).toBe('RETENTION_POLICY_ACTIVE');
+
+      // 2. Manual reclassification up to confidential without matching >=365d policy -> 423
+      const upBlockedRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
+        method: 'PATCH',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ classification: 'confidential' }),
+      });
+      expect(upBlockedRes.status).toBe(423);
+      expect(((await upBlockedRes.json()) as { code: string }).code).toBe(
+        'RETENTION_POLICY_ACTIVE'
+      );
+
+      // 3. Accepting an AI suggestion that detaches retention -> 423
+      const suggestionId = crypto.randomUUID();
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .insertInto('ai_classification_suggestions')
+          .values({
+            id: suggestionId,
+            tenant_id: tenantA,
+            operation_id: `op-ai-ret-${crypto.randomUUID()}`,
+            file_id: testFile.fileId,
+            file_version: testFile.version,
+            suggested_label: 'public',
+            confidence: 0.99,
+            reason: 'test',
+            data_scope: 'internal_cloud_allowed',
+            destination_zone: 'local_closed',
+            route_id: 'route-local',
+            model_name: 'mock',
+            status: 'pending_review',
+            requested_by: adminA.id,
+          })
+          .execute()
+      );
+      const acceptRes = await app.request(`/v1/oltp/ai/suggestions/${suggestionId}/decide`, {
+        method: 'POST',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ decision: 'accept' }),
+      });
+      expect(acceptRes.status).toBe(423);
+      expect(((await acceptRes.json()) as { code: string }).code).toBe('RETENTION_POLICY_ACTIVE');
+
+      // 4. Moving the containing folder under a confidential folder (escalates internal -> confidential) -> 423
+      const folderEscalateRes = await app.request(`/v1/oltp/folders/${internalDir}/move`, {
+        method: 'POST',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ targetParentId: confidentialDir }),
+      });
+      expect(folderEscalateRes.status).toBe(423);
+      expect(((await folderEscalateRes.json()) as { code: string }).code).toBe(
+        'RETENTION_POLICY_ACTIVE'
+      );
+
+      // 5. Draflow file move escalation & in-place quarantine escalation -> refused
+      const ruleId = `rule-cls-ret-${crypto.randomUUID().slice(0, 6)}`;
+      const wfMoveId = `wf-cls-move-${crypto.randomUUID().slice(0, 6)}`;
+      const wfQuarId = `wf-cls-quar-${crypto.randomUUID().slice(0, 6)}`;
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await publishGovernanceRule(tx, adminA, {
+          rule: {
+            schema: RULE_SCHEMA,
+            schemaVersion: 1,
+            id: ruleId,
+            revision: 1,
+            semanticsVersion: SEMANTICS_STRICT_1,
+            title: 'Unmatched cls rule',
+            inputSchema: {
+              id: 'gov-input',
+              revision: 1,
+              fields: {
+                classification: { type: 'string', required: true, nullable: false },
+              },
+            },
+            when: {
+              all: [{ field: 'classification', op: 'eq', value: 'confidential' }],
+            },
+          },
+        });
+        await publishGovernanceWorkflow(tx, adminA, {
+          definitionId: wfMoveId,
+          revision: 1,
+          name: 'Cls move wf',
+          triggerEvent: 'file.uploaded',
+          pinnedRuleId: ruleId,
+          pinnedRuleRevision: 1,
+          approvalPolicyId: 'pol-1',
+          approvalPolicyRevision: 1,
+          autoCommitWhenUnmatched: true,
+        });
+        await publishGovernanceWorkflow(tx, adminA, {
+          definitionId: wfQuarId,
+          revision: 1,
+          name: 'Cls quar wf',
+          triggerEvent: 'dlp.scan_completed',
+          pinnedRuleId: ruleId,
+          pinnedRuleRevision: 1,
+          approvalPolicyId: 'pol-1',
+          approvalPolicyRevision: 1,
+          autoCommitWhenUnmatched: true,
+        });
+      });
+
+      const dfMoveOp = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        triggerGovernanceEvent(tx, adminA, {
+          idempotencyKey: `idem-cls-move-${crypto.randomUUID()}`,
+          triggerEvent: 'file.uploaded',
+          definitionId: wfMoveId,
+          definitionRevision: 1,
+          targetFileId: testFile.fileId,
+          purpose: 'move',
+          actionPayload: { targetFolderId: confidentialDir },
+          eventFacts: { classification: 'public' },
+        })
+      );
+      expect('denied' in dfMoveOp).toBe(false);
+      if ('operation' in dfMoveOp) {
+        expect(dfMoveOp.operation.status).toBe('refused');
+        expect(dfMoveOp.operation.failureReason).toContain('RETENTION_POLICY_ACTIVE');
+      }
+
+      const dfQuarOp = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        triggerGovernanceEvent(tx, adminA, {
+          idempotencyKey: `idem-cls-quar-${crypto.randomUUID()}`,
+          triggerEvent: 'dlp.scan_completed',
+          definitionId: wfQuarId,
+          definitionRevision: 1,
+          targetFileId: testFile.fileId,
+          purpose: 'quarantine',
+          actionPayload: { reasonCode: 'dlp_test' },
+          eventFacts: { classification: 'public' },
+        })
+      );
+      expect('denied' in dfQuarOp).toBe(false);
+      if ('operation' in dfQuarOp) {
+        expect(dfQuarOp.operation.status).toBe('refused');
+        expect(dfQuarOp.operation.failureReason).toContain('RETENTION_POLICY_ACTIVE');
+      }
+
+      // 6. Once confidential has an equal-or-longer enabled policy (365d), upgrading succeeds
+      const confPolicyRes = await app.request('/v1/oltp/governance/retention-policies', {
+        method: 'POST',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({
+          name: 'Confidential 365d',
+          targetType: 'classification',
+          targetValue: 'confidential',
+          retentionDays: 365,
+        }),
+      });
+      expect(confPolicyRes.status).toBe(201);
+      const confPolicyId = ((await confPolicyRes.json()) as { retentionPolicy: { id: string } })
+        .retentionPolicy.id;
+      try {
+        const upAllowedRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
+          method: 'PATCH',
+          headers: authHeaders(adminA),
+          body: JSON.stringify({ classification: 'confidential' }),
+        });
+        expect(upAllowedRes.status).toBe(200);
+      } finally {
+        await app.request(`/v1/oltp/governance/retention-policies/${confPolicyId}`, {
+          method: 'PATCH',
+          headers: authHeaders(adminA),
+          body: JSON.stringify({ enabled: false }),
+        });
+      }
+    } finally {
+      await app.request(`/v1/oltp/governance/retention-policies/${intPolicyId}`, {
+        method: 'PATCH',
+        headers: authHeaders(adminA),
+        body: JSON.stringify({ enabled: false }),
+      });
+    }
+  });
+
+  it('durably enqueues a continuation job (and surfaces send failure) when shutdown aborts CasGcWorker (Codex P2)', async () => {
+    const abortTombstoneKey = `tenants/${tenantB}/blobs/ab/cd/${'a'.repeat(64)}/abort-continue`;
+    const abortTombstoneId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
+      tx
+        .insertInto('storage_blob_deletions')
+        .values({
+          id: abortTombstoneId,
+          tenant_id: tenantB,
+          sha256: 'a'.repeat(64),
+          object_key: abortTombstoneKey,
+          size_bytes: '42',
+          status: 'pending',
+          attempts: 0,
+        })
+        .execute()
+    );
+
+    try {
+      // Clear any pre-existing GC job for tenantB
+      const adminPool = new Pool({ connectionString: ADMIN_URL! });
+      try {
+        await adminPool.query(
+          `DELETE FROM pgboss.job WHERE name = $1 AND data->>'tenantId' = $2`,
+          [OLTP_CAS_GC_QUEUE, tenantB]
+        );
+
+        const worker = new CasGcWorker({
+          db: dbHandle.db,
+          boss,
+          store: baseStore,
+          pollingIntervalSeconds: 60,
+        });
+        // Simulate shutdown abort before processing tenantB's cycle
+        await worker.stop();
+        await worker.processTenant(tenantB);
+
+        // Tombstone remains pending (not deleted) AND a durable continuation job was enqueued
+        const stillPending = await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
+          tx
+            .selectFrom('storage_blob_deletions')
+            .select('status')
+            .where('tenant_id', '=', tenantB)
+            .where('id', '=', abortTombstoneId)
+            .executeTakeFirstOrThrow()
+        );
+        expect(stillPending.status).toBe('pending');
+
+        const queued = await adminPool.query(
+          `SELECT id, state FROM pgboss.job WHERE name = $1 AND data->>'tenantId' = $2 AND state IN ('created', 'retry')`,
+          [OLTP_CAS_GC_QUEUE, tenantB]
+        );
+        expect(queued.rows.length).toBeGreaterThanOrEqual(1);
+
+        // If enqueue fails during shutdown abort, processTenant surfaces the error so pg-boss retries
+        const failingBoss = {
+          send: async () => {
+            throw new Error('simulated enqueue failure');
+          },
+        } as unknown as PgBoss;
+        const failWorker = new CasGcWorker({
+          db: dbHandle.db,
+          boss: failingBoss,
+          store: baseStore,
+          pollingIntervalSeconds: 60,
+        });
+        await failWorker.stop();
+        await expect(failWorker.processTenant(tenantB)).rejects.toThrow(
+          'simulated enqueue failure'
+        );
+      } finally {
+        await adminPool.end();
+      }
+    } finally {
+      await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
+        tx
+          .deleteFrom('storage_blob_deletions')
+          .where('tenant_id', '=', tenantB)
+          .where('id', '=', abortTombstoneId)
+          .execute()
+      );
+    }
+  });
 });

@@ -64,10 +64,26 @@ export class CasGcWorker {
         pollingIntervalSeconds: this.pollingIntervalSeconds,
       },
       async (jobs: Job<CasGcJobPayload>[]) => {
-        for (const job of jobs) {
+        for (let i = 0; i < jobs.length; i += 1) {
           if (this.stopController.signal.aborted) {
+            let firstEnqueueErr: unknown = null;
+            for (const remaining of jobs.slice(i)) {
+              const remTenantId = remaining.data?.tenantId?.trim();
+              if (!remTenantId) {
+                continue;
+              }
+              try {
+                await this.enqueueTenantGcJob(remTenantId, 5);
+              } catch (err) {
+                firstEnqueueErr ??= err;
+              }
+            }
+            if (firstEnqueueErr !== null) {
+              throw firstEnqueueErr;
+            }
             break;
           }
+          const job = jobs[i]!;
           const tenantId = job.data?.tenantId?.trim();
           if (!tenantId) {
             continue;
@@ -195,6 +211,19 @@ export class CasGcWorker {
     return null;
   }
 
+  private async enqueueTenantGcJob(tenantId: string, startAfter: number): Promise<void> {
+    await this.boss.send(
+      OLTP_CAS_GC_QUEUE,
+      { tenantId },
+      {
+        startAfter,
+        singletonKey: `cas-gc:${tenantId}`,
+        retryLimit: 3,
+        expireInSeconds: 120,
+      }
+    );
+  }
+
   async processTenant(
     tenantId: string,
     options?: { ignoreGracePeriod?: boolean; limit?: number; now?: Date; reschedule?: boolean }
@@ -224,21 +253,21 @@ export class CasGcWorker {
       },
     });
 
-    if (options?.reschedule !== false && !this.stopController.signal.aborted) {
-      const nextDelaySecs = await this.computeNextScheduleSeconds(tenantId).catch(() => null);
+    if (options?.reschedule !== false) {
+      const aborted = this.stopController.signal.aborted;
+      const nextDelaySecs = aborted
+        ? await this.computeNextScheduleSeconds(tenantId).catch(() => 5)
+        : await this.computeNextScheduleSeconds(tenantId).catch(() => null);
       if (nextDelaySecs !== null) {
-        await this.boss
-          .send(
-            OLTP_CAS_GC_QUEUE,
-            { tenantId },
-            {
-              startAfter: nextDelaySecs,
-              singletonKey: `cas-gc:${tenantId}`,
-              retryLimit: 3,
-              expireInSeconds: 120,
-            }
-          )
-          .catch(() => undefined);
+        try {
+          await this.enqueueTenantGcJob(tenantId, nextDelaySecs);
+        } catch (err) {
+          // On shutdown abort, surface enqueue failure so pg-boss retries the current job
+          // rather than acknowledging it as completed with stranded DB work.
+          if (aborted) {
+            throw err;
+          }
+        }
       }
     }
     return result;

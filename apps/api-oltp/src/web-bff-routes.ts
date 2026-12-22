@@ -79,6 +79,11 @@ import {
 } from './repositories/folder-repository.js';
 import { isCasBlobCommittedInDb } from './repositories/cas-repository.js';
 import {
+  checkDetachedClassificationRetentionInTx,
+  checkDetachedSubtreeClassificationRetentionInTx,
+  formatPurgeProtectionMessage,
+} from './repositories/legal-hold-repository.js';
+import {
   createScimToken,
   listScimTokens,
   revokeScimToken,
@@ -2041,7 +2046,7 @@ export function registerWebBffRoutes(
         await lockTenantFolderHierarchy(tx, user.tenantId);
         const existing = await tx
           .selectFrom('folders')
-          .select(['id', 'parent_id', 'name', 'classification', 'version', 'deleted_at'])
+          .select(['id', 'parent_id', 'name', 'classification', 'version', 'deleted_at', 'created_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', folderId)
           .forUpdate()
@@ -2140,6 +2145,39 @@ export function registerWebBffRoutes(
                 'CLASSIFICATION_FLOOR_VIOLATION',
                 409,
                 `Cannot lower folder classification below ancestor floor "${ancestorFloor}"`
+              );
+            }
+          }
+          if (nextClassification !== existing.classification) {
+            const detachedSelf = await checkDetachedClassificationRetentionInTx(tx, user.tenantId, {
+              fromClassification: existing.classification,
+              toClassification: nextClassification,
+              createdAt: existing.created_at,
+            });
+            if (detachedSelf.blocked) {
+              throw new OltpDomainError(
+                'RETENTION_POLICY_ACTIVE',
+                423,
+                formatPurgeProtectionMessage(detachedSelf)
+              );
+            }
+          }
+          if (CLASSIFICATION_RANK[nextClassification] > CLASSIFICATION_RANK[existing.classification]) {
+            const detachedSubtree = await checkDetachedSubtreeClassificationRetentionInTx(
+              tx,
+              user.tenantId,
+              {
+                rootFolderId: folderId,
+                targetClassification: nextClassification,
+                excludeRootFolder: true,
+                onlyActive: true,
+              }
+            );
+            if (detachedSubtree.blocked) {
+              throw new OltpDomainError(
+                'RETENTION_POLICY_ACTIVE',
+                423,
+                `Cannot update folder classification to "${nextClassification}" because it would detach active retention policy「${detachedSubtree.policyName ?? ''}」`
               );
             }
           }
@@ -2320,7 +2358,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 403 | 404 | 409 | 423
         );
       }
       throw err;

@@ -4200,7 +4200,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 423 | 500
         );
       }
       throw err;
@@ -4250,7 +4250,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 423 | 500
         );
       }
       throw err;

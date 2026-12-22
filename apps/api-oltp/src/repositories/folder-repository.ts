@@ -14,7 +14,10 @@ import {
   recordAuditLog,
 } from '../outbox/outbox-service.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
-import { checkDetachedFolderProtectionsInTx } from './legal-hold-repository.js';
+import {
+  checkDetachedFolderProtectionsInTx,
+  checkDetachedSubtreeClassificationRetentionInTx,
+} from './legal-hold-repository.js';
 
 export const MAX_FOLDER_DEPTH = 20;
 
@@ -568,6 +571,24 @@ export async function moveFolderSubtree(
       423,
       `Cannot move folder out of active retention policy「${detached.policyName ?? ''}」`
     );
+  }
+
+  if (applyClassificationFloor) {
+    const detachedClassRetention = await checkDetachedSubtreeClassificationRetentionInTx(
+      tx,
+      input.tenantId,
+      {
+        rootFolderId: input.folderId,
+        targetClassification: targetFloor,
+      }
+    );
+    if (detachedClassRetention.blocked) {
+      throw new OltpDomainError(
+        'RETENTION_POLICY_ACTIVE',
+        423,
+        `Cannot move folder because escalating classification to "${targetFloor}" would detach active retention policy「${detachedClassRetention.policyName ?? ''}」`
+      );
+    }
   }
 
   // Detach old proper ancestors from every node in the moving subtree,
