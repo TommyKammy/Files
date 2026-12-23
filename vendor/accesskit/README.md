@@ -1,14 +1,14 @@
-# Vendored AccessKit Tarballs (`0.0.0`, MIT)
+# Vendored AccessKit Tarballs (`0.1.0`, MIT)
 
 - **Source repository**: `https://github.com/TommyKammy/AccessKit` (`private: true`, not published to npm)
-- **Packed from commit**: `e749425cc68547f274a61ce69198d56a9c804eaf`
-- **Version / License**: `0.0.0` / `MIT`
+- **Packed from commit**: `e323125ea96ce5357bcfbe2495f12d63d663023a` (tag `v0.1.0`, Developer Preview)
+- **Version / License**: `0.1.0` / `MIT`
 - **Packages**:
-  - `accesskit-core-0.0.0.tgz` (`@accesskit/core` — zero runtime dependencies, `strict/1` semantics)
-  - `accesskit-provider-casl-0.0.0.tgz` (`@accesskit/provider-casl` — depends on `@casl/ability@7.1.3`, MIT)
-  - `accesskit-protector-json-0.0.0.tgz` (`@accesskit/protector-json` — zero runtime dependencies)
-  - `accesskit-dlp-0.0.0.tgz` (`@accesskit/dlp` — zero runtime dependencies)
-  - `accesskit-enforcement-0.0.0.tgz` (`@accesskit/enforcement` — zero runtime dependencies)
+  - `accesskit-core-0.1.0.tgz` (`@accesskit/core` — zero runtime dependencies, `strict/1` semantics)
+  - `accesskit-provider-casl-0.1.0.tgz` (`@accesskit/provider-casl` — depends on `@casl/ability@7.1.3`, MIT)
+  - `accesskit-protector-json-0.1.0.tgz` (`@accesskit/protector-json` — zero runtime dependencies; adds ADR-069 opt-in structured read protection & `SealedJsonBytes` brand)
+  - `accesskit-dlp-0.1.0.tgz` (`@accesskit/dlp` — zero runtime dependencies)
+  - `accesskit-enforcement-0.1.0.tgz` (`@accesskit/enforcement` — zero runtime dependencies; adds `listPresenterOf`, transactional `prepareResponse`, & pre-scan missing-mandatory-detector rejection)
 
 ## Checksum Verification
 
