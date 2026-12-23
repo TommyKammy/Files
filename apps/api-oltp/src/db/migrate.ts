@@ -22,6 +22,7 @@ import * as migration0011 from './migrations/0011_scale_indexes.js';
 import * as migration0012 from './migrations/0012_trgm_search_definer.js';
 import * as migration0013 from './migrations/0013_scim_user_name_fields.js';
 import * as migration0014 from './migrations/0014_tenant_scoped_cas.js';
+import * as migration0015 from './migrations/0015_tenant_storage_stats.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -42,6 +43,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0012_trgm_search_definer': migration0012,
       '0013_scim_user_name_fields': migration0013,
       '0014_tenant_scoped_cas': migration0014,
+      '0015_tenant_storage_stats': migration0015,
     };
   }
 }

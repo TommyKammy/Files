@@ -85,6 +85,7 @@ describe('Tenant-Scoped CAS domain helpers', () => {
     const cases: Array<[string, string, string]> = [
       ['DELETE', '/v1/oltp/files/file-123/purge', '/v1/oltp/files/:fileId/purge'],
       ['GET', '/v1/oltp/storage/stats', '/v1/oltp/storage/stats'],
+      ['POST', '/v1/oltp/storage/stats/reconcile', '/v1/oltp/storage/stats/reconcile'],
       ['GET', '/v1/oltp/storage/duplicates', '/v1/oltp/storage/duplicates'],
       ['POST', '/v1/oltp/storage/gc/run', '/v1/oltp/storage/gc/run'],
       ['GET', '/v1/oltp/governance/legal-holds', '/v1/oltp/governance/legal-holds'],
@@ -123,6 +124,7 @@ describe('Tenant-Scoped CAS domain helpers', () => {
       'trash.purge_blocked',
       'file.purged',
       'storage.blob.gc_scheduled',
+      'storage.stats_reconciled',
     ];
     for (const eventType of eventTypes) {
       const row: OutboxEventRow = {

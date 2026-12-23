@@ -655,6 +655,16 @@ export interface ScimTokensTable {
   created_at: Generated<Date>;
 }
 
+export interface TenantStorageStatsTable {
+  tenant_id: string;
+  classification: ClassificationLabel;
+  active_file_count: Generated<string>;
+  active_bytes: Generated<string>;
+  trashed_file_count: Generated<string>;
+  trashed_bytes: Generated<string>;
+  updated_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -691,6 +701,7 @@ export interface OltpDatabase {
   storage_blob_deletions: StorageBlobDeletionsTable;
   legal_holds: LegalHoldsTable;
   retention_policies: RetentionPoliciesTable;
+  tenant_storage_stats: TenantStorageStatsTable;
   sync_changes: SyncChangesTable;
   tenant_sync_horizons: TenantSyncHorizonsTable;
   sync_upload_sessions: SyncUploadSessionsTable;

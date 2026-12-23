@@ -13,6 +13,7 @@ import {
   resolveAuthzEpoch,
   resolveTargetAccess,
 } from '../dist/repositories/authorization-repository.js';
+import { listTenantClassificationStorageStatsInTx } from '../dist/repositories/cas-repository.js';
 import {
   buildRoleUrl,
   extractExplainMetrics,
@@ -469,6 +470,7 @@ async function seedDataset(adminPool, totalFiles) {
     'files',
     'permissions',
     'ai_classification_suggestions',
+    'tenant_storage_stats',
   ]) {
     await adminPool.query(`VACUUM ANALYZE ${tbl}`);
   }
@@ -869,7 +871,7 @@ async function main() {
       DEFAULT_TENANT_ID,
     ]);
 
-    // Case 7: Full-tenant classification storage aggregation baseline
+    // Case 7: Full-tenant classification storage aggregation baseline (Seq Scan)
     const case7Sql = `SELECT classification, COUNT(*)::bigint AS file_count, SUM(size_bytes)::bigint AS total_bytes
       FROM files
      WHERE tenant_id = $1
@@ -891,6 +893,63 @@ async function main() {
     const case7Explain = await runExplain(dbHandle.pool, DEFAULT_TENANT_ID, case7Sql, [
       DEFAULT_TENANT_ID,
     ]);
+
+    // Case 7b: O(1) tenant_storage_stats lookup (0015_tenant_storage_stats)
+    const case7bSql = `SELECT classification, active_file_count, active_bytes, trashed_file_count, trashed_bytes
+      FROM tenant_storage_stats
+     WHERE tenant_id = $1
+     ORDER BY classification ASC`;
+    const case7b = await measureFn(warmup, iterations, () =>
+      withTenantTransaction(dbHandle.db, DEFAULT_TENANT_ID, (tx) =>
+        listTenantClassificationStorageStatsInTx(tx, DEFAULT_TENANT_ID)
+      )
+    );
+    const case7bExplain = await runExplain(dbHandle.pool, DEFAULT_TENANT_ID, case7bSql, [
+      DEFAULT_TENANT_ID,
+    ]);
+
+    // Strict equivalence check between full 1M scan (Case 7) and O(1) counter (Case 7b)
+    const case7LiveMap = new Map();
+    for (const row of case7.lastResult) {
+      case7LiveMap.set(row.classification, {
+        activeFileCount: Number(row.file_count),
+        activeBytes: Number(row.total_bytes),
+      });
+    }
+    for (const bucket of case7b.lastResult) {
+      const live = case7LiveMap.get(bucket.classification) ?? {
+        activeFileCount: 0,
+        activeBytes: 0,
+      };
+      if (
+        bucket.activeFileCount !== live.activeFileCount ||
+        bucket.activeBytes !== live.activeBytes ||
+        bucket.trashedFileCount !== 0 ||
+        bucket.trashedBytes !== 0
+      ) {
+        throw new Error(
+          `Case 7b tenant_storage_stats mismatch for ${bucket.classification}: counter=${JSON.stringify(bucket)} live=${JSON.stringify(live)}`
+        );
+      }
+    }
+    const otherTenantStats = await withTenantTransaction(dbHandle.db, OTHER_TENANT_ID, (tx) =>
+      listTenantClassificationStorageStatsInTx(tx, OTHER_TENANT_ID)
+    );
+    const otherConf = otherTenantStats.find((b) => b.classification === 'confidential');
+    if (!otherConf || otherConf.activeFileCount !== 100 || otherConf.activeBytes !== 819_200) {
+      throw new Error(
+        `FORCE RLS tenant-other tenant_storage_stats expected 100 / 819200, got ${JSON.stringify(otherTenantStats)}`
+      );
+    }
+    const noTenantStatsRes = await dbHandle.pool.query(
+      'SELECT COUNT(*)::int AS cnt FROM tenant_storage_stats'
+    );
+    const unsetTenantStatsRows = noTenantStatsRes.rows[0]?.cnt ?? -1;
+    if (unsetTenantStatsRows !== 0) {
+      throw new Error(
+        `FORCE RLS unset app.tenant_id tenant_storage_stats expected 0 rows, got ${unsetTenantStatsRows}`
+      );
+    }
 
     const cases = [
       {
@@ -981,10 +1040,17 @@ async function main() {
       },
       {
         id: 'case7_storage_agg',
-        label: 'Case 7: Classification Aggregation (SQL)',
+        label: 'Case 7: Classification Aggregation (SQL baseline)',
         rowsReturned: case7.lastResult.length,
         ...case7.stats,
         explain: case7Explain,
+      },
+      {
+        id: 'case7b_storage_stats_o1',
+        label: 'Case 7b: tenant_storage_stats O(1) (API)',
+        rowsReturned: case7b.lastResult.length,
+        ...case7b.stats,
+        explain: case7bExplain,
       },
     ];
 
@@ -1013,6 +1079,9 @@ async function main() {
         equivalence: equivalenceResult,
         rlsOtherTenantCount: otherTenantCheck,
         rlsUnsetTenantRows: unsetTenantRows,
+        storageStatsMatch: 'EXACT',
+        storageStatsOtherTenantConf: otherConf,
+        storageStatsUnsetTenantRows: unsetTenantStatsRows,
         case2EffectiveRole: case2.lastResult.effectiveRole,
         status: 'PASS',
       },

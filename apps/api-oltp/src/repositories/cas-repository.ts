@@ -3,7 +3,7 @@ import type { PgBoss } from 'pg-boss';
 import { sql, type Kysely, type Transaction } from 'kysely';
 import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
 import type { OltpDatabase } from '../db/types.js';
-import { can, isTenantAdmin } from '../domain/capabilities.js';
+import { can, isTenantAdmin, type ClassificationLabel } from '../domain/capabilities.js';
 import {
   buildCasBlobObjectKey,
   computeDeduplicationStats,
@@ -1111,6 +1111,21 @@ export async function runTenantCasGcCycle(
   return { phase1, phase2 };
 }
 
+const CANONICAL_CLASSIFICATIONS: readonly ClassificationLabel[] = [
+  'unset',
+  'public',
+  'internal',
+  'confidential',
+];
+
+export interface ClassificationStorageBucketDto {
+  classification: ClassificationLabel;
+  activeFileCount: number;
+  activeBytes: number;
+  trashedFileCount: number;
+  trashedBytes: number;
+}
+
 export interface TenantStorageStatsDto {
   quotaBytes: number;
   logicalBytes: number;
@@ -1125,6 +1140,273 @@ export interface TenantStorageStatsDto {
   gcPendingBlobCount: number;
   savedBytes: number;
   dedupRatio: number;
+  byClassification: ClassificationStorageBucketDto[];
+}
+
+export interface ReconcileTenantStorageStatsResult {
+  reconciled: boolean;
+  driftedClassifications: ClassificationLabel[];
+  before: ClassificationStorageBucketDto[];
+  after: ClassificationStorageBucketDto[];
+}
+
+/**
+ * O(1) lookup of per-classification file/byte counters from `tenant_storage_stats`
+ * (at most 4 rows per tenant under `FORCE RLS`).
+ */
+export async function listTenantClassificationStorageStatsInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<ClassificationStorageBucketDto[]> {
+  const rows = await tx
+    .selectFrom('tenant_storage_stats')
+    .select([
+      'classification',
+      'active_file_count',
+      'active_bytes',
+      'trashed_file_count',
+      'trashed_bytes',
+    ])
+    .where('tenant_id', '=', tenantId)
+    .orderBy('classification', 'asc')
+    .execute();
+
+  const byLabel = new Map<ClassificationLabel, ClassificationStorageBucketDto>();
+  for (const row of rows) {
+    byLabel.set(row.classification, {
+      classification: row.classification,
+      activeFileCount: Number(row.active_file_count),
+      activeBytes: Number(row.active_bytes),
+      trashedFileCount: Number(row.trashed_file_count),
+      trashedBytes: Number(row.trashed_bytes),
+    });
+  }
+
+  return CANONICAL_CLASSIFICATIONS.map(
+    (classification) =>
+      byLabel.get(classification) ?? {
+        classification,
+        activeFileCount: 0,
+        activeBytes: 0,
+        trashedFileCount: 0,
+        trashedBytes: 0,
+      }
+  );
+}
+
+/**
+ * Recomputes ground-truth per-classification counts/bytes from `files` under a
+ * tenant-scoped advisory lock, repairs any drift in `tenant_storage_stats`, and
+ * optionally records an audit/outbox event.
+ */
+export async function reconcileTenantStorageStatsInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  options?: {
+    actor?: OltpAuthUser;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    boss?: PgBoss;
+  }
+): Promise<ReconcileTenantStorageStatsResult> {
+  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${`tenant_storage_stats:${tenantId}`}, 0))`.execute(
+    tx
+  );
+
+  // Compare and upsert exact BIGINT decimal strings via BigInt (L-1) so >2^53 bytes
+  // never round through JS Number and trigger perpetual drift reports.
+  type RawBucketStrings = {
+    activeFileCount: bigint;
+    activeBytes: bigint;
+    trashedFileCount: bigint;
+    trashedBytes: bigint;
+  };
+  const zeroRaw = (): RawBucketStrings => ({
+    activeFileCount: 0n,
+    activeBytes: 0n,
+    trashedFileCount: 0n,
+    trashedBytes: 0n,
+  });
+  const toDto = (
+    classification: ClassificationLabel,
+    raw: RawBucketStrings
+  ): ClassificationStorageBucketDto => ({
+    classification,
+    activeFileCount: Number(raw.activeFileCount),
+    activeBytes: Number(raw.activeBytes),
+    trashedFileCount: Number(raw.trashedFileCount),
+    trashedBytes: Number(raw.trashedBytes),
+  });
+
+  const beforeRows = await tx
+    .selectFrom('tenant_storage_stats')
+    .select([
+      'classification',
+      'active_file_count',
+      'active_bytes',
+      'trashed_file_count',
+      'trashed_bytes',
+    ])
+    .where('tenant_id', '=', tenantId)
+    .orderBy('classification', 'asc')
+    .execute();
+  const beforeRawByLabel = new Map<ClassificationLabel, RawBucketStrings>();
+  for (const row of beforeRows) {
+    beforeRawByLabel.set(row.classification, {
+      activeFileCount: BigInt(row.active_file_count),
+      activeBytes: BigInt(row.active_bytes),
+      trashedFileCount: BigInt(row.trashed_file_count),
+      trashedBytes: BigInt(row.trashed_bytes),
+    });
+  }
+
+  const ancestorActivePred = folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false);
+  const computedRows = await sql<{
+    classification: ClassificationLabel;
+    active_file_count: string;
+    active_bytes: string;
+    trashed_file_count: string;
+    trashed_bytes: string;
+  }>`
+    SELECT
+      fl.classification,
+      COUNT(*) FILTER (
+        WHERE fl.deleted_at IS NULL
+          AND (fl.folder_id IS NULL OR ${ancestorActivePred})
+      )::text AS active_file_count,
+      COALESCE(SUM(fl.size_bytes) FILTER (
+        WHERE fl.deleted_at IS NULL
+          AND (fl.folder_id IS NULL OR ${ancestorActivePred})
+      ), 0)::text AS active_bytes,
+      COUNT(*) FILTER (
+        WHERE fl.deleted_at IS NOT NULL
+          OR (fl.folder_id IS NOT NULL AND NOT ${ancestorActivePred})
+      )::text AS trashed_file_count,
+      COALESCE(SUM(fl.size_bytes) FILTER (
+        WHERE fl.deleted_at IS NOT NULL
+          OR (fl.folder_id IS NOT NULL AND NOT ${ancestorActivePred})
+      ), 0)::text AS trashed_bytes
+    FROM files fl
+    WHERE fl.tenant_id = ${tenantId}
+      AND fl.upload_state = 'active'
+    GROUP BY fl.classification
+    ORDER BY fl.classification ASC
+  `.execute(tx);
+
+  const computedRawByLabel = new Map<ClassificationLabel, RawBucketStrings>();
+  for (const r of computedRows.rows) {
+    computedRawByLabel.set(r.classification, {
+      activeFileCount: BigInt(r.active_file_count),
+      activeBytes: BigInt(r.active_bytes),
+      trashedFileCount: BigInt(r.trashed_file_count),
+      trashedBytes: BigInt(r.trashed_bytes),
+    });
+  }
+
+  const driftedClassifications: ClassificationLabel[] = [];
+  const before: ClassificationStorageBucketDto[] = [];
+  const after: ClassificationStorageBucketDto[] = [];
+  for (const classification of CANONICAL_CLASSIFICATIONS) {
+    const bRaw = beforeRawByLabel.get(classification) ?? zeroRaw();
+    const aRaw = computedRawByLabel.get(classification) ?? zeroRaw();
+    before.push(toDto(classification, bRaw));
+    after.push(toDto(classification, aRaw));
+    if (
+      bRaw.activeFileCount !== aRaw.activeFileCount ||
+      bRaw.activeBytes !== aRaw.activeBytes ||
+      bRaw.trashedFileCount !== aRaw.trashedFileCount ||
+      bRaw.trashedBytes !== aRaw.trashedBytes
+    ) {
+      driftedClassifications.push(classification);
+    }
+  }
+
+  if (driftedClassifications.length > 0) {
+    const now = new Date();
+    const orderedDrifted = [...driftedClassifications].sort((x, y) => x.localeCompare(y));
+    for (const classification of orderedDrifted) {
+      const aRaw = computedRawByLabel.get(classification) ?? zeroRaw();
+      await tx
+        .insertInto('tenant_storage_stats')
+        .values({
+          tenant_id: tenantId,
+          classification,
+          active_file_count: aRaw.activeFileCount.toString(),
+          active_bytes: aRaw.activeBytes.toString(),
+          trashed_file_count: aRaw.trashedFileCount.toString(),
+          trashed_bytes: aRaw.trashedBytes.toString(),
+          updated_at: now,
+        })
+        .onConflict((oc) =>
+          oc.columns(['tenant_id', 'classification']).doUpdateSet({
+            active_file_count: aRaw.activeFileCount.toString(),
+            active_bytes: aRaw.activeBytes.toString(),
+            trashed_file_count: aRaw.trashedFileCount.toString(),
+            trashed_bytes: aRaw.trashedBytes.toString(),
+            updated_at: now,
+          })
+        )
+        .execute();
+    }
+  }
+
+  const reconciled = driftedClassifications.length > 0;
+  if (options?.actor) {
+    await assertAuditCapacityAvailable(tx, tenantId, options.auditCapacityPolicy);
+    const now = new Date();
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = {
+      tenantId,
+      targetType: 'tenant',
+      targetId: tenantId,
+      actorId: options.actor.id,
+      classification: 'internal' as const,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId,
+      operationId,
+      actorId: options.actor.id,
+      actorEmail: options.actor.email,
+      actorIp: options.actorIp,
+      correlationId: options.correlationId ?? null,
+      action: 'storage.stats_reconciled',
+      targetType: 'tenant',
+      targetId: tenantId,
+      status: 'allowed',
+      metadata: {
+        reconciled,
+        driftedClassifications,
+      },
+      scopeSnapshot,
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId,
+        sink: 'retraced',
+        eventType: 'storage.stats_reconciled',
+        operationId,
+        scopeSnapshot,
+        payload: {
+          actorId: options.actor.id,
+          reconciled,
+          driftedClassifications,
+          status: 'allowed',
+        },
+      },
+      options.boss,
+      { capacityPolicy: options.auditCapacityPolicy }
+    );
+  }
+
+  return {
+    reconciled,
+    driftedClassifications,
+    before,
+    after,
+  };
 }
 
 export async function getTenantStorageStatsInTx(
@@ -1137,41 +1419,17 @@ export async function getTenantStorageStatsInTx(
     .where('id', '=', tenantId)
     .executeTakeFirstOrThrow();
 
-  const ancestorActivePred = folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false);
-  const fileAgg = await sql<{
-    active_bytes: string;
-    trashed_bytes: string;
-    active_count: string;
-    trashed_count: string;
-  }>`
-    SELECT
-      COALESCE(SUM(fl.size_bytes) FILTER (
-        WHERE fl.upload_state = 'active'
-          AND fl.deleted_at IS NULL
-          AND (fl.folder_id IS NULL OR ${ancestorActivePred})
-      ), 0)::text AS active_bytes,
-      COALESCE(SUM(fl.size_bytes) FILTER (
-        WHERE fl.upload_state = 'active'
-          AND (
-            fl.deleted_at IS NOT NULL
-            OR (fl.folder_id IS NOT NULL AND NOT ${ancestorActivePred})
-          )
-      ), 0)::text AS trashed_bytes,
-      COUNT(*) FILTER (
-        WHERE fl.upload_state = 'active'
-          AND fl.deleted_at IS NULL
-          AND (fl.folder_id IS NULL OR ${ancestorActivePred})
-      )::text AS active_count,
-      COUNT(*) FILTER (
-        WHERE fl.upload_state = 'active'
-          AND (
-            fl.deleted_at IS NOT NULL
-            OR (fl.folder_id IS NOT NULL AND NOT ${ancestorActivePred})
-          )
-      )::text AS trashed_count
-    FROM files fl
-    WHERE fl.tenant_id = ${tenantId}
-  `.execute(tx);
+  const byClassification = await listTenantClassificationStorageStatsInTx(tx, tenantId);
+  let logicalBytes = 0;
+  let trashedLogicalBytes = 0;
+  let activeFileCount = 0;
+  let trashedFileCount = 0;
+  for (const bucket of byClassification) {
+    logicalBytes += bucket.activeBytes;
+    trashedLogicalBytes += bucket.trashedBytes;
+    activeFileCount += bucket.activeFileCount;
+    trashedFileCount += bucket.trashedFileCount;
+  }
 
   // Compare CAS-backed `file_objects` directly against `storage_blobs` so legacy non-CAS files,
   // Nobita notes, and multi-version files yield accurate `savedBytes` / `dedupRatio` (`H-9`).
@@ -1204,10 +1462,6 @@ export async function getTenantStorageStatsInTx(
        AND status IN ('pending', 'processing', 'failed')
   `.execute(tx);
 
-  const logicalBytes = Number(fileAgg.rows[0]?.active_bytes ?? 0);
-  const trashedLogicalBytes = Number(fileAgg.rows[0]?.trashed_bytes ?? 0);
-  const activeFileCount = Number(fileAgg.rows[0]?.active_count ?? 0);
-  const trashedFileCount = Number(fileAgg.rows[0]?.trashed_count ?? 0);
   const casLogicalBytes = Number(casLogicalAgg.rows[0]?.cas_logical_bytes ?? 0);
   const physicalBlobBytes = Number(blobAgg.rows[0]?.active_bytes ?? 0);
   const gcPendingBytes = Number(blobAgg.rows[0]?.gc_pending_bytes ?? 0);
@@ -1234,6 +1488,7 @@ export async function getTenantStorageStatsInTx(
     gcPendingBlobCount,
     savedBytes,
     dedupRatio,
+    byClassification,
   };
 }
 

@@ -498,6 +498,22 @@ export async function moveFolderSubtree(
   if (!source || source.deleted_at !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
   }
+  const sourceActive = await sql<{ active: boolean }>`
+    SELECT NOT EXISTS (
+      SELECT 1
+        FROM folder_closures fc_del
+        JOIN folders anc_del
+          ON anc_del.tenant_id = fc_del.tenant_id
+         AND anc_del.id = fc_del.ancestor_id
+       WHERE fc_del.tenant_id = ${input.tenantId}
+         AND fc_del.descendant_id = ${input.folderId}
+         AND fc_del.depth > 0
+         AND anc_del.deleted_at IS NOT NULL
+    ) AS active
+  `.execute(tx);
+  if (!sourceActive.rows[0]?.active) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
+  }
 
   if (
     input.expectedVersion !== undefined &&
@@ -514,6 +530,22 @@ export async function moveFolderSubtree(
   if (input.targetParentId !== null) {
     target = lockedRows.find((r) => r.id === input.targetParentId);
     if (!target || target.deleted_at !== null) {
+      throw new OltpDomainError('TARGET_NOT_FOUND', 404, 'Target parent folder not found');
+    }
+    const targetActive = await sql<{ active: boolean }>`
+      SELECT NOT EXISTS (
+        SELECT 1
+          FROM folder_closures fc_del
+          JOIN folders anc_del
+            ON anc_del.tenant_id = fc_del.tenant_id
+           AND anc_del.id = fc_del.ancestor_id
+         WHERE fc_del.tenant_id = ${input.tenantId}
+           AND fc_del.descendant_id = ${input.targetParentId}
+           AND fc_del.depth > 0
+           AND anc_del.deleted_at IS NOT NULL
+      ) AS active
+    `.execute(tx);
+    if (!targetActive.rows[0]?.active) {
       throw new OltpDomainError('TARGET_NOT_FOUND', 404, 'Target parent folder not found');
     }
 
