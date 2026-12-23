@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `97850a3`, `2026-12-22`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `6467302`, `2026-12-24`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#39 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#40 完了）
 
-### 完了済み（PR #24〜#39）
+### 完了済み（PR #24〜#40）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -186,9 +186,14 @@
   - `0014_tenant_scoped_cas.ts`（`storage_blobs`, `storage_blob_deletions` [`store_kind: 'sync' | 'note_attachment'`, `lease_token`/`lease_expires_at`], `legal_holds`, `retention_policies` の 4 テーブルを追加し **`0001`〜`0014` 計 14 本・`FORCE RLS` 36 → 40 テーブル**；`tenant_policies.cas_gc_grace_seconds`、`file_objects.blob_sha256` + `ON DELETE NO ACTION` 複合 FK `fk_file_objects_storage_blob`・部分インデックス 2 本、`SECURITY INVOKER` トリガ `sync_storage_blob_ref_count()`、`ai_usage_ledger` PG 15+ 列指定 `ON DELETE SET NULL (file_id)` による完全削除後の日次 AI 予算保持）を実装（新規 npm/Cargo 依存ゼロ）。
   - `domain/cas.ts`（`OLTP_CAS_GC_QUEUE = 'oltp.cas.gc'`, `policy: 'stately'`, キー `tenants/<tenantId>/blobs/<ab>/<cd>/<sha256>/<blobId>` `<= 1024` UTF-8 bytes）、`repositories/cas-repository.ts`、`repositories/legal-hold-repository.ts`、`outbox/cas-gc-worker.ts`、`server.ts`（`OLTP_CAS_GC_WORKER_ENABLED` + 起動時クリーンアップ）、`app.ts`（Legal Hold / Retention Policy / `DELETE /v1/oltp/files/:fileId/purge` / `GET /v1/oltp/storage/duplicates` / `GET /v1/oltp/storage/stats` / `POST /v1/oltp/storage/gc/run` 等 11 ルート）、`telemetry-sanitizer.ts`（8 テンプレート）、`retraced-publisher.ts` を追加・配線。
   - **セキュリティ・整合性**: `(tenant_id, sha256)` 厳格テナント分離（クロステナント重複排除禁止 / PoO 防御）、曖昧 commit 時 `isCasBlobCommittedInDb` ロールバック保護、重複一覧の `filePreviewAuthorizedSql` 取得前認可 & 隔離除外、Legal Hold（file/folder/user）および Retention Policy（classification/folder）による完全削除遮断（`423`）、フォルダ移動 / Draflow ファイル移動・隔離 / 分類変更・昇格（`manualClassifyFile`, `decideAiClassificationSuggestion`, `classifyFileWithAiGuard`, `moveFolderSubtree`, `PATCH /api/folders/:folderId`）の離脱ガード（フォルダ保持ポリシーは期限内コンテンツのみ対象）、フェンス付きリース・最大 10 回再試行（`dead_letter`）・シャットダウン abort 時継続ジョブ永続化 & 通常サイクル失敗伝播を備えた 2 フェーズ GC、直接ファイル権限削除時の `tenants.authz_epoch` 更新を実装。
-  - **検証（最新 `main` @ `97850a3`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**、`@files/api-oltp` 単体 **15 ファイル / 63 テスト**（`cas.test.ts` +5）・PG 18 統合 **13 ファイル / 61 テスト**（`tenant-cas.pg.test.ts` +9、`0001`〜`0014`、`FORCE RLS` 40 テーブル）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+  - **検証（PR #39 / `97850a3`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**、`@files/api-oltp` 単体 **15 ファイル / 63 テスト**（`cas.test.ts` +5）・PG 18 統合 **13 ファイル / 61 テスト**（`tenant-cas.pg.test.ts` +9、`0001`〜`0014`、`FORCE RLS` 40 テーブル）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+- [x] **Migration `0015_tenant_storage_stats` — O(1) 区分別ストレージ集計カウンタ ＆ 整合 Reconcile API（PR #40 / `6467302`）**
+  - `0015_tenant_storage_stats.ts`（`tenant_storage_stats (tenant_id, classification, active_file_count, active_bytes, trashed_file_count, trashed_bytes, updated_at)` を追加し **`0001`〜`0015` 計 15 本・`FORCE RLS` 40 → 41 テーブル**、新規 npm/Cargo 依存ゼロ）を実装。
+  - **トリガ＆ロック規約（デッドロック回避）**: 遷移テーブルトリガ（`files` INSERT/UPDATE/DELETE は `pg_advisory_xact_lock_shared`、メタデータのみ UPDATE はノーロック；`folders.deleted_at` 切替および `reconcileTenantStorageStatsInTx` は `pg_advisory_xact_lock`、いずれも `ORDER BY tenant_id ASC`）。`propagate_folder_trash_before_delete()`（`ON DELETE CASCADE` 前に `COALESCE(OLD.deleted_at, MAX(anc.deleted_at))` を反映）、`moveFolderSubtree` の削除済み祖先拒否（多層防御）、マイグレーションバックフィルはトリガ先行設置→`DELETE`+バックフィル→`ENABLE/FORCE ROW LEVEL SECURITY` 順で実装。
+  - **API・可観測性**: `GET /v1/oltp/storage/stats` を `files` フルスキャンから `tenant_storage_stats` O(1) 参照へ切替（後方互換維持の上 `byClassification` 追加）。管理者専用 `POST /v1/oltp/storage/stats/reconcile`（`BigInt` 厳密比較、`AuditCapacityExceededError` 再送出で 503 + `haltReason` 維持、`x-forwarded-for` 先頭 IP 正規化、`storage.stats_reconciled` Retraced `'u'` マッピング、`/v1/oltp/storage/stats/reconcile` OTel サニタイザ登録）を追加。
+  - **1M PG 18.7 実測（`pnpm oltp:bench:1m` / シード `38.22s`）**: Case 7（Parallel `Seq Scan`）p50 `93.939 ms` / p95 **`110.851 ms`** / EXPLAIN **`120.312 ms`** (`hit=27,796`) → **Case 7b（O(1) `tenant_storage_stats` API）** p50 `1.434 ms` / p95 **`1.706 ms`** / EXPLAIN **`0.010 ms`** (`hit=1`) — **65.0x p95 / 12,031x EXPLAIN**。`storageStatsMatch: "EXACT"`、`trashed === 0`、`tenant-other` `confidential` 100 件 / `819,200` bytes、`app.tenant_id` 未設定 `0` 件。他ケース維持（Case 1b `17.841 ms` / Case 4b `13.912 ms` / Case 5a `39.197 ms` / Case 5c `22.820 ms` / Case 6 `1.749 ms`）。
+  - **検証（最新 `main` @ `6467302`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **15 ファイル / 63 テスト**・PG 18 統合 **14 ファイル / 68 テスト**（`tenant-storage-stats.pg.test.ts` +7、`0001`〜`0015`、`FORCE RLS` 41 テーブル）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **1,000 万行級向け O(1) `tenant_storage_stats` 区分別集計カウンタ導入検討**: Case 7 全件区分集計（現行 100 万行で Parallel `Seq Scan` p95 `109.37 ms`）の将来スケール対策。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた CAS / Legal Hold Web UI・フォルダ一括完全削除 API）。

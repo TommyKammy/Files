@@ -114,7 +114,7 @@ pnpm --filter @files/api-oltp drill:pitr --json=pitr-report.json
 - **解消済み**: Case 1（`idx_files_keyset_c` + `idx_folders_deleted` により `Sort` 完全消滅、Web BFF p95 `17.57 ms`）、Case 4（`idx_files_classification_keyset_c` により 1M 行 `Seq Scan` 消滅、Web BFF p95 `14.15 ms`）、Case 6（`idx_ai_suggestions_pending_queue` により `EXPLAIN 0.036 ms`）。
 - **残課題（次期改善候補）**:
   - **Case 5（低選択率 `ILIKE` + `is:confidential` + `ORDER BY ... LIMIT 51`）**: PostgreSQL プランナが `idx_files_name_trgm`（`pg_trgm` GIN）ではなく `idx_files_classification_keyset_c` による `LIMIT 51` 早期終了を過大評価して選択しているため、10 万件の `confidential` 行走査が残り `EXPLAIN 424.82 ms` / `BFF p95 695.62 ms` に留まった（→ **下記 §3.5 / Migration `0012` で解消済み**）。
-  - **Case 7（全件区分集計）**: 1,000 万行級に向けて D1 同様の O(1) `tenant_storage_stats` カウンタ導入を検討。
+  - **Case 7（全件区分集計）**: 1,000 万行級に向けて D1 同様の O(1) `tenant_storage_stats` カウンタ導入を検討（→ **下記 §3.6 / Migration `0015` で解消済み**）。
 
 ### 3.5 Migration `0012_trgm_search_definer` 適用後 Case 5 検索 Before/After 実測比較
 
@@ -132,6 +132,20 @@ pnpm --filter @files/api-oltp drill:pitr --json=pitr-report.json
 - **バッファ内訳（Case 5a/5c）**: 候補検索 `shared hit=168` + 外側 `shared hit=4,781` = 合算 `4,949`（`read=0`）。
 - **その他主要ケース維持確認**: Case 1b p95 `18.482 ms`（EXPLAIN `9.621 ms`）、Case 4b p95 `14.323 ms`（EXPLAIN `6.459 ms`）、Case 6 AI Queue p95 `1.957 ms`（EXPLAIN `0.035 ms`, hit `5`）、Case 2 Depth 6 p95 `4.209 ms`（`co_owner`、`FORCE RLS` & 単体/一覧同値性全 `PASS`）。
 - **ロールバック**: `0012_trgm_search_definer.ts` の `down()` は関数 2 個・複合 GIN インデックス 2 個のみを削除し、共有拡張（`pg_trgm`, `btree_gin`）および既存テーブル/`0011` インデックスを保持する。
+
+### 3.6 Migration `0015_tenant_storage_stats` 適用後 Case 7 O(1) 集計 Before/After 実測比較
+
+- **概要（PR #40 / `6467302`）**: `tenant_storage_stats (tenant_id, classification, active_file_count, active_bytes, trashed_file_count, trashed_bytes, updated_at)` を新設（`0001`〜`0015` 計 15 本、`FORCE RLS` **40 → 41 テーブル**）。遷移テーブルトリガ（`files` は `pg_advisory_xact_lock_shared`、メタデータのみ UPDATE はノーロック；`folders.deleted_at` 切替と管理者 `POST /v1/oltp/storage/stats/reconcile` は `pg_advisory_xact_lock`、いずれも `ORDER BY tenant_id ASC`）と `propagate_folder_trash_before_delete()`（`ON DELETE CASCADE` 前伝播）で O(1) 整合維持する（`test:pg:docker` **14 ファイル / 68 テスト PASS**）。
+- **1,000,000 ファイル実測結果（2026-12-24 / `postgres:18-alpine` 18.7 / シード `38.22s` / 正しさ & `FORCE RLS` 全 `PASS`）**:
+
+| ケース | p50 (ms) | p95 (ms) | EXPLAIN exec (ms) | shared hit | 倍率 (p95 / EXPLAIN) |
+|---|---:|---:|---:|---:|---:|
+| **Case 7: Classification Aggregation (Parallel `Seq Scan` baseline)** | 93.939 | 110.851 | 120.312 | 27,796 | 1.0x / 1.0x |
+| **Case 7b: O(1) `tenant_storage_stats` API (`GET /v1/oltp/storage/stats`)** | **1.434** | **1.706** | **0.010** | **1** | **65.0x / 12,031x** |
+
+- **正しさ & `FORCE RLS` 隔離**: `storageStatsMatch: "EXACT"`、`trashed === 0`、`storageStatsOtherTenantConf: { activeFileCount: 100, activeBytes: 819200, trashedFileCount: 0, trashedBytes: 0 }`、`storageStatsUnsetTenantRows: 0`（`status: "PASS"`）。
+- **その他主要ケース維持確認**: Case 1b p95 `17.841 ms`、Case 4b p95 `13.912 ms`、Case 5a p95 `39.197 ms`、Case 5c p95 `22.820 ms`、Case 6 p95 `1.749 ms`。
+- **ロールバック**: `0015_tenant_storage_stats.ts` の `down()` は設置したトリガ・トリガ関数・`tenant_storage_stats` テーブルのみを削除し、既存テーブルや `0001`〜`0014` のデータを保持する。
 
 ---
 
