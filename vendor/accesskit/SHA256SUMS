@@ -1,5 +1,5 @@
-c7354d39e9619003230cbb6f1505eb4b8b132bc25f129ba907a224192f917be3  accesskit-core-0.0.0.tgz
-3284a3699bdd1b80352b1e05fbdea563c708cb96a7ef6f6480ce7da1b6db7363  accesskit-dlp-0.0.0.tgz
-c8650146b48fe84c49e6ce66af1f0e474c4a6115755e8b2bf2437f9ca29d3569  accesskit-enforcement-0.0.0.tgz
-9db3cd5ac207f11324a3fc9f713bda5df67f016555b78dc6bc459a60eb51c8c0  accesskit-protector-json-0.0.0.tgz
-314b5a8a7be252b04ebdd2a4ee1472c6dfe893093fb2b30efb0e63b83b5b5cfc  accesskit-provider-casl-0.0.0.tgz
+3dda237b813c10c6d1b27541afc1afd52f34004568f9988bccc6a2a6f11b03ba  accesskit-core-0.1.0.tgz
+4ccaabe5375ae2a761f85954d91b78155016f7d50ba397f2e103231d60235f21  accesskit-dlp-0.1.0.tgz
+32211e2d8164c04633e9915a86c73f2112e09e83c78d85f8e033b59027636281  accesskit-enforcement-0.1.0.tgz
+6394bc58607f942f32ed9db40cd8e7e0f0818193902b4815851c9590e5cea25b  accesskit-protector-json-0.1.0.tgz
+470ee6e651afe32fb87ff8d5ba6bbad582c59afd254e6fa78a0be6aebc8c99e2  accesskit-provider-casl-0.1.0.tgz

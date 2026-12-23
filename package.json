@@ -37,11 +37,11 @@
   },
   "pnpm": {
     "overrides": {
-      "@accesskit/core": "file:./vendor/accesskit/accesskit-core-0.0.0.tgz",
-      "@accesskit/dlp": "file:./vendor/accesskit/accesskit-dlp-0.0.0.tgz",
-      "@accesskit/enforcement": "file:./vendor/accesskit/accesskit-enforcement-0.0.0.tgz",
-      "@accesskit/protector-json": "file:./vendor/accesskit/accesskit-protector-json-0.0.0.tgz",
-      "@accesskit/provider-casl": "file:./vendor/accesskit/accesskit-provider-casl-0.0.0.tgz",
+      "@accesskit/core": "file:./vendor/accesskit/accesskit-core-0.1.0.tgz",
+      "@accesskit/dlp": "file:./vendor/accesskit/accesskit-dlp-0.1.0.tgz",
+      "@accesskit/enforcement": "file:./vendor/accesskit/accesskit-enforcement-0.1.0.tgz",
+      "@accesskit/protector-json": "file:./vendor/accesskit/accesskit-protector-json-0.1.0.tgz",
+      "@accesskit/provider-casl": "file:./vendor/accesskit/accesskit-provider-casl-0.1.0.tgz",
       "@draflow/core": "file:./vendor/draflow/draflow-core-0.1.0.tgz",
       "@draflow/host-command": "file:./vendor/draflow/draflow-host-command-0.1.0.tgz",
       "@draflow/human-task": "file:./vendor/draflow/draflow-human-task-0.1.0.tgz",

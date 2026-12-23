@@ -5,11 +5,11 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
-  '@accesskit/core': file:./vendor/accesskit/accesskit-core-0.0.0.tgz
-  '@accesskit/dlp': file:./vendor/accesskit/accesskit-dlp-0.0.0.tgz
-  '@accesskit/enforcement': file:./vendor/accesskit/accesskit-enforcement-0.0.0.tgz
-  '@accesskit/protector-json': file:./vendor/accesskit/accesskit-protector-json-0.0.0.tgz
-  '@accesskit/provider-casl': file:./vendor/accesskit/accesskit-provider-casl-0.0.0.tgz
+  '@accesskit/core': file:./vendor/accesskit/accesskit-core-0.1.0.tgz
+  '@accesskit/dlp': file:./vendor/accesskit/accesskit-dlp-0.1.0.tgz
+  '@accesskit/enforcement': file:./vendor/accesskit/accesskit-enforcement-0.1.0.tgz
+  '@accesskit/protector-json': file:./vendor/accesskit/accesskit-protector-json-0.1.0.tgz
+  '@accesskit/provider-casl': file:./vendor/accesskit/accesskit-provider-casl-0.1.0.tgz
   '@draflow/core': file:./vendor/draflow/draflow-core-0.1.0.tgz
   '@draflow/host-command': file:./vendor/draflow/draflow-host-command-0.1.0.tgz
   '@draflow/human-task': file:./vendor/draflow/draflow-human-task-0.1.0.tgz
@@ -71,20 +71,20 @@ importers:
   apps/api-oltp:
     dependencies:
       '@accesskit/core':
-        specifier: file:../../vendor/accesskit/accesskit-core-0.0.0.tgz
-        version: file:vendor/accesskit/accesskit-core-0.0.0.tgz
+        specifier: file:../../vendor/accesskit/accesskit-core-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-core-0.1.0.tgz
       '@accesskit/dlp':
-        specifier: file:../../vendor/accesskit/accesskit-dlp-0.0.0.tgz
-        version: file:vendor/accesskit/accesskit-dlp-0.0.0.tgz
+        specifier: file:../../vendor/accesskit/accesskit-dlp-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-dlp-0.1.0.tgz
       '@accesskit/enforcement':
-        specifier: file:../../vendor/accesskit/accesskit-enforcement-0.0.0.tgz
-        version: file:vendor/accesskit/accesskit-enforcement-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)(@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.0.0.tgz)(@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz))
+        specifier: file:../../vendor/accesskit/accesskit-enforcement-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-enforcement-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)(@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.1.0.tgz)(@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz))
       '@accesskit/protector-json':
-        specifier: file:../../vendor/accesskit/accesskit-protector-json-0.0.0.tgz
-        version: file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)
+        specifier: file:../../vendor/accesskit/accesskit-protector-json-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)
       '@accesskit/provider-casl':
-        specifier: file:../../vendor/accesskit/accesskit-provider-casl-0.0.0.tgz
-        version: file:vendor/accesskit/accesskit-provider-casl-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)
+        specifier: file:../../vendor/accesskit/accesskit-provider-casl-0.1.0.tgz
+        version: file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)
       '@draflow/core':
         specifier: file:../../vendor/draflow/draflow-core-0.1.0.tgz
         version: file:vendor/draflow/draflow-core-0.1.0.tgz
@@ -213,38 +213,38 @@ importers:
 
 packages:
 
-  '@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz':
-    resolution: {integrity: sha512-YzpS9nvQostq1nStc/BfaxUY7iW60VCd7UT/73Xhs2bAwGdq2+QDk1uT5NsSrbnk6ELmMTSGPT+uvIRtg2rYUQ==, tarball: file:vendor/accesskit/accesskit-core-0.0.0.tgz}
-    version: 0.0.0
-    engines: {node: '>=26'}
+  '@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz':
+    resolution: {integrity: sha512-s465JrKYIIFz0EQ1cD2/iqS5eV0PyqPVgE/Xw9td/d3Rzio/tlIpuxvlyDgp2BvSvpwn/XBfzNjte7SGedMw/Q==, tarball: file:vendor/accesskit/accesskit-core-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
 
-  '@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.0.0.tgz':
-    resolution: {integrity: sha512-8bJ8BqrxhCDSccjtYtRO97R982aPmBvso9V6QA84bm4tH2JQQLTDHCdN+T/Ks7ffmx7S27df9/ROpBKcr5d/7A==, tarball: file:vendor/accesskit/accesskit-dlp-0.0.0.tgz}
-    version: 0.0.0
-    engines: {node: '>=26'}
+  '@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.1.0.tgz':
+    resolution: {integrity: sha512-MwcrIPcaL/elOiYyTfsDEOIrmW0J7ZkQr6TNqS8Bj5SJRvmqUfgoHW9Vi+bbUejxkB8A+dNAuYS9iscdbQ9P4Q==, tarball: file:vendor/accesskit/accesskit-dlp-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
 
-  '@accesskit/enforcement@file:vendor/accesskit/accesskit-enforcement-0.0.0.tgz':
-    resolution: {integrity: sha512-FXtpAUj0RLPUmMmTOwZcIht6EHx6K5jyMEnqvpAXfsDFmGzAUriI6IN5IVAaDAa1htUAV5yTdmfl6QwpN03Kfw==, tarball: file:vendor/accesskit/accesskit-enforcement-0.0.0.tgz}
-    version: 0.0.0
-    engines: {node: '>=26'}
+  '@accesskit/enforcement@file:vendor/accesskit/accesskit-enforcement-0.1.0.tgz':
+    resolution: {integrity: sha512-vFzgvzkHpmjRExWen7mf3iTwOGjRAd2sErsVePtbzppN4YICWpW9uBSM/00dtNn2lveHElrxkSLQmg1uCafUNw==, tarball: file:vendor/accesskit/accesskit-enforcement-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
     peerDependencies:
-      '@accesskit/core': 0.0.0
-      '@accesskit/dlp': 0.0.0
-      '@accesskit/protector-json': 0.0.0
+      '@accesskit/core': 0.1.0
+      '@accesskit/dlp': 0.1.0
+      '@accesskit/protector-json': 0.1.0
 
-  '@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz':
-    resolution: {integrity: sha512-L3lhz4kieMUefLgEUu7sK+w64RVDV/DnKEKSbutWBxycv7k6OUjGpVdNFifMX3e4AuZD2dHTz8Oxlp/pJ29FCg==, tarball: file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz}
-    version: 0.0.0
-    engines: {node: '>=26'}
+  '@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz':
+    resolution: {integrity: sha512-8GfSiCaP5LSuqFswTuYOXQX2ahxx4j61B7oOufP6GUijqNJV46V3J292DhoMIfbwq1jH+436DPsMTyDQuuztlg==, tarball: file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
     peerDependencies:
-      '@accesskit/core': 0.0.0
+      '@accesskit/core': 0.1.0
 
-  '@accesskit/provider-casl@file:vendor/accesskit/accesskit-provider-casl-0.0.0.tgz':
-    resolution: {integrity: sha512-FaGovpzbFIZNj+Oc2TDtpFT2vjlQNVjHDuuWPNZ9KkdJYfYjsHcGtR0sAHQG+LnjWBQ8baSMmcvh48maLQIitw==, tarball: file:vendor/accesskit/accesskit-provider-casl-0.0.0.tgz}
-    version: 0.0.0
-    engines: {node: '>=26'}
+  '@accesskit/provider-casl@file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz':
+    resolution: {integrity: sha512-crFCSk9wsSo0gEkmM1PD/tYiEtfreUFrOxZI3QtFT9fE6NiMTXEUDftrZok60TavLOXl9jPP6XCJImg0OpzlSA==, tarball: file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz}
+    version: 0.1.0
+    engines: {node: '>=26.13.0 <27'}
     peerDependencies:
-      '@accesskit/core': 0.0.0
+      '@accesskit/core': 0.1.0
 
   '@alloc/quick-lru@5.3.0':
     resolution: {integrity: sha512-U4+70Pc5ZS9osnCBCE5Jha/ciHM+Yp+CNMNC/7HvYbNRk1Ldd+f7qO65W5qfhu/TCv+/ozljlXXe9Nj8419DMA==}
@@ -2869,23 +2869,23 @@ packages:
 
 snapshots:
 
-  '@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz': {}
+  '@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz': {}
 
-  '@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.0.0.tgz': {}
+  '@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.1.0.tgz': {}
 
-  '@accesskit/enforcement@file:vendor/accesskit/accesskit-enforcement-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)(@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.0.0.tgz)(@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz))':
+  '@accesskit/enforcement@file:vendor/accesskit/accesskit-enforcement-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)(@accesskit/dlp@file:vendor/accesskit/accesskit-dlp-0.1.0.tgz)(@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz))':
     dependencies:
-      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.0.0.tgz
-      '@accesskit/dlp': file:vendor/accesskit/accesskit-dlp-0.0.0.tgz
-      '@accesskit/protector-json': file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)
+      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.1.0.tgz
+      '@accesskit/dlp': file:vendor/accesskit/accesskit-dlp-0.1.0.tgz
+      '@accesskit/protector-json': file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)
 
-  '@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)':
+  '@accesskit/protector-json@file:vendor/accesskit/accesskit-protector-json-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)':
     dependencies:
-      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.0.0.tgz
+      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.1.0.tgz
 
-  '@accesskit/provider-casl@file:vendor/accesskit/accesskit-provider-casl-0.0.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.0.0.tgz)':
+  '@accesskit/provider-casl@file:vendor/accesskit/accesskit-provider-casl-0.1.0.tgz(@accesskit/core@file:vendor/accesskit/accesskit-core-0.1.0.tgz)':
     dependencies:
-      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.0.0.tgz
+      '@accesskit/core': file:vendor/accesskit/accesskit-core-0.1.0.tgz
       '@casl/ability': 7.1.3
 
   '@alloc/quick-lru@5.3.0': {}

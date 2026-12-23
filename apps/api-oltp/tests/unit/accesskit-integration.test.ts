@@ -10,13 +10,14 @@ import {
   type RuleMatchProvider,
 } from '@accesskit/core';
 import { compileDlpProfile, createScanner } from '@accesskit/dlp';
-import { enforceRead, enforceWrite } from '@accesskit/enforcement';
+import { enforceRead, enforceWrite, listPresenterOf } from '@accesskit/enforcement';
 import {
   compileProtectionProfile,
   projectRead,
   protectRead,
   validateWrite,
 } from '@accesskit/protector-json';
+import { createCaslProvider } from '@accesskit/provider-casl';
 import {
   buildTenantGovernancePolicy,
   compileTenantAccessKitBundle,
@@ -71,9 +72,11 @@ describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protec
     for (const pkgName of purePackages) {
       const pkgJsonPath = require.resolve(`${pkgName}/package.json`);
       const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as {
+        version?: string;
         dependencies?: Record<string, string>;
         license?: string;
       };
+      expect(pkgJson.version).toBe('0.1.0');
       expect(pkgJson.license).toBe('MIT');
       expect(Object.keys(pkgJson.dependencies ?? {})).toEqual([]);
       expect(pkgJsonPath).toContain(path.join('node_modules', '@accesskit'));
@@ -81,7 +84,8 @@ describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protec
 
     const caslPkgJson = JSON.parse(
       fs.readFileSync(require.resolve('@accesskit/provider-casl/package.json'), 'utf8')
-    ) as { dependencies?: Record<string, string>; license?: string };
+    ) as { version?: string; dependencies?: Record<string, string>; license?: string };
+    expect(caslPkgJson.version).toBe('0.1.0');
     expect(caslPkgJson.license).toBe('MIT');
     expect(Object.keys(caslPkgJson.dependencies ?? {})).toEqual(['@casl/ability']);
   });
@@ -632,5 +636,239 @@ describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protec
     });
     expect(blockedWrite.status).toBe('refused');
     expect(commitCalled).toBe(0);
+  });
+
+  it('0.1.0: supports listPresenterOf sealed row projection and rejects unsatisfiable mandatory DLP before invoking optional detectors (0ffb6d1)', async () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+
+    // 1. listPresenterOf delivers sealed bytes with allow-listed fields only
+    const presenter = listPresenterOf({
+      protection: bundle.dlpRuleReadProtection,
+    });
+    expect(presenter.shownFields).not.toContain('webhookSecretHash');
+    expect(presenter.shownFields).not.toContain('diagnosticHint');
+
+    const sysAdminDecision = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sys_admin'], accessEpoch: '1:1' }),
+      resource: makeDlpRuleResource(),
+      action: 'dlp_rule_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(sysAdminDecision.outcome).toBe('allow');
+
+    const presented = await presenter.present({
+      decision: sysAdminDecision,
+      source: {
+        type: 'dlp_rule',
+        id: 'rule-1',
+        tenantId: 'tenant-1',
+        version: '1',
+        values: {
+          id: 'rule-1',
+          name: 'Credit Card Rule',
+          pattern: 'SECRET_REGEX_PATTERN',
+          action: 'alert',
+          severity: 'high',
+          enabled: true,
+          systemManaged: false,
+          ownerId: 'user-1',
+          diagnosticHint: 'raw sensitive hint',
+          version: 1,
+          webhookSecretHash: 'TOP_SECRET_HASH',
+        },
+      },
+    });
+    expect(presented.status).toBe('deliver');
+    if (presented.status === 'deliver') {
+      const jsonText = new TextDecoder().decode(presented.item.copyBytes());
+      expect(jsonText).not.toContain('TOP_SECRET_HASH');
+      expect(jsonText).not.toContain('SECRET_REGEX_PATTERN');
+      expect(jsonText).not.toContain('raw sensitive hint');
+      expect(JSON.parse(jsonText)).toEqual({
+        id: 'rule-1',
+        name: 'Credit Card Rule',
+        action: 'alert',
+        severity: 'high',
+        enabled: true,
+        systemManaged: false,
+        ownerId: 'user-1',
+        diagnosticHint: '[REDACTED]',
+        version: 1,
+      });
+    }
+
+    // 2. Structured free-text read rejects optional-only DLP profile before invoking detectors (0ffb6d1)
+    const freeTextCatalog = {
+      catalogVersion: 1 as const,
+      id: 'files-mcp-note-catalog',
+      revision: 1,
+      roles: [{ id: 'member' }],
+      resourceTypes: [
+        {
+          type: 'mcp_note',
+          attributes: [],
+          fields: [
+            { name: 'id', type: 'string' as const },
+            { name: 'summary', type: 'string' as const },
+          ],
+          hardProhibitedFields: [],
+          actions: [
+            {
+              id: 'mcp_note_read',
+              direction: 'read' as const,
+              fields: ['id', 'summary'],
+            },
+          ],
+        },
+      ],
+    };
+    const freeTextPolicy = {
+      schemaVersion: 1 as const,
+      semanticsVersion: 'strict/1' as const,
+      id: 'files-mcp-note-policy',
+      tenantId: 'tenant-1',
+      revision: 1,
+      mandatoryDenies: [],
+      grants: [
+        {
+          id: 'grant_member_mcp_note_read',
+          principalKinds: ['human' as const],
+          roles: ['member'],
+          action: 'mcp_note_read',
+          subjectType: 'mcp_note',
+          conditions: [],
+          fields: ['id', 'summary'],
+        },
+      ],
+    };
+    const compiledFreeText = compilePolicy(
+      freeTextPolicy,
+      {
+        id: freeTextPolicy.id,
+        revision: 1,
+        digest: 'sha256:' + '0'.repeat(64),
+        semanticsVersion: 'strict/1',
+      },
+      freeTextCatalog,
+      {
+        id: freeTextCatalog.id,
+        revision: 1,
+        digest: 'sha256:' + '1'.repeat(64),
+      },
+      createCaslProvider()
+    );
+    expect(compiledFreeText.status).toBe('ok');
+    if (compiledFreeText.status !== 'ok') return;
+
+    const noteMetaId = {
+      sensitivity: 'PUBLIC',
+      mask: 'none',
+      freeText: false,
+      writable: false,
+      auditAccess: false,
+    } as const;
+    const noteMetaSummary = {
+      sensitivity: 'INTERNAL',
+      mask: 'none',
+      freeText: true,
+      writable: false,
+      auditAccess: false,
+    } as const;
+
+    const structuredProtection = compileProtectionProfile(
+      compiledFreeText.compiled,
+      {
+        profileId: 'files-mcp-note-structured-v1',
+        revision: 1,
+        resourceType: 'mcp_note',
+        action: 'mcp_note_read',
+        rules: [],
+      },
+      {
+        structured: {
+          version: '1',
+          contract: {
+            name: 'mcp_note',
+            version: '1',
+            schema: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['id', 'summary'],
+              properties: {
+                id: { type: 'string', 'x-ak': noteMetaId },
+                summary: { type: 'string', 'x-ak': noteMetaSummary },
+              },
+            },
+            index: {
+              id: { path: 'id', id: 'id', column: 'id', type: 'string', meta: noteMetaId },
+              summary: {
+                path: 'summary',
+                id: 'summary',
+                column: 'summary',
+                type: 'string',
+                meta: noteMetaSummary,
+              },
+            },
+          },
+        },
+      }
+    );
+    expect(structuredProtection.status).toBe('ok');
+    if (structuredProtection.status !== 'ok') return;
+
+    let optionalDetectorCalls = 0;
+    const optionalOnlyProfile = compileDlpProfile({
+      profileId: 'optional-only-output',
+      revision: 1,
+      direction: 'output',
+      detectors: [{ id: 'opt-det', version: '1.0.0', required: false }],
+      classifications: { 'pii.note': 'redact' },
+      mask: '[REDACTED]',
+    });
+    expect(optionalOnlyProfile.status).toBe('ok');
+    if (optionalOnlyProfile.status !== 'ok') return;
+
+    const optionalOnlyScanner = createScanner(optionalOnlyProfile.profile, [
+      {
+        id: 'opt-det',
+        version: '1.0.0',
+        port: {
+          async detect() {
+            optionalDetectorCalls += 1;
+            return { status: 'ok', findings: [] };
+          },
+        },
+      },
+    ]);
+
+    const ac = new AbortController();
+    const structuredReadResult = await enforceRead({
+      compiled: compiledFreeText.compiled,
+      protection: structuredProtection.protection,
+      resourceId: 'note-1',
+      principal: makePrincipal({ roles: ['member'], accessEpoch: '1:1' }),
+      expectedAccessEpoch: '1:1',
+      signal: ac.signal,
+      dlp: optionalOnlyScanner,
+      load: () => ({
+        resource: {
+          type: 'mcp_note',
+          id: 'note-1',
+          tenantId: 'tenant-1',
+          version: '1',
+          attributes: {},
+        },
+        values: {
+          id: 'note-1',
+          summary: 'Contains sensitive text',
+        },
+      }),
+    });
+    expect(structuredReadResult.status).toBe('refused');
+    if (structuredReadResult.status === 'refused') {
+      expect(structuredReadResult.stage).toBe('dlp_output');
+      expect(structuredReadResult.reasonCode).toBe('DETECTOR_FAILED');
+    }
+    expect(optionalDetectorCalls).toBe(0);
   });
 });
