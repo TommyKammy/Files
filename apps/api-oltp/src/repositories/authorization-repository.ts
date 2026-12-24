@@ -13,6 +13,10 @@ import {
   type UserRole,
   type UserType,
 } from '../domain/capabilities.js';
+import {
+  intersectCapabilitiesWithTokenScopes,
+  type ApiTokenContext,
+} from '../domain/api-tokens.js';
 
 export interface OltpAuthUser {
   id: string;
@@ -21,6 +25,7 @@ export interface OltpAuthUser {
   role: UserRole;
   userType: UserType;
   status: 'active' | 'suspended';
+  readonly apiToken?: ApiTokenContext;
 }
 
 export interface TargetMetadata {
@@ -242,6 +247,107 @@ export function folderHasNoDeletedAncestorSql(
   )`;
 }
 
+/**
+ * SQL predicate verifying that `folderIdExpr` falls within the immutable folder-ID
+ * scope bound to an API token (empty scope fails closed to `FALSE`).
+ */
+export function folderInTokenScopeSql(
+  folderIdExpr: string,
+  tenantIdExpr: string,
+  token: Pick<ApiTokenContext, 'folderIds' | 'includeSubfolders'>
+) {
+  if (!token.folderIds || token.folderIds.length === 0) {
+    return sql<boolean>`FALSE`;
+  }
+  const folderId = sql.raw(folderIdExpr);
+  const tenantId = sql.raw(tenantIdExpr);
+  const ids = [...token.folderIds];
+  if (!token.includeSubfolders) {
+    return sql<boolean>`(
+      ${folderId} IS NOT NULL
+      AND ${folderId} = ANY(${ids}::text[])
+      AND EXISTS (
+        SELECT 1
+          FROM folders f_tok
+         WHERE f_tok.tenant_id = ${tenantId}
+           AND f_tok.id = ${folderId}
+           AND f_tok.deleted_at IS NULL
+           AND ${folderHasNoDeletedAncestorSql('f_tok.id', 'f_tok.tenant_id', true)}
+      )
+    )`;
+  }
+  return sql<boolean>`(
+    ${folderId} IS NOT NULL
+    AND EXISTS (
+      SELECT 1
+        FROM folder_closures fc_tok
+        JOIN folders f_tok
+          ON f_tok.tenant_id = fc_tok.tenant_id
+         AND f_tok.id = fc_tok.ancestor_id
+         AND f_tok.deleted_at IS NULL
+        JOIN folders f_desc
+          ON f_desc.tenant_id = fc_tok.tenant_id
+         AND f_desc.id = fc_tok.descendant_id
+         AND f_desc.deleted_at IS NULL
+       WHERE fc_tok.tenant_id = ${tenantId}
+         AND fc_tok.descendant_id = ${folderId}
+         AND fc_tok.ancestor_id = ANY(${ids}::text[])
+         AND ${folderHasNoDeletedAncestorSql('fc_tok.descendant_id', 'fc_tok.tenant_id', false)}
+    )
+  )`;
+}
+
+/**
+ * Parameterized single-folder check verifying that `folderId` falls inside
+ * the immutable folder-ID scope bound to an API token (empty scope fails closed).
+ */
+export async function isFolderInTokenScopeInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string | null,
+  token: Pick<ApiTokenContext, 'folderIds' | 'includeSubfolders'>
+): Promise<boolean> {
+  if (!folderId || !token.folderIds || token.folderIds.length === 0) {
+    return false;
+  }
+  const ids = [...token.folderIds];
+  if (!token.includeSubfolders) {
+    const res = await sql<{ allowed: boolean }>`
+      SELECT (
+        ${folderId}::text = ANY(${ids}::text[])
+        AND EXISTS (
+          SELECT 1
+            FROM folders f_tok
+           WHERE f_tok.tenant_id = ${tenantId}
+             AND f_tok.id = ${folderId}
+             AND f_tok.deleted_at IS NULL
+             AND ${folderHasNoDeletedAncestorSql('f_tok.id', 'f_tok.tenant_id', true)}
+        )
+      ) AS allowed
+    `.execute(tx);
+    return Boolean(res.rows[0]?.allowed);
+  }
+  const res = await sql<{ allowed: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+        FROM folder_closures fc_tok
+        JOIN folders f_tok
+          ON f_tok.tenant_id = fc_tok.tenant_id
+         AND f_tok.id = fc_tok.ancestor_id
+         AND f_tok.deleted_at IS NULL
+        JOIN folders f_desc
+          ON f_desc.tenant_id = fc_tok.tenant_id
+         AND f_desc.id = fc_tok.descendant_id
+         AND f_desc.deleted_at IS NULL
+       WHERE fc_tok.tenant_id = ${tenantId}
+         AND fc_tok.descendant_id = ${folderId}
+         AND fc_tok.ancestor_id = ANY(${ids}::text[])
+         AND ${folderHasNoDeletedAncestorSql('fc_tok.descendant_id', 'fc_tok.tenant_id', false)}
+    ) AS allowed
+  `.execute(tx);
+  return Boolean(res.rows[0]?.allowed);
+}
+
 function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
   const f = sql.raw(folderAlias);
   return sql<boolean>`(
@@ -337,13 +443,43 @@ export function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
  */
 export async function resolveTargetAccess(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   targetType: 'folder' | 'file',
   targetId: string
 ): Promise<TargetMetadata | null> {
   if (user.status !== 'active') {
     return null;
   }
+
+  const applyTokenConstraint = async (
+    meta: TargetMetadata | null
+  ): Promise<TargetMetadata | null> => {
+    if (!meta || !user.apiToken) return meta;
+    if (meta.deletedAt !== null || !meta.folderId) {
+      return null;
+    }
+    const allowed = await isFolderInTokenScopeInTx(
+      tx,
+      user.tenantId,
+      meta.folderId,
+      user.apiToken
+    );
+    if (!allowed) {
+      return null;
+    }
+    let capabilities = intersectCapabilitiesWithTokenScopes(
+      meta.capabilities,
+      user.apiToken.scopes
+    );
+    if (meta.targetType === 'file') {
+      capabilities = capabilities.filter((cap) => !cap.startsWith('folder.'));
+    }
+    return {
+      ...meta,
+      accessMode: capabilities.length === 0 ? null : meta.accessMode,
+      capabilities,
+    };
+  };
 
   if (targetType === 'folder') {
     const res = await sql<{
@@ -406,7 +542,7 @@ export async function resolveTargetAccess(
     const grantedRoles = parsePgRoleArray(row.roles);
     if (grantedRoles.length > 0) {
       const access = synthesizeEffectiveAccess(grantedRoles);
-      return {
+      return applyTokenConstraint({
         exists: true,
         targetType: 'folder',
         targetId: row.id,
@@ -417,11 +553,11 @@ export async function resolveTargetAccess(
         effectiveRole: access.effectiveRole,
         capabilities: access.capabilities,
         grantedRoles,
-      };
+      });
     }
 
     const pathReachable = Boolean(row.path_reachable) && effectiveDeletedAt === null;
-    return {
+    return applyTokenConstraint({
       exists: true,
       targetType: 'folder',
       targetId: row.id,
@@ -432,7 +568,7 @@ export async function resolveTargetAccess(
       effectiveRole: null,
       capabilities: pathReachable ? ['folder.traverse'] : [],
       grantedRoles: [],
-    };
+    });
   }
 
   const res = await sql<{
@@ -501,7 +637,7 @@ export async function resolveTargetAccess(
     ...parsePgRoleArray(row.inherited_roles),
   ];
   const access = synthesizeEffectiveAccess(grantedRoles);
-  return {
+  return applyTokenConstraint({
     exists: true,
     targetType: 'file',
     targetId: row.id,
@@ -513,7 +649,7 @@ export async function resolveTargetAccess(
     effectiveRole: access.effectiveRole,
     capabilities: access.capabilities,
     grantedRoles: [...new Set(grantedRoles)],
-  };
+  });
 }
 
 export interface ListAuthorizedFoldersOptions {
@@ -534,7 +670,7 @@ export interface ListAuthorizedFoldersOptions {
 
 export async function listAuthorizedFolders(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   options?: ListAuthorizedFoldersOptions & { includeTotalCount?: true }
 ): Promise<{
   items: AuthorizedFolderItem[];
@@ -543,7 +679,7 @@ export async function listAuthorizedFolders(
 }>;
 export async function listAuthorizedFolders(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   options: ListAuthorizedFoldersOptions & { includeTotalCount: false }
 ): Promise<{
   items: AuthorizedFolderItem[];
@@ -552,7 +688,7 @@ export async function listAuthorizedFolders(
 }>;
 export async function listAuthorizedFolders(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   options?: ListAuthorizedFoldersOptions
 ): Promise<{
   items: AuthorizedFolderItem[];
@@ -561,6 +697,19 @@ export async function listAuthorizedFolders(
 }> {
   const includeTotalCount = options?.includeTotalCount !== false;
   if (user.status !== 'active') {
+    return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
+  }
+  if (
+    user.apiToken &&
+    !can(
+      intersectCapabilitiesWithTokenScopes(['folder.list', 'folder.traverse'], user.apiToken.scopes),
+      'folder.list'
+    ) &&
+    !can(
+      intersectCapabilitiesWithTokenScopes(['folder.list', 'folder.traverse'], user.apiToken.scopes),
+      'folder.traverse'
+    )
+  ) {
     return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
   }
 
@@ -661,9 +810,14 @@ export async function listAuthorizedFolders(
        AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
   )`;
 
-  const visibilityPredicate = options?.fullAccessOnly
-    ? directOrInheritedGrantSql
-    : sql<boolean>`(${directOrInheritedGrantSql} OR ${folderHasReachableDescendantSql('f', user.id)})`;
+  const visibilityPredicate =
+    options?.fullAccessOnly || user.apiToken
+      ? directOrInheritedGrantSql
+      : sql<boolean>`(${directOrInheritedGrantSql} OR ${folderHasReachableDescendantSql('f', user.id)})`;
+
+  const tokenFolderFilter = user.apiToken
+    ? folderInTokenScopeSql('f.id', 'f.tenant_id', user.apiToken)
+    : sql`TRUE`;
 
   const noDeletedAncestor = folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true);
 
@@ -675,6 +829,7 @@ export async function listAuthorizedFolders(
        WHERE f.tenant_id = ${user.tenantId}
          AND f.deleted_at IS NULL
          AND ${noDeletedAncestor}
+         AND ${tokenFolderFilter}
          AND ${parentFilter}
          AND ${subtreeFilter}
          AND ${classFilter}
@@ -751,6 +906,7 @@ export async function listAuthorizedFolders(
      WHERE f.tenant_id = ${user.tenantId}
        AND f.deleted_at IS NULL
        AND ${noDeletedAncestor}
+       AND ${tokenFolderFilter}
        AND ${parentFilter}
        AND ${subtreeFilter}
        AND ${classFilter}
@@ -771,6 +927,9 @@ export async function listAuthorizedFolders(
     const grantedRoles = parsePgRoleArray(row.roles);
     if (grantedRoles.length > 0) {
       const access = synthesizeEffectiveAccess(grantedRoles);
+      const capabilities = user.apiToken
+        ? intersectCapabilitiesWithTokenScopes(access.capabilities, user.apiToken.scopes)
+        : access.capabilities;
       return {
         id: row.id,
         parentId: row.parent_id,
@@ -781,7 +940,7 @@ export async function listAuthorizedFolders(
         classification: row.classification,
         accessMode: 'full',
         effectiveRole: access.effectiveRole,
-        capabilities: access.capabilities,
+        capabilities,
       };
     }
     return {
@@ -841,7 +1000,7 @@ export interface ListAndSearchAuthorizedFilesOptions {
 
 export async function listAndSearchAuthorizedFiles(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   options?: ListAndSearchAuthorizedFilesOptions & { includeTotalCount?: true }
 ): Promise<{
   items: AuthorizedFileItem[];
@@ -850,7 +1009,7 @@ export async function listAndSearchAuthorizedFiles(
 }>;
 export async function listAndSearchAuthorizedFiles(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   options: ListAndSearchAuthorizedFilesOptions & { includeTotalCount: false }
 ): Promise<{
   items: AuthorizedFileItem[];
@@ -859,7 +1018,7 @@ export async function listAndSearchAuthorizedFiles(
 }>;
 export async function listAndSearchAuthorizedFiles(
   tx: Transaction<OltpDatabase>,
-  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status'>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   options?: ListAndSearchAuthorizedFilesOptions
 ): Promise<{
   items: AuthorizedFileItem[];
@@ -868,6 +1027,12 @@ export async function listAndSearchAuthorizedFiles(
 }> {
   const includeTotalCount = options?.includeTotalCount !== false;
   if (user.status !== 'active') {
+    return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
+  }
+  if (
+    user.apiToken &&
+    !can(intersectCapabilitiesWithTokenScopes(['item.preview'], user.apiToken.scopes), 'item.preview')
+  ) {
     return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
   }
 
@@ -958,6 +1123,9 @@ export async function listAndSearchAuthorizedFiles(
       : sql`TRUE`;
 
   const authSql = filePreviewAuthorizedSql('fl', user.id);
+  const tokenFileScopeFilter = user.apiToken
+    ? sql<boolean>`(fl.folder_id IS NOT NULL AND ${folderInTokenScopeSql('fl.folder_id', 'fl.tenant_id', user.apiToken)})`
+    : sql`TRUE`;
 
   let totalCount: number | null = null;
   if (includeTotalCount) {
@@ -967,6 +1135,7 @@ export async function listAndSearchAuthorizedFiles(
        WHERE fl.tenant_id = ${user.tenantId}
          AND fl.deleted_at IS NULL
          AND fl.upload_state = 'active'
+         AND ${tokenFileScopeFilter}
          AND ${folderFilter}
          AND ${subtreeFilter}
          AND ${classFilter}
@@ -1063,6 +1232,7 @@ export async function listAndSearchAuthorizedFiles(
      WHERE fl.tenant_id = ${user.tenantId}
        AND fl.deleted_at IS NULL
        AND fl.upload_state = 'active'
+       AND ${tokenFileScopeFilter}
        AND ${folderFilter}
        AND ${subtreeFilter}
        AND ${classFilter}
@@ -1089,7 +1259,15 @@ export async function listAndSearchAuthorizedFiles(
       ...parsePgRoleArray(row.inherited_roles),
     ];
     const access = synthesizeEffectiveAccess(grantedRoles);
-    if (!access.effectiveRole || !can(access.capabilities, 'item.preview')) {
+    if (!access.effectiveRole) {
+      continue;
+    }
+    const capabilities = user.apiToken
+      ? intersectCapabilitiesWithTokenScopes(access.capabilities, user.apiToken.scopes).filter(
+          (cap) => !cap.startsWith('folder.')
+        )
+      : access.capabilities;
+    if (!can(capabilities, 'item.preview')) {
       continue;
     }
     items.push({
@@ -1101,7 +1279,7 @@ export async function listAndSearchAuthorizedFiles(
       sizeBytes: row.size_bytes,
       classification: row.classification,
       effectiveRole: access.effectiveRole,
-      capabilities: access.capabilities,
+      capabilities,
     });
   }
 

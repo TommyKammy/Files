@@ -26,6 +26,8 @@ pub struct ReauthzRequest {
     pub intent: DeliveryIntent,
     #[serde(default)]
     pub share_grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_id: Option<String>,
     pub correlation_id: String,
 }
 

@@ -34,6 +34,7 @@ import {
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
+import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 
 export interface GovernanceSubjectHook {
   onBeforeFinalCheck?: () => Promise<void> | void;
@@ -1205,12 +1206,23 @@ export async function enforceFileGovernanceRead(
 
         const fileRow = await tx
           .selectFrom('files')
-          .select(['version', 'deleted_at', 'upload_state'])
+          .select(['folder_id', 'version', 'deleted_at', 'upload_state'])
           .where('tenant_id', '=', params.user.tenantId)
           .where('id', '=', params.fileId)
           .executeTakeFirst();
         if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
           return false;
+        }
+        if (params.user.apiToken) {
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: params.user.tenantId,
+            tokenId: params.user.apiToken.id,
+            userId: params.user.id,
+            requiredScope: 'files:metadata:read',
+            folderId: fileRow.folder_id,
+            lockMode: 'share',
+          });
+          if (!liveToken.ok) return false;
         }
 
         const latestEpoch = formatAccessEpoch(

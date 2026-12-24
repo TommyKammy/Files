@@ -134,6 +134,7 @@ pub async fn deliver_authorized_object(
         authz_epoch: ticket.authz_epoch.clone(),
         intent: ticket.intent,
         share_grant_id: ticket.share_grant_id.clone(),
+        api_token_id: ticket.api_token_id.clone(),
         correlation_id: params.correlation_id.clone(),
     };
 

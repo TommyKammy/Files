@@ -92,6 +92,7 @@ fn make_ticket(file_id: &str, intent: DeliveryIntent, exp_offset_secs: i64) -> S
         authz_epoch: "1:1".to_string(),
         intent,
         share_grant_id: None,
+        api_token_id: None,
         exp: (now + exp_offset_secs) as u64,
     };
     sign_ticket(&payload, TEST_SECRET).unwrap()
@@ -851,4 +852,74 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
             "expected 400 for {bad_file}"
         );
     }
+}
+
+#[tokio::test]
+async fn forwards_api_token_id_from_ticket_to_reauthz_request() {
+    struct CapturingReauthz {
+        captured: Arc<Mutex<Option<Option<String>>>>,
+    }
+    impl ReauthzClient for CapturingReauthz {
+        fn reauthorize<'a>(
+            &'a self,
+            req: &'a ReauthzRequest,
+        ) -> BoxReauthzFuture<'a, Result<ReauthzDecision, ReauthzError>> {
+            *self.captured.lock().unwrap() = Some(req.api_token_id.clone());
+            Box::pin(async {
+                Err(ReauthzError::Denied {
+                    status: 403,
+                    code: "TOKEN_REVOKED_OR_OUT_OF_SCOPE".to_string(),
+                    message: "revoked".to_string(),
+                })
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let app = build_gateway_router(GatewayState {
+        ticket_secret: Arc::new(TEST_SECRET.to_vec()),
+        max_object_bytes: 1024 * 1024,
+        reauthz: Arc::new(CapturingReauthz {
+            captured: Arc::clone(&captured),
+        }),
+        object_store: Arc::new(FsObjectStore::new(dir.path()).unwrap()),
+        concurrency: Arc::new(Semaphore::new(2)),
+    });
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let payload = DeliveryTicketPayload {
+        v: 1,
+        jti: "jti-apitok".to_string(),
+        tenant_id: "tenant-1".to_string(),
+        actor_id: "u-viewer".to_string(),
+        actor_email: "viewer@tenant.test".to_string(),
+        file_id: "f-apitok".to_string(),
+        file_version: "1".to_string(),
+        authz_epoch: "1:1".to_string(),
+        intent: DeliveryIntent::Download,
+        share_grant_id: None,
+        api_token_id: Some("tok-fwd-001".to_string()),
+        exp: now + 60,
+    };
+    let ticket = sign_ticket(&payload, TEST_SECRET).unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        *captured.lock().unwrap(),
+        Some(Some("tok-fwd-001".to_string()))
+    );
 }

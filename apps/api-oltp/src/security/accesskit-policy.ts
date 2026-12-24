@@ -156,6 +156,76 @@ export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
         },
       ],
     },
+    {
+      type: 'api_token',
+      attributes: [
+        { name: 'ownerId', type: 'string' },
+        { name: 'revoked', type: 'boolean' },
+      ],
+      fields: [
+        { name: 'id', type: 'string' },
+        { name: 'userId', type: 'string' },
+        { name: 'name', type: 'string' },
+        { name: 'purpose', type: 'string' },
+        { name: 'tokenPrefix', type: 'string' },
+        { name: 'scopesJson', type: 'string' },
+        { name: 'folderIdsJson', type: 'string' },
+        { name: 'includeSubfolders', type: 'boolean' },
+        { name: 'expiresAt', type: 'string' },
+        { name: 'lastUsedAt', type: 'string' },
+        { name: 'revokedAt', type: 'string' },
+        { name: 'rotatedFromId', type: 'string' },
+        { name: 'createdAt', type: 'string' },
+        { name: 'status', type: 'string' },
+        { name: 'expiresInDays', type: 'integer' },
+        { name: 'tokenHash', type: 'string' },
+      ],
+      hardProhibitedFields: ['tokenHash'],
+      actions: [
+        {
+          id: 'api_token_read',
+          direction: 'read',
+          fields: [
+            'id',
+            'userId',
+            'name',
+            'purpose',
+            'tokenPrefix',
+            'scopesJson',
+            'folderIdsJson',
+            'includeSubfolders',
+            'expiresAt',
+            'lastUsedAt',
+            'revokedAt',
+            'rotatedFromId',
+            'createdAt',
+            'status',
+          ],
+        },
+        {
+          id: 'api_token_create',
+          direction: 'write',
+          fields: [
+            'name',
+            'purpose',
+            'scopesJson',
+            'folderIdsJson',
+            'includeSubfolders',
+            'expiresInDays',
+          ],
+        },
+        {
+          id: 'api_token_revoke',
+          direction: 'write',
+          fields: ['revokedAt'],
+        },
+        {
+          id: 'api_token_rotate',
+          direction: 'write',
+          fields: ['revokedAt'],
+        },
+      ],
+    },
   ],
 };
 
@@ -179,6 +249,7 @@ export interface TenantAccessKitBundle {
   readonly tenantPolicyReadProtection: CompiledProtection;
   readonly dlpRuleReadProtection: CompiledProtection;
   readonly fileGovernanceReadProtection: CompiledProtection;
+  readonly apiTokenReadProtection: CompiledProtection;
 }
 
 const compiledBundleCache = new Map<string, TenantAccessKitBundle>();
@@ -250,6 +321,46 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         action: 'tenant_policy_update',
         subjectType: 'tenant_policy',
         conditions: [{ field: 'locked', op: 'eq', value: true }],
+      },
+      {
+        id: 'deny_guest_api_token_read',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'api_token_read',
+        subjectType: 'api_token',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_api_token_create',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'api_token_create',
+        subjectType: 'api_token',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_api_token_revoke',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'api_token_revoke',
+        subjectType: 'api_token',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_api_token_rotate',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'api_token_rotate',
+        subjectType: 'api_token',
+        conditions: [],
+      },
+      {
+        id: 'deny_revoked_api_token_rotate',
+        principalKinds: ['human', 'service'],
+        roles: [],
+        action: 'api_token_rotate',
+        subjectType: 'api_token',
+        conditions: [{ field: 'revoked', op: 'eq', value: true }],
       },
     ],
     grants: [
@@ -380,6 +491,97 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
           'version',
         ],
       },
+      {
+        id: 'grant_admin_api_token_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin'],
+        action: 'api_token_read',
+        subjectType: 'api_token',
+        conditions: [],
+        fields: [
+          'id',
+          'userId',
+          'name',
+          'purpose',
+          'tokenPrefix',
+          'scopesJson',
+          'folderIdsJson',
+          'includeSubfolders',
+          'expiresAt',
+          'lastUsedAt',
+          'revokedAt',
+          'rotatedFromId',
+          'createdAt',
+          'status',
+        ],
+      },
+      {
+        id: 'grant_member_api_token_read',
+        principalKinds: ['human'],
+        roles: ['member'],
+        action: 'api_token_read',
+        subjectType: 'api_token',
+        conditions: [{ field: 'ownerId', op: 'eqPrincipalId' }],
+        fields: [
+          'id',
+          'userId',
+          'name',
+          'purpose',
+          'tokenPrefix',
+          'scopesJson',
+          'folderIdsJson',
+          'includeSubfolders',
+          'expiresAt',
+          'lastUsedAt',
+          'revokedAt',
+          'rotatedFromId',
+          'createdAt',
+          'status',
+        ],
+      },
+      {
+        id: 'grant_member_api_token_create',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member'],
+        action: 'api_token_create',
+        subjectType: 'api_token',
+        conditions: [],
+        fields: [
+          'name',
+          'purpose',
+          'scopesJson',
+          'folderIdsJson',
+          'includeSubfolders',
+          'expiresInDays',
+        ],
+      },
+      {
+        id: 'grant_admin_api_token_revoke',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin'],
+        action: 'api_token_revoke',
+        subjectType: 'api_token',
+        conditions: [],
+        fields: ['revokedAt'],
+      },
+      {
+        id: 'grant_member_api_token_revoke',
+        principalKinds: ['human'],
+        roles: ['member'],
+        action: 'api_token_revoke',
+        subjectType: 'api_token',
+        conditions: [{ field: 'ownerId', op: 'eqPrincipalId' }],
+        fields: ['revokedAt'],
+      },
+      {
+        id: 'grant_owner_api_token_rotate',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member'],
+        action: 'api_token_rotate',
+        subjectType: 'api_token',
+        conditions: [{ field: 'ownerId', op: 'eqPrincipalId' }],
+        fields: ['revokedAt'],
+      },
     ],
   };
 }
@@ -466,6 +668,23 @@ export function compileTenantAccessKitBundle(
     );
   }
 
+  const apiTokenReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-api-token-read-v1',
+      revision: 1,
+      resourceType: 'api_token',
+      action: 'api_token_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (apiTokenReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `api_token protection compile failed: ${apiTokenReadProtectionRes.detail}`
+    );
+  }
+
   const bundle: TenantAccessKitBundle = Object.freeze({
     tenantId,
     policy,
@@ -475,6 +694,7 @@ export function compileTenantAccessKitBundle(
     tenantPolicyReadProtection: tenantPolicyReadProtectionRes.protection,
     dlpRuleReadProtection: dlpRuleReadProtectionRes.protection,
     fileGovernanceReadProtection: fileGovernanceReadProtectionRes.protection,
+    apiTokenReadProtection: apiTokenReadProtectionRes.protection,
   });
 
   if (!options?.bypassCache) {

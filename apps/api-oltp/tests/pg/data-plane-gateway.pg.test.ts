@@ -871,6 +871,118 @@ describe.skipIf(!ADMIN_URL)(
           });
         }
 
+        // 8d. C-1: API-token delivery ticket through live Rust Data Plane Gateway (200 OK -> move out of scope -> 403 TOKEN_REVOKED_OR_OUT_OF_SCOPE)
+        let scopedFolderId = '';
+        let otherFolderId = '';
+        let apiTokFileId = '';
+        const apiTokPdf = buildMinimalPdf('API Token Gateway Delivery');
+        const apiTokPdfSha = sha256Hex(apiTokPdf);
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          const sf = await createFolder(tx, {
+            tenantId: tenantA,
+            actorId: ownerA,
+            name: `ApiTokScoped-${crypto.randomUUID().slice(0, 6)}`,
+            parentId: null,
+            idempotencyKey: `apitok-sf-${crypto.randomUUID()}`,
+          });
+          scopedFolderId = sf.folderId;
+          const of = await createFolder(tx, {
+            tenantId: tenantA,
+            actorId: ownerA,
+            name: `ApiTokOther-${crypto.randomUUID().slice(0, 6)}`,
+            parentId: null,
+            idempotencyKey: `apitok-of-${crypto.randomUUID()}`,
+          });
+          otherFolderId = of.folderId;
+          apiTokFileId = crypto.randomUUID();
+          const objKey = `${tenantA}/${apiTokFileId}/v1.pdf`;
+          const fullObjPath = path.join(objectDir, objKey);
+          fs.mkdirSync(path.dirname(fullObjPath), { recursive: true });
+          fs.writeFileSync(fullObjPath, apiTokPdf);
+          await tx
+            .insertInto('files')
+            .values({
+              id: apiTokFileId,
+              tenant_id: tenantA,
+              folder_id: scopedFolderId,
+              name: 'api-token-delivery.pdf',
+              extension: 'pdf',
+              mime_type: 'application/pdf',
+              size_bytes: String(apiTokPdf.byteLength),
+              classification: 'internal',
+              upload_state: 'active',
+              version: '1',
+              created_by: ownerA,
+              updated_by: ownerA,
+            })
+            .execute();
+          await tx
+            .insertInto('file_objects')
+            .values({
+              tenant_id: tenantA,
+              file_id: apiTokFileId,
+              file_version: '1',
+              object_key: objKey,
+              content_sha256: apiTokPdfSha,
+              size_bytes: String(apiTokPdf.byteLength),
+              created_by: ownerA,
+            })
+            .execute();
+        });
+
+        const mintTokRes = await fetch(`${cpBaseUrl}/v1/oltp/api-tokens`, {
+          method: 'POST',
+          headers: headersFor(tenantA, ownerA),
+          body: JSON.stringify({
+            name: 'Live Gateway Delivery Token',
+            scopes: ['files:content:read'],
+            folderIds: [scopedFolderId],
+            includeSubfolders: false,
+            expiresInDays: 7,
+          }),
+        });
+        expect(mintTokRes.status).toBe(201);
+        const mintTokJson = (await mintTokRes.json()) as { token: string };
+
+        const apiTicketRes = await fetch(
+          `${cpBaseUrl}/v1/oltp/files/${apiTokFileId}/delivery-ticket`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${mintTokJson.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ intent: 'download' }),
+          }
+        );
+        expect(apiTicketRes.status).toBe(201);
+        const apiTicket = (await apiTicketRes.json()) as {
+          ticket: string;
+          gatewayUrl: string;
+        };
+
+        const apiGwOk = await fetch(apiTicket.gatewayUrl, {
+          headers: { Authorization: `Bearer ${apiTicket.ticket}` },
+        });
+        expect(apiGwOk.status).toBe(200);
+        const apiGwBytes = Buffer.from(await apiGwOk.arrayBuffer());
+        expect(sha256Hex(apiGwBytes)).toBe(apiTokPdfSha);
+
+        // Move file out of scopedFolderId -> permission_epoch is unchanged, yet live Rust Gateway reauthz MUST refuse via apiTokenId
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .updateTable('files')
+            .set({ folder_id: otherFolderId })
+            .where('tenant_id', '=', tenantA)
+            .where('id', '=', apiTokFileId)
+            .execute();
+        });
+        const apiGwMoved = await fetch(apiTicket.gatewayUrl, {
+          headers: { Authorization: `Bearer ${apiTicket.ticket}` },
+        });
+        expect(apiGwMoved.status).toBe(403);
+        expect(await apiGwMoved.text()).toContain('TOKEN_REVOKED_OR_OUT_OF_SCOPE');
+
         // 9. AC-19: Shut down Control Plane -> Rust Gateway fails closed with 503 REAUTHZ_UNAVAILABLE
         await new Promise<void>((resolve) => cpServer.close(() => resolve()));
         const cpDownResp = await fetch(tPerm.gatewayUrl, {
