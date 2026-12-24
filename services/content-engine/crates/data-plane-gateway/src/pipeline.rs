@@ -135,6 +135,7 @@ pub async fn deliver_authorized_object(
         intent: ticket.intent,
         share_grant_id: ticket.share_grant_id.clone(),
         api_token_id: ticket.api_token_id.clone(),
+        pinned_version_id: ticket.pinned_version_id.clone(),
         correlation_id: params.correlation_id.clone(),
     };
 
@@ -160,6 +161,7 @@ pub async fn deliver_authorized_object(
         || decision.tenant_id != ticket.tenant_id
         || decision.file_id != ticket.file_id
         || decision.file_version != ticket.file_version
+        || decision.pinned_version_id != ticket.pinned_version_id
     {
         return Err(DeliveryError::simple(
             403,

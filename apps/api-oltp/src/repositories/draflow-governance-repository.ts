@@ -1018,7 +1018,7 @@ export async function carryForwardFileObjectMappingInTx(
 ): Promise<void> {
   const prevObj = await tx
     .selectFrom('file_objects')
-    .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes'])
+    .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes', 'mime_type'])
     .where('tenant_id', '=', tenantId)
     .where('file_id', '=', fileId)
     .where('file_version', '=', previousVersion)
@@ -1026,12 +1026,15 @@ export async function carryForwardFileObjectMappingInTx(
   if (!prevObj) {
     return;
   }
-  await tx
+  const nextVersionId = crypto.randomUUID();
+  const inserted = await tx
     .insertInto('file_objects')
     .values({
       tenant_id: tenantId,
       file_id: fileId,
       file_version: nextVersion,
+      version_id: nextVersionId,
+      mime_type: prevObj.mime_type,
       object_key: prevObj.object_key,
       content_sha256: prevObj.content_sha256,
       blob_sha256: prevObj.blob_sha256,
@@ -1039,7 +1042,28 @@ export async function carryForwardFileObjectMappingInTx(
       created_by: actorId,
     })
     .onConflict((oc) => oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing())
-    .execute();
+    .returning('version_id')
+    .executeTakeFirst();
+  const resolvedVersionId =
+    inserted?.version_id ??
+    (
+      await tx
+        .selectFrom('file_objects')
+        .select('version_id')
+        .where('tenant_id', '=', tenantId)
+        .where('file_id', '=', fileId)
+        .where('file_version', '=', nextVersion)
+        .executeTakeFirst()
+    )?.version_id;
+  if (resolvedVersionId) {
+    await tx
+      .updateTable('files')
+      .set({ current_version_id: resolvedVersionId })
+      .where('tenant_id', '=', tenantId)
+      .where('id', '=', fileId)
+      .where('version', '=', nextVersion)
+      .execute();
+  }
 }
 
 async function executeHostBusinessCommitInTx(

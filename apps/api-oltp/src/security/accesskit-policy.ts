@@ -226,6 +226,76 @@ export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
         },
       ],
     },
+    {
+      type: 'upload_operation',
+      attributes: [
+        { name: 'ownerId', type: 'string' },
+        { name: 'status', type: 'string' },
+      ],
+      fields: [
+        { name: 'id', type: 'string' },
+        { name: 'operationId', type: 'string' },
+        { name: 'actorId', type: 'string' },
+        { name: 'folderId', type: 'string' },
+        { name: 'fileName', type: 'string' },
+        { name: 'mimeType', type: 'string' },
+        { name: 'sizeBytes', type: 'string' },
+        { name: 'conflictPolicy', type: 'string' },
+        { name: 'expectedBaseVersionId', type: 'string' },
+        { name: 'expectedSha256', type: 'string' },
+        { name: 'sessionId', type: 'string' },
+        { name: 'status', type: 'string' },
+        { name: 'retryable', type: 'boolean' },
+        { name: 'failureCode', type: 'string' },
+        { name: 'fileId', type: 'string' },
+        { name: 'versionId', type: 'string' },
+        { name: 'versionNum', type: 'string' },
+        { name: 'sha256', type: 'string' },
+        { name: 'committedSizeBytes', type: 'string' },
+        { name: 'classification', type: 'string' },
+        { name: 'completedAt', type: 'string' },
+        { name: 'expiresAt', type: 'string' },
+        { name: 'retentionUntil', type: 'string' },
+        { name: 'createdAt', type: 'string' },
+        { name: 'updatedAt', type: 'string' },
+        { name: 'signedUrl', type: 'string' },
+        { name: 'objectKey', type: 'string' },
+      ],
+      hardProhibitedFields: ['signedUrl', 'objectKey'],
+      actions: [
+        {
+          id: 'upload_operation_read',
+          direction: 'read',
+          fields: [
+            'id',
+            'operationId',
+            'actorId',
+            'folderId',
+            'fileName',
+            'mimeType',
+            'sizeBytes',
+            'conflictPolicy',
+            'expectedBaseVersionId',
+            'expectedSha256',
+            'sessionId',
+            'status',
+            'retryable',
+            'failureCode',
+            'fileId',
+            'versionId',
+            'versionNum',
+            'sha256',
+            'committedSizeBytes',
+            'classification',
+            'completedAt',
+            'expiresAt',
+            'retentionUntil',
+            'createdAt',
+            'updatedAt',
+          ],
+        },
+      ],
+    },
   ],
 };
 
@@ -250,6 +320,7 @@ export interface TenantAccessKitBundle {
   readonly dlpRuleReadProtection: CompiledProtection;
   readonly fileGovernanceReadProtection: CompiledProtection;
   readonly apiTokenReadProtection: CompiledProtection;
+  readonly uploadOperationReadProtection: CompiledProtection;
 }
 
 const compiledBundleCache = new Map<string, TenantAccessKitBundle>();
@@ -582,6 +653,41 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         conditions: [{ field: 'ownerId', op: 'eqPrincipalId' }],
         fields: ['revokedAt'],
       },
+      {
+        id: 'grant_owner_upload_operation_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member', 'guest'],
+        action: 'upload_operation_read',
+        subjectType: 'upload_operation',
+        conditions: [{ field: 'ownerId', op: 'eqPrincipalId' }],
+        fields: [
+          'id',
+          'operationId',
+          'actorId',
+          'folderId',
+          'fileName',
+          'mimeType',
+          'sizeBytes',
+          'conflictPolicy',
+          'expectedBaseVersionId',
+          'expectedSha256',
+          'sessionId',
+          'status',
+          'retryable',
+          'failureCode',
+          'fileId',
+          'versionId',
+          'versionNum',
+          'sha256',
+          'committedSizeBytes',
+          'classification',
+          'completedAt',
+          'expiresAt',
+          'retentionUntil',
+          'createdAt',
+          'updatedAt',
+        ],
+      },
     ],
   };
 }
@@ -685,6 +791,23 @@ export function compileTenantAccessKitBundle(
     );
   }
 
+  const uploadOperationReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-upload-operation-read-v1',
+      revision: 1,
+      resourceType: 'upload_operation',
+      action: 'upload_operation_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (uploadOperationReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `upload_operation protection compile failed: ${uploadOperationReadProtectionRes.detail}`
+    );
+  }
+
   const bundle: TenantAccessKitBundle = Object.freeze({
     tenantId,
     policy,
@@ -695,6 +818,7 @@ export function compileTenantAccessKitBundle(
     dlpRuleReadProtection: dlpRuleReadProtectionRes.protection,
     fileGovernanceReadProtection: fileGovernanceReadProtectionRes.protection,
     apiTokenReadProtection: apiTokenReadProtectionRes.protection,
+    uploadOperationReadProtection: uploadOperationReadProtectionRes.protection,
   });
 
   if (!options?.bypassCache) {

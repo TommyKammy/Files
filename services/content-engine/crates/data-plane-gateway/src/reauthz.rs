@@ -28,6 +28,8 @@ pub struct ReauthzRequest {
     pub share_grant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_version_id: Option<String>,
     pub correlation_id: String,
 }
 
@@ -38,6 +40,8 @@ pub struct ReauthzDecision {
     pub tenant_id: String,
     pub file_id: String,
     pub file_version: String,
+    #[serde(default)]
+    pub pinned_version_id: Option<String>,
     pub file_name: String,
     pub mime_type: String,
     pub classification: ClassificationLabel,

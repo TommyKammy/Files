@@ -163,6 +163,30 @@ export const API_TOKEN_ROUTE_SCOPE_MATRIX: readonly ApiTokenRouteRule[] = [
   },
   {
     method: 'GET',
+    routeTemplate: '/api/files/:fileId/versions/:versionId/content-url',
+    pattern: /^\/api\/files\/[^/]+\/versions\/[^/]+\/content-url$/,
+    anyOf: ['files:content:read'],
+  },
+  {
+    method: 'GET',
+    routeTemplate: '/api/files/:fileId/versions/:versionId/content',
+    pattern: /^\/api\/files\/[^/]+\/versions\/[^/]+\/content$/,
+    anyOf: ['files:content:read'],
+  },
+  {
+    method: 'GET',
+    routeTemplate: '/api/upload-operations/:operationId',
+    pattern: /^\/api\/upload-operations\/[^/]+$/,
+    anyOf: ['files:create', 'files:version:create'],
+  },
+  {
+    method: 'GET',
+    routeTemplate: '/v1/oltp/upload-operations/:operationId',
+    pattern: /^\/v1\/oltp\/upload-operations\/[^/]+$/,
+    anyOf: ['files:create', 'files:version:create'],
+  },
+  {
+    method: 'GET',
     routeTemplate: '/v1/oltp/sync/files/:fileId/chunks',
     pattern: /^\/v1\/oltp\/sync\/files\/[^/]+\/chunks$/,
     anyOf: ['files:content:read'],

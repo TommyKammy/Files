@@ -62,6 +62,7 @@ export interface ApiTokenDto {
 }
 
 export interface FileVersionListItemDto {
+  versionId: string;
   versionNum: number;
   sizeBytes: number;
   contentSha256: string;
@@ -1120,12 +1121,13 @@ export async function listFileVersions(
 ): Promise<{
   fileId: string;
   currentVersion: number;
+  currentVersionId: string | null;
   versions: FileVersionListItemDto[];
 }> {
   return withTenantTransaction(db, user.tenantId, async (tx) => {
     const fileRow = await tx
       .selectFrom('files')
-      .select(['id', 'folder_id', 'version', 'deleted_at', 'upload_state'])
+      .select(['id', 'folder_id', 'version', 'current_version_id', 'deleted_at', 'upload_state'])
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', fileId)
       .executeTakeFirst();
@@ -1140,6 +1142,7 @@ export async function listFileVersions(
         userId: user.id,
         requiredScope: 'files:versions:read',
         folderId: fileRow.folder_id,
+        lockMode: 'share',
       });
       if (!liveToken.ok) {
         if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
@@ -1159,16 +1162,19 @@ export async function listFileVersions(
 
     const rows = await tx
       .selectFrom('file_objects')
-      .select(['file_version', 'size_bytes', 'content_sha256', 'created_by', 'created_at'])
+      .select(['version_id', 'file_version', 'size_bytes', 'content_sha256', 'created_by', 'created_at'])
       .where('tenant_id', '=', user.tenantId)
       .where('file_id', '=', fileId)
       .orderBy('file_version', 'desc')
       .execute();
 
+    const currentObj = rows.find((r) => String(r.file_version) === String(fileRow.version));
     return {
       fileId: fileRow.id,
       currentVersion: Number(fileRow.version),
+      currentVersionId: currentObj?.version_id ?? fileRow.current_version_id ?? null,
       versions: rows.map((row) => ({
+        versionId: row.version_id,
         versionNum: Number(row.file_version),
         sizeBytes: Number(row.size_bytes),
         contentSha256: row.content_sha256,
