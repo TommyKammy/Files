@@ -20,6 +20,7 @@ export interface DeliveryTicketPayload {
   authzEpoch: string;
   intent: DeliveryIntent;
   shareGrantId?: string | null;
+  apiTokenId?: string | null;
   exp: number;
 }
 
@@ -78,6 +79,9 @@ export function signDeliveryTicket(payload: DeliveryTicketPayload, secret: strin
     intent: payload.intent,
     ...(payload.shareGrantId
       ? { shareGrantId: assertNonEmptyField(payload.shareGrantId, 128, 'shareGrantId') }
+      : {}),
+    ...(payload.apiTokenId
+      ? { apiTokenId: assertNonEmptyField(payload.apiTokenId, 128, 'apiTokenId') }
       : {}),
     exp: payload.exp,
   };
@@ -144,6 +148,9 @@ export function verifyDeliveryTicket(
     assertNonEmptyField(parsed.authzEpoch, 128, 'authzEpoch');
     if (parsed.shareGrantId !== undefined && parsed.shareGrantId !== null) {
       assertNonEmptyField(parsed.shareGrantId, 128, 'shareGrantId');
+    }
+    if (parsed.apiTokenId !== undefined && parsed.apiTokenId !== null) {
+      assertNonEmptyField(parsed.apiTokenId, 128, 'apiTokenId');
     }
   } catch {
     return { ok: false, code: 'INVALID_TICKET' };

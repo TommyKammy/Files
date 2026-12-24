@@ -113,6 +113,7 @@ async function ensureActiveUserInTx(
     role: row.role,
     userType: row.user_type,
     status: row.status,
+    ...(user.apiToken ? { apiToken: user.apiToken } : {}),
   };
 }
 

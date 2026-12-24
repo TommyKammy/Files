@@ -36,6 +36,8 @@ pub struct DeliveryTicketPayload {
     pub intent: DeliveryIntent,
     #[serde(default)]
     pub share_grant_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_token_id: Option<String>,
     pub exp: u64,
 }
 
@@ -113,6 +115,9 @@ pub fn validate_ticket_payload(payload: &DeliveryTicketPayload) -> Result<(), Ti
     validate_non_empty_safe(&payload.authz_epoch, 128, "authzEpoch")?;
     if let Some(ref grant_id) = payload.share_grant_id {
         validate_non_empty_safe(grant_id, 128, "shareGrantId")?;
+    }
+    if let Some(ref token_id) = payload.api_token_id {
+        validate_non_empty_safe(token_id, 128, "apiTokenId")?;
     }
     if payload.exp == 0 {
         return Err(TicketError::InvalidPayload("exp"));
@@ -195,6 +200,7 @@ mod tests {
             authz_epoch: "7:2".to_string(),
             intent: DeliveryIntent::Preview,
             share_grant_id: None,
+            api_token_id: None,
             exp,
         }
     }
@@ -255,6 +261,30 @@ mod tests {
         assert_eq!(
             hex,
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
+    fn round_trips_api_token_id_and_rejects_invalid_values() {
+        let secret = b"0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut payload = sample_payload(1_800_000_060);
+        payload.api_token_id = Some("tok-123".to_string());
+        let token = sign_ticket(&payload, secret).expect("sign with apiTokenId");
+        let decoded = verify_ticket(&token, secret, 1_800_000_010).expect("verify with apiTokenId");
+        assert_eq!(decoded.api_token_id.as_deref(), Some("tok-123"));
+
+        let mut empty = sample_payload(1_800_000_060);
+        empty.api_token_id = Some("   ".to_string());
+        assert_eq!(
+            sign_ticket(&empty, secret),
+            Err(TicketError::InvalidPayload("apiTokenId"))
+        );
+
+        let mut ctrl = sample_payload(1_800_000_060);
+        ctrl.api_token_id = Some("tok\n123".to_string());
+        assert_eq!(
+            sign_ticket(&ctrl, secret),
+            Err(TicketError::InvalidPayload("apiTokenId"))
         );
     }
 }

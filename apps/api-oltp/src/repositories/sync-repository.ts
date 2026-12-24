@@ -11,6 +11,7 @@ import {
   type OutboxCapacityPolicy,
 } from '../outbox/outbox-service.js';
 import {
+  isFolderInTokenScopeInTx,
   resolveAuthzEpoch,
   resolveTargetAccess,
   type OltpAuthUser,
@@ -32,6 +33,7 @@ import {
 } from './sync-content-inspector.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 import { registerOrReuseCasBlobInTx } from './cas-repository.js';
+import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 
 const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
   'application/pdf',
@@ -205,6 +207,7 @@ async function ensureActiveUser(
     role: row.role,
     userType: row.user_type,
     status: row.status,
+    ...(user.apiToken ? { apiToken: user.apiToken } : {}),
   };
 }
 
@@ -934,7 +937,19 @@ export async function initSyncUpload(
   if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
   }
-  if (
+  if (user.apiToken) {
+    if (
+      rootAccess.accessMode !== 'full' ||
+      (!can(rootAccess.capabilities, 'item.upload_new') &&
+        !can(rootAccess.capabilities, 'item.upload_version'))
+    ) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Forbidden: item.upload_new or item.upload_version capability required on sync root'
+      );
+    }
+  } else if (
     rootAccess.accessMode !== 'full' ||
     !can(rootAccess.capabilities, 'folder.list') ||
     !can(rootAccess.capabilities, 'item.download')
@@ -946,6 +961,13 @@ export async function initSyncUpload(
     );
   }
   const parsedPath = validateSyncRelativePath(input.relativePath);
+  if (user.apiToken && !user.apiToken.includeSubfolders && parsedPath.dirSegments.length > 0) {
+    throw new OltpDomainError(
+      'TOKEN_FOLDER_OUT_OF_SCOPE',
+      403,
+      'API token does not allow subfolder access'
+    );
+  }
   const expectedSha256 = input.expectedSha256.trim().toLowerCase();
   if (!SHA256_LOWER_RE.test(expectedSha256)) {
     throw new OltpDomainError('INVALID_SHA256', 400, 'expectedSha256 must be 64 lowercase hex chars');
@@ -1020,20 +1042,39 @@ export async function initSyncUpload(
       .where('deleted_at', 'is', null)
       .executeTakeFirst();
     if (existingSub) {
+      if (user.apiToken) {
+        const subAllowed = await isFolderInTokenScopeInTx(
+          tx,
+          user.tenantId,
+          existingSub.id,
+          user.apiToken
+        );
+        if (!subAllowed) {
+          throw new OltpDomainError(
+            'TOKEN_FOLDER_OUT_OF_SCOPE',
+            403,
+            'Target subfolder is outside API token scope or deleted'
+          );
+        }
+      }
       if (existingSub.name !== seg) {
         const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+        const requireDownload = !user.apiToken;
         if (
           !parentAccess ||
           !parentAccess.exists ||
           parentAccess.deletedAt !== null ||
           parentAccess.accessMode !== 'full' ||
-          !can(parentAccess.capabilities, 'item.upload_new') ||
-          !can(parentAccess.capabilities, 'item.download')
+          (!can(parentAccess.capabilities, 'item.upload_new') &&
+            !(user.apiToken && can(parentAccess.capabilities, 'item.upload_version'))) ||
+          (requireDownload && !can(parentAccess.capabilities, 'item.download'))
         ) {
           throw new OltpDomainError(
             'FORBIDDEN',
             403,
-            'Forbidden: item.upload_new and item.download capabilities required for sync'
+            requireDownload
+              ? 'Forbidden: item.upload_new and item.download capabilities required for sync'
+              : 'Forbidden: upload capability required for sync'
           );
         }
         throw new OltpDomainError(
@@ -1045,18 +1086,21 @@ export async function initSyncUpload(
       targetFolderId = existingSub.id;
     } else {
       const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+      const requireDownload = !user.apiToken;
       if (
         !parentAccess ||
         !parentAccess.exists ||
         parentAccess.deletedAt !== null ||
         parentAccess.accessMode !== 'full' ||
         !can(parentAccess.capabilities, 'folder.create') ||
-        !can(parentAccess.capabilities, 'item.download')
+        (requireDownload && !can(parentAccess.capabilities, 'item.download'))
       ) {
         throw new OltpDomainError(
           'FORBIDDEN',
           403,
-          'Forbidden: folder.create and item.download capabilities required to create subfolder'
+          requireDownload
+            ? 'Forbidden: folder.create and item.download capabilities required to create subfolder'
+            : 'Forbidden: folder.create capability required to create subfolder'
         );
       }
       const created = await createFolder(
@@ -1092,20 +1136,36 @@ export async function initSyncUpload(
       ? matchingFiles.find((f) => f.id === expectedFileId)
       : undefined) ?? matchingFiles[0];
 
-  const targetAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
   const requiredInitFolderCap = existingFile ? 'item.upload_version' : 'item.upload_new';
+  if (user.apiToken) {
+    const requiredScope = existingFile ? 'files:version:create' : 'files:create';
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: user.tenantId,
+      tokenId: user.apiToken.id,
+      userId: user.id,
+      requiredScope,
+      folderId: targetFolderId,
+    });
+    if (!liveToken.ok) {
+      throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+    }
+  }
+  const targetAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+  const requireDownloadOnInit = !user.apiToken;
   if (
     !targetAccess ||
     !targetAccess.exists ||
     targetAccess.deletedAt !== null ||
     targetAccess.accessMode !== 'full' ||
     !can(targetAccess.capabilities, requiredInitFolderCap) ||
-    !can(targetAccess.capabilities, 'item.download')
+    (requireDownloadOnInit && !can(targetAccess.capabilities, 'item.download'))
   ) {
     throw new OltpDomainError(
       'FORBIDDEN',
       403,
-      `Forbidden: ${requiredInitFolderCap} and item.download capabilities required for sync`
+      requireDownloadOnInit
+        ? `Forbidden: ${requiredInitFolderCap} and item.download capabilities required for sync`
+        : `Forbidden: ${requiredInitFolderCap} capability required for sync`
     );
   }
 
@@ -1273,6 +1333,19 @@ export async function uploadSyncChunk(
   // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
   await lockTenantFolderHierarchy(tx, user.tenantId);
 
+  if (user.apiToken) {
+    const requiredScope = session.file_id ? 'files:version:create' : 'files:create';
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: user.tenantId,
+      tokenId: user.apiToken.id,
+      userId: user.id,
+      requiredScope,
+      folderId: session.folder_id,
+    });
+    if (!liveToken.ok) {
+      throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+    }
+  }
   const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   if (liveEpoch !== session.authz_epoch) {
     throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
@@ -1280,15 +1353,22 @@ export async function uploadSyncChunk(
 
   const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
   const requiredFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
+  const requireDownloadOnChunk = !user.apiToken;
   if (
     !folderAccess ||
     !folderAccess.exists ||
     folderAccess.deletedAt !== null ||
     folderAccess.accessMode !== 'full' ||
     !can(folderAccess.capabilities, requiredFolderCap) ||
-    !can(folderAccess.capabilities, 'item.download')
+    (requireDownloadOnChunk && !can(folderAccess.capabilities, 'item.download'))
   ) {
-    throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredFolderCap} and item.download capabilities revoked`);
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      requireDownloadOnChunk
+        ? `Forbidden: ${requiredFolderCap} and item.download capabilities revoked`
+        : `Forbidden: ${requiredFolderCap} capability revoked`
+    );
   }
   if (session.file_id) {
     if (await isFileQuarantinedInTx(tx, user.tenantId, session.file_id)) {
@@ -1422,6 +1502,19 @@ export async function commitSyncUpload(
   // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
   await lockTenantFolderHierarchy(tx, user.tenantId);
 
+  if (user.apiToken) {
+    const requiredScope = session.file_id ? 'files:version:create' : 'files:create';
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: user.tenantId,
+      tokenId: user.apiToken.id,
+      userId: user.id,
+      requiredScope,
+      folderId: session.folder_id,
+    });
+    if (!liveToken.ok) {
+      throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+    }
+  }
   const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   if (liveEpoch !== session.authz_epoch) {
     throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
@@ -1441,7 +1534,7 @@ export async function commitSyncUpload(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
   }
   const requiredCommitFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
-  const requireDownload = input.requireDownloadCapability !== false;
+  const requireDownload = input.requireDownloadCapability !== false && !user.apiToken;
   if (
     folderAccess.accessMode !== 'full' ||
     !can(folderAccess.capabilities, requiredCommitFolderCap) ||
@@ -1845,9 +1938,11 @@ export async function downloadSyncChunk(
     !access.exists ||
     access.deletedAt !== null ||
     access.uploadState !== 'active' ||
-    access.accessMode !== 'full' ||
-    !can(access.capabilities, 'item.download')
+    access.accessMode !== 'full'
   ) {
+    throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+  }
+  if (!can(access.capabilities, 'item.download')) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.download capability required');
   }
   if (await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id)) {

@@ -7,6 +7,7 @@ const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
   /(?:^|\s)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/i,
   /(?:^|[\s;,&])token\s*=\s*[^\s;,&]{4,}/i,
   /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
+  /\bfls_[A-Za-z0-9_-]{16,}\b/,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
   /\b(?:SELECT\s+.+?\s+FROM|INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM)\b/i,
   /(?<!\d)(?:\d[ -]?){12,}(?!\d)/,
@@ -56,6 +57,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/files/upload-put/:sessionId',
   '/api/files/upload-complete',
   '/api/files/:fileId',
+  '/api/files/:fileId/versions',
   '/api/files/:fileId/content-url',
   '/api/files/:fileId/content',
   '/api/items/:itemType/:itemId/timeline',
@@ -88,7 +90,13 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/admin/scim-tokens',
   '/api/admin/scim-tokens/:tokenId/rotate',
   '/api/admin/scim-tokens/:tokenId/revoke',
+  '/api/api-tokens',
+  '/api/api-tokens/:tokenId',
+  '/api/api-tokens/:tokenId/rotate',
   '/v1/oltp/auth/me',
+  '/v1/oltp/api-tokens',
+  '/v1/oltp/api-tokens/:tokenId',
+  '/v1/oltp/api-tokens/:tokenId/rotate',
   '/v1/oltp/admin/scim-tokens',
   '/v1/oltp/admin/scim-tokens/:tokenId',
   '/v1/oltp/admin/scim-tokens/:tokenId/rotate',
@@ -103,6 +111,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files',
   '/v1/oltp/files/search',
   '/v1/oltp/files/:fileId/governance',
+  '/v1/oltp/files/:fileId/versions',
   '/v1/oltp/files/:fileId/purge',
   '/v1/oltp/files/:fileId/delivery-ticket',
   '/v1/oltp/storage/stats',
@@ -237,6 +246,13 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/v1\/oltp\/admin\/scim-tokens\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/admin/scim-tokens/:tokenId';
   }
+  if (pathOnly === '/v1/oltp/api-tokens') return '/v1/oltp/api-tokens';
+  if (/^\/v1\/oltp\/api-tokens\/[^/]+\/rotate$/.test(pathOnly)) {
+    return '/v1/oltp/api-tokens/:tokenId/rotate';
+  }
+  if (/^\/v1\/oltp\/api-tokens\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/api-tokens/:tokenId';
+  }
   if (pathOnly === '/scim/v2/ServiceProviderConfig') return '/scim/v2/ServiceProviderConfig';
   if (pathOnly === '/scim/v2/Users') return '/scim/v2/Users';
   if (/^\/scim\/v2\/Users\/[^/]+$/.test(pathOnly)) return '/scim/v2/Users/:id';
@@ -251,6 +267,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (pathOnly === '/v1/oltp/files/search') return '/v1/oltp/files/search';
   if (/^\/v1\/oltp\/files\/[^/]+\/governance$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/governance';
+  }
+  if (/^\/v1\/oltp\/files\/[^/]+\/versions$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/versions';
   }
   if (/^\/v1\/oltp\/files\/[^/]+\/purge$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/purge';
@@ -382,6 +401,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/api\/files\/[^/]+\/content-url$/.test(pathOnly)) {
     return '/api/files/:fileId/content-url';
   }
+  if (/^\/api\/files\/[^/]+\/versions$/.test(pathOnly)) {
+    return '/api/files/:fileId/versions';
+  }
   if (/^\/api\/files\/[^/]+\/content$/.test(pathOnly)) {
     return '/api/files/:fileId/content';
   }
@@ -453,6 +475,13 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/api\/admin\/scim-tokens\/[^/]+\/revoke$/.test(pathOnly)) {
     return '/api/admin/scim-tokens/:tokenId/revoke';
+  }
+  if (pathOnly === '/api/api-tokens') return '/api/api-tokens';
+  if (/^\/api\/api-tokens\/[^/]+\/rotate$/.test(pathOnly)) {
+    return '/api/api-tokens/:tokenId/rotate';
+  }
+  if (/^\/api\/api-tokens\/[^/]+$/.test(pathOnly)) {
+    return '/api/api-tokens/:tokenId';
   }
   if (pathOnly === '/v1/oltp/sync/bootstrap') {
     return '/v1/oltp/sync/bootstrap';

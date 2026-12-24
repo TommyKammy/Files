@@ -281,6 +281,7 @@ export async function purgeTrashedFileInTx(
     role: userRow.role,
     userType: userRow.user_type,
     status: userRow.status,
+    ...(caller.apiToken ? { apiToken: caller.apiToken } : {}),
   };
 
   await lockTenantFolderHierarchy(tx, user.tenantId);

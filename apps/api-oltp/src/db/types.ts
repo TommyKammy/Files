@@ -655,6 +655,25 @@ export interface ScimTokensTable {
   created_at: Generated<Date>;
 }
 
+export interface ApiTokensTable {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  name: string;
+  purpose: Generated<string>;
+  token_prefix: string;
+  token_hash: string;
+  scopes: string[];
+  folder_ids: string[];
+  include_subfolders: Generated<boolean>;
+  expires_at: Date;
+  last_used_at: Date | null;
+  revoked_at: Date | null;
+  revoked_by: string | null;
+  rotated_from_id: string | null;
+  created_at: Generated<Date>;
+}
+
 export interface TenantStorageStatsTable {
   tenant_id: string;
   classification: ClassificationLabel;
@@ -673,6 +692,7 @@ export interface OltpDatabase {
   group_members: GroupMembersTable;
   sessions: SessionsTable;
   scim_tokens: ScimTokensTable;
+  api_tokens: ApiTokensTable;
   folders: FoldersTable;
   folder_closures: FolderClosuresTable;
   files: FilesTable;

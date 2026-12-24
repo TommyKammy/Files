@@ -20,6 +20,7 @@ import {
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
+import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 import { OltpDomainError } from './folder-repository.js';
 
 export type GatewayInspectionProfile = 'not-required' | 'advisory' | 'required';
@@ -206,7 +207,10 @@ export async function issueDeliveryTicket(
   const quarantined = await isFileQuarantinedInTx(tx, user.tenantId, input.fileId);
   if (
     quarantined &&
-    (input.intent === 'download' || input.shareGrantId || !isTenantAdmin(user))
+    (input.intent === 'download' ||
+      input.shareGrantId ||
+      Boolean(user.apiToken) ||
+      !isTenantAdmin(user))
   ) {
     const scopeSnapshot = scopeForFile(user.tenantId, input.fileId, user.id, access.classification);
     await recordAuditLog(tx, {
@@ -266,12 +270,30 @@ export async function issueDeliveryTicket(
 
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'version', 'classification', 'deleted_at', 'upload_state'])
+    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', input.fileId)
     .executeTakeFirst();
   if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+  }
+
+  if (user.apiToken) {
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: user.tenantId,
+      tokenId: user.apiToken.id,
+      userId: user.id,
+      requiredScope: 'files:content:read',
+      folderId: fileRow.folder_id,
+    });
+    if (!liveToken.ok) {
+      return {
+        denied: true,
+        status: liveToken.status === 401 ? 403 : (liveToken.status as 403 | 404),
+        code: liveToken.code,
+        message: liveToken.message,
+      };
+    }
   }
 
   const fileVersion = String(fileRow.version);
@@ -310,6 +332,7 @@ export async function issueDeliveryTicket(
       authzEpoch,
       intent: input.intent,
       ...(input.shareGrantId ? { shareGrantId: input.shareGrantId } : {}),
+      ...(user.apiToken ? { apiTokenId: user.apiToken.id } : {}),
       exp: expUnixSecs,
     },
     input.ticketSecret
@@ -381,6 +404,7 @@ export async function reauthorizeDelivery(
     authzEpoch: string;
     intent: DeliveryIntent;
     shareGrantId?: string | null;
+    apiTokenId?: string | null;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
@@ -448,6 +472,7 @@ export async function reauthorizeDelivery(
     .selectFrom('files')
     .select([
       'id',
+      'folder_id',
       'name',
       'mime_type',
       'classification',
@@ -462,6 +487,27 @@ export async function reauthorizeDelivery(
     return deny(404, 'FILE_NOT_FOUND', 'File not found or deleted', user.email);
   }
 
+  let effectiveUser: OltpAuthUser = user;
+  if (input.apiTokenId) {
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: input.tenantId,
+      tokenId: input.apiTokenId,
+      userId: user.id,
+      requiredScope: 'files:content:read',
+      folderId: fileRow.folder_id,
+    });
+    if (!liveToken.ok) {
+      return deny(
+        403,
+        'TOKEN_REVOKED_OR_OUT_OF_SCOPE',
+        liveToken.message,
+        user.email,
+        fileRow.classification
+      );
+    }
+    effectiveUser = { ...user, apiToken: liveToken.token };
+  }
+
   if (String(fileRow.version) !== String(input.fileVersion)) {
     return deny(
       409,
@@ -472,7 +518,7 @@ export async function reauthorizeDelivery(
     );
   }
 
-  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  const access = await resolveTargetAccess(tx, effectiveUser, 'file', input.fileId);
   const requiredCap = input.intent === 'download' ? 'item.download' : 'item.preview';
   if (
     !access ||
@@ -494,7 +540,10 @@ export async function reauthorizeDelivery(
   const quarantined = await isFileQuarantinedInTx(tx, input.tenantId, input.fileId);
   if (
     quarantined &&
-    (input.intent === 'download' || input.shareGrantId || !isTenantAdmin(user))
+    (input.intent === 'download' ||
+      input.shareGrantId ||
+      Boolean(input.apiTokenId) ||
+      !isTenantAdmin(user))
   ) {
     return deny(
       403,

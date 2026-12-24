@@ -28,6 +28,26 @@ import {
   type OidcConfig,
 } from './domain/oidc.js';
 import {
+  extractApiTokenFromAuthHeader,
+  isApiTokenBearerAttempt,
+  resolveApiTokenRouteRequirement,
+  tokenHasAnyScope,
+  tokenHasScope,
+} from './domain/api-tokens.js';
+import {
+  authenticateApiToken,
+  createApiToken,
+  getApiToken,
+  listApiTokens,
+  listFileVersions,
+  recordApiTokenAccessDenied,
+  revokeApiToken,
+  rotateApiToken,
+  verifyApiTokenLiveInTx,
+} from './repositories/api-token-repository.js';
+import { AuditCapacityExceededError } from './observability/audit-types.js';
+import { normalizeHttpRoute } from './observability/telemetry-sanitizer.js';
+import {
   enqueueOutboxEvent,
   recordAuditLog,
   type AuditScopeSnapshot,
@@ -1000,6 +1020,80 @@ export function registerWebBffRoutes(
     { ok: true; session: WebSessionContext } | { ok: false; response: Response }
   > => {
     c.header('Cache-Control', 'private, no-store');
+    const authHeader = c.req.header('authorization');
+    if (isApiTokenBearerAttempt(authHeader)) {
+      const rawApiToken = extractApiTokenFromAuthHeader(authHeader);
+      if (!rawApiToken) {
+        return {
+          ok: false,
+          response: c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401),
+        };
+      }
+      const apiAuth = await authenticateApiToken(db, rawApiToken);
+      if (!apiAuth.ok) {
+        return {
+          ok: false,
+          response: c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status),
+        };
+      }
+      const reqRule = resolveApiTokenRouteRequirement(c.req.method, c.req.path);
+      if (!reqRule) {
+        await recordApiTokenAccessDenied(db, {
+          user: apiAuth.user,
+          routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
+          reasonCode: 'TOKEN_OPERATION_NOT_ALLOWED',
+          correlationId: c.get('correlationId'),
+          actorIp: getClientIp(c.req),
+        });
+        return {
+          ok: false,
+          response: c.json(
+            {
+              error: 'Operation is not permitted for API tokens',
+              code: 'TOKEN_OPERATION_NOT_ALLOWED',
+            },
+            403
+          ),
+        };
+      }
+      if (!tokenHasAnyScope(apiAuth.user.apiToken!.scopes, reqRule.anyOf)) {
+        await recordApiTokenAccessDenied(db, {
+          user: apiAuth.user,
+          routeTemplate: reqRule.routeTemplate,
+          requiredScope: reqRule.anyOf.join('|'),
+          reasonCode: 'TOKEN_SCOPE_INSUFFICIENT',
+          correlationId: c.get('correlationId'),
+          actorIp: getClientIp(c.req),
+        });
+        return {
+          ok: false,
+          response: c.json(
+            {
+              error: `API token lacks required scope (${reqRule.anyOf.join(' or ')})`,
+              code: 'TOKEN_SCOPE_INSUFFICIENT',
+            },
+            403
+          ),
+        };
+      }
+      return {
+        ok: true,
+        session: {
+          user: apiAuth.user,
+          displayName: apiAuth.user.email,
+          sessionId: `api-token:${apiAuth.user.apiToken!.id}`,
+          ipAddress: getClientIp(c.req),
+        },
+      };
+    }
+
+    if (authHeader && /^Bearer\s+/i.test(authHeader.trim())) {
+      return {
+        ok: false,
+        response: c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401),
+      };
+    }
+
     const csrf = verifyCsrfOrigin({
       method: c.req.method,
       origin: c.req.header('origin'),
@@ -1614,7 +1708,7 @@ export function registerWebBffRoutes(
           folders: list.items.map((f) =>
             toFolderSummary(f, updatedMap.get(f.id) ?? new Date().toISOString())
           ),
-          capabilities: isTenantAdmin(user) ? ['folder.create'] : [],
+          capabilities: !user.apiToken && isTenantAdmin(user) ? ['folder.create'] : [],
           nextCursor: list.nextCursor,
         };
       });
@@ -1765,7 +1859,10 @@ export function registerWebBffRoutes(
               sortBy,
               sortDir,
             });
-          } else if (access.accessMode === 'full') {
+          } else if (
+            access.accessMode === 'full' &&
+            (!user.apiToken || tokenHasScope(user.apiToken.scopes, 'files:metadata:read'))
+          ) {
             // Folder phase finished; fill remaining page slots with files (or probe 1 file).
             const remaining = limit - folders.length;
             if (remaining > 0) {
@@ -1803,7 +1900,10 @@ export function registerWebBffRoutes(
               }
             }
           }
-        } else if (access.accessMode === 'full') {
+        } else if (
+          access.accessMode === 'full' &&
+          (!user.apiToken || tokenHasScope(user.apiToken.scopes, 'files:metadata:read'))
+        ) {
           // Path-only traversal MUST NEVER leak file listings inside intermediate folders.
           const filesList = await listAndSearchAuthorizedFiles(tx, user, {
             folderId,
@@ -1999,7 +2099,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409
         );
       }
       throw err;
@@ -2649,7 +2749,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409
         );
       }
       throw err;
@@ -2717,16 +2817,28 @@ export function registerWebBffRoutes(
         }
         // Preserve non-linear 8-role capability model: uploader / previewer_uploader
         // hold item.upload_new (and optionally item.upload_version) WITHOUT item.download.
-        if (
-          folderAccess.accessMode !== 'full' ||
-          !can(folderAccess.capabilities, 'item.upload_new')
-        ) {
-          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
+        if (folderAccess.accessMode !== 'full') {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: full folder access required');
         }
 
         let resolvedName = fileName;
         let existingFileId: string | null = null;
         let expectedVersion: string | null = null;
+
+        // Pre-check `files:create` before probing `existing` for `fail`/`rename` policies
+        // so `files:version:create`-only tokens cannot enumerate existing filenames via 409.
+        if (conflictPolicy === 'fail' || conflictPolicy === 'rename') {
+          if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:create')) {
+            throw new OltpDomainError(
+              'TOKEN_SCOPE_INSUFFICIENT',
+              403,
+              'API token lacks required scope: files:create'
+            );
+          }
+          if (!can(folderAccess.capabilities, 'item.upload_new')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
+          }
+        }
 
         const existing = await tx
           .selectFrom('files')
@@ -2735,10 +2847,18 @@ export function registerWebBffRoutes(
           .where('folder_id', '=', folderId)
           .where('name', '=', fileName)
           .where('deleted_at', 'is', null)
+          .where('upload_state', '=', 'active')
           .executeTakeFirst();
 
         if (existing) {
           if (conflictPolicy === 'new_version') {
+            if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:version:create')) {
+              throw new OltpDomainError(
+                'TOKEN_SCOPE_INSUFFICIENT',
+                403,
+                'API token lacks required scope: files:version:create'
+              );
+            }
             if (!can(folderAccess.capabilities, 'item.upload_version')) {
               throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
             }
@@ -2748,12 +2868,33 @@ export function registerWebBffRoutes(
             existingFileId = existing.id;
             expectedVersion = existing.version;
           } else if (conflictPolicy === 'rename') {
+            if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:create')) {
+              throw new OltpDomainError(
+                'TOKEN_SCOPE_INSUFFICIENT',
+                403,
+                'API token lacks required scope: files:create'
+              );
+            }
+            if (!can(folderAccess.capabilities, 'item.upload_new')) {
+              throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
+            }
             const dot = fileName.lastIndexOf('.');
             const base = dot > 0 ? fileName.slice(0, dot) : fileName;
             const ext = dot > 0 ? fileName.slice(dot) : '';
             resolvedName = `${base}-${crypto.randomBytes(3).toString('hex')}${ext}`.slice(0, 255);
           } else {
             throw new OltpDomainError('FILE_CONFLICT', 409, 'A file with this name already exists');
+          }
+        } else {
+          if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:create')) {
+            throw new OltpDomainError(
+              'TOKEN_SCOPE_INSUFFICIENT',
+              403,
+              'API token lacks required scope: files:create'
+            );
+          }
+          if (!can(folderAccess.capabilities, 'item.upload_new')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
           }
         }
 
@@ -2800,7 +2941,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409
         );
       }
       throw err;
@@ -2937,6 +3078,19 @@ export function registerWebBffRoutes(
         if (session.expires_at.getTime() <= Date.now()) {
           throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
         }
+        if (user.apiToken) {
+          const requiredScope = session.file_id ? 'files:version:create' : 'files:create';
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: user.tenantId,
+            tokenId: user.apiToken.id,
+            userId: user.id,
+            requiredScope,
+            folderId: session.folder_id,
+          });
+          if (!liveToken.ok) {
+            throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+          }
+        }
         const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
         if (liveEpoch !== session.authz_epoch) {
           throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
@@ -3019,6 +3173,19 @@ export function registerWebBffRoutes(
         if (session.expires_at.getTime() <= Date.now()) {
           throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
         }
+        if (user.apiToken) {
+          const requiredScope = session.file_id ? 'files:version:create' : 'files:create';
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: user.tenantId,
+            tokenId: user.apiToken.id,
+            userId: user.id,
+            requiredScope,
+            folderId: session.folder_id,
+          });
+          if (!liveToken.ok) {
+            throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+          }
+        }
         const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
         if (liveEpoch !== session.authz_epoch) {
           throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
@@ -3074,9 +3241,33 @@ export function registerWebBffRoutes(
         await syncObjectStore.deleteSessionChunks(sessionKeyForCleanup).catch(() => undefined);
       }
       if (err instanceof OltpDomainError) {
+        if (
+          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
+          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
+          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
+          err.code === 'TOKEN_INVALID_SCOPE' ||
+          err.code === 'AUTHZ_EPOCH_STALE' ||
+          err.code === 'FORBIDDEN'
+        ) {
+          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const aborted = await tx
+              .updateTable('sync_upload_sessions')
+              .set({ status: 'aborted', updated_at: new Date() })
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .where('status', '=', 'open')
+              .returning('id')
+              .executeTakeFirst();
+            return aborted ? `${user.tenantId}/${sessionId}` : null;
+          }).catch(() => null);
+          if (abortedKey) {
+            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
+          }
+        }
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422
+          err.status as 400 | 401 | 403 | 404 | 409 | 422
         );
       }
       throw err;
@@ -3190,10 +3381,33 @@ export function registerWebBffRoutes(
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
+        } else if (
+          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
+          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
+          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
+          err.code === 'TOKEN_INVALID_SCOPE' ||
+          err.code === 'AUTHZ_EPOCH_STALE' ||
+          err.code === 'FORBIDDEN'
+        ) {
+          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const aborted = await tx
+              .updateTable('sync_upload_sessions')
+              .set({ status: 'aborted', updated_at: new Date() })
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .where('status', '=', 'open')
+              .returning('id')
+              .executeTakeFirst();
+            return aborted ? `${user.tenantId}/${sessionId}` : null;
+          }).catch(() => null);
+          if (abortedKey) {
+            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
+          }
         }
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422
+          err.status as 400 | 401 | 403 | 404 | 409 | 422
         );
       }
       throw err;
@@ -3258,7 +3472,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409
         );
       }
       throw err;
@@ -3788,7 +4002,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409
         );
       }
       throw err;
@@ -3883,7 +4097,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409
         );
       }
       throw err;
@@ -4155,8 +4369,14 @@ export function registerWebBffRoutes(
               .select(['id', 'name'])
               .where('tenant_id', '=', user.tenantId)
               .where('id', 'in', parentIds)
+              .where('deleted_at', 'is', null)
               .execute();
-            for (const r of rows) parentNameMap.set(r.id, r.name);
+            for (const r of rows) {
+              const parentAccess = await resolveTargetAccess(tx, user, 'folder', r.id);
+              if (parentAccess && parentAccess.exists && parentAccess.deletedAt === null && parentAccess.accessMode !== null) {
+                parentNameMap.set(r.id, r.name);
+              }
+            }
           }
           folders = filtered.map((f) => ({
             id: f.id,
@@ -6412,6 +6632,127 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
+      }
+      throw err;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Scoped API Tokens & General File Versions (Issue #1)
+  // -------------------------------------------------------------------------
+  app.get('/api/api-tokens', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await listApiTokens(db, auth.session.user);
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/api-tokens/:tokenId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const token = await getApiToken(db, auth.session.user, c.req.param('tokenId'));
+      if (!token) {
+        return c.json({ error: 'API token not found', code: 'API_TOKEN_NOT_FOUND' }, 404);
+      }
+      return c.json({ apiToken: token }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/api-tokens', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = await c.req.json().catch(() => null);
+    try {
+      const res = await createApiToken(
+        db,
+        auth.session.user,
+        body,
+        {
+          ipAddress: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json({ ok: true, ...res }, 201);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 422 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/api-tokens/:tokenId/rotate', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await rotateApiToken(
+        db,
+        auth.session.user,
+        c.req.param('tokenId'),
+        {
+          ipAddress: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json({ ok: true, ...res }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/api-tokens/:tokenId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await revokeApiToken(
+        db,
+        auth.session.user,
+        c.req.param('tokenId'),
+        {
+          ipAddress: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/files/:fileId/versions', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await listFileVersions(db, auth.session.user, c.req.param('fileId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
       }
       throw err;
     }

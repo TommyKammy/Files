@@ -30,6 +30,22 @@ import {
   type DeliveryIntent,
 } from './domain/data-plane-ticket.js';
 import {
+  extractApiTokenFromAuthHeader,
+  isApiTokenBearerAttempt,
+  resolveApiTokenRouteRequirement,
+  tokenHasAnyScope,
+} from './domain/api-tokens.js';
+import {
+  authenticateApiToken,
+  createApiToken,
+  getApiToken,
+  listApiTokens,
+  listFileVersions,
+  recordApiTokenAccessDenied,
+  revokeApiToken,
+  rotateApiToken,
+} from './repositories/api-token-repository.js';
+import {
   issueDeliveryTicket,
   reauthorizeDelivery,
 } from './repositories/delivery-repository.js';
@@ -589,6 +605,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       authzEpoch?: unknown;
       intent?: unknown;
       shareGrantId?: unknown;
+      apiTokenId?: unknown;
       correlationId?: unknown;
     } | null;
     if (
@@ -618,6 +635,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           shareGrantId:
             typeof body.shareGrantId === 'string' && body.shareGrantId.trim().length > 0
               ? body.shareGrantId.trim()
+              : null,
+          apiTokenId:
+            typeof body.apiTokenId === 'string' && body.apiTokenId.trim().length > 0
+              ? body.apiTokenId.trim()
               : null,
           correlationId:
             typeof body.correlationId === 'string'
@@ -936,6 +957,34 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.get('/api/auth/me', async (c) => {
     c.header('Cache-Control', 'private, no-store');
+    const authHeader = c.req.header('authorization');
+    if (isApiTokenBearerAttempt(authHeader)) {
+      const rawApiToken = extractApiTokenFromAuthHeader(authHeader);
+      if (!rawApiToken) {
+        return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
+      }
+      const apiAuth = await authenticateApiToken(db, rawApiToken);
+      if (!apiAuth.ok) {
+        return c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status);
+      }
+      return c.json(
+        {
+          user: {
+            id: apiAuth.user.id,
+            tenantId: apiAuth.user.tenantId,
+            email: apiAuth.user.email,
+            role: apiAuth.user.role,
+            userType: apiAuth.user.userType,
+            status: apiAuth.user.status,
+            apiToken: apiAuth.user.apiToken,
+          },
+        },
+        200
+      );
+    }
+    if (authHeader && /^Bearer\s+/i.test(authHeader.trim())) {
+      return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
+    }
     const rawToken = readSessionCookie(c);
     if (!rawToken) {
       return c.json({ error: 'Authentication required', code: 'UNAUTHORIZED' }, 401);
@@ -1340,9 +1389,30 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       await next();
       return;
     }
+    const authHeader = c.req.header('authorization');
     let user: OltpAuthUser | null = null;
-    if (options.authenticate) {
+    if (isApiTokenBearerAttempt(authHeader)) {
+      const rawApiToken = extractApiTokenFromAuthHeader(authHeader);
+      if (!rawApiToken) {
+        return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
+      }
+      const apiAuth = await authenticateApiToken(db, rawApiToken);
+      if (!apiAuth.ok) {
+        return c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status);
+      }
+      user = apiAuth.user;
+    } else if (options.authenticate) {
       user = await options.authenticate(c.req.raw.headers);
+    } else if (
+      authHeader &&
+      /^Bearer\s+/i.test(authHeader.trim()) &&
+      !(
+        options.allowTestHeaderAuth &&
+        c.req.header('x-oltp-tenant-id')?.trim() &&
+        c.req.header('x-oltp-user-id')?.trim()
+      )
+    ) {
+      return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
     } else {
       const sessionToken = readSessionCookie(c);
       if (sessionToken) {
@@ -1389,6 +1459,40 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'Authentication required', code: 'UNAUTHORIZED' }, 401);
     }
 
+    if (user.apiToken) {
+      const reqRule = resolveApiTokenRouteRequirement(c.req.method, c.req.path);
+      if (!reqRule) {
+        await recordApiTokenAccessDenied(db, {
+          user,
+          routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
+          reasonCode: 'TOKEN_OPERATION_NOT_ALLOWED',
+          correlationId: c.get('correlationId'),
+          actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        });
+        return c.json(
+          { error: 'Operation is not permitted for API tokens', code: 'TOKEN_OPERATION_NOT_ALLOWED' },
+          403
+        );
+      }
+      if (!tokenHasAnyScope(user.apiToken.scopes, reqRule.anyOf)) {
+        await recordApiTokenAccessDenied(db, {
+          user,
+          routeTemplate: reqRule.routeTemplate,
+          requiredScope: reqRule.anyOf.join('|'),
+          reasonCode: 'TOKEN_SCOPE_INSUFFICIENT',
+          correlationId: c.get('correlationId'),
+          actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        });
+        return c.json(
+          {
+            error: `API token lacks required scope (${reqRule.anyOf.join(' or ')})`,
+            code: 'TOKEN_SCOPE_INSUFFICIENT',
+          },
+          403
+        );
+      }
+    }
+
     c.set('authUser', user);
     await next();
   });
@@ -1396,6 +1500,118 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   app.get('/v1/oltp/auth/me', (c) => {
     c.header('Cache-Control', 'private, no-store');
     return c.json({ user: c.get('authUser') }, 200);
+  });
+
+  app.get('/v1/oltp/api-tokens', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await listApiTokens(db, c.get('authUser'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/api-tokens/:tokenId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const token = await getApiToken(db, c.get('authUser'), c.req.param('tokenId'));
+      if (!token) {
+        return c.json({ error: 'API token not found', code: 'API_TOKEN_NOT_FOUND' }, 404);
+      }
+      return c.json({ apiToken: token }, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/api-tokens', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const body = await c.req.json().catch(() => null);
+    try {
+      const res = await createApiToken(
+        db,
+        c.get('authUser'),
+        body,
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json({ ok: true, ...res }, 201);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 422 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/api-tokens/:tokenId/rotate', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await rotateApiToken(
+        db,
+        c.get('authUser'),
+        c.req.param('tokenId'),
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json({ ok: true, ...res }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/v1/oltp/api-tokens/:tokenId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await revokeApiToken(
+        db,
+        c.get('authUser'),
+        c.req.param('tokenId'),
+        {
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/files/:fileId/versions', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await listFileVersions(db, c.get('authUser'), c.req.param('fileId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
   });
 
   app.get('/v1/oltp/admin/scim-tokens', async (c) => {
@@ -1518,7 +1734,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const allowed =
       typeof body.capability === 'string'
         ? can(effectiveCapabilities, body.capability as never)
-        : isActiveResource && access.accessMode !== null;
+        : isActiveResource && access.accessMode !== null && (!user.apiToken || effectiveCapabilities.length > 0);
 
     return c.json({
       allowed,
@@ -2787,7 +3003,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -3750,7 +3966,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               ? { tenantId: user.tenantId, principalId: user.id }
               : {}),
           },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -3811,7 +4027,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               ? { tenantId: user.tenantId, principalId: user.id }
               : {}),
           },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -3909,7 +4125,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -4002,10 +4218,33 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
+        } else if (
+          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
+          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
+          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
+          err.code === 'TOKEN_INVALID_SCOPE' ||
+          err.code === 'AUTHZ_EPOCH_STALE' ||
+          err.code === 'FORBIDDEN'
+        ) {
+          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const aborted = await tx
+              .updateTable('sync_upload_sessions')
+              .set({ status: 'aborted', updated_at: new Date() })
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .where('status', '=', 'open')
+              .returning('id')
+              .executeTakeFirst();
+            return aborted ? `${user.tenantId}/${sessionId}` : null;
+          }).catch(() => null);
+          if (abortedKey) {
+            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
+          }
         }
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -4071,10 +4310,33 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
+        } else if (
+          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
+          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
+          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
+          err.code === 'TOKEN_INVALID_SCOPE' ||
+          err.code === 'AUTHZ_EPOCH_STALE' ||
+          err.code === 'FORBIDDEN'
+        ) {
+          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const aborted = await tx
+              .updateTable('sync_upload_sessions')
+              .set({ status: 'aborted', updated_at: new Date() })
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .where('status', '=', 'open')
+              .returning('id')
+              .executeTakeFirst();
+            return aborted ? `${user.tenantId}/${sessionId}` : null;
+          }).catch(() => null);
+          if (abortedKey) {
+            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
+          }
         }
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;
@@ -4141,7 +4403,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 500 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
       throw err;

@@ -23,6 +23,7 @@ import * as migration0012 from './migrations/0012_trgm_search_definer.js';
 import * as migration0013 from './migrations/0013_scim_user_name_fields.js';
 import * as migration0014 from './migrations/0014_tenant_scoped_cas.js';
 import * as migration0015 from './migrations/0015_tenant_storage_stats.js';
+import * as migration0016 from './migrations/0016_api_tokens.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -44,6 +45,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0013_scim_user_name_fields': migration0013,
       '0014_tenant_scoped_cas': migration0014,
       '0015_tenant_storage_stats': migration0015,
+      '0016_api_tokens': migration0016,
     };
   }
 }
@@ -265,6 +267,13 @@ export async function provisionAppRuntimeRole(
       IF to_regprocedure('public.lookup_tenant_exists(text)') IS NOT NULL THEN
         EXECUTE 'ALTER FUNCTION public.lookup_tenant_exists(TEXT) OWNER TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.lookup_tenant_exists(TEXT) TO ' || ${quoteLiteral(roleIdent)};
+      END IF;
+      IF to_regclass('public.api_tokens') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.api_tokens TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
+      END IF;
+      IF to_regprocedure('public.lookup_api_token_by_hash(text)') IS NOT NULL THEN
+        EXECUTE 'ALTER FUNCTION public.lookup_api_token_by_hash(TEXT) OWNER TO ${authLookupOwnerIdent.replace(/'/g, "''")}';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.lookup_api_token_by_hash(TEXT) TO ' || ${quoteLiteral(roleIdent)};
       END IF;
     END
     $$;

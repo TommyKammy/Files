@@ -167,6 +167,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'downloaded':
     case 'preview':
     case 'previewed':
+    case 'denied':
       return 'r';
     case 'update':
     case 'updated':
@@ -207,6 +208,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'token_exchange_failed':
     case 'oidc_verification_failed':
     case 'token_rotated':
+    case 'rotated':
     case 'user_updated':
     case 'user_suspended':
     case 'group_updated':
