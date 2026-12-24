@@ -871,4 +871,126 @@ describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protec
     }
     expect(optionalDetectorCalls).toBe(0);
   });
+
+  it('Issue #3: restricts folder_ai_policy to sys_admin/sec_admin, masks hardProhibitedFields, and rejects unknown writes', () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+    const resource: ResourceSnapshot = {
+      type: 'folder_ai_policy',
+      id: 'folder-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      attributes: {
+        folderId: 'folder-1',
+        hasOwnPolicy: true,
+      },
+    };
+
+    for (const role of ['sys_admin', 'sec_admin'] as const) {
+      const principal = makePrincipal({ roles: [role] });
+      expect(
+        authorize(bundle.compiled, {
+          principal,
+          resource,
+          action: 'folder_ai_policy_read',
+          expectedAccessEpoch: '1:1',
+        }).outcome
+      ).toBe('allow');
+      expect(
+        authorize(bundle.compiled, {
+          principal,
+          resource,
+          action: 'folder_ai_policy_upsert',
+          expectedAccessEpoch: '1:1',
+        }).outcome
+      ).toBe('allow');
+      expect(
+        authorize(bundle.compiled, {
+          principal,
+          resource,
+          action: 'folder_ai_policy_delete',
+          expectedAccessEpoch: '1:1',
+        }).outcome
+      ).toBe('allow');
+    }
+
+    for (const role of ['member', 'guest'] as const) {
+      const principal = makePrincipal({ roles: [role] });
+      for (const action of [
+        'folder_ai_policy_read',
+        'folder_ai_policy_upsert',
+        'folder_ai_policy_delete',
+      ] as const) {
+        expect(
+          authorize(bundle.compiled, {
+            principal,
+            resource,
+            action,
+            expectedAccessEpoch: '1:1',
+          }).outcome
+        ).toBe('deny');
+      }
+    }
+
+    const adminRead = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sec_admin'] }),
+      resource,
+      action: 'folder_ai_policy_read',
+      expectedAccessEpoch: '1:1',
+    });
+    const protectedRes = protectRead(bundle.folderAiPolicyReadProtection, adminRead, {
+      type: 'folder_ai_policy',
+      id: 'folder-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      values: {
+        folderId: 'folder-1',
+        policyVersion: '1',
+        classificationRequirement: 'explicit_required',
+        unsetFallbackAction: 'reject',
+        aiMode: 'disabled',
+        allowedRouteIdsJson: '[]',
+        autoEnqueueOnUpload: false,
+        updatedBy: 'user-1',
+        updatedAt: '2026-12-25T00:00:00Z',
+        providerApiKey: 'sk-super-secret',
+        signedUrl: 'https://storage.example/secret',
+        objectKey: 'tenants/t/secret',
+      },
+    });
+    expect(protectedRes.status).toBe('protected');
+    if (protectedRes.status === 'protected') {
+      const raw = Buffer.from(protectedRes.response.copyBytes()).toString('utf8');
+      expect(raw).not.toContain('sk-super-secret');
+      expect(raw).not.toContain('storage.example');
+      expect(raw).not.toContain('tenants/t/secret');
+    }
+
+    const adminWrite = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sys_admin'] }),
+      resource,
+      action: 'folder_ai_policy_upsert',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(
+      validateWrite(
+        bundle.compiled,
+        adminWrite,
+        {
+          type: 'folder_ai_policy',
+          id: 'folder-1',
+          tenantId: 'tenant-1',
+          version: '1',
+          action: 'folder_ai_policy_upsert',
+        },
+        {
+          classificationRequirement: 'explicit_required',
+          unsetFallbackAction: 'reject',
+          aiMode: 'disabled',
+          allowedRouteIdsJson: '[]',
+          autoEnqueueOnUpload: false,
+          providerApiKey: 'injected',
+        }
+      ).status
+    ).toBe('error');
+  });
 });

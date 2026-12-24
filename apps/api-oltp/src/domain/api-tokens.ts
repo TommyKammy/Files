@@ -127,6 +127,18 @@ export const API_TOKEN_ROUTE_SCOPE_MATRIX: readonly ApiTokenRouteRule[] = [
     pattern: /^\/v1\/oltp\/files\/[^/]+\/governance$/,
     anyOf: ['files:metadata:read'],
   },
+  {
+    method: 'GET',
+    routeTemplate: '/v1/oltp/files/:fileId/classification-status',
+    pattern: /^\/v1\/oltp\/files\/[^/]+\/classification-status$/,
+    anyOf: ['files:metadata:read'],
+  },
+  {
+    method: 'GET',
+    routeTemplate: '/api/files/:fileId/classification-status',
+    pattern: /^\/api\/files\/[^/]+\/classification-status$/,
+    anyOf: ['files:metadata:read'],
+  },
 
   // File versions listing
   {

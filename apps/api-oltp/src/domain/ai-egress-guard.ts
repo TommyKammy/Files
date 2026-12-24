@@ -84,7 +84,10 @@ export interface AiModelRuntime {
     dataScope: AiDataScope,
     tenantPolicy: TenantAiPolicy,
     preferredRouteId?: string,
-    options?: { allowExternalPreferredRoute?: boolean }
+    options?: {
+      allowExternalPreferredRoute?: boolean;
+      allowedRouteIds?: readonly string[] | null;
+    }
   ): AiRoutePlan;
   classify(input: {
     tenantId: string;
@@ -93,6 +96,7 @@ export interface AiModelRuntime {
     context: AiClassificationContext;
     preferredRouteId?: string;
     allowExternalPreferredRoute?: boolean;
+    allowedRouteIds?: readonly string[] | null;
   }): Promise<AiClassificationDispatchResult>;
 }
 
@@ -594,10 +598,21 @@ export function createAiModelRuntime(
     dataScope: AiDataScope,
     tenantPolicy: TenantAiPolicy,
     preferredRouteId?: string,
-    options?: { allowExternalPreferredRoute?: boolean }
+    options?: {
+      allowExternalPreferredRoute?: boolean;
+      allowedRouteIds?: readonly string[] | null;
+    }
   ): AiRoutePlan => {
-    if (dataScope === 'prohibited_unknown') {
+    if (dataScope === 'prohibited_unknown' || tenantPolicy.mode === 'disabled') {
       return { dataScope, allowedRoutes: [], blockedReason: 'PROHIBITED_OR_DISABLED' };
+    }
+
+    const allowedIdSet =
+      options?.allowedRouteIds !== undefined && options?.allowedRouteIds !== null
+        ? new Set(options.allowedRouteIds)
+        : null;
+    if (allowedIdSet && allowedIdSet.size === 0) {
+      return { dataScope, allowedRoutes: [], blockedReason: 'NO_APPROVED_ROUTE' };
     }
 
     const orderedCandidates: AiModelRoute[] = [];
@@ -613,11 +628,28 @@ export function createAiModelRuntime(
     };
 
     const preferred = preferredRouteId ? byId.get(preferredRouteId) : undefined;
+    if (preferredRouteId && !preferred && allowedIdSet) {
+      return {
+        dataScope,
+        allowedRoutes: [],
+        blockedReason: 'NO_APPROVED_ROUTE',
+      };
+    }
     const mayHonorPreferred =
       Boolean(preferred) &&
+      (!allowedIdSet || allowedIdSet.has(preferred!.id)) &&
       (preferred!.zone === 'local_closed' || options?.allowExternalPreferredRoute === true);
     if (preferred && mayHonorPreferred) {
       pushWithFallbacks(preferred);
+    } else if (preferred && allowedIdSet && !allowedIdSet.has(preferred.id)) {
+      return {
+        dataScope,
+        allowedRoutes: [],
+        blockedReason:
+          preferred.zone === 'external_cloud'
+            ? 'EXTERNAL_EGRESS_BLOCKED'
+            : 'NO_APPROVED_ROUTE',
+      };
     } else {
       // Prefer local_closed routes first before any approved external_cloud routes.
       for (const route of validated.routes) {
@@ -628,9 +660,12 @@ export function createAiModelRuntime(
       }
     }
 
-    const allowedRoutes = orderedCandidates.filter((route) =>
-      isRouteAllowedForScope(dataScope, route, tenantPolicy)
-    );
+    const allowedRoutes = orderedCandidates.filter((route) => {
+      if (allowedIdSet && !allowedIdSet.has(route.id)) {
+        return false;
+      }
+      return isRouteAllowedForScope(dataScope, route, tenantPolicy);
+    });
 
     if (allowedRoutes.length === 0) {
       const hasExternalCandidate = orderedCandidates.some((r) => r.zone === 'external_cloud');
@@ -654,8 +689,13 @@ export function createAiModelRuntime(
     },
     planForScope,
     async classify(input): Promise<AiClassificationDispatchResult> {
+      const allowedIdSet =
+        input.allowedRouteIds !== undefined && input.allowedRouteIds !== null
+          ? new Set(input.allowedRouteIds)
+          : null;
       const plan = planForScope(input.dataScope, input.tenantPolicy, input.preferredRouteId, {
         allowExternalPreferredRoute: input.allowExternalPreferredRoute,
+        allowedRouteIds: input.allowedRouteIds,
       });
       if (plan.allowedRoutes.length === 0) {
         throw new AiExternalEgressBlockedError(
@@ -711,7 +751,13 @@ export function createAiModelRuntime(
         let sawLocalAttempt = false;
 
         for (const route of plan.allowedRoutes) {
-          // Re-verify data-scope policy on EVERY primary and fallback attempt (`07_AI_RAG_Analytics.md` §1).
+          // Re-verify data-scope AND folder allow-list policy on EVERY primary and fallback attempt (`07_AI_RAG_Analytics.md` §1).
+          if (allowedIdSet && !allowedIdSet.has(route.id)) {
+            throw new AiExternalEgressBlockedError(
+              input.dataScope,
+              `AI route "${route.id}" is outside the destination folder allow-list`
+            );
+          }
           assertRouteAllowedForScope(input.dataScope, route, input.tenantPolicy);
           if (route.zone === 'local_closed') {
             sawLocalAttempt = true;

@@ -60,7 +60,11 @@ import {
   normalizeHttpRoute,
   resolveSafeCorrelationId,
 } from './observability/telemetry-sanitizer.js';
-import { recordAuditLog } from './outbox/outbox-service.js';
+import {
+  enqueueOutboxEvent,
+  recordAuditLog,
+  type AuditScopeSnapshot,
+} from './outbox/outbox-service.js';
 import {
   authorizeAuditViewer,
   decodeAuditCursor,
@@ -212,6 +216,17 @@ import {
   manualClassifyFile,
 } from './repositories/ai-governance-repository.js';
 import {
+  cancelQueuedAiJobsForFolder,
+  deleteFolderAiPolicy,
+  dispatchAiClassificationJobQueue,
+  getFileClassificationStatus,
+  getFolderAiPolicyView,
+  listFolderAiPolicies,
+  upsertFolderAiPolicy,
+  type AiClassifyQueuePayload,
+} from './repositories/folder-ai-policy-repository.js';
+import { normalizeRequestedClassification } from './domain/upload-operations.js';
+import {
   registerWebBffRoutes,
   toWebAuthUser,
 } from './web-bff-routes.js';
@@ -224,6 +239,7 @@ import {
   getSyncDelta,
   initSyncUpload,
   MAX_SYNC_CHUNK_BYTES,
+  UploadClassificationRejectedError,
   uploadSyncChunk,
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
@@ -1030,6 +1046,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     syncObjectStore,
     syncContentInspector,
     noteAttachmentStore,
+    aiRuntime,
     dataPlane,
     readSessionCookie,
     formatCookie,
@@ -4093,6 +4110,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       expectedFileId?: unknown;
       expectedVersion?: unknown;
       expectedSha256?: unknown;
+      classification?: unknown;
       totalSizeBytes?: unknown;
       chunkSizeBytes?: unknown;
       chunkCount?: unknown;
@@ -4126,6 +4144,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } else {
       return c.json({ error: 'expectedVersion must be a string or null', code: 'INVALID_REQUEST' }, 400);
     }
+    const parsedClassification = normalizeRequestedClassification(body.classification);
+    if (!parsedClassification.ok) {
+      return c.json(
+        { error: parsedClassification.message, code: parsedClassification.code },
+        400
+      );
+    }
     try {
       await withTenantTransaction(db, user.tenantId, (tx) =>
         cleanupExpiredUploadOperations(tx, user.tenantId)
@@ -4145,6 +4170,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               expectedFileId,
               expectedVersion,
               expectedSha256: body.expectedSha256 as string,
+              classification: parsedClassification.value,
               totalSizeBytes: body.totalSizeBytes as number,
               chunkSizeBytes: body.chunkSizeBytes as number,
               chunkCount: body.chunkCount as number,
@@ -4168,6 +4194,66 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       return c.json(outcome, 201);
     } catch (err) {
+      if (err instanceof UploadClassificationRejectedError) {
+        await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
+          const clsScope: AuditScopeSnapshot = {
+            tenantId: user.tenantId,
+            targetType: 'folder',
+            targetId: err.folderId,
+            actorId: user.id,
+            capturedAt: new Date().toISOString(),
+          };
+          await recordAuditLog(tx, {
+            tenantId: user.tenantId,
+            operationId: rejectOpId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: c.req.header('x-forwarded-for') ?? undefined,
+            action: 'upload.classification_rejected',
+            targetType: 'folder',
+            targetId: err.folderId,
+            status: 'blocked',
+            scopeSnapshot: clsScope,
+            correlationId: c.get('correlationId'),
+            metadata: {
+              folderId: err.folderId,
+              policyVersion: err.policyVersion,
+              decisionReason: err.decisionReason,
+              errorCode: err.code,
+            },
+          });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: user.tenantId,
+              operationId: rejectOpId,
+              eventType: 'upload.classification_rejected',
+              sink: 'retraced',
+              scopeSnapshot: clsScope,
+              payload: {
+                actorId: user.id,
+                folderId: err.folderId,
+                policyVersion: err.policyVersion,
+                decisionReason: err.decisionReason,
+                errorCode: err.code,
+                status: 'blocked',
+              },
+            },
+            boss,
+            { capacityPolicy: auditCapacityPolicy }
+          );
+        }).catch(() => undefined);
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            policyVersion: err.policyVersion,
+            decisionReason: err.decisionReason,
+          },
+          err.status as 400 | 422
+        );
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
@@ -4267,6 +4353,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
         } else if (
+          err.code === 'CLASSIFICATION_REQUIRED' ||
+          err.code === 'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION' ||
           err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
           err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
           err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
@@ -4275,6 +4363,55 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            if (err instanceof UploadClassificationRejectedError) {
+              const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
+              const clsScope: AuditScopeSnapshot = {
+                tenantId: user.tenantId,
+                targetType: 'folder',
+                targetId: err.folderId,
+                actorId: user.id,
+                capturedAt: new Date().toISOString(),
+              };
+              await recordAuditLog(tx, {
+                tenantId: user.tenantId,
+                operationId: rejectOpId,
+                actorId: user.id,
+                actorEmail: user.email,
+                actorIp: c.req.header('x-forwarded-for') ?? undefined,
+                action: 'upload.classification_rejected',
+                targetType: 'folder',
+                targetId: err.folderId,
+                status: 'blocked',
+                scopeSnapshot: clsScope,
+                correlationId: c.get('correlationId'),
+                metadata: {
+                  folderId: err.folderId,
+                  policyVersion: err.policyVersion,
+                  decisionReason: err.decisionReason,
+                  errorCode: err.code,
+                },
+              });
+              await enqueueOutboxEvent(
+                tx,
+                {
+                  tenantId: user.tenantId,
+                  operationId: rejectOpId,
+                  eventType: 'upload.classification_rejected',
+                  sink: 'retraced',
+                  scopeSnapshot: clsScope,
+                  payload: {
+                    actorId: user.id,
+                    folderId: err.folderId,
+                    policyVersion: err.policyVersion,
+                    decisionReason: err.decisionReason,
+                    errorCode: err.code,
+                    status: 'blocked',
+                  },
+                },
+                boss,
+                { capacityPolicy: auditCapacityPolicy }
+              );
+            }
             let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
@@ -4291,6 +4428,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           if (abortedKey) {
             await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
           }
+        }
+        if (err instanceof UploadClassificationRejectedError) {
+          return c.json(
+            {
+              error: err.message,
+              code: err.code,
+              policyVersion: err.policyVersion,
+              decisionReason: err.decisionReason,
+            },
+            err.status as 400 | 422
+          );
         }
         return c.json(
           { error: err.message, code: err.code },
@@ -4313,6 +4461,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const sessionId = c.req.param('sessionId');
     let writtenObjectKey: string | undefined;
     let orphanObjectKey: string | undefined;
+    let aiJobToSchedule: AiClassifyQueuePayload | null = null;
     try {
       const { result, cleanupSessionKey, writtenObjectKey: savedKey } =
         await withTenantTransaction(db, user.tenantId, async (tx) => {
@@ -4324,6 +4473,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           });
           writtenObjectKey = out.writtenObjectKey;
           orphanObjectKey = out.orphanObjectKey;
+          aiJobToSchedule = out.aiJobToSchedule ?? null;
           return out;
         });
       void savedKey;
@@ -4335,6 +4485,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       if (result.status === 'conflict') {
         return c.json(result, 409);
+      }
+      if (aiJobToSchedule) {
+        await dispatchAiClassificationJobQueue(boss, aiJobToSchedule);
       }
       return c.json(result, 200);
     } catch (err) {
@@ -4363,6 +4516,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
         } else if (
+          err.code === 'CLASSIFICATION_REQUIRED' ||
+          err.code === 'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION' ||
           err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
           err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
           err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
@@ -4371,6 +4526,55 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            if (err instanceof UploadClassificationRejectedError) {
+              const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
+              const clsScope: AuditScopeSnapshot = {
+                tenantId: user.tenantId,
+                targetType: 'folder',
+                targetId: err.folderId,
+                actorId: user.id,
+                capturedAt: new Date().toISOString(),
+              };
+              await recordAuditLog(tx, {
+                tenantId: user.tenantId,
+                operationId: rejectOpId,
+                actorId: user.id,
+                actorEmail: user.email,
+                actorIp: c.req.header('x-forwarded-for') ?? undefined,
+                action: 'upload.classification_rejected',
+                targetType: 'folder',
+                targetId: err.folderId,
+                status: 'blocked',
+                scopeSnapshot: clsScope,
+                correlationId: c.get('correlationId'),
+                metadata: {
+                  folderId: err.folderId,
+                  policyVersion: err.policyVersion,
+                  decisionReason: err.decisionReason,
+                  errorCode: err.code,
+                },
+              });
+              await enqueueOutboxEvent(
+                tx,
+                {
+                  tenantId: user.tenantId,
+                  operationId: rejectOpId,
+                  eventType: 'upload.classification_rejected',
+                  sink: 'retraced',
+                  scopeSnapshot: clsScope,
+                  payload: {
+                    actorId: user.id,
+                    folderId: err.folderId,
+                    policyVersion: err.policyVersion,
+                    decisionReason: err.decisionReason,
+                    errorCode: err.code,
+                    status: 'blocked',
+                  },
+                },
+                boss,
+                { capacityPolicy: auditCapacityPolicy }
+              );
+            }
             let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
@@ -4387,6 +4591,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           if (abortedKey) {
             await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
           }
+        }
+        if (err instanceof UploadClassificationRejectedError) {
+          return c.json(
+            {
+              error: err.message,
+              code: err.code,
+              policyVersion: err.policyVersion,
+              decisionReason: err.decisionReason,
+            },
+            err.status as 400 | 422
+          );
         }
         return c.json(
           { error: err.message, code: err.code },
@@ -4602,6 +4817,151 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 403 | 404 | 409 | 423 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/files/:fileId/classification-status', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    try {
+      const res = await getFileClassificationStatus(db, user, c.req.param('fileId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/folder-ai-policies', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    try {
+      const res = await listFolderAiPolicies(db, user, {
+        boss,
+        aiRuntime,
+        auditCapacityPolicy,
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/folder-ai-policies/:folderId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    try {
+      const res = await getFolderAiPolicyView(db, user, c.req.param('folderId'), {
+        boss,
+        aiRuntime,
+        auditCapacityPolicy,
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.put('/v1/oltp/governance/folder-ai-policies/:folderId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const res = await upsertFolderAiPolicy(
+        db,
+        user,
+        {
+          folderId: c.req.param('folderId'),
+          rawBody: body,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/v1/oltp/governance/folder-ai-policies/:folderId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    try {
+      const res = await deleteFolderAiPolicy(
+        db,
+        user,
+        {
+          folderId: c.req.param('folderId'),
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/folder-ai-policies/:folderId/cancel-queued-jobs', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    try {
+      const res = await cancelQueuedAiJobsForFolder(
+        db,
+        user,
+        {
+          folderId: c.req.param('folderId'),
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
         );
       }
       throw err;

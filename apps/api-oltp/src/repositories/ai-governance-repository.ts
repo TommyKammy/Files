@@ -41,6 +41,7 @@ import {
   formatPurgeProtectionMessage,
 } from './legal-hold-repository.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
+import { resolveEffectiveFolderAiPolicyInTx } from './folder-ai-policy-repository.js';
 
 export interface AiGovernanceDeps {
   boss?: PgBoss;
@@ -334,8 +335,12 @@ export async function classifyFileWithAiGuard(
         ledgerId: string;
         activeUser: OltpAuthUser;
         fileVersion: string;
+        versionId: string | null;
         fileClassification: ClassificationLabel;
         ancestorFloor: ClassificationLabel;
+        policyVersion: string;
+        allowedRouteIds: string[] | null;
+        effectiveAiMode: 'disabled' | 'metadata_only' | 'content_excerpt';
         dataScope: AiDataScope;
         tenantPolicy: TenantAiPolicy;
         context: {
@@ -483,7 +488,29 @@ export async function classifyFileWithAiGuard(
       throw new OltpDomainError('NOT_FOUND', 404, 'Parent folder is deleted');
     }
 
-    const tenantPolicy = await loadTenantAiPolicyInTx(tx, activeUser.tenantId);
+    const folderPolicyRes = await resolveEffectiveFolderAiPolicyInTx(
+      tx,
+      activeUser.tenantId,
+      fileRow.folder_id
+    );
+    if (!folderPolicyRes.ok) {
+      throw new OltpDomainError('NOT_FOUND', 404, 'Parent folder is deleted');
+    }
+    const tenantPolicy: TenantAiPolicy = {
+      ...folderPolicyRes.tenantPolicy,
+      mode: folderPolicyRes.effectivePolicy.effectiveAiMode,
+    };
+    const effectiveAllowedRouteIds = folderPolicyRes.effectivePolicy.effectiveAllowedRouteIds;
+    const effectivePolicyVersion = folderPolicyRes.effectivePolicy.policyVersion;
+    const fileObjRow = await tx
+      .selectFrom('file_objects')
+      .select('version_id')
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('file_id', '=', fileRow.id)
+      .where('file_version', '=', fileRow.version)
+      .executeTakeFirst();
+    const versionId = fileObjRow?.version_id ?? null;
+
     if (tenantPolicy.mode === 'disabled') {
       await recordAiAuditAndOutboxInTx(tx, deps, {
         tenantId: activeUser.tenantId,
@@ -497,14 +524,19 @@ export async function classifyFileWithAiGuard(
         action: 'ai.classification_disabled',
         status: 'blocked',
         classification: fileRow.classification,
-        metadata: { mode: tenantPolicy.mode },
+        metadata: {
+          mode: tenantPolicy.mode,
+          policyVersion: effectivePolicyVersion,
+          versionId,
+          decisionReason: 'ai_mode_disabled',
+        },
       });
       return {
         kind: 'denied',
         error: new OltpDomainError(
           'AI_CLASSIFICATION_DISABLED',
           403,
-          'AI classification is disabled for this tenant'
+          'AI classification is disabled for this destination'
         ),
       };
     }
@@ -548,6 +580,9 @@ export async function classifyFileWithAiGuard(
         metadata: {
           dataScope,
           dailyRequestBudget: tenantPolicy.dailyRequestBudget,
+          versionId,
+          policyVersion: effectivePolicyVersion,
+          decisionReason: 'daily_budget_exceeded',
         },
       });
       return {
@@ -571,7 +606,10 @@ export async function classifyFileWithAiGuard(
       };
     }
 
-    const plan = deps.aiRuntime.planForScope(dataScope, tenantPolicy, input.preferredRouteId);
+    const plan = deps.aiRuntime.planForScope(dataScope, tenantPolicy, input.preferredRouteId, {
+      allowExternalPreferredRoute: input.allowExternalPreferredRoute,
+      allowedRouteIds: effectiveAllowedRouteIds,
+    });
     if (plan.allowedRoutes.length === 0) {
       const ledgerId = crypto.randomUUID();
       await tx
@@ -608,6 +646,9 @@ export async function classifyFileWithAiGuard(
           includesExcerpt,
           blockedReason: plan.blockedReason ?? 'EXTERNAL_EGRESS_BLOCKED',
           mode: tenantPolicy.mode,
+          policyVersion: effectivePolicyVersion,
+          versionId,
+          decisionReason: plan.blockedReason ?? 'EXTERNAL_EGRESS_BLOCKED',
         },
       });
       return {
@@ -651,8 +692,12 @@ export async function classifyFileWithAiGuard(
       ledgerId,
       activeUser,
       fileVersion: fileRow.version,
+      versionId,
       fileClassification: fileRow.classification,
       ancestorFloor: ancestor.floor,
+      policyVersion: effectivePolicyVersion,
+      allowedRouteIds: effectiveAllowedRouteIds,
+      effectiveAiMode: tenantPolicy.mode,
       dataScope,
       tenantPolicy,
       context: {
@@ -684,6 +729,7 @@ export async function classifyFileWithAiGuard(
       context: phase1.context,
       preferredRouteId: input.preferredRouteId,
       allowExternalPreferredRoute: input.allowExternalPreferredRoute,
+      allowedRouteIds: phase1.allowedRouteIds,
     });
   } catch (err) {
     const mappedError =
@@ -726,6 +772,9 @@ export async function classifyFileWithAiGuard(
             metadata: {
               dataScope: phase1.dataScope,
               errorCode: mappedError.code,
+              versionId: phase1.versionId,
+              policyVersion: phase1.policyVersion,
+              decisionReason: 'concurrency_limit_exceeded',
             },
           });
         });
@@ -774,6 +823,9 @@ export async function classifyFileWithAiGuard(
           metadata: {
             dataScope: phase1.dataScope,
             errorCode: mappedError.code,
+            versionId: phase1.versionId,
+            policyVersion: phase1.policyVersion,
+            decisionReason: mappedError.code.toLowerCase(),
           },
         });
       });
@@ -825,7 +877,20 @@ export async function classifyFileWithAiGuard(
       ? await resolveAncestorFloorInTx(tx, activeNow.tenantId, fileNow.folder_id)
       : null;
 
-    const policyNow = await loadTenantAiPolicyInTx(tx, activeNow.tenantId);
+    const folderPolicyNowRes = fileNow
+      ? await resolveEffectiveFolderAiPolicyInTx(tx, activeNow.tenantId, fileNow.folder_id)
+      : { ok: false as const, reason: 'folder_or_ancestor_unavailable' as const };
+    const policyNow: TenantAiPolicy = folderPolicyNowRes.ok
+      ? {
+          ...folderPolicyNowRes.tenantPolicy,
+          mode: folderPolicyNowRes.effectivePolicy.effectiveAiMode,
+        }
+      : await loadTenantAiPolicyInTx(tx, activeNow.tenantId);
+    const allowedRouteIdsNow = folderPolicyNowRes.ok
+      ? folderPolicyNowRes.effectivePolicy.effectiveAllowedRouteIds
+      : [];
+    const allowedRouteSetNow =
+      allowedRouteIdsNow !== null ? new Set(allowedRouteIdsNow) : null;
     const usedRoute = deps.aiRuntime?.registry.routes.find((r) => r.id === dispatchResult.routeId);
     const dataScopeNow =
       fileNow && ancestorNow
@@ -839,9 +904,14 @@ export async function classifyFileWithAiGuard(
             tenantPolicy: policyNow,
           })
         : 'prohibited_unknown';
+    const excerptModeTightened =
+      Boolean(phase1.context.excerpt) && policyNow.mode !== 'content_excerpt';
     const policyTightened =
+      !folderPolicyNowRes.ok ||
       policyNow.mode === 'disabled' ||
+      excerptModeTightened ||
       !usedRoute ||
+      (allowedRouteSetNow !== null && !allowedRouteSetNow.has(usedRoute.id)) ||
       !isRouteAllowedForScope(dataScopeNow, usedRoute, policyNow);
     const ancestorChanged = !ancestorNow || ancestorNow.floor !== phase1.ancestorFloor;
 
@@ -885,7 +955,24 @@ export async function classifyFileWithAiGuard(
         status: 'blocked',
         classification: fileNow?.classification ?? phase1.fileClassification,
         metadata: {
-          reason: authzRevoked ? 'authz_revoked' : 'file_state_changed',
+          reason: authzRevoked
+            ? 'authz_revoked'
+            : excerptModeTightened
+              ? 'ai_mode_tightened_from_excerpt'
+              : policyTightened
+                ? 'policy_tightened_during_inference'
+                : 'file_state_changed',
+          decisionReason: authzRevoked
+            ? 'authz_revoked'
+            : excerptModeTightened
+              ? 'ai_mode_tightened_from_excerpt'
+              : policyTightened
+                ? 'policy_tightened_during_inference'
+                : 'file_state_changed',
+          versionId: phase1.versionId,
+          policyVersion: folderPolicyNowRes.ok
+            ? folderPolicyNowRes.effectivePolicy.policyVersion
+            : phase1.policyVersion,
           destinationZone: dispatchResult.zone,
           routeId: dispatchResult.routeId,
         },
@@ -1093,6 +1180,11 @@ export async function classifyFileWithAiGuard(
         destinationZone: dispatchResult.zone,
         routeId: dispatchResult.routeId,
         modelName: dispatchResult.model,
+        versionId: phase1.versionId,
+        policyVersion: folderPolicyNowRes.ok
+          ? folderPolicyNowRes.effectivePolicy.policyVersion
+          : phase1.policyVersion,
+        decisionReason: canAutoApply ? 'auto_applied' : 'suggestion_pending_review',
       },
     });
 

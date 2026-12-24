@@ -706,4 +706,58 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
       }
     }
   });
+
+  it('normalizes all 8 Issue #3 HTTP routes and forwards AI audit metadata fields to Retraced', () => {
+    expect(normalizeHttpRoute('GET', '/api/files/f-1/classification-status')).toBe(
+      '/api/files/:fileId/classification-status'
+    );
+    expect(normalizeHttpRoute('GET', '/api/admin/folder-ai-policies')).toBe(
+      '/api/admin/folder-ai-policies'
+    );
+    expect(normalizeHttpRoute('GET', '/api/admin/folder-ai-policies/fld-1')).toBe(
+      '/api/admin/folder-ai-policies/:folderId'
+    );
+    expect(
+      normalizeHttpRoute('POST', '/api/admin/folder-ai-policies/fld-1/cancel-queued-jobs')
+    ).toBe('/api/admin/folder-ai-policies/:folderId/cancel-queued-jobs');
+    expect(normalizeHttpRoute('GET', '/v1/oltp/files/f-1/classification-status')).toBe(
+      '/v1/oltp/files/:fileId/classification-status'
+    );
+    expect(normalizeHttpRoute('GET', '/v1/oltp/governance/folder-ai-policies')).toBe(
+      '/v1/oltp/governance/folder-ai-policies'
+    );
+    expect(normalizeHttpRoute('GET', '/v1/oltp/governance/folder-ai-policies/fld-1')).toBe(
+      '/v1/oltp/governance/folder-ai-policies/:folderId'
+    );
+    expect(
+      normalizeHttpRoute('POST', '/v1/oltp/governance/folder-ai-policies/fld-1/cancel-queued-jobs')
+    ).toBe('/v1/oltp/governance/folder-ai-policies/:folderId/cancel-queued-jobs');
+
+    const row = makeOutboxRow({
+      id: 'evt-ai-job-1',
+      event_type: 'ai.classification_job_completed',
+      payload_json: {
+        fileId: 'file-1',
+        actorId: 'u-admin',
+        versionId: 'ver-uuid-1',
+        fileVersion: '2',
+        policyVersion: '3',
+        decisionReason: 'suggestion_pending_review',
+        routeId: 'local-ollama',
+        destinationZone: 'local_closed',
+        outcome: 'completed',
+      },
+    });
+    const built = buildRetracedEventPayload(row);
+    expect(built.ok).toBe(true);
+    if (built.ok) {
+      expect(built.payload.fields.versionId).toBe('ver-uuid-1');
+      expect(built.payload.fields.fileVersion).toBe('2');
+      expect(built.payload.fields.policyVersion).toBe('3');
+      expect(built.payload.fields.decisionReason).toBe('suggestion_pending_review');
+      expect(built.payload.fields.routeId).toBe('local-ollama');
+      expect(built.payload.fields.destinationZone).toBe('local_closed');
+      expect(built.payload.fields.outcome).toBe('completed');
+    }
+  });
 });

@@ -150,6 +150,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'granted':
     case 'attachment_uploaded':
     case 'classification_suggested':
+    case 'classification_job_queued':
     case 'jit_provision':
     case 'oidc_login':
     case 'dev_login':
@@ -199,6 +200,12 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'classification_suggestion_accepted':
     case 'classification_suggestion_rejected':
     case 'classification_updated':
+    case 'classification_rejected':
+    case 'classification_job_skipped':
+    case 'classification_job_deferred':
+    case 'classification_job_completed':
+    case 'classification_job_failed':
+    case 'policy_upserted':
     case 'role_sync':
     case 'released':
     case 'purge_blocked':
@@ -227,6 +234,9 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'canceled':
     case 'cancelled':
     case 'suggestion_discarded_stale':
+    case 'classification_job_cancelled':
+    case 'jobs_cancelled':
+    case 'policy_deleted':
     case 'logout':
     case 'token_revoked':
     case 'user_deleted':
@@ -337,6 +347,18 @@ export function buildRetracedEventPayload(
   }
   if (payloadObj.changedFields !== undefined) candidateFields.changedFields = payloadObj.changedFields;
   if (payloadObj.version !== undefined) candidateFields.version = payloadObj.version;
+  if (payloadObj.versionId !== undefined) candidateFields.versionId = payloadObj.versionId;
+  if (payloadObj.fileVersion !== undefined) candidateFields.fileVersion = payloadObj.fileVersion;
+  if (payloadObj.policyVersion !== undefined) candidateFields.policyVersion = payloadObj.policyVersion;
+  if (payloadObj.decisionReason !== undefined) candidateFields.decisionReason = payloadObj.decisionReason;
+  if (payloadObj.routeId !== undefined && payloadObj.routeId !== null) candidateFields.routeId = payloadObj.routeId;
+  if (payloadObj.destinationZone !== undefined && payloadObj.destinationZone !== null) {
+    candidateFields.destinationZone = payloadObj.destinationZone;
+  }
+  if (payloadObj.outcome !== undefined) candidateFields.outcome = payloadObj.outcome;
+  if (payloadObj.errorCode !== undefined) candidateFields.errorCode = payloadObj.errorCode;
+  if (payloadObj.folderId !== undefined) candidateFields.folderId = payloadObj.folderId;
+  if (payloadObj.jobId !== undefined) candidateFields.jobId = payloadObj.jobId;
   if (payloadObj.depth !== undefined) candidateFields.depth = payloadObj.depth;
   if (payloadObj.status !== undefined) candidateFields.status = payloadObj.status;
   if (payloadObj.ruleId !== undefined) candidateFields.ruleId = payloadObj.ruleId;

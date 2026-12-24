@@ -296,6 +296,61 @@ export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
         },
       ],
     },
+    {
+      type: 'folder_ai_policy',
+      attributes: [
+        { name: 'folderId', type: 'string' },
+        { name: 'hasOwnPolicy', type: 'boolean' },
+      ],
+      fields: [
+        { name: 'folderId', type: 'string' },
+        { name: 'policyVersion', type: 'string' },
+        { name: 'classificationRequirement', type: 'string' },
+        { name: 'unsetFallbackAction', type: 'string' },
+        { name: 'aiMode', type: 'string' },
+        { name: 'allowedRouteIdsJson', type: 'string' },
+        { name: 'autoEnqueueOnUpload', type: 'boolean' },
+        { name: 'updatedBy', type: 'string' },
+        { name: 'updatedAt', type: 'string' },
+        { name: 'providerApiKey', type: 'string' },
+        { name: 'signedUrl', type: 'string' },
+        { name: 'objectKey', type: 'string' },
+      ],
+      hardProhibitedFields: ['providerApiKey', 'signedUrl', 'objectKey'],
+      actions: [
+        {
+          id: 'folder_ai_policy_read',
+          direction: 'read',
+          fields: [
+            'folderId',
+            'policyVersion',
+            'classificationRequirement',
+            'unsetFallbackAction',
+            'aiMode',
+            'allowedRouteIdsJson',
+            'autoEnqueueOnUpload',
+            'updatedBy',
+            'updatedAt',
+          ],
+        },
+        {
+          id: 'folder_ai_policy_upsert',
+          direction: 'write',
+          fields: [
+            'classificationRequirement',
+            'unsetFallbackAction',
+            'aiMode',
+            'allowedRouteIdsJson',
+            'autoEnqueueOnUpload',
+          ],
+        },
+        {
+          id: 'folder_ai_policy_delete',
+          direction: 'write',
+          fields: ['folderId'],
+        },
+      ],
+    },
   ],
 };
 
@@ -321,6 +376,7 @@ export interface TenantAccessKitBundle {
   readonly fileGovernanceReadProtection: CompiledProtection;
   readonly apiTokenReadProtection: CompiledProtection;
   readonly uploadOperationReadProtection: CompiledProtection;
+  readonly folderAiPolicyReadProtection: CompiledProtection;
 }
 
 const compiledBundleCache = new Map<string, TenantAccessKitBundle>();
@@ -432,6 +488,30 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         action: 'api_token_rotate',
         subjectType: 'api_token',
         conditions: [{ field: 'revoked', op: 'eq', value: true }],
+      },
+      {
+        id: 'deny_guest_folder_ai_policy_read',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'folder_ai_policy_read',
+        subjectType: 'folder_ai_policy',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_folder_ai_policy_upsert',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'folder_ai_policy_upsert',
+        subjectType: 'folder_ai_policy',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_folder_ai_policy_delete',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'folder_ai_policy_delete',
+        subjectType: 'folder_ai_policy',
+        conditions: [],
       },
     ],
     grants: [
@@ -688,6 +768,49 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
           'updatedAt',
         ],
       },
+      {
+        id: 'grant_admin_folder_ai_policy_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin'],
+        action: 'folder_ai_policy_read',
+        subjectType: 'folder_ai_policy',
+        conditions: [],
+        fields: [
+          'folderId',
+          'policyVersion',
+          'classificationRequirement',
+          'unsetFallbackAction',
+          'aiMode',
+          'allowedRouteIdsJson',
+          'autoEnqueueOnUpload',
+          'updatedBy',
+          'updatedAt',
+        ],
+      },
+      {
+        id: 'grant_admin_folder_ai_policy_upsert',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin'],
+        action: 'folder_ai_policy_upsert',
+        subjectType: 'folder_ai_policy',
+        conditions: [],
+        fields: [
+          'classificationRequirement',
+          'unsetFallbackAction',
+          'aiMode',
+          'allowedRouteIdsJson',
+          'autoEnqueueOnUpload',
+        ],
+      },
+      {
+        id: 'grant_admin_folder_ai_policy_delete',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin'],
+        action: 'folder_ai_policy_delete',
+        subjectType: 'folder_ai_policy',
+        conditions: [],
+        fields: ['folderId'],
+      },
     ],
   };
 }
@@ -808,6 +931,23 @@ export function compileTenantAccessKitBundle(
     );
   }
 
+  const folderAiPolicyReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-folder-ai-policy-read-v1',
+      revision: 1,
+      resourceType: 'folder_ai_policy',
+      action: 'folder_ai_policy_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (folderAiPolicyReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `folder_ai_policy protection compile failed: ${folderAiPolicyReadProtectionRes.detail}`
+    );
+  }
+
   const bundle: TenantAccessKitBundle = Object.freeze({
     tenantId,
     policy,
@@ -819,6 +959,7 @@ export function compileTenantAccessKitBundle(
     fileGovernanceReadProtection: fileGovernanceReadProtectionRes.protection,
     apiTokenReadProtection: apiTokenReadProtectionRes.protection,
     uploadOperationReadProtection: uploadOperationReadProtectionRes.protection,
+    folderAiPolicyReadProtection: folderAiPolicyReadProtectionRes.protection,
   });
 
   if (!options?.bypassCache) {

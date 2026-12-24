@@ -64,6 +64,10 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/upload-operations/:operationId',
   '/api/files/:fileId/content-url',
   '/api/files/:fileId/content',
+  '/api/files/:fileId/classification-status',
+  '/api/admin/folder-ai-policies',
+  '/api/admin/folder-ai-policies/:folderId',
+  '/api/admin/folder-ai-policies/:folderId/cancel-queued-jobs',
   '/api/items/:itemType/:itemId/timeline',
   '/api/items/:itemType/:itemId/timeline/comments',
   '/api/items/:itemType/:itemId/timeline/submissions/:submissionId',
@@ -125,7 +129,11 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/storage/gc/run',
   '/v1/oltp/files/:fileId/ai-classify',
   '/v1/oltp/files/:fileId/classification',
+  '/v1/oltp/files/:fileId/classification-status',
   '/v1/oltp/ai/suggestions/:suggestionId/decide',
+  '/v1/oltp/governance/folder-ai-policies',
+  '/v1/oltp/governance/folder-ai-policies/:folderId',
+  '/v1/oltp/governance/folder-ai-policies/:folderId/cancel-queued-jobs',
   '/v1/oltp/internal/delivery/reauthorize',
   '/v1/oltp/timeline',
   '/v1/oltp/timeline/items/:itemType/:itemId',
@@ -421,6 +429,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/api\/files\/[^/]+\/versions$/.test(pathOnly)) {
     return '/api/files/:fileId/versions';
   }
+  if (/^\/api\/files\/[^/]+\/classification-status$/.test(pathOnly)) {
+    return '/api/files/:fileId/classification-status';
+  }
   if (/^\/api\/files\/[^/]+\/content$/.test(pathOnly)) {
     return '/api/files/:fileId/content';
   }
@@ -492,6 +503,27 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/api\/admin\/scim-tokens\/[^/]+\/revoke$/.test(pathOnly)) {
     return '/api/admin/scim-tokens/:tokenId/revoke';
+  }
+  if (pathOnly === '/api/admin/folder-ai-policies') {
+    return '/api/admin/folder-ai-policies';
+  }
+  if (/^\/api\/admin\/folder-ai-policies\/[^/]+\/cancel-queued-jobs$/.test(pathOnly)) {
+    return '/api/admin/folder-ai-policies/:folderId/cancel-queued-jobs';
+  }
+  if (/^\/api\/admin\/folder-ai-policies\/[^/]+$/.test(pathOnly)) {
+    return '/api/admin/folder-ai-policies/:folderId';
+  }
+  if (/^\/v1\/oltp\/files\/[^/]+\/classification-status$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/classification-status';
+  }
+  if (pathOnly === '/v1/oltp/governance/folder-ai-policies') {
+    return '/v1/oltp/governance/folder-ai-policies';
+  }
+  if (/^\/v1\/oltp\/governance\/folder-ai-policies\/[^/]+\/cancel-queued-jobs$/.test(pathOnly)) {
+    return '/v1/oltp/governance/folder-ai-policies/:folderId/cancel-queued-jobs';
+  }
+  if (/^\/v1\/oltp\/governance\/folder-ai-policies\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/governance/folder-ai-policies/:folderId';
   }
   if (pathOnly === '/api/api-tokens') return '/api/api-tokens';
   if (/^\/api\/api-tokens\/[^/]+\/rotate$/.test(pathOnly)) {
