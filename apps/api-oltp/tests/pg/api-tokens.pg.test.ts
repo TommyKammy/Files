@@ -18,6 +18,7 @@ import { listApiTokens, revokeApiToken, verifyApiTokenLiveInTx } from '../../src
 import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 import { reauthorizeDelivery } from '../../src/repositories/delivery-repository.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
+import { downloadSyncChunk } from '../../src/repositories/sync-repository.js';
 import {
   createFsSyncObjectStore,
   type SyncObjectStore,
@@ -1298,5 +1299,64 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
     if (!postRevoke.ok) {
       expect(postRevoke.code).toBe('TOKEN_EXPIRED_OR_REVOKED');
     }
+
+    // Codex PR #42 round 2 P1: direct content-delivery paths (downloadSyncChunk & fallback /api/files/:fileId/content)
+    // hold FOR SHARE on api_tokens and serialize with revokeApiToken.
+    const dlTokRes = await issueTokenViaApi(userAdminA, {
+      name: 'Direct Content Serialization Token',
+      scopes: ['files:content:read'],
+      folderIds: [folderAId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    });
+    expect(dlTokRes.status).toBe(201);
+    const dlTok = dlTokRes.json.token as string;
+    const dlTokId = (dlTokRes.json.apiToken as { id: string }).id;
+    const dlUser: OltpAuthUser = {
+      ...userAdminA,
+      apiToken: {
+        id: dlTokId,
+        tokenPrefix: dlTok.slice(0, 12),
+        scopes: ['files:content:read'],
+        folderIds: [folderAId],
+        includeSubfolders: false,
+        expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    };
+
+    let dlRevokeDone = false;
+    let dlRevokePromise!: Promise<unknown>;
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const chunk = await downloadSyncChunk(tx, dlUser, syncStore, {
+        fileId: fileAId,
+        offset: 0,
+        length: 64,
+      });
+      expect(chunk.bytes.byteLength).toBeGreaterThan(0);
+      dlRevokePromise = revokeApiToken(dbHandle.db, userAdminA, dlTokId, {}).then((r) => {
+        dlRevokeDone = true;
+        return r;
+      });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(dlRevokeDone).toBe(false);
+    });
+    await dlRevokePromise;
+    expect(dlRevokeDone).toBe(true);
+
+    // After revocation commits, direct /api/files/:fileId/content without gateway refuses immediately
+    const noGwApp = createOltpApp({
+      db: dbHandle.db,
+      allowTestHeaderAuth: true,
+      syncObjectStore: syncStore,
+    });
+    const deniedDirect = await noGwApp.request(`/api/files/${fileAId}/content?intent=download`, {
+      headers: bearerHeaders(dlTok),
+    });
+    expect(deniedDirect.status).toBe(401);
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        downloadSyncChunk(tx, dlUser, syncStore, { fileId: fileAId, offset: 0, length: 64 })
+      )
+    ).rejects.toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
   });
 });

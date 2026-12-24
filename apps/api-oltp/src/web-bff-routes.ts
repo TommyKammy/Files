@@ -3608,6 +3608,7 @@ export function registerWebBffRoutes(
           .selectFrom('files')
           .select([
             'id',
+            'folder_id',
             'name',
             'mime_type',
             'size_bytes',
@@ -3622,7 +3623,27 @@ export function registerWebBffRoutes(
         if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
-        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        // Re-verify API token live under `FOR SHARE` lock held through the fallback
+        // direct-delivery tx so concurrent revocation/rotation serializes cleanly.
+        let effectiveUser: OltpAuthUser = user;
+        if (user.apiToken) {
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: user.tenantId,
+            tokenId: user.apiToken.id,
+            userId: user.id,
+            requiredScope: 'files:content:read',
+            folderId: fileRow.folder_id,
+            lockMode: 'share',
+          });
+          if (!liveToken.ok) {
+            if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+              throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+            }
+            throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+          }
+          effectiveUser = { ...user, apiToken: liveToken.token };
+        }
+        const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileId);
         if (!access || !access.exists || access.deletedAt !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
@@ -3777,7 +3798,7 @@ export function registerWebBffRoutes(
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 422 | 502 | 503
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 502 | 503
         );
       }
       throw err;

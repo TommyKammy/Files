@@ -1933,7 +1933,7 @@ export async function downloadSyncChunk(
   const user = await ensureActiveUser(tx, caller);
   const fileRow = await tx
     .selectFrom('files')
-    .select(['id', 'name', 'version', 'mime_type', 'classification', 'deleted_at', 'upload_state'])
+    .select(['id', 'folder_id', 'name', 'version', 'mime_type', 'classification', 'deleted_at', 'upload_state'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', input.fileId)
     .executeTakeFirst();
@@ -1941,7 +1941,29 @@ export async function downloadSyncChunk(
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
   }
 
-  const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+  // Re-verify API token live under `FOR SHARE` lock held through the delivery tx
+  // so concurrent `revokeApiToken`/`rotateApiToken` (`FOR UPDATE`) cannot complete
+  // before bytes are authorized, read, inspected, and returned.
+  let effectiveUser: OltpAuthUser = user;
+  if (user.apiToken) {
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: user.tenantId,
+      tokenId: user.apiToken.id,
+      userId: user.id,
+      requiredScope: 'files:content:read',
+      folderId: fileRow.folder_id,
+      lockMode: 'share',
+    });
+    if (!liveToken.ok) {
+      if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+        throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+      }
+      throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+    }
+    effectiveUser = { ...user, apiToken: liveToken.token };
+  }
+
+  const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id);
   if (
     !access ||
     !access.exists ||
