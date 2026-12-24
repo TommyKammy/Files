@@ -24,6 +24,7 @@ import * as migration0013 from './migrations/0013_scim_user_name_fields.js';
 import * as migration0014 from './migrations/0014_tenant_scoped_cas.js';
 import * as migration0015 from './migrations/0015_tenant_storage_stats.js';
 import * as migration0016 from './migrations/0016_api_tokens.js';
+import * as migration0017 from './migrations/0017_upload_operations.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -46,6 +47,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0014_tenant_scoped_cas': migration0014,
       '0015_tenant_storage_stats': migration0015,
       '0016_api_tokens': migration0016,
+      '0017_upload_operations': migration0017,
     };
   }
 }

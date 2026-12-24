@@ -38,6 +38,8 @@ pub struct DeliveryTicketPayload {
     pub share_grant_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_version_id: Option<String>,
     pub exp: u64,
 }
 
@@ -118,6 +120,9 @@ pub fn validate_ticket_payload(payload: &DeliveryTicketPayload) -> Result<(), Ti
     }
     if let Some(ref token_id) = payload.api_token_id {
         validate_non_empty_safe(token_id, 128, "apiTokenId")?;
+    }
+    if let Some(ref pinned_vid) = payload.pinned_version_id {
+        validate_non_empty_safe(pinned_vid, 128, "pinnedVersionId")?;
     }
     if payload.exp == 0 {
         return Err(TicketError::InvalidPayload("exp"));
@@ -201,6 +206,7 @@ mod tests {
             intent: DeliveryIntent::Preview,
             share_grant_id: None,
             api_token_id: None,
+            pinned_version_id: None,
             exp,
         }
     }
@@ -285,6 +291,19 @@ mod tests {
         assert_eq!(
             sign_ticket(&ctrl, secret),
             Err(TicketError::InvalidPayload("apiTokenId"))
+        );
+
+        let mut pinned = sample_payload(1_800_000_060);
+        pinned.pinned_version_id = Some("ver-uuid-1".to_string());
+        let pinned_tok = sign_ticket(&pinned, secret).expect("sign with pinnedVersionId");
+        let pinned_dec = verify_ticket(&pinned_tok, secret, 1_800_000_010).expect("verify pinned");
+        assert_eq!(pinned_dec.pinned_version_id.as_deref(), Some("ver-uuid-1"));
+
+        let mut bad_pinned = sample_payload(1_800_000_060);
+        bad_pinned.pinned_version_id = Some("".to_string());
+        assert_eq!(
+            sign_ticket(&bad_pinned, secret),
+            Err(TicketError::InvalidPayload("pinnedVersionId"))
         );
     }
 }

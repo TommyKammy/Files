@@ -983,6 +983,114 @@ describe.skipIf(!ADMIN_URL)(
         expect(apiGwMoved.status).toBe(403);
         expect(await apiGwMoved.text()).toContain('TOKEN_REVOKED_OR_OUT_OF_SCOPE');
 
+        // 8e. Issue #2: Pinned historical versionId delivery through live Rust Data Plane Gateway
+        const histFileId = crypto.randomUUID();
+        const histV1Id = crypto.randomUUID();
+        const histV2Id = crypto.randomUUID();
+        const histV1Pdf = buildMinimalPdf('Pinned Historical Version 1');
+        const histV2Txt = Buffer.from('Latest Active Version 2 plain text');
+        const histV1Sha = sha256Hex(histV1Pdf);
+        const histV2Sha = sha256Hex(histV2Txt);
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          const v1Key = `${tenantA}/${histFileId}/v1.pdf`;
+          const v2Key = `${tenantA}/${histFileId}/v2.txt`;
+          for (const [key, data] of [
+            [v1Key, histV1Pdf],
+            [v2Key, histV2Txt],
+          ] as const) {
+            const p = path.join(objectDir, key);
+            fs.mkdirSync(path.dirname(p), { recursive: true });
+            fs.writeFileSync(p, data);
+          }
+          await tx
+            .insertInto('files')
+            .values({
+              id: histFileId,
+              tenant_id: tenantA,
+              folder_id: folderId,
+              name: 'pinned-history.pdf',
+              extension: 'pdf',
+              mime_type: 'text/plain',
+              size_bytes: String(histV2Txt.byteLength),
+              classification: 'internal',
+              upload_state: 'active',
+              current_version_id: histV2Id,
+              version: '2',
+              created_by: ownerA,
+              updated_by: ownerA,
+            })
+            .execute();
+          await tx
+            .insertInto('file_objects')
+            .values([
+              {
+                tenant_id: tenantA,
+                file_id: histFileId,
+                file_version: '1',
+                version_id: histV1Id,
+                mime_type: 'application/pdf',
+                object_key: v1Key,
+                content_sha256: histV1Sha,
+                size_bytes: String(histV1Pdf.byteLength),
+                created_by: ownerA,
+              },
+              {
+                tenant_id: tenantA,
+                file_id: histFileId,
+                file_version: '2',
+                version_id: histV2Id,
+                mime_type: 'text/plain',
+                object_key: v2Key,
+                content_sha256: histV2Sha,
+                size_bytes: String(histV2Txt.byteLength),
+                created_by: ownerA,
+              },
+            ])
+            .execute();
+        });
+
+        const v1TicketRes = await fetch(
+          `${cpBaseUrl}/v1/oltp/files/${histFileId}/delivery-ticket`,
+          {
+            method: 'POST',
+            headers: headersFor(tenantA, ownerA),
+            body: JSON.stringify({ intent: 'download', versionId: histV1Id }),
+          }
+        );
+        expect(v1TicketRes.status).toBe(201);
+        const v1Ticket = (await v1TicketRes.json()) as { ticket: string; gatewayUrl: string };
+        const v1GwRes = await fetch(v1Ticket.gatewayUrl, {
+          headers: { Authorization: `Bearer ${v1Ticket.ticket}` },
+        });
+        const v1GwBody = Buffer.from(await v1GwRes.arrayBuffer());
+        expect(v1GwRes.status, `v1GwRes body: ${v1GwBody.toString('utf8')}`).toBe(200);
+        // M-1 & M-2: Rust Gateway verifies pinnedVersionId binding AND serves v1's original application/pdf MIME
+        expect(v1GwRes.headers.get('content-type')).toContain('application/pdf');
+        expect(sha256Hex(v1GwBody)).toBe(histV1Sha);
+
+        // Cross-file versionId (histV1Id on apiTokFileId) -> 404 FILE_VERSION_NOT_FOUND
+        const crossFileTicketRes = await fetch(
+          `${cpBaseUrl}/v1/oltp/files/${apiTokFileId}/delivery-ticket`,
+          {
+            method: 'POST',
+            headers: headersFor(tenantA, ownerA),
+            body: JSON.stringify({ intent: 'download', versionId: histV1Id }),
+          }
+        );
+        expect(crossFileTicketRes.status).toBe(404);
+        expect(await crossFileTicketRes.text()).toContain('FILE_VERSION_NOT_FOUND');
+
+        const missingVersionTicketRes = await fetch(
+          `${cpBaseUrl}/v1/oltp/files/${histFileId}/delivery-ticket`,
+          {
+            method: 'POST',
+            headers: headersFor(tenantA, ownerA),
+            body: JSON.stringify({ intent: 'download', versionId: crypto.randomUUID() }),
+          }
+        );
+        expect(missingVersionTicketRes.status).toBe(404);
+        expect(await missingVersionTicketRes.text()).toContain('FILE_VERSION_NOT_FOUND');
+
         // 9. AC-19: Shut down Control Plane -> Rust Gateway fails closed with 503 REAUTHZ_UNAVAILABLE
         await new Promise<void>((resolve) => cpServer.close(() => resolve()));
         const cpDownResp = await fetch(tPerm.gatewayUrl, {

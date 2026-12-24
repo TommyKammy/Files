@@ -60,6 +60,7 @@ export interface ReauthzAllowedDecision {
   tenantId: string;
   fileId: string;
   fileVersion: string;
+  pinnedVersionId: string | null;
   fileName: string;
   mimeType: string;
   classification: ClassificationLabel;
@@ -161,6 +162,7 @@ export async function issueDeliveryTicket(
   user: OltpAuthUser,
   input: {
     fileId: string;
+    versionId?: string;
     intent: DeliveryIntent;
     shareGrantId?: string;
     ttlSeconds?: number;
@@ -175,8 +177,48 @@ export async function issueDeliveryTicket(
   const now = new Date();
   const requiredCap = input.intent === 'download' ? 'item.download' : 'item.preview';
 
-  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
-  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+  const fileRow = await tx
+    .selectFrom('files')
+    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .executeTakeFirst();
+  if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+    throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+  }
+
+  let effectiveUser: OltpAuthUser = user;
+  if (user.apiToken) {
+    const liveToken = await verifyApiTokenLiveInTx(tx, {
+      tenantId: user.tenantId,
+      tokenId: user.apiToken.id,
+      userId: user.id,
+      requiredScope: 'files:content:read',
+      folderId: fileRow.folder_id,
+      lockMode: 'share',
+    });
+    if (!liveToken.ok) {
+      if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+        throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+      }
+      return {
+        denied: true,
+        status: liveToken.status === 401 ? 403 : (liveToken.status as 403 | 404),
+        code: liveToken.code,
+        message: liveToken.message,
+      };
+    }
+    effectiveUser = { ...user, apiToken: liveToken.token };
+  }
+
+  const access = await resolveTargetAccess(tx, effectiveUser, 'file', input.fileId);
+  if (
+    !access ||
+    !access.exists ||
+    access.deletedAt !== null ||
+    access.uploadState !== 'active' ||
+    access.accessMode === null
+  ) {
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
   }
 
@@ -209,8 +251,8 @@ export async function issueDeliveryTicket(
     quarantined &&
     (input.intent === 'download' ||
       input.shareGrantId ||
-      Boolean(user.apiToken) ||
-      !isTenantAdmin(user))
+      Boolean(effectiveUser.apiToken) ||
+      !isTenantAdmin(effectiveUser))
   ) {
     const scopeSnapshot = scopeForFile(user.tenantId, input.fileId, user.id, access.classification);
     await recordAuditLog(tx, {
@@ -268,50 +310,32 @@ export async function issueDeliveryTicket(
     }
   }
 
-  const fileRow = await tx
-    .selectFrom('files')
-    .select(['id', 'folder_id', 'version', 'classification', 'deleted_at', 'upload_state'])
-    .where('tenant_id', '=', user.tenantId)
-    .where('id', '=', input.fileId)
-    .executeTakeFirst();
-  if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
-    throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
-  }
-
-  if (user.apiToken) {
-    const liveToken = await verifyApiTokenLiveInTx(tx, {
-      tenantId: user.tenantId,
-      tokenId: user.apiToken.id,
-      userId: user.id,
-      requiredScope: 'files:content:read',
-      folderId: fileRow.folder_id,
-      lockMode: 'share',
-    });
-    if (!liveToken.ok) {
-      return {
-        denied: true,
-        status: liveToken.status === 401 ? 403 : (liveToken.status as 403 | 404),
-        code: liveToken.code,
-        message: liveToken.message,
-      };
-    }
-  }
-
-  const fileVersion = String(fileRow.version);
-  const objRow = await tx
-    .selectFrom('file_objects')
-    .select(['object_key', 'content_sha256', 'size_bytes'])
-    .where('tenant_id', '=', user.tenantId)
-    .where('file_id', '=', input.fileId)
-    .where('file_version', '=', fileVersion)
-    .executeTakeFirst();
+  const objRow = input.versionId
+    ? await tx
+        .selectFrom('file_objects')
+        .select(['version_id', 'file_version', 'object_key', 'content_sha256', 'size_bytes'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('file_id', '=', input.fileId)
+        .where('version_id', '=', input.versionId)
+        .executeTakeFirst()
+    : await tx
+        .selectFrom('file_objects')
+        .select(['version_id', 'file_version', 'object_key', 'content_sha256', 'size_bytes'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('file_id', '=', input.fileId)
+        .where('file_version', '=', String(fileRow.version))
+        .executeTakeFirst();
   if (!objRow) {
     throw new OltpDomainError(
-      'FILE_OBJECT_NOT_FOUND',
+      input.versionId ? 'FILE_VERSION_NOT_FOUND' : 'FILE_OBJECT_NOT_FOUND',
       404,
-      `No stored object registered for file version ${fileVersion}`
+      input.versionId
+        ? 'File version not found'
+        : `No stored object registered for file version ${String(fileRow.version)}`
     );
   }
+  const fileVersion = String(objRow.file_version);
+  const pinnedVersionId = input.versionId ? objRow.version_id : undefined;
 
   const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   const ttl = Math.min(
@@ -334,6 +358,7 @@ export async function issueDeliveryTicket(
       intent: input.intent,
       ...(input.shareGrantId ? { shareGrantId: input.shareGrantId } : {}),
       ...(user.apiToken ? { apiTokenId: user.apiToken.id } : {}),
+      ...(pinnedVersionId ? { pinnedVersionId } : {}),
       exp: expUnixSecs,
     },
     input.ticketSecret
@@ -357,6 +382,7 @@ export async function issueDeliveryTicket(
       jti,
       intent: input.intent,
       fileVersion,
+      ...(pinnedVersionId ? { pinnedVersionId } : {}),
       authzEpoch,
       expiresAt: new Date(expUnixSecs * 1000).toISOString(),
     },
@@ -373,6 +399,7 @@ export async function issueDeliveryTicket(
         actorId: user.id,
         fileId: input.fileId,
         fileVersion,
+        ...(pinnedVersionId ? { pinnedVersionId } : {}),
         intent: input.intent,
         status: 'allowed',
       },
@@ -406,6 +433,7 @@ export async function reauthorizeDelivery(
     intent: DeliveryIntent;
     shareGrantId?: string | null;
     apiTokenId?: string | null;
+    pinnedVersionId?: string | null;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
@@ -510,7 +538,7 @@ export async function reauthorizeDelivery(
     effectiveUser = { ...user, apiToken: liveToken.token };
   }
 
-  if (String(fileRow.version) !== String(input.fileVersion)) {
+  if (!input.pinnedVersionId && String(fileRow.version) !== String(input.fileVersion)) {
     return deny(
       409,
       'FILE_VERSION_MISMATCH',
@@ -575,18 +603,29 @@ export async function reauthorizeDelivery(
     }
   }
 
-  const objRow = await tx
-    .selectFrom('file_objects')
-    .select(['object_key', 'content_sha256', 'size_bytes'])
-    .where('tenant_id', '=', input.tenantId)
-    .where('file_id', '=', input.fileId)
-    .where('file_version', '=', String(fileRow.version))
-    .executeTakeFirst();
+  const objRow = input.pinnedVersionId
+    ? await tx
+        .selectFrom('file_objects')
+        .select(['object_key', 'content_sha256', 'size_bytes', 'mime_type'])
+        .where('tenant_id', '=', input.tenantId)
+        .where('file_id', '=', input.fileId)
+        .where('file_version', '=', String(input.fileVersion))
+        .where('version_id', '=', input.pinnedVersionId)
+        .executeTakeFirst()
+    : await tx
+        .selectFrom('file_objects')
+        .select(['object_key', 'content_sha256', 'size_bytes', 'mime_type'])
+        .where('tenant_id', '=', input.tenantId)
+        .where('file_id', '=', input.fileId)
+        .where('file_version', '=', String(fileRow.version))
+        .executeTakeFirst();
   if (!objRow) {
     return deny(
       404,
-      'FILE_OBJECT_NOT_FOUND',
-      'No stored object registered for requested file version',
+      input.pinnedVersionId ? 'FILE_VERSION_NOT_FOUND' : 'FILE_OBJECT_NOT_FOUND',
+      input.pinnedVersionId
+        ? 'File version not found'
+        : 'No stored object registered for requested file version',
       user.email,
       fileRow.classification
     );
@@ -662,6 +701,10 @@ export async function reauthorizeDelivery(
   );
   const eventType = 'delivery.reauthz.approved';
 
+  const effectiveFileVersion = input.pinnedVersionId
+    ? String(input.fileVersion)
+    : String(fileRow.version);
+
   await recordAuditLog(tx, {
     tenantId: input.tenantId,
     operationId,
@@ -676,7 +719,8 @@ export async function reauthorizeDelivery(
     metadata: {
       jti: input.ticketJti,
       intent: input.intent,
-      fileVersion: String(fileRow.version),
+      fileVersion: effectiveFileVersion,
+      ...(input.pinnedVersionId ? { pinnedVersionId: input.pinnedVersionId } : {}),
       inspectionProfile,
       watermarkRequired,
     },
@@ -692,7 +736,8 @@ export async function reauthorizeDelivery(
       payload: {
         actorId: user.id,
         fileId: input.fileId,
-        fileVersion: String(fileRow.version),
+        fileVersion: effectiveFileVersion,
+        ...(input.pinnedVersionId ? { pinnedVersionId: input.pinnedVersionId } : {}),
         intent: input.intent,
         stage: 'pre_delivery_reauthz',
         status: 'approved',
@@ -706,9 +751,10 @@ export async function reauthorizeDelivery(
     allowed: true,
     tenantId: input.tenantId,
     fileId: input.fileId,
-    fileVersion: String(fileRow.version),
+    fileVersion: effectiveFileVersion,
+    pinnedVersionId: input.pinnedVersionId ?? null,
     fileName: fileRow.name,
-    mimeType: fileRow.mime_type,
+    mimeType: objRow.mime_type || fileRow.mime_type,
     classification: fileRow.classification,
     objectKey: objRow.object_key,
     expectedSha256: objRow.content_sha256,

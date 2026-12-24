@@ -34,6 +34,11 @@ import {
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 import { registerOrReuseCasBlobInTx } from './cas-repository.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
+import { lockUploadOperationInTx } from './upload-operation-repository.js';
+import {
+  buildConflictRenamedFileName,
+  resolveEffectiveClassification,
+} from '../domain/upload-operations.js';
 
 const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
   'application/pdf',
@@ -1310,6 +1315,25 @@ export async function uploadSyncChunk(
   }
 ): Promise<{ chunkIndex: number; sha256: string; sizeBytes: number }> {
   const user = await ensureActiveUser(tx, caller);
+  // Global lock order (C-1): always lock `upload_operations` BEFORE `sync_upload_sessions`
+  // to prevent AB-BA deadlocks with `upload-init` replay / `upload-complete`.
+  const sessionPeek = await tx
+    .selectFrom('sync_upload_sessions')
+    .select(['actor_id', 'operation_id'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.sessionId)
+    .executeTakeFirst();
+  if (sessionPeek?.operation_id) {
+    await lockUploadOperationInTx(tx, user.tenantId, sessionPeek.actor_id, sessionPeek.operation_id);
+    await tx
+      .selectFrom('upload_operations')
+      .select('id')
+      .where('tenant_id', '=', user.tenantId)
+      .where('actor_id', '=', sessionPeek.actor_id)
+      .where('operation_id', '=', sessionPeek.operation_id)
+      .forUpdate()
+      .executeTakeFirst();
+  }
   const session = await tx
     .selectFrom('sync_upload_sessions')
     .selectAll()
@@ -1449,10 +1473,13 @@ export type CommitSyncUploadResult =
   | {
       status: 'committed';
       fileId: string;
+      versionId: string;
       relativePath: string;
       version: string;
       sha256: string;
       sizeBytes: number;
+      classification: ClassificationLabel;
+      completedAt: string;
       seq: string;
       deduplicated: boolean;
     }
@@ -1483,6 +1510,25 @@ export async function commitSyncUpload(
   orphanObjectKey?: string;
 }> {
   const user = await ensureActiveUser(tx, caller);
+  // Global lock order (C-1): always lock `upload_operations` BEFORE `sync_upload_sessions`
+  // to prevent AB-BA deadlocks with `upload-init` replay / `upload-complete`.
+  const sessionPeek = await tx
+    .selectFrom('sync_upload_sessions')
+    .select(['actor_id', 'operation_id'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.sessionId)
+    .executeTakeFirst();
+  if (sessionPeek?.operation_id) {
+    await lockUploadOperationInTx(tx, user.tenantId, sessionPeek.actor_id, sessionPeek.operation_id);
+    await tx
+      .selectFrom('upload_operations')
+      .select('id')
+      .where('tenant_id', '=', user.tenantId)
+      .where('actor_id', '=', sessionPeek.actor_id)
+      .where('operation_id', '=', sessionPeek.operation_id)
+      .forUpdate()
+      .executeTakeFirst();
+  }
   const session = await tx
     .selectFrom('sync_upload_sessions')
     .selectAll()
@@ -1591,13 +1637,83 @@ export async function commitSyncUpload(
   const now = new Date();
   const cleanupSessionKey = `${user.tenantId}/${session.id}`;
 
+  const failLinkedOperationOnConflict = async (reason: string): Promise<void> => {
+    if (!session.operation_id) return;
+    await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
+    const updated = await tx
+      .updateTable('upload_operations')
+      .set({
+        status: 'failed',
+        retryable: false,
+        failure_code: 'FILE_CONFLICT',
+        updated_at: now,
+      })
+      .where('tenant_id', '=', user.tenantId)
+      .where('actor_id', '=', session.actor_id)
+      .where('operation_id', '=', session.operation_id)
+      .where('session_id', '=', session.id)
+      .where('status', 'in', ['pending', 'verifying'])
+      .returning('id')
+      .executeTakeFirst();
+    if (!updated) return;
+    const auditOpId = `upop-${crypto.randomUUID()}`;
+    const scopeSnapshot: AuditScopeSnapshot = {
+      tenantId: user.tenantId,
+      targetType: 'upload_operation',
+      targetId: session.operation_id,
+      actorId: user.id,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId: auditOpId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'upload_operation.failed',
+      targetType: 'upload_operation',
+      targetId: session.operation_id,
+      status: 'blocked',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        uploadOperationId: session.operation_id,
+        sessionId: session.id,
+        failureCode: 'FILE_CONFLICT',
+        retryable: false,
+        reason,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId: auditOpId,
+        eventType: 'upload_operation.failed',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          uploadOperationId: session.operation_id,
+          failureCode: 'FILE_CONFLICT',
+          retryable: false,
+          reason,
+          status: 'blocked',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+  };
+
   // Serialize concurrent commits targeting the same (tenant, folder, file_name) path so
   // two absent-row `FOR UPDATE` lookups cannot both insert duplicate active files.
   const pathLockKey = `${user.tenantId}:${session.folder_id}:${session.file_name}`;
   await sql`SELECT pg_advisory_xact_lock(hashtextextended(${pathLockKey}, 0))`.execute(tx);
 
   // Re-check target file with row lock to serialize concurrent sync commits.
-  const currentFile = session.file_id
+  let committedFileName = session.file_name;
+  let currentFile = session.file_id
     ? await tx
         .selectFrom('files')
         .select(['id', 'folder_id', 'name', 'version', 'classification', 'mime_type', 'deleted_at', 'upload_state'])
@@ -1615,6 +1731,43 @@ export async function commitSyncUpload(
         .where('upload_state', '=', 'active')
         .forUpdate()
         .executeTakeFirst();
+
+  // M-5: On concurrent create race for `conflictPolicy === 'rename'`, allocate a
+  // collision-free name (preserving extension within 255 chars) instead of failing 409.
+  if (!session.file_id && currentFile && session.operation_id) {
+    const linkedOp = await tx
+      .selectFrom('upload_operations')
+      .select(['conflict_policy'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('actor_id', '=', session.actor_id)
+      .where('operation_id', '=', session.operation_id)
+      .executeTakeFirst();
+    if (linkedOp?.conflict_policy === 'rename') {
+      let renamed: string | null = null;
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const candidate = buildConflictRenamedFileName(session.file_name);
+        const candidateLockKey = `${user.tenantId}:${session.folder_id}:${candidate}`;
+        await sql`SELECT pg_advisory_xact_lock(hashtextextended(${candidateLockKey}, 0))`.execute(tx);
+        const existsCandidate = await tx
+          .selectFrom('files')
+          .select('id')
+          .where('tenant_id', '=', user.tenantId)
+          .where('folder_id', '=', session.folder_id)
+          .where('name', '=', candidate)
+          .where('deleted_at', 'is', null)
+          .where('upload_state', '=', 'active')
+          .executeTakeFirst();
+        if (!existsCandidate) {
+          renamed = candidate;
+          break;
+        }
+      }
+      if (renamed) {
+        committedFileName = renamed;
+        currentFile = undefined;
+      }
+    }
+  }
 
   if (session.file_id && !currentFile) {
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists');
@@ -1653,6 +1806,7 @@ export async function commitSyncUpload(
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', session.id)
       .execute();
+    await failLinkedOperationOnConflict('target_moved_or_renamed');
     return {
       result: {
         status: 'conflict',
@@ -1705,6 +1859,7 @@ export async function commitSyncUpload(
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', session.id)
         .execute();
+      await failLinkedOperationOnConflict('version_conflict');
       return {
         result: {
           status: 'conflict',
@@ -1724,7 +1879,13 @@ export async function commitSyncUpload(
 
   const fileId = currentFile?.id ?? crypto.randomUUID();
   const nextVersion = currentFile ? (BigInt(currentFile.version) + 1n).toString() : '1';
-  const classification: ClassificationLabel = currentFile?.classification ?? folderRow.classification;
+  const versionId = crypto.randomUUID();
+  const classification: ClassificationLabel = currentFile
+    ? currentFile.classification
+    : resolveEffectiveClassification(
+        folderRow.classification,
+        session.requested_classification
+      );
 
   // Tenant-scoped CAS: register or reuse `(tenant_id, sha256)` blob safely.
   // `newlyWrittenObjectKey` is only set if THIS call won the INSERT race and wrote the object;
@@ -1743,6 +1904,7 @@ export async function commitSyncUpload(
         .set({
           mime_type: session.mime_type,
           size_bytes: String(totalSize),
+          current_version_id: versionId,
           version: nextVersion,
           updated_by: user.id,
           updated_at: now,
@@ -1757,13 +1919,13 @@ export async function commitSyncUpload(
           id: fileId,
           tenant_id: user.tenantId,
           folder_id: session.folder_id,
-          name: session.file_name,
-          extension: inferExtension(session.file_name),
+          name: committedFileName,
+          extension: inferExtension(committedFileName),
           mime_type: session.mime_type,
           size_bytes: String(totalSize),
           upload_state: 'active',
           classification,
-          current_version_id: null,
+          current_version_id: versionId,
           version: nextVersion,
           created_by: user.id,
           updated_by: user.id,
@@ -1778,6 +1940,8 @@ export async function commitSyncUpload(
         tenant_id: user.tenantId,
         file_id: fileId,
         file_version: nextVersion,
+        version_id: versionId,
+        mime_type: session.mime_type,
         object_key: objectKey,
         content_sha256: actualSha,
         blob_sha256: cas.blobSha256,
@@ -1798,6 +1962,7 @@ export async function commitSyncUpload(
         action: 'file.synced',
         payload_json: {
           version: nextVersion,
+          versionId,
           sha256: actualSha,
           sizeBytes: totalSize,
         },
@@ -1816,6 +1981,29 @@ export async function commitSyncUpload(
       .where('id', '=', session.id)
       .execute();
 
+    if (session.operation_id) {
+      await tx
+        .updateTable('upload_operations')
+        .set({
+          file_name: committedFileName,
+          status: 'completed',
+          retryable: false,
+          failure_code: null,
+          file_id: fileId,
+          version_id: versionId,
+          version_num: nextVersion,
+          sha256: actualSha,
+          committed_size_bytes: String(totalSize),
+          classification,
+          completed_at: now,
+          updated_at: now,
+        })
+        .where('tenant_id', '=', user.tenantId)
+        .where('actor_id', '=', session.actor_id)
+        .where('operation_id', '=', session.operation_id)
+        .execute();
+    }
+
     const operationId = crypto.randomUUID();
     const scopeSnapshot = scopeForFile(user.tenantId, fileId, user.id, classification);
     await recordAuditLog(tx, {
@@ -1832,7 +2020,9 @@ export async function commitSyncUpload(
       correlationId: input.correlationId ?? null,
       metadata: {
         sessionId: session.id,
+        ...(session.operation_id ? { uploadOperationId: session.operation_id } : {}),
         version: nextVersion,
+        versionId,
         sizeBytes: totalSize,
         sha256: actualSha,
         seq: String(changeRow.seq),
@@ -1850,7 +2040,9 @@ export async function commitSyncUpload(
         payload: {
           actorId: user.id,
           fileId,
+          ...(session.operation_id ? { uploadOperationId: session.operation_id } : {}),
           version: nextVersion,
+          versionId,
           sizeBytes: totalSize,
           sha256: actualSha,
           status: 'allowed',
@@ -1872,8 +2064,8 @@ export async function commitSyncUpload(
       actorId: user.id,
       actorLabel: input.actorDisplayName?.trim() || user.email,
       summary: isNewFile
-        ? `ファイル「${session.file_name}」をアップロードしました`
-        : `ファイル「${session.file_name}」の新しい版 (v${nextVersion}) をアップロードしました`,
+        ? `ファイル「${committedFileName}」をアップロードしました`
+        : `ファイル「${committedFileName}」の新しい版 (v${nextVersion}) をアップロードしました`,
       sourceName: 'files-oltp',
       sourceEventId: operationId,
     });
@@ -1882,10 +2074,13 @@ export async function commitSyncUpload(
       result: {
         status: 'committed',
         fileId,
+        versionId,
         relativePath: session.relative_path,
         version: nextVersion,
         sha256: actualSha,
         sizeBytes: totalSize,
+        classification,
+        completedAt: now.toISOString(),
         seq: String(changeRow.seq),
         deduplicated: cas.deduplicated,
       },

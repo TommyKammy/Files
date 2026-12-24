@@ -1,11 +1,12 @@
 const MAX_ATTR_STRING_LENGTH = 128;
 
 const SENSITIVE_KEY_PATTERN =
-  /(?:authorization|cookie|token|secret|password|passwd|apikey|api_key|hmac|credential|email|sql|query_text|db\.statement|body|content|payload|pattern|dlp|ssn|credit_card|my_number|phone|address|actor_email|actor_ip|webhook_secret)/i;
+  /(?:authorization|cookie|token|secret|password|passwd|apikey|api_key|hmac|credential|email|sql|query_text|db\.statement|body|content|payload|pattern|dlp|ssn|credit_card|my_number|phone|address|actor_email|actor_ip|webhook_secret|signed_?url|object_?key|presigned)/i;
 
 const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
   /(?:^|\s)(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/i,
   /(?:^|[\s;,&])token\s*=\s*[^\s;,&]{4,}/i,
+  /X-Amz-Signature=[^&\s]+/i,
   /\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/,
   /\bfls_[A-Za-z0-9_-]{16,}\b/,
   /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/,
@@ -58,6 +59,9 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/files/upload-complete',
   '/api/files/:fileId',
   '/api/files/:fileId/versions',
+  '/api/files/:fileId/versions/:versionId/content-url',
+  '/api/files/:fileId/versions/:versionId/content',
+  '/api/upload-operations/:operationId',
   '/api/files/:fileId/content-url',
   '/api/files/:fileId/content',
   '/api/items/:itemType/:itemId/timeline',
@@ -112,6 +116,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files/search',
   '/v1/oltp/files/:fileId/governance',
   '/v1/oltp/files/:fileId/versions',
+  '/v1/oltp/upload-operations/:operationId',
   '/v1/oltp/files/:fileId/purge',
   '/v1/oltp/files/:fileId/delivery-ticket',
   '/v1/oltp/storage/stats',
@@ -271,6 +276,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/v1\/oltp\/files\/[^/]+\/versions$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/versions';
   }
+  if (/^\/v1\/oltp\/upload-operations\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/upload-operations/:operationId';
+  }
   if (/^\/v1\/oltp\/files\/[^/]+\/purge$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/purge';
   }
@@ -400,6 +408,15 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (pathOnly === '/api/files/upload-complete') return '/api/files/upload-complete';
   if (/^\/api\/files\/[^/]+\/content-url$/.test(pathOnly)) {
     return '/api/files/:fileId/content-url';
+  }
+  if (/^\/api\/files\/[^/]+\/versions\/[^/]+\/content-url$/.test(pathOnly)) {
+    return '/api/files/:fileId/versions/:versionId/content-url';
+  }
+  if (/^\/api\/files\/[^/]+\/versions\/[^/]+\/content$/.test(pathOnly)) {
+    return '/api/files/:fileId/versions/:versionId/content';
+  }
+  if (/^\/api\/upload-operations\/[^/]+$/.test(pathOnly)) {
+    return '/api/upload-operations/:operationId';
   }
   if (/^\/api\/files\/[^/]+\/versions$/.test(pathOnly)) {
     return '/api/files/:fileId/versions';

@@ -762,18 +762,21 @@ export async function moveFolderSubtree(
     for (const rf of raisedFiles.rows) {
       const prevObj = await tx
         .selectFrom('file_objects')
-        .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes'])
+        .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes', 'mime_type'])
         .where('tenant_id', '=', input.tenantId)
         .where('file_id', '=', rf.id)
         .where('file_version', '=', rf.prev_version)
         .executeTakeFirst();
       if (prevObj) {
-        await tx
+        const nextVersionId = crypto.randomUUID();
+        const inserted = await tx
           .insertInto('file_objects')
           .values({
             tenant_id: input.tenantId,
             file_id: rf.id,
             file_version: rf.next_version,
+            version_id: nextVersionId,
+            mime_type: prevObj.mime_type,
             object_key: prevObj.object_key,
             content_sha256: prevObj.content_sha256,
             blob_sha256: prevObj.blob_sha256,
@@ -783,7 +786,28 @@ export async function moveFolderSubtree(
           .onConflict((oc) =>
             oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing()
           )
-          .execute();
+          .returning('version_id')
+          .executeTakeFirst();
+        const resolvedVersionId =
+          inserted?.version_id ??
+          (
+            await tx
+              .selectFrom('file_objects')
+              .select('version_id')
+              .where('tenant_id', '=', input.tenantId)
+              .where('file_id', '=', rf.id)
+              .where('file_version', '=', rf.next_version)
+              .executeTakeFirst()
+          )?.version_id;
+        if (resolvedVersionId) {
+          await tx
+            .updateTable('files')
+            .set({ current_version_id: resolvedVersionId })
+            .where('tenant_id', '=', input.tenantId)
+            .where('id', '=', rf.id)
+            .where('version', '=', rf.next_version)
+            .execute();
+        }
       }
     }
 

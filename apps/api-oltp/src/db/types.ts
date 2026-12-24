@@ -471,6 +471,8 @@ export interface FileObjectsTable {
   tenant_id: string;
   file_id: string;
   file_version: string;
+  version_id: Generated<string>;
+  mime_type: Generated<string | null>;
   object_key: string;
   content_sha256: string;
   blob_sha256: Generated<string | null>;
@@ -578,6 +580,9 @@ export interface SyncUploadSessionsTable {
   mime_type: Generated<string>;
   expected_version: string | null;
   expected_sha256: string;
+  expected_sha256_required: Generated<boolean>;
+  requested_classification: Generated<ClassificationLabel | null>;
+  operation_id: Generated<string | null>;
   total_size_bytes: string;
   chunk_size_bytes: number;
   chunk_count: number;
@@ -685,6 +690,45 @@ export interface TenantStorageStatsTable {
   updated_at: Generated<Date>;
 }
 
+export type UploadOperationStatus =
+  | 'pending'
+  | 'verifying'
+  | 'completed'
+  | 'failed'
+  | 'expired';
+
+export interface UploadOperationsTable {
+  id: string;
+  tenant_id: string;
+  actor_id: string;
+  operation_id: string;
+  request_fingerprint: string;
+  folder_id: string;
+  target_file_id: string | null;
+  file_name: string;
+  mime_type: Generated<string>;
+  size_bytes: string;
+  requested_classification: ClassificationLabel | null;
+  conflict_policy: 'fail' | 'rename' | 'new_version';
+  expected_base_version_id: string | null;
+  expected_sha256: string | null;
+  session_id: string | null;
+  status: Generated<UploadOperationStatus>;
+  retryable: Generated<boolean>;
+  failure_code: string | null;
+  file_id: string | null;
+  version_id: string | null;
+  version_num: string | null;
+  sha256: string | null;
+  committed_size_bytes: string | null;
+  classification: ClassificationLabel | null;
+  completed_at: Date | null;
+  expires_at: Date;
+  retention_until: Date;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -726,6 +770,7 @@ export interface OltpDatabase {
   sync_changes: SyncChangesTable;
   tenant_sync_horizons: TenantSyncHorizonsTable;
   sync_upload_sessions: SyncUploadSessionsTable;
+  upload_operations: UploadOperationsTable;
   ai_classification_suggestions: AiClassificationSuggestionsTable;
   ai_usage_ledger: AiUsageLedgerTable;
 }

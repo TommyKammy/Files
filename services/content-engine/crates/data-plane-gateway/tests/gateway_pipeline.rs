@@ -93,6 +93,7 @@ fn make_ticket(file_id: &str, intent: DeliveryIntent, exp_offset_secs: i64) -> S
         intent,
         share_grant_id: None,
         api_token_id: None,
+        pinned_version_id: None,
         exp: (now + exp_offset_secs) as u64,
     };
     sign_ticket(&payload, TEST_SECRET).unwrap()
@@ -123,6 +124,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             tenant_id: "tenant-1".to_string(),
             file_id: "f-clean-pdf".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "board.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Confidential,
@@ -148,6 +150,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             tenant_id: "tenant-1".to_string(),
             file_id: "f-pii".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "pii.txt".to_string(),
             mime_type: "text/plain".to_string(),
             classification: ClassificationLabel::Confidential,
@@ -173,6 +176,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             tenant_id: "tenant-1".to_string(),
             file_id: "f-opaque".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "secret.bin".to_string(),
             mime_type: "application/octet-stream".to_string(),
             classification: ClassificationLabel::Confidential,
@@ -192,6 +196,7 @@ async fn enforces_reauthz_integrity_required_dlp_and_pdf_watermark_fail_closed()
             tenant_id: "tenant-1".to_string(),
             file_id: "f-corrupt".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "corrupt.txt".to_string(),
             mime_type: "text/plain".to_string(),
             classification: ClassificationLabel::Internal,
@@ -416,6 +421,7 @@ async fn rejects_truncated_pdf_extraction_under_required_inspection() {
             tenant_id: "tenant-1".to_string(),
             file_id: "f-big-pdf".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "big.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Confidential,
@@ -481,6 +487,7 @@ async fn retains_concurrency_permit_until_response_body_is_released() {
         tenant_id: "tenant-1".to_string(),
         file_id: "f-permit".to_string(),
         file_version: "1".to_string(),
+        pinned_version_id: None,
         file_name: "p.txt".to_string(),
         mime_type: "text/plain".to_string(),
         classification: ClassificationLabel::Internal,
@@ -575,6 +582,7 @@ async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mim
             tenant_id: "tenant-1".to_string(),
             file_id: "f-spoof".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "spoof.pdf".to_string(),
             mime_type: "text/plain".to_string(),
             classification: ClassificationLabel::Confidential,
@@ -594,6 +602,7 @@ async fn rejects_spoofed_text_mime_for_pdf_payload_and_falls_back_on_invalid_mim
             tenant_id: "tenant-1".to_string(),
             file_id: "f-badmime".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "badmime.txt".to_string(),
             mime_type: "text/plain\r\nX-Injected: evil".to_string(),
             classification: ClassificationLabel::Internal,
@@ -720,6 +729,7 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
             tenant_id: "tenant-1".to_string(),
             file_id: "f-s3-ok".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "secret.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Confidential,
@@ -739,6 +749,7 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
             tenant_id: "tenant-1".to_string(),
             file_id: "f-xtenant".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "other.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Internal,
@@ -758,6 +769,7 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
             tenant_id: "tenant-1".to_string(),
             file_id: "f-chunk".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "0.part".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Internal,
@@ -777,6 +789,7 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
             tenant_id: "tenant-1".to_string(),
             file_id: "f-abbrev".to_string(),
             file_version: "1".to_string(),
+            pinned_version_id: None,
             file_name: "abbrev.pdf".to_string(),
             mime_type: "application/pdf".to_string(),
             classification: ClassificationLabel::Internal,
@@ -856,15 +869,17 @@ async fn delivers_confidential_watermarked_pdf_from_sigv4_s3_and_blocks_cross_te
 
 #[tokio::test]
 async fn forwards_api_token_id_from_ticket_to_reauthz_request() {
+    type CapturedReauthzFields = Arc<Mutex<Option<(Option<String>, Option<String>)>>>;
     struct CapturingReauthz {
-        captured: Arc<Mutex<Option<Option<String>>>>,
+        captured: CapturedReauthzFields,
     }
     impl ReauthzClient for CapturingReauthz {
         fn reauthorize<'a>(
             &'a self,
             req: &'a ReauthzRequest,
         ) -> BoxReauthzFuture<'a, Result<ReauthzDecision, ReauthzError>> {
-            *self.captured.lock().unwrap() = Some(req.api_token_id.clone());
+            *self.captured.lock().unwrap() =
+                Some((req.api_token_id.clone(), req.pinned_version_id.clone()));
             Box::pin(async {
                 Err(ReauthzError::Denied {
                     status: 403,
@@ -903,6 +918,7 @@ async fn forwards_api_token_id_from_ticket_to_reauthz_request() {
         intent: DeliveryIntent::Download,
         share_grant_id: None,
         api_token_id: Some("tok-fwd-001".to_string()),
+        pinned_version_id: Some("ver-fwd-001".to_string()),
         exp: now + 60,
     };
     let ticket = sign_ticket(&payload, TEST_SECRET).unwrap();
@@ -920,6 +936,143 @@ async fn forwards_api_token_id_from_ticket_to_reauthz_request() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         *captured.lock().unwrap(),
-        Some(Some("tok-fwd-001".to_string()))
+        Some((
+            Some("tok-fwd-001".to_string()),
+            Some("ver-fwd-001".to_string())
+        ))
     );
+}
+
+#[tokio::test]
+async fn verifies_pinned_version_id_binding_in_reauthz_decision() {
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload_bytes = b"pinned historical bytes";
+    let key = "tenant-1/f-pin/v1.txt";
+    let full = dir.path().join(key);
+    std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+    std::fs::write(&full, payload_bytes).unwrap();
+    let sha = format!("{:x}", Sha256::digest(payload_bytes));
+
+    let reauthz = Arc::new(MockReauthz {
+        responses: Mutex::new(HashMap::new()),
+    });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let make_decision = |pinned_version_id: Option<String>| ReauthzDecision {
+        allowed: true,
+        tenant_id: "tenant-1".to_string(),
+        file_id: "f-pin".to_string(),
+        file_version: "1".to_string(),
+        pinned_version_id,
+        file_name: "v1.txt".to_string(),
+        mime_type: "text/plain".to_string(),
+        classification: ClassificationLabel::Internal,
+        object_key: key.to_string(),
+        expected_sha256: sha.clone(),
+        expected_size_bytes: payload_bytes.len() as u64,
+        inspection_profile: InspectionProfile::NotRequired,
+        dlp_rules: vec![],
+        watermark_required: false,
+        watermark_text: None,
+    };
+
+    let make_pinned_ticket = |pinned_version_id: Option<String>| {
+        sign_ticket(
+            &DeliveryTicketPayload {
+                v: 1,
+                jti: "jti-pin-check".to_string(),
+                tenant_id: "tenant-1".to_string(),
+                actor_id: "u-viewer".to_string(),
+                actor_email: "viewer@tenant.test".to_string(),
+                file_id: "f-pin".to_string(),
+                file_version: "1".to_string(),
+                authz_epoch: "1:1".to_string(),
+                intent: DeliveryIntent::Download,
+                share_grant_id: None,
+                api_token_id: None,
+                pinned_version_id,
+                exp: now + 60,
+            },
+            TEST_SECRET,
+        )
+        .unwrap()
+    };
+
+    let app = build_gateway_router(GatewayState {
+        ticket_secret: Arc::new(TEST_SECRET.to_vec()),
+        max_object_bytes: 1024 * 1024,
+        reauthz: Arc::clone(&reauthz) as Arc<dyn ReauthzClient>,
+        object_store: Arc::new(FsObjectStore::new(dir.path()).unwrap()),
+        concurrency: Arc::new(Semaphore::new(4)),
+    });
+
+    // 1. Omitted pinnedVersionId from outdated Control Plane -> 403 REAUTHZ_BINDING_MISMATCH
+    reauthz
+        .responses
+        .lock()
+        .unwrap()
+        .insert("f-pin".to_string(), Ok(make_decision(None)));
+    let ticket_pinned = make_pinned_ticket(Some("ver-uuid-1".to_string()));
+    let resp_omitted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket_pinned}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_omitted.status(), StatusCode::FORBIDDEN);
+    let body_omitted = axum::body::to_bytes(resp_omitted.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body_omitted)
+        .unwrap()
+        .contains("REAUTHZ_BINDING_MISMATCH"));
+
+    // 2. Mismatched pinnedVersionId -> 403 REAUTHZ_BINDING_MISMATCH
+    reauthz.responses.lock().unwrap().insert(
+        "f-pin".to_string(),
+        Ok(make_decision(Some("ver-uuid-2".to_string()))),
+    );
+    let resp_mismatch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket_pinned}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_mismatch.status(), StatusCode::FORBIDDEN);
+
+    // 3. Exact match -> 200 OK with historical bytes
+    reauthz.responses.lock().unwrap().insert(
+        "f-pin".to_string(),
+        Ok(make_decision(Some("ver-uuid-1".to_string()))),
+    );
+    let resp_ok = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/delivery")
+                .header(header::AUTHORIZATION, format!("Bearer {ticket_pinned}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ok.status(), StatusCode::OK);
+    let body_ok = axum::body::to_bytes(resp_ok.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(&body_ok[..], payload_bytes);
 }

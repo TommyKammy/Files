@@ -21,6 +21,7 @@ export interface DeliveryTicketPayload {
   intent: DeliveryIntent;
   shareGrantId?: string | null;
   apiTokenId?: string | null;
+  pinnedVersionId?: string | null;
   exp: number;
 }
 
@@ -82,6 +83,9 @@ export function signDeliveryTicket(payload: DeliveryTicketPayload, secret: strin
       : {}),
     ...(payload.apiTokenId
       ? { apiTokenId: assertNonEmptyField(payload.apiTokenId, 128, 'apiTokenId') }
+      : {}),
+    ...(payload.pinnedVersionId
+      ? { pinnedVersionId: assertNonEmptyField(payload.pinnedVersionId, 128, 'pinnedVersionId') }
       : {}),
     exp: payload.exp,
   };
@@ -151,6 +155,9 @@ export function verifyDeliveryTicket(
     }
     if (parsed.apiTokenId !== undefined && parsed.apiTokenId !== null) {
       assertNonEmptyField(parsed.apiTokenId, 128, 'apiTokenId');
+    }
+    if (parsed.pinnedVersionId !== undefined && parsed.pinnedVersionId !== null) {
+      assertNonEmptyField(parsed.pinnedVersionId, 128, 'pinnedVersionId');
     }
   } catch {
     return { ok: false, code: 'INVALID_TICKET' };

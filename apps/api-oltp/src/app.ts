@@ -49,6 +49,7 @@ import {
   issueDeliveryTicket,
   reauthorizeDelivery,
 } from './repositories/delivery-repository.js';
+import { getUploadOperation, cleanupExpiredUploadOperations } from './repositories/upload-operation-repository.js';
 import {
   AuditCapacityExceededError,
   type OutboxCapacityPolicy,
@@ -606,6 +607,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       intent?: unknown;
       shareGrantId?: unknown;
       apiTokenId?: unknown;
+      pinnedVersionId?: unknown;
       correlationId?: unknown;
     } | null;
     if (
@@ -619,6 +621,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       (body.intent !== 'preview' && body.intent !== 'download')
     ) {
       return c.json({ error: 'Invalid reauthorization payload', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    if (
+      body.pinnedVersionId !== undefined &&
+      body.pinnedVersionId !== null &&
+      (typeof body.pinnedVersionId !== 'string' || body.pinnedVersionId.trim().length === 0)
+    ) {
+      return c.json({ error: 'Invalid pinnedVersionId', code: 'INVALID_REQUEST' }, 400);
     }
 
     const decision = await withTenantTransaction(db, body.tenantId, (tx) =>
@@ -639,6 +649,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           apiTokenId:
             typeof body.apiTokenId === 'string' && body.apiTokenId.trim().length > 0
               ? body.apiTokenId.trim()
+              : null,
+          pinnedVersionId:
+            typeof body.pinnedVersionId === 'string'
+              ? body.pinnedVersionId.trim()
               : null,
           correlationId:
             typeof body.correlationId === 'string'
@@ -1609,6 +1623,22 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/upload-operations/:operationId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await getUploadOperation(db, c.get('authUser'), c.req.param('operationId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -3872,6 +3902,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const body = (await c.req.json().catch(() => ({}))) as {
       intent?: unknown;
       shareGrantId?: unknown;
+      versionId?: unknown;
       ttlSeconds?: unknown;
     } | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -3888,6 +3919,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       typeof body.shareGrantId === 'string' && body.shareGrantId.trim().length > 0
         ? body.shareGrantId.trim()
         : undefined;
+    if (
+      body.versionId !== undefined &&
+      (typeof body.versionId !== 'string' || body.versionId.trim().length === 0)
+    ) {
+      return c.json(
+        { error: 'versionId must be a non-empty string when provided', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const versionId =
+      typeof body.versionId === 'string' ? body.versionId.trim() : undefined;
     const configuredTtlSeconds =
       dataPlane.ticketTtlSeconds ?? DEFAULT_DELIVERY_TICKET_TTL_SECONDS;
     const ttlSeconds =
@@ -3904,6 +3946,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             fileId,
             intent,
             shareGrantId,
+            versionId,
             ttlSeconds,
             gatewayBaseUrl: dataPlane.gatewayBaseUrl,
             ticketSecret: dataPlane.ticketSecret,
@@ -4084,6 +4127,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'expectedVersion must be a string or null', code: 'INVALID_REQUEST' }, 400);
     }
     try {
+      await withTenantTransaction(db, user.tenantId, (tx) =>
+        cleanupExpiredUploadOperations(tx, user.tenantId)
+      ).catch(() => undefined);
       const { outcome, expiredSessionKeys } = await withTenantTransaction(
         db,
         user.tenantId,
@@ -4212,9 +4258,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
-            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
-          ).catch(() => [] as string[]);
+          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+            await cleanupExpiredUploadOperations(tx, user.tenantId);
+            return keys;
+          }).catch(() => [] as string[]);
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
@@ -4306,9 +4354,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
-            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
-          ).catch(() => [] as string[]);
+          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+            await cleanupExpiredUploadOperations(tx, user.tenantId);
+            return keys;
+          }).catch(() => [] as string[]);
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }

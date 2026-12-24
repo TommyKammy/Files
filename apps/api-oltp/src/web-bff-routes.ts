@@ -137,6 +137,25 @@ import {
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
 import {
+  buildConflictRenamedFileName,
+  computeUploadOperationFingerprint,
+  normalizeExpectedBaseVersionId,
+  normalizeExpectedSha256,
+  normalizeRequestedClassification,
+  normalizeUploadOperationId,
+} from './domain/upload-operations.js';
+import {
+  cleanupExpiredUploadOperations,
+  createUploadOperationInTx,
+  getUploadOperation,
+  loadLiveUserAndEpochInTx,
+  lockUploadOperationInTx,
+  markUploadOperationFailedInTx,
+  markUploadOperationVerifyingInTx,
+  projectUploadOperationDto,
+  type UploadOperationRow,
+} from './repositories/upload-operation-repository.js';
+import {
   deleteTimelineComment,
   editTimelineComment,
   getTimelineSubmissionStatus,
@@ -148,7 +167,7 @@ import {
 
 const MAX_SINGLE_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MiB
 const DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
-const SINGLE_UPLOAD_SESSION_TTL_MS = 60 * 60 * 1000;
+const SINGLE_UPLOAD_SESSION_TTL_MS = 15 * 60 * 1000; // 15 min
 const DIR_CURSOR_PREFIX = 'dir1:';
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
@@ -2776,6 +2795,11 @@ export function registerWebBffRoutes(
       mimeType?: unknown;
       sizeBytes?: unknown;
       conflictPolicy?: unknown;
+      operationId?: unknown;
+      expectedSha256?: unknown;
+      expectedBaseVersionId?: unknown;
+      targetFileId?: unknown;
+      classification?: unknown;
     } | null;
 
     const folderId =
@@ -2788,15 +2812,28 @@ export function registerWebBffRoutes(
         ? body.mimeType.trim().slice(0, 128)
         : 'application/octet-stream';
     const sizeBytes = Number(body?.sizeBytes);
-    const conflictPolicy =
-      body?.conflictPolicy === 'rename'
-        ? 'rename'
-        : body?.conflictPolicy === 'overwrite' || body?.conflictPolicy === 'new_version'
-          ? 'new_version'
-          : 'fail';
+    let conflictPolicy: 'fail' | 'rename' | 'new_version';
+    if (body?.conflictPolicy === undefined || body?.conflictPolicy === null || body?.conflictPolicy === 'fail') {
+      conflictPolicy = 'fail';
+    } else if (body?.conflictPolicy === 'rename') {
+      conflictPolicy = 'rename';
+    } else if (body?.conflictPolicy === 'overwrite' || body?.conflictPolicy === 'new_version') {
+      conflictPolicy = 'new_version';
+    } else {
+      return c.json(
+        { error: 'Invalid conflictPolicy', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
 
     if (!folderId || !fileName) {
       return c.json({ error: 'folderId and valid fileName are required', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (mimeType === FILES_NOTE_MIME_TYPE) {
+      return c.json(
+        { error: 'Native note MIME type cannot be uploaded via binary upload API', code: 'NOTE_BINARY_SYNC_UNSUPPORTED' },
+        409
+      );
     }
     if (
       !Number.isSafeInteger(sizeBytes) ||
@@ -2809,9 +2846,313 @@ export function registerWebBffRoutes(
       );
     }
 
+    let operationId: string | null = null;
+    if (body?.operationId !== undefined && body?.operationId !== null) {
+      const parsedOpId = normalizeUploadOperationId(body.operationId);
+      if (!parsedOpId.ok) {
+        return c.json({ error: parsedOpId.message, code: parsedOpId.code }, 400);
+      }
+      operationId = parsedOpId.value;
+    }
+
+    let expectedSha256: string | null = null;
+    if (body?.expectedSha256 !== undefined && body?.expectedSha256 !== null && body?.expectedSha256 !== '') {
+      const parsedSha = normalizeExpectedSha256(body.expectedSha256);
+      if (!parsedSha.ok) {
+        return c.json({ error: parsedSha.message, code: parsedSha.code }, 400);
+      }
+      expectedSha256 = parsedSha.value;
+    }
+
+    let expectedBaseVersionId: string | null = null;
+    if (
+      body?.expectedBaseVersionId !== undefined &&
+      body?.expectedBaseVersionId !== null &&
+      body?.expectedBaseVersionId !== ''
+    ) {
+      const parsedBase = normalizeExpectedBaseVersionId(body.expectedBaseVersionId);
+      if (!parsedBase.ok) {
+        return c.json({ error: parsedBase.message, code: parsedBase.code }, 400);
+      }
+      expectedBaseVersionId = parsedBase.value;
+    }
+
+    const targetFileId =
+      typeof body?.targetFileId === 'string' && body.targetFileId.trim().length > 0
+        ? body.targetFileId.trim()
+        : null;
+    if (targetFileId && conflictPolicy !== 'new_version') {
+      return c.json(
+        { error: 'targetFileId is only allowed when conflictPolicy is new_version', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    if (expectedBaseVersionId !== null && conflictPolicy !== 'new_version') {
+      return c.json(
+        { error: 'expectedBaseVersionId is only allowed when conflictPolicy is new_version', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+
+    const parsedClassification = normalizeRequestedClassification(body?.classification);
+    if (!parsedClassification.ok) {
+      return c.json(
+        { error: parsedClassification.message, code: parsedClassification.code },
+        400
+      );
+    }
+    const requestedClassification = parsedClassification.value;
+
+    const requestFingerprint = operationId
+      ? computeUploadOperationFingerprint({
+          folderId,
+          targetFileId,
+          fileName,
+          sizeBytes,
+          mimeType,
+          classification: requestedClassification,
+          conflictPolicy,
+          expectedBaseVersionId,
+          expectedSha256,
+        })
+      : null;
+
+    let conflictAudit: { operationId: string; folderId: string } | null = null;
+    const setConflictAudit = (info: { operationId: string; folderId: string }) => {
+      conflictAudit = info;
+    };
+    const getConflictAudit = (): { operationId: string; folderId: string } | null =>
+      conflictAudit;
     try {
+      // Run retention/expiry maintenance in its own short transaction BEFORE the reservation TX
+      // so cleanup row locks never overlap with `lockUploadOperationInTx` advisory locks.
+      await withTenantTransaction(db, user.tenantId, (tx) =>
+        cleanupExpiredUploadOperations(tx, user.tenantId)
+      ).catch(() => undefined);
+
       const initRes = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const folderAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
+        const { user: liveUser, epoch: liveEpochFromDb } = await loadLiveUserAndEpochInTx(
+          tx,
+          user.tenantId,
+          user.id
+        );
+        const effectiveUser: OltpAuthUser = user.apiToken
+          ? { ...liveUser, apiToken: user.apiToken }
+          : liveUser;
+        let existingOp: UploadOperationRow | undefined;
+        if (operationId && requestFingerprint) {
+          await lockUploadOperationInTx(tx, effectiveUser.tenantId, effectiveUser.id, operationId);
+          existingOp = (await tx
+            .selectFrom('upload_operations')
+            .selectAll()
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('actor_id', '=', effectiveUser.id)
+            .where('operation_id', '=', operationId)
+            .forUpdate()
+            .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
+          if (existingOp && existingOp.retention_until.getTime() <= Date.now()) {
+            await tx
+              .deleteFrom('upload_operations')
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('actor_id', '=', effectiveUser.id)
+              .where('operation_id', '=', operationId)
+              .execute();
+            existingOp = undefined;
+          }
+
+          if (existingOp) {
+            const opRequiredScope = existingOp.target_file_id
+              ? 'files:version:create'
+              : 'files:create';
+            if (effectiveUser.apiToken) {
+              const liveToken = await verifyApiTokenLiveInTx(tx, {
+                tenantId: effectiveUser.tenantId,
+                tokenId: effectiveUser.apiToken.id,
+                userId: effectiveUser.id,
+                requiredScope: opRequiredScope,
+                folderId: existingOp.folder_id,
+                lockMode: 'share',
+              });
+              if (!liveToken.ok) {
+                if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+                  throw new OltpDomainError(
+                    'UPLOAD_OPERATION_NOT_FOUND',
+                    404,
+                    'Upload operation not found'
+                  );
+                }
+                throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+              }
+            }
+            const opFolderAccess = await resolveTargetAccess(
+              tx,
+              effectiveUser,
+              'folder',
+              existingOp.folder_id
+            );
+            const opRequiredCap = existingOp.target_file_id
+              ? 'item.upload_version'
+              : 'item.upload_new';
+            if (
+              !opFolderAccess ||
+              !opFolderAccess.exists ||
+              opFolderAccess.deletedAt !== null ||
+              opFolderAccess.accessMode !== 'full' ||
+              !can(opFolderAccess.capabilities, opRequiredCap)
+            ) {
+              throw new OltpDomainError(
+                'FORBIDDEN',
+                403,
+                `Forbidden: ${opRequiredCap} required`
+              );
+            }
+            if (existingOp.target_file_id) {
+              const opFileAccess = await resolveTargetAccess(
+                tx,
+                effectiveUser,
+                'file',
+                existingOp.target_file_id
+              );
+              if (
+                !opFileAccess ||
+                !opFileAccess.exists ||
+                opFileAccess.deletedAt !== null ||
+                opFileAccess.accessMode !== 'full' ||
+                !can(opFileAccess.capabilities, 'item.upload_version')
+              ) {
+                throw new OltpDomainError(
+                  'FORBIDDEN',
+                  403,
+                  'Forbidden: item.upload_version required on target file'
+                );
+              }
+              if (await isFileQuarantinedInTx(tx, effectiveUser.tenantId, existingOp.target_file_id)) {
+                throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+              }
+            }
+            if (existingOp.request_fingerprint !== requestFingerprint) {
+              setConflictAudit({ operationId, folderId: existingOp.folder_id });
+              throw new OltpDomainError(
+                'OPERATION_ID_CONFLICT',
+                409,
+                'operationId has already been used with different upload parameters'
+              );
+            }
+
+            const now = new Date();
+            const liveEpoch = liveEpochFromDb;
+
+            if (existingOp.status === 'completed') {
+              const dto = projectUploadOperationDto(liveUser, liveEpoch, existingOp);
+              return {
+                status: 200 as const,
+                payload: {
+                  fileId: existingOp.file_id ?? existingOp.target_file_id ?? '',
+                  versionId: existingOp.version_id ?? existingOp.session_id ?? '',
+                  uploadUrl: null,
+                  requiredHeaders: { 'Content-Type': existingOp.mime_type },
+                  operationId,
+                  operation: dto,
+                  replayed: true,
+                },
+              };
+            }
+
+            if (existingOp.status === 'pending' || existingOp.status === 'verifying') {
+              const sessionRow = existingOp.session_id
+                ? await tx
+                    .selectFrom('sync_upload_sessions')
+                    .select(['id', 'status', 'expires_at', 'api_token_id'])
+                    .where('tenant_id', '=', effectiveUser.tenantId)
+                    .where('id', '=', existingOp.session_id)
+                    .forUpdate()
+                    .executeTakeFirst()
+                : undefined;
+
+              const sessionOpen =
+                Boolean(sessionRow) &&
+                sessionRow!.status === 'open' &&
+                sessionRow!.expires_at.getTime() > now.getTime();
+
+              if (sessionOpen && sessionRow) {
+                // Token rotation survival: the caller owns `(tenant_id, actor_id, operation_id)`,
+                // just passed live token/ACL verification and matched the request fingerprint.
+                const nextTokenId = effectiveUser.apiToken?.id ?? null;
+                if (sessionRow.api_token_id !== nextTokenId) {
+                  await tx
+                    .updateTable('sync_upload_sessions')
+                    .set({
+                      api_token_id: nextTokenId,
+                      authz_epoch: liveEpoch,
+                      updated_at: now,
+                    })
+                    .where('tenant_id', '=', effectiveUser.tenantId)
+                    .where('id', '=', sessionRow.id)
+                    .execute();
+                }
+                const dto = projectUploadOperationDto(liveUser, liveEpoch, existingOp);
+                return {
+                  status: 200 as const,
+                  payload: {
+                    fileId: existingOp.target_file_id ?? sessionRow.id,
+                    versionId: sessionRow.id,
+                    uploadUrl:
+                      existingOp.status === 'pending'
+                        ? `/api/files/upload-put/${encodeURIComponent(sessionRow.id)}`
+                        : null,
+                    requiredHeaders: { 'Content-Type': existingOp.mime_type },
+                    operationId,
+                    operation: dto,
+                    replayed: true,
+                  },
+                };
+              }
+
+              // Underlying session expired or closed while operation was open: retry cleanly below.
+            } else if (existingOp.status === 'failed' && !existingOp.retryable) {
+              throw new OltpDomainError(
+                existingOp.failure_code ?? 'UPLOAD_OPERATION_FAILED',
+                409,
+                `Upload operation previously failed and is not retryable (${existingOp.failure_code ?? 'unknown'})`
+              );
+            }
+          }
+        }
+
+        // H-5: Live API token verification under FOR SHARE BEFORE probing folders/files.
+        if (effectiveUser.apiToken) {
+          const initialScope =
+            targetFileId !== null || expectedBaseVersionId !== null || conflictPolicy === 'new_version'
+              ? 'files:version:create'
+              : 'files:create';
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: effectiveUser.tenantId,
+            tokenId: effectiveUser.apiToken.id,
+            userId: effectiveUser.id,
+            requiredScope: initialScope,
+            folderId,
+            lockMode: 'share',
+          });
+          if (!liveToken.ok) {
+            // Allow `files:create`-only tokens when conflictPolicy === 'new_version' without targetFileId/baseVersionId
+            // only if they are creating a brand-new file (we re-check strictly below without leaking existing files).
+            if (
+              !(
+                liveToken.code === 'TOKEN_SCOPE_INSUFFICIENT' &&
+                conflictPolicy === 'new_version' &&
+                targetFileId === null &&
+                expectedBaseVersionId === null
+              )
+            ) {
+              if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+                throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
+              }
+              throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+            }
+          }
+        }
+
+        const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId);
         if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) {
           throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
         }
@@ -2825,10 +3166,10 @@ export function registerWebBffRoutes(
         let existingFileId: string | null = null;
         let expectedVersion: string | null = null;
 
-        // Pre-check `files:create` before probing `existing` for `fail`/`rename` policies
-        // so `files:version:create`-only tokens cannot enumerate existing filenames via 409.
+        // H-4: Pre-check required scope & capability BEFORE probing `files` so callers
+        // cannot enumerate `targetFileId` or filenames via 404/403/409 side channels.
         if (conflictPolicy === 'fail' || conflictPolicy === 'rename') {
-          if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:create')) {
+          if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:create')) {
             throw new OltpDomainError(
               'TOKEN_SCOPE_INSUFFICIENT',
               403,
@@ -2838,55 +3179,124 @@ export function registerWebBffRoutes(
           if (!can(folderAccess.capabilities, 'item.upload_new')) {
             throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
           }
+        } else if (targetFileId !== null || expectedBaseVersionId !== null) {
+          if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:version:create')) {
+            throw new OltpDomainError(
+              'TOKEN_SCOPE_INSUFFICIENT',
+              403,
+              'API token lacks required scope: files:version:create'
+            );
+          }
+          if (!can(folderAccess.capabilities, 'item.upload_version')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
+          }
+        } else {
+          // `conflictPolicy === 'new_version'` without `targetFileId`/`expectedBaseVersionId`:
+          // require `files:version:create` AND `item.upload_version` up front to prevent filename probing.
+          if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:version:create')) {
+            throw new OltpDomainError(
+              'TOKEN_SCOPE_INSUFFICIENT',
+              403,
+              'API token lacks required scope: files:version:create'
+            );
+          }
+          if (!can(folderAccess.capabilities, 'item.upload_version')) {
+            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
+          }
         }
 
-        const existing = await tx
-          .selectFrom('files')
-          .select(['id', 'version', 'name'])
-          .where('tenant_id', '=', user.tenantId)
-          .where('folder_id', '=', folderId)
-          .where('name', '=', fileName)
-          .where('deleted_at', 'is', null)
-          .where('upload_state', '=', 'active')
-          .executeTakeFirst();
+        const existing = targetFileId
+          ? await tx
+              .selectFrom('files')
+              .select(['id', 'version', 'current_version_id', 'name', 'mime_type', 'classification'])
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('id', '=', targetFileId)
+              .where('folder_id', '=', folderId)
+              .where('deleted_at', 'is', null)
+              .where('upload_state', '=', 'active')
+              .executeTakeFirst()
+          : await tx
+              .selectFrom('files')
+              .select(['id', 'version', 'current_version_id', 'name', 'mime_type', 'classification'])
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('folder_id', '=', folderId)
+              .where('name', '=', fileName)
+              .where('deleted_at', 'is', null)
+              .where('upload_state', '=', 'active')
+              .orderBy('id', 'asc')
+              .executeTakeFirst();
+
+        if (targetFileId && !existing) {
+          throw new OltpDomainError('FILE_NOT_FOUND', 404, 'Target file not found in folder');
+        }
 
         if (existing) {
           if (conflictPolicy === 'new_version') {
-            if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:version:create')) {
+            if (existing.mime_type === FILES_NOTE_MIME_TYPE) {
               throw new OltpDomainError(
-                'TOKEN_SCOPE_INSUFFICIENT',
-                403,
-                'API token lacks required scope: files:version:create'
+                'NOTE_BINARY_SYNC_UNSUPPORTED',
+                409,
+                'Native note cannot be updated via binary upload API'
               );
             }
-            if (!can(folderAccess.capabilities, 'item.upload_version')) {
-              throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required');
+            const fileAccess = await resolveTargetAccess(tx, effectiveUser, 'file', existing.id);
+            if (
+              !fileAccess ||
+              !fileAccess.exists ||
+              fileAccess.deletedAt !== null ||
+              fileAccess.accessMode !== 'full' ||
+              !can(fileAccess.capabilities, 'item.upload_version')
+            ) {
+              throw new OltpDomainError(
+                'FORBIDDEN',
+                403,
+                'Forbidden: item.upload_version required on target file'
+              );
             }
-            if (await isFileQuarantinedInTx(tx, user.tenantId, existing.id)) {
+            if (await isFileQuarantinedInTx(tx, effectiveUser.tenantId, existing.id)) {
               throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+            }
+            if (
+              requestedClassification !== null &&
+              requestedClassification !== existing.classification
+            ) {
+              throw new OltpDomainError(
+                'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION',
+                400,
+                'Classification cannot be changed via new_version upload'
+              );
+            }
+            if (expectedBaseVersionId !== null) {
+              const currentVersionId =
+                existing.current_version_id ??
+                (
+                  await tx
+                    .selectFrom('file_objects')
+                    .select('version_id')
+                    .where('tenant_id', '=', effectiveUser.tenantId)
+                    .where('file_id', '=', existing.id)
+                    .where('file_version', '=', existing.version)
+                    .executeTakeFirst()
+                )?.version_id ??
+                null;
+              if (currentVersionId !== expectedBaseVersionId) {
+                throw new OltpDomainError(
+                  'BASE_VERSION_CONFLICT',
+                  409,
+                  'Base version conflict'
+                );
+              }
             }
             existingFileId = existing.id;
             expectedVersion = existing.version;
+            resolvedName = existing.name;
           } else if (conflictPolicy === 'rename') {
-            if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:create')) {
-              throw new OltpDomainError(
-                'TOKEN_SCOPE_INSUFFICIENT',
-                403,
-                'API token lacks required scope: files:create'
-              );
-            }
-            if (!can(folderAccess.capabilities, 'item.upload_new')) {
-              throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
-            }
-            const dot = fileName.lastIndexOf('.');
-            const base = dot > 0 ? fileName.slice(0, dot) : fileName;
-            const ext = dot > 0 ? fileName.slice(dot) : '';
-            resolvedName = `${base}-${crypto.randomBytes(3).toString('hex')}${ext}`.slice(0, 255);
+            resolvedName = buildConflictRenamedFileName(fileName);
           } else {
             throw new OltpDomainError('FILE_CONFLICT', 409, 'A file with this name already exists');
           }
         } else {
-          if (user.apiToken && !tokenHasScope(user.apiToken.scopes, 'files:create')) {
+          if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:create')) {
             throw new OltpDomainError(
               'TOKEN_SCOPE_INSUFFICIENT',
               403,
@@ -2895,40 +3305,51 @@ export function registerWebBffRoutes(
           }
           if (!can(folderAccess.capabilities, 'item.upload_new')) {
             throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required');
+          }
+          if (expectedBaseVersionId !== null) {
+            throw new OltpDomainError(
+              'BASE_VERSION_CONFLICT',
+              409,
+              'Base version conflict'
+            );
           }
         }
 
         const chunkSizeBytes = Math.min(DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES, MAX_SYNC_CHUNK_BYTES);
         const chunkCount = Math.max(1, Math.ceil(sizeBytes / chunkSizeBytes));
         const sessionId = crypto.randomUUID();
-        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
-        const expiresAt = new Date(Date.now() + SINGLE_UPLOAD_SESSION_TTL_MS);
+        const liveEpoch = liveEpochFromDb;
+        const now = new Date();
+        const expiresAt = new Date(now.getTime() + SINGLE_UPLOAD_SESSION_TTL_MS);
 
         await tx
           .insertInto('sync_upload_sessions')
           .values({
             id: sessionId,
-            tenant_id: user.tenantId,
-            actor_id: user.id,
+            tenant_id: effectiveUser.tenantId,
+            actor_id: effectiveUser.id,
             folder_id: folderId,
             file_id: existingFileId,
             file_name: resolvedName,
             relative_path: resolvedName,
             mime_type: mimeType,
             expected_version: expectedVersion,
-            expected_sha256: '0'.repeat(64),
+            expected_sha256: expectedSha256 ?? '0'.repeat(64),
+            expected_sha256_required: Boolean(expectedSha256),
+            requested_classification: requestedClassification,
+            operation_id: operationId,
             total_size_bytes: String(sizeBytes),
             chunk_size_bytes: chunkSizeBytes,
             chunk_count: chunkCount,
             uploaded_chunks_json: {},
             status: 'open',
             authz_epoch: liveEpoch,
-            api_token_id: user.apiToken?.id ?? null,
+            api_token_id: effectiveUser.apiToken?.id ?? null,
             expires_at: expiresAt,
           })
           .execute();
 
-        return {
+        const basePayload = {
           fileId: existingFileId ?? sessionId,
           versionId: sessionId,
           uploadUrl: `/api/files/upload-put/${encodeURIComponent(sessionId)}`,
@@ -2936,13 +3357,167 @@ export function registerWebBffRoutes(
             'Content-Type': mimeType,
           },
         };
+
+        if (operationId && requestFingerprint) {
+          let opRow: UploadOperationRow;
+          if (existingOp) {
+            opRow = (await tx
+              .updateTable('upload_operations')
+              .set({
+                session_id: sessionId,
+                target_file_id: existingFileId ?? targetFileId,
+                status: 'pending',
+                retryable: true,
+                failure_code: null,
+                expires_at: expiresAt,
+                retention_until: sql`GREATEST(retention_until, ${expiresAt})`,
+                updated_at: now,
+              })
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('actor_id', '=', effectiveUser.id)
+              .where('operation_id', '=', operationId)
+              .returningAll()
+              .executeTakeFirstOrThrow()) as unknown as UploadOperationRow;
+          } else {
+            opRow = await createUploadOperationInTx(tx, {
+              tenantId: effectiveUser.tenantId,
+              actorId: effectiveUser.id,
+              operationId,
+              requestFingerprint,
+              folderId,
+              targetFileId: existingFileId ?? targetFileId,
+              fileName,
+              mimeType,
+              sizeBytes,
+              requestedClassification,
+              conflictPolicy,
+              expectedBaseVersionId,
+              expectedSha256,
+              sessionId,
+              expiresAt,
+              now,
+            });
+          }
+          const auditOpId = `upop-${crypto.randomUUID()}`;
+          const scopeSnapshot: AuditScopeSnapshot = {
+            tenantId: effectiveUser.tenantId,
+            targetType: 'upload_operation',
+            targetId: opRow.id,
+            actorId: effectiveUser.id,
+            capturedAt: now.toISOString(),
+          };
+          await recordAuditLog(tx, {
+            tenantId: effectiveUser.tenantId,
+            operationId: auditOpId,
+            actorId: effectiveUser.id,
+            actorEmail: effectiveUser.email,
+            actorIp: auth.session.ipAddress,
+            action: 'upload_operation.created',
+            targetType: 'upload_operation',
+            targetId: opRow.id,
+            status: 'allowed',
+            scopeSnapshot,
+            correlationId: c.get('correlationId'),
+            metadata: {
+              uploadOperationId: operationId,
+              folderId,
+              conflictPolicy,
+              retried: Boolean(existingOp),
+            },
+          });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: effectiveUser.tenantId,
+              operationId: auditOpId,
+              eventType: 'upload_operation.created',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                actorId: effectiveUser.id,
+                uploadOperationId: operationId,
+                folderId,
+                conflictPolicy,
+                retried: Boolean(existingOp),
+                status: 'allowed',
+              },
+            },
+            boss,
+            { capacityPolicy: auditCapacityPolicy }
+          );
+          const dto = projectUploadOperationDto(liveUser, liveEpoch, opRow);
+          return {
+            status: 200 as const,
+            payload: {
+              ...basePayload,
+              operationId,
+              operation: dto,
+              replayed: false,
+            },
+          };
+        }
+
+        return {
+          status: 200 as const,
+          payload: basePayload,
+        };
       });
-      return c.json(initRes, 200);
+      return c.json(initRes.payload, initRes.status);
     } catch (err) {
+      const auditInfo = getConflictAudit();
+      if (auditInfo) {
+        await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const auditOpId = `upop-${crypto.randomUUID()}`;
+          const scopeSnapshot: AuditScopeSnapshot = {
+            tenantId: user.tenantId,
+            targetType: 'upload_operation',
+            targetId: auditInfo.operationId,
+            actorId: user.id,
+            capturedAt: new Date().toISOString(),
+          };
+          await recordAuditLog(tx, {
+            tenantId: user.tenantId,
+            operationId: auditOpId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: auth.session.ipAddress,
+            action: 'upload_operation.failed',
+            targetType: 'upload_operation',
+            targetId: auditInfo.operationId,
+            status: 'blocked',
+            scopeSnapshot,
+            correlationId: c.get('correlationId'),
+            metadata: {
+              uploadOperationId: auditInfo.operationId,
+              folderId: auditInfo.folderId,
+              failureCode: 'OPERATION_ID_CONFLICT',
+            },
+          });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: user.tenantId,
+              operationId: auditOpId,
+              eventType: 'upload_operation.failed',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                actorId: user.id,
+                uploadOperationId: auditInfo.operationId,
+                folderId: auditInfo.folderId,
+                failureCode: 'OPERATION_ID_CONFLICT',
+                status: 'blocked',
+              },
+            },
+            boss,
+            { capacityPolicy: auditCapacityPolicy }
+          );
+        }).catch(() => undefined);
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 401 | 403 | 404 | 409
+          err.status as 400 | 401 | 403 | 404 | 409 | 422
         );
       }
       throw err;
@@ -3129,11 +3704,115 @@ export function registerWebBffRoutes(
           authzEpoch: session.authz_epoch,
           chunkCount: session.chunk_count,
           chunkSizeBytes: session.chunk_size_bytes,
+          expectedSha256: session.expected_sha256,
+          expectedSha256Required: Boolean(session.expected_sha256_required),
+          operationId: session.operation_id,
         };
       });
 
       // Phase 2: write object chunks under an attempt-specific prefix OUTSIDE PostgreSQL transaction & lock.
       const fullSha256 = sha256Hex(bytes);
+      if (prep.expectedSha256Required && !hexEqualConstantTime(fullSha256, prep.expectedSha256)) {
+        const callerTokenId = user.apiToken?.id ?? null;
+        const cleanedSessionKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+          // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
+          if (prep.operationId) {
+            await lockUploadOperationInTx(tx, user.tenantId, user.id, prep.operationId);
+          }
+          // Fence against concurrent credential rebinding (Codex P2 5046635012):
+          // only abort session / fail operation if this caller still owns the session credential.
+          const currentSession = await tx
+            .selectFrom('sync_upload_sessions')
+            .select(['id', 'api_token_id', 'status'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', prep.sessionId)
+            .where('actor_id', '=', user.id)
+            .forUpdate()
+            .executeTakeFirst();
+          if (
+            !currentSession ||
+            currentSession.status !== 'open' ||
+            currentSession.api_token_id !== callerTokenId
+          ) {
+            return null;
+          }
+          if (prep.operationId) {
+            const markedFailed = await markUploadOperationFailedInTx(tx, {
+              tenantId: user.tenantId,
+              actorId: user.id,
+              operationId: prep.operationId,
+              sessionId: prep.sessionId,
+              failureCode: 'FILE_HASH_MISMATCH',
+              retryable: true,
+            });
+            if (markedFailed) {
+              const auditOpId = `upop-${crypto.randomUUID()}`;
+              const scopeSnapshot: AuditScopeSnapshot = {
+                tenantId: user.tenantId,
+                targetType: 'upload_operation',
+                targetId: prep.operationId,
+                actorId: user.id,
+                capturedAt: new Date().toISOString(),
+              };
+              await recordAuditLog(tx, {
+                tenantId: user.tenantId,
+                operationId: auditOpId,
+                actorId: user.id,
+                actorEmail: user.email,
+                actorIp: auth.session.ipAddress,
+                action: 'upload_operation.failed',
+                targetType: 'upload_operation',
+                targetId: prep.operationId,
+                status: 'failed',
+                scopeSnapshot,
+                correlationId: c.get('correlationId'),
+                metadata: {
+                  uploadOperationId: prep.operationId,
+                  failureCode: 'FILE_HASH_MISMATCH',
+                  retryable: true,
+                },
+              });
+              await enqueueOutboxEvent(
+                tx,
+                {
+                  tenantId: user.tenantId,
+                  operationId: auditOpId,
+                  eventType: 'upload_operation.failed',
+                  sink: 'retraced',
+                  scopeSnapshot,
+                  payload: {
+                    actorId: user.id,
+                    uploadOperationId: prep.operationId,
+                    failureCode: 'FILE_HASH_MISMATCH',
+                    retryable: true,
+                    status: 'failed',
+                  },
+                },
+                boss,
+                { capacityPolicy: auditCapacityPolicy }
+              );
+            }
+          }
+          await tx
+            .updateTable('sync_upload_sessions')
+            .set({ status: 'aborted', updated_at: new Date() })
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', prep.sessionId)
+            .where('actor_id', '=', user.id)
+            .where('status', '=', 'open')
+            .execute();
+          return `${user.tenantId}/${prep.sessionId}`;
+        }).catch(() => null);
+        // Only delete session chunks if this caller still owned and aborted the session.
+        if (cleanedSessionKey) {
+          await syncObjectStore.deleteSessionChunks(cleanedSessionKey).catch(() => undefined);
+        }
+        throw new OltpDomainError(
+          'FILE_HASH_MISMATCH',
+          422,
+          'Uploaded bytes SHA-256 does not match expectedSha256'
+        );
+      }
       const attemptId = crypto.randomUUID();
       const attemptSessionKey = `${user.tenantId}/${prep.sessionId}/${attemptId}`;
       sessionKeyForCleanup = attemptSessionKey;
@@ -3152,7 +3831,19 @@ export function registerWebBffRoutes(
       }
 
       // Phase 3: short commit TX re-validating session, authz epoch, and live permissions.
+      // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
       const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        if (prep.operationId) {
+          await lockUploadOperationInTx(tx, user.tenantId, user.id, prep.operationId);
+          await tx
+            .selectFrom('upload_operations')
+            .select('id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('actor_id', '=', user.id)
+            .where('operation_id', '=', prep.operationId)
+            .forUpdate()
+            .executeTakeFirst();
+        }
         const session = await tx
           .selectFrom('sync_upload_sessions')
           .select([
@@ -3165,6 +3856,9 @@ export function registerWebBffRoutes(
             'file_id',
             'authz_epoch',
             'uploaded_chunks_json',
+            'expected_sha256',
+            'expected_sha256_required',
+            'operation_id',
           ])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', sessionId)
@@ -3231,16 +3925,35 @@ export function registerWebBffRoutes(
           }
         }
 
+        if (
+          session.expected_sha256_required &&
+          !hexEqualConstantTime(fullSha256, session.expected_sha256)
+        ) {
+          throw new OltpDomainError(
+            'FILE_HASH_MISMATCH',
+            422,
+            'Uploaded bytes SHA-256 does not match expectedSha256'
+          );
+        }
+
         await tx
           .updateTable('sync_upload_sessions')
           .set({
-            expected_sha256: fullSha256,
+            ...(session.expected_sha256_required ? {} : { expected_sha256: fullSha256 }),
             uploaded_chunks_json: uploadedChunks,
             updated_at: new Date(),
           })
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', session.id)
           .execute();
+
+        if (session.operation_id) {
+          await markUploadOperationVerifyingInTx(tx, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            operationId: session.operation_id,
+          });
+        }
 
         return { etag: fullSha256, previousAttemptKey };
       });
@@ -3262,7 +3975,92 @@ export function registerWebBffRoutes(
           err.code === 'AUTHZ_EPOCH_STALE' ||
           err.code === 'FORBIDDEN'
         ) {
+          const callerTokenId = user.apiToken?.id ?? null;
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const peek = await tx
+              .selectFrom('sync_upload_sessions')
+              .select(['actor_id', 'operation_id'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .executeTakeFirst();
+            // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
+            if (peek?.operation_id) {
+              await lockUploadOperationInTx(tx, user.tenantId, user.id, peek.operation_id);
+            }
+            // Fence against concurrent credential rebinding (Codex P2 5046635012).
+            const currentSession = await tx
+              .selectFrom('sync_upload_sessions')
+              .select(['id', 'api_token_id', 'status', 'operation_id'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .forUpdate()
+              .executeTakeFirst();
+            if (
+              !currentSession ||
+              currentSession.status !== 'open' ||
+              currentSession.api_token_id !== callerTokenId
+            ) {
+              return null;
+            }
+            if (currentSession.operation_id) {
+              const markedFailed = await markUploadOperationFailedInTx(tx, {
+                tenantId: user.tenantId,
+                actorId: user.id,
+                operationId: currentSession.operation_id,
+                sessionId,
+                failureCode: err.code,
+                retryable: false,
+              });
+              if (markedFailed) {
+                const auditOpId = `upop-${crypto.randomUUID()}`;
+                const scopeSnapshot: AuditScopeSnapshot = {
+                  tenantId: user.tenantId,
+                  targetType: 'upload_operation',
+                  targetId: currentSession.operation_id,
+                  actorId: user.id,
+                  capturedAt: new Date().toISOString(),
+                };
+                await recordAuditLog(tx, {
+                  tenantId: user.tenantId,
+                  operationId: auditOpId,
+                  actorId: user.id,
+                  actorEmail: user.email,
+                  actorIp: auth.session.ipAddress,
+                  action: 'upload_operation.failed',
+                  targetType: 'upload_operation',
+                  targetId: currentSession.operation_id,
+                  status: 'blocked',
+                  scopeSnapshot,
+                  correlationId: c.get('correlationId'),
+                  metadata: {
+                    uploadOperationId: currentSession.operation_id,
+                    failureCode: err.code,
+                    retryable: false,
+                  },
+                });
+                await enqueueOutboxEvent(
+                  tx,
+                  {
+                    tenantId: user.tenantId,
+                    operationId: auditOpId,
+                    eventType: 'upload_operation.failed',
+                    sink: 'retraced',
+                    scopeSnapshot,
+                    payload: {
+                      actorId: user.id,
+                      uploadOperationId: currentSession.operation_id,
+                      failureCode: err.code,
+                      retryable: false,
+                      status: 'blocked',
+                    },
+                  },
+                  boss,
+                  { capacityPolicy: auditCapacityPolicy }
+                );
+              }
+            }
             let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
@@ -3303,18 +4101,251 @@ export function registerWebBffRoutes(
     const body = (await c.req.json().catch(() => null)) as {
       fileId?: unknown;
       versionId?: unknown;
+      operationId?: unknown;
     } | null;
     const sessionId = typeof body?.versionId === 'string' ? body.versionId.trim() : '';
-    if (!sessionId) {
-      return c.json({ error: 'versionId is required', code: 'INVALID_REQUEST' }, 400);
+    let operationId: string | null = null;
+    if (body?.operationId !== undefined && body?.operationId !== null) {
+      const parsedOpId = normalizeUploadOperationId(body.operationId);
+      if (!parsedOpId.ok) {
+        return c.json({ error: parsedOpId.message, code: parsedOpId.code }, 400);
+      }
+      operationId = parsedOpId.value;
+    }
+    if (!sessionId && !operationId) {
+      return c.json({ error: 'versionId or operationId is required', code: 'INVALID_REQUEST' }, 400);
     }
 
     let writtenObjectKey: string | undefined;
     let orphanObjectKey: string | undefined;
+    let resolvedOperationId: string | null = operationId;
+    let resolvedSessionId: string = sessionId;
     try {
       const committed = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const outcome = await commitSyncUpload(tx, user, syncObjectStore, boss, {
-          sessionId,
+        const { user: liveUser, epoch: liveEpoch } = await loadLiveUserAndEpochInTx(
+          tx,
+          user.tenantId,
+          user.id
+        );
+        const effectiveUser: OltpAuthUser = user.apiToken
+          ? { ...liveUser, apiToken: user.apiToken }
+          : liveUser;
+        let opRow: UploadOperationRow | undefined;
+        if (operationId) {
+          await lockUploadOperationInTx(tx, effectiveUser.tenantId, effectiveUser.id, operationId);
+          opRow = (await tx
+            .selectFrom('upload_operations')
+            .selectAll()
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('actor_id', '=', effectiveUser.id)
+            .where('operation_id', '=', operationId)
+            .forUpdate()
+            .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
+          if (!opRow) {
+            throw new OltpDomainError(
+              'UPLOAD_OPERATION_NOT_FOUND',
+              404,
+              'Upload operation not found'
+            );
+          }
+        } else if (sessionId) {
+          const linkedSession = await tx
+            .selectFrom('sync_upload_sessions')
+            .select(['operation_id'])
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('id', '=', sessionId)
+            .where('actor_id', '=', effectiveUser.id)
+            .executeTakeFirst();
+          if (linkedSession?.operation_id) {
+            resolvedOperationId = linkedSession.operation_id;
+            await lockUploadOperationInTx(
+              tx,
+              effectiveUser.tenantId,
+              effectiveUser.id,
+              linkedSession.operation_id
+            );
+            opRow = (await tx
+              .selectFrom('upload_operations')
+              .selectAll()
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('actor_id', '=', effectiveUser.id)
+              .where('operation_id', '=', linkedSession.operation_id)
+              .forUpdate()
+              .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
+          }
+        }
+
+        if (opRow && opRow.status === 'completed' && opRow.file_id) {
+          const requiredScope = opRow.target_file_id ? 'files:version:create' : 'files:create';
+          if (effectiveUser.apiToken) {
+            const liveToken = await verifyApiTokenLiveInTx(tx, {
+              tenantId: effectiveUser.tenantId,
+              tokenId: effectiveUser.apiToken.id,
+              userId: effectiveUser.id,
+              requiredScope,
+              folderId: opRow.folder_id,
+              lockMode: 'share',
+            });
+            if (!liveToken.ok) {
+              if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+                throw new OltpDomainError(
+                  'UPLOAD_OPERATION_NOT_FOUND',
+                  404,
+                  'Upload operation not found'
+                );
+              }
+              throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+            }
+          }
+          const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', opRow.folder_id);
+          const requiredCap = opRow.target_file_id ? 'item.upload_version' : 'item.upload_new';
+          if (
+            !folderAccess ||
+            !folderAccess.exists ||
+            folderAccess.deletedAt !== null ||
+            folderAccess.accessMode !== 'full' ||
+            !can(folderAccess.capabilities, requiredCap)
+          ) {
+            throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
+          }
+          if (
+            sessionId &&
+            opRow.session_id &&
+            opRow.session_id !== sessionId &&
+            opRow.version_id !== sessionId
+          ) {
+            throw new OltpDomainError(
+              'OPERATION_ID_CONFLICT',
+              409,
+              'operationId is bound to a different upload session'
+            );
+          }
+          // H-3: Do NOT crash 500 on purged files, and do NOT leak post-move live metadata
+          // outside the caller's live folder/token scope.
+          const fileRow = await tx
+            .selectFrom('files')
+            .select([
+              'id',
+              'folder_id',
+              'name',
+              'extension',
+              'mime_type',
+              'size_bytes',
+              'version',
+              'classification',
+              'upload_state',
+              'updated_at',
+              'deleted_at',
+            ])
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('id', '=', opRow.file_id)
+            .executeTakeFirst();
+          let filePayload: ReturnType<typeof toFileItem> | null = null;
+          if (
+            fileRow &&
+            fileRow.deleted_at === null &&
+            fileRow.folder_id === opRow.folder_id
+          ) {
+            const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id);
+            if (access && access.exists && access.deletedAt === null && access.accessMode === 'full') {
+              filePayload = toFileItem(fileRow, {
+                effectiveRole: access.effectiveRole,
+                capabilities: access.capabilities,
+              });
+            }
+          }
+          const dto = projectUploadOperationDto(liveUser, liveEpoch, opRow);
+          return {
+            status: 'replayed' as const,
+            cleanupSessionKey: undefined,
+            payload: {
+              file: filePayload,
+              operation: dto,
+              replayed: true,
+            },
+          };
+        }
+
+        const effectiveSessionId = sessionId || opRow?.session_id || '';
+        if (opRow && sessionId && opRow.session_id && opRow.session_id !== sessionId) {
+          throw new OltpDomainError(
+            'OPERATION_ID_CONFLICT',
+            409,
+            'operationId is bound to a different upload session'
+          );
+        }
+        if (!effectiveSessionId) {
+          throw new OltpDomainError('UPLOAD_SESSION_NOT_FOUND', 404, 'Upload session not found');
+        }
+        resolvedSessionId = effectiveSessionId;
+
+        // C-2: Allow token rotation survival between upload-put and upload-complete for
+        // BOTH `{ operationId }` and `{ versionId }` calls by updating BOTH `api_token_id`
+        // AND `authz_epoch` after live token + folder/file ACL verification.
+        if (resolvedOperationId && opRow && effectiveUser.apiToken) {
+          const requiredScope = opRow.target_file_id ? 'files:version:create' : 'files:create';
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: effectiveUser.tenantId,
+            tokenId: effectiveUser.apiToken.id,
+            userId: effectiveUser.id,
+            requiredScope,
+            folderId: opRow.folder_id,
+            lockMode: 'share',
+          });
+          if (!liveToken.ok) {
+            if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+              throw new OltpDomainError(
+                'UPLOAD_OPERATION_NOT_FOUND',
+                404,
+                'Upload operation not found'
+              );
+            }
+            throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+          }
+          const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', opRow.folder_id);
+          const requiredCap = opRow.target_file_id ? 'item.upload_version' : 'item.upload_new';
+          if (
+            !folderAccess ||
+            !folderAccess.exists ||
+            folderAccess.deletedAt !== null ||
+            folderAccess.accessMode !== 'full' ||
+            !can(folderAccess.capabilities, requiredCap)
+          ) {
+            throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
+          }
+          if (opRow.target_file_id) {
+            const fileAccess = await resolveTargetAccess(tx, effectiveUser, 'file', opRow.target_file_id);
+            if (
+              !fileAccess ||
+              !fileAccess.exists ||
+              fileAccess.deletedAt !== null ||
+              fileAccess.accessMode !== 'full' ||
+              !can(fileAccess.capabilities, 'item.upload_version')
+            ) {
+              throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required on target file');
+            }
+            if (await isFileQuarantinedInTx(tx, effectiveUser.tenantId, opRow.target_file_id)) {
+              throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+            }
+          }
+          await tx
+            .updateTable('sync_upload_sessions')
+            .set({
+              api_token_id: effectiveUser.apiToken.id,
+              authz_epoch: liveEpoch,
+              updated_at: new Date(),
+            })
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('id', '=', effectiveSessionId)
+            .where('actor_id', '=', effectiveUser.id)
+            .where('operation_id', '=', opRow.operation_id)
+            .where('status', '=', 'open')
+            .where(sql<boolean>`api_token_id IS DISTINCT FROM ${effectiveUser.apiToken.id}`)
+            .execute();
+        }
+
+        const outcome = await commitSyncUpload(tx, effectiveUser, syncObjectStore, boss, {
+          sessionId: effectiveSessionId,
           actorDisplayName: auth.session.displayName,
           correlationId: c.get('correlationId'),
           actorIp: ipAddress,
@@ -3343,10 +4374,23 @@ export function registerWebBffRoutes(
             'upload_state',
             'updated_at',
           ])
-          .where('tenant_id', '=', user.tenantId)
+          .where('tenant_id', '=', effectiveUser.tenantId)
           .where('id', '=', outcome.result.fileId)
           .executeTakeFirstOrThrow();
-        const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+        const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id);
+        let operationDto = undefined;
+        if (opRow) {
+          const updatedOp = (await tx
+            .selectFrom('upload_operations')
+            .selectAll()
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('actor_id', '=', effectiveUser.id)
+            .where('operation_id', '=', opRow.operation_id)
+            .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
+          if (updatedOp) {
+            operationDto = projectUploadOperationDto(liveUser, liveEpoch, updatedOp);
+          }
+        }
         return {
           status: 'committed' as const,
           cleanupSessionKey: outcome.cleanupSessionKey,
@@ -3357,6 +4401,7 @@ export function registerWebBffRoutes(
                 ? { effectiveRole: access.effectiveRole, capabilities: access.capabilities }
                 : undefined
             ),
+            ...(operationDto ? { operation: operationDto, replayed: false } : {}),
           },
         };
       });
@@ -3365,6 +4410,9 @@ export function registerWebBffRoutes(
       }
       if (orphanObjectKey) {
         await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
+      }
+      if (committed.status === 'replayed') {
+        return c.json(committed.payload, 200);
       }
       if (committed.status !== 'committed') {
         return c.json(
@@ -3390,36 +4438,154 @@ export function registerWebBffRoutes(
       }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
-            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
-          ).catch(() => [] as string[]);
+          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+            await cleanupExpiredUploadOperations(tx, user.tenantId);
+            return keys;
+          }).catch(() => [] as string[]);
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
-        } else if (
-          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
-          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
-          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
-          err.code === 'TOKEN_INVALID_SCOPE' ||
-          err.code === 'AUTHZ_EPOCH_STALE' ||
-          err.code === 'FORBIDDEN'
-        ) {
-          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            let abortQuery = tx
-              .updateTable('sync_upload_sessions')
-              .set({ status: 'aborted', updated_at: new Date() })
-              .where('tenant_id', '=', user.tenantId)
-              .where('id', '=', sessionId)
-              .where('actor_id', '=', user.id)
-              .where('status', '=', 'open');
-            abortQuery = user.apiToken
-              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
-              : abortQuery.where('api_token_id', 'is', null);
-            const aborted = await abortQuery.returning('id').executeTakeFirst();
-            return aborted ? `${user.tenantId}/${sessionId}` : null;
-          }).catch(() => null);
-          if (abortedKey) {
-            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
+          if (resolvedOperationId && resolvedSessionId) {
+            await withTenantTransaction(db, user.tenantId, async (tx) => {
+              const now = new Date();
+              await lockUploadOperationInTx(tx, user.tenantId, user.id, resolvedOperationId!);
+              await tx
+                .updateTable('upload_operations')
+                .set({
+                  status: 'expired',
+                  retryable: true,
+                  failure_code: 'UPLOAD_SESSION_EXPIRED',
+                  updated_at: now,
+                })
+                .where('tenant_id', '=', user.tenantId)
+                .where('actor_id', '=', user.id)
+                .where('operation_id', '=', resolvedOperationId!)
+                .where('session_id', '=', resolvedSessionId)
+                .where('expires_at', '<=', now)
+                .where('status', 'in', ['pending', 'verifying'])
+                .execute();
+            }).catch(() => undefined);
+          }
+        } else {
+          const isRetryableFailure =
+            err.code === 'FILE_HASH_MISMATCH' ||
+            err.code === 'FILE_SIZE_MISMATCH' ||
+            err.code === 'CHUNK_HASH_MISMATCH';
+          const isTerminalFailure =
+            err.code === 'FILE_CONFLICT' ||
+            err.code === 'FILE_VERSION_MISMATCH' ||
+            err.code === 'NOTE_BINARY_SYNC_UNSUPPORTED' ||
+            err.code === 'FILE_QUARANTINED' ||
+            err.code === 'FOLDER_NOT_FOUND' ||
+            err.code === 'ACCOUNT_SUSPENDED' ||
+            err.code === 'USER_INACTIVE' ||
+            err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
+            err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
+            err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
+            err.code === 'TOKEN_INVALID_SCOPE' ||
+            err.code === 'AUTHZ_EPOCH_STALE' ||
+            err.code === 'FORBIDDEN';
+          if (isRetryableFailure || isTerminalFailure) {
+            const callerTokenId = user.apiToken?.id ?? null;
+            const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+              // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
+              if (resolvedOperationId) {
+                await lockUploadOperationInTx(tx, user.tenantId, user.id, resolvedOperationId);
+              }
+              // Fence against concurrent credential rebinding (Codex P2 5046635012):
+              // do not abort or fail a session rebound to a different credential.
+              if (resolvedSessionId) {
+                const currentSession = await tx
+                  .selectFrom('sync_upload_sessions')
+                  .select(['id', 'api_token_id', 'status'])
+                  .where('tenant_id', '=', user.tenantId)
+                  .where('id', '=', resolvedSessionId)
+                  .where('actor_id', '=', user.id)
+                  .forUpdate()
+                  .executeTakeFirst();
+                if (
+                  !currentSession ||
+                  currentSession.status !== 'open' ||
+                  currentSession.api_token_id !== callerTokenId
+                ) {
+                  return null;
+                }
+              }
+              if (resolvedOperationId && resolvedSessionId) {
+                const markedFailed = await markUploadOperationFailedInTx(tx, {
+                  tenantId: user.tenantId,
+                  actorId: user.id,
+                  operationId: resolvedOperationId,
+                  sessionId: resolvedSessionId,
+                  failureCode: err.code,
+                  retryable: isRetryableFailure,
+                });
+                if (markedFailed) {
+                  const auditOpId = `upop-${crypto.randomUUID()}`;
+                  const scopeSnapshot: AuditScopeSnapshot = {
+                    tenantId: user.tenantId,
+                    targetType: 'upload_operation',
+                    targetId: resolvedOperationId,
+                    actorId: user.id,
+                    capturedAt: new Date().toISOString(),
+                  };
+                  await recordAuditLog(tx, {
+                    tenantId: user.tenantId,
+                    operationId: auditOpId,
+                    actorId: user.id,
+                    actorEmail: user.email,
+                    actorIp: ipAddress,
+                    action: 'upload_operation.failed',
+                    targetType: 'upload_operation',
+                    targetId: resolvedOperationId,
+                    status: isRetryableFailure ? 'failed' : 'blocked',
+                    scopeSnapshot,
+                    correlationId: c.get('correlationId'),
+                    metadata: {
+                      uploadOperationId: resolvedOperationId,
+                      failureCode: err.code,
+                      retryable: isRetryableFailure,
+                    },
+                  });
+                  await enqueueOutboxEvent(
+                    tx,
+                    {
+                      tenantId: user.tenantId,
+                      operationId: auditOpId,
+                      eventType: 'upload_operation.failed',
+                      sink: 'retraced',
+                      scopeSnapshot,
+                      payload: {
+                        actorId: user.id,
+                        uploadOperationId: resolvedOperationId,
+                        failureCode: err.code,
+                        retryable: isRetryableFailure,
+                        status: isRetryableFailure ? 'failed' : 'blocked',
+                      },
+                    },
+                    boss,
+                    { capacityPolicy: auditCapacityPolicy }
+                  );
+                }
+              }
+              if (!resolvedSessionId) return null;
+              let abortQuery = tx
+                .updateTable('sync_upload_sessions')
+                .set({ status: 'aborted', updated_at: new Date() })
+                .where('tenant_id', '=', user.tenantId)
+                .where('id', '=', resolvedSessionId)
+                .where('actor_id', '=', user.id)
+                .where('status', '=', 'open');
+              abortQuery = user.apiToken
+                ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+                : abortQuery.where('api_token_id', 'is', null);
+              const aborted = await abortQuery.returning('id').executeTakeFirst();
+              return aborted ? `${user.tenantId}/${resolvedSessionId}` : null;
+            }).catch(() => null);
+            if (abortedKey) {
+              await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
+            }
           }
         }
         return c.json(
@@ -3431,26 +4597,48 @@ export function registerWebBffRoutes(
     }
   });
 
-  app.get('/api/files/:fileId/content-url', async (c) => {
+  const handleFileContentUrl = async (
+    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+    fileId: string,
+    pinnedVersionId?: string
+  ) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     const { user } = auth.session;
-    const fileId = c.req.param('fileId');
     const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
 
     try {
       const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const fileRow = await tx
           .selectFrom('files')
-          .select(['id', 'name', 'classification', 'upload_state', 'deleted_at'])
+          .select(['id', 'folder_id', 'name', 'classification', 'upload_state', 'deleted_at'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', fileId)
           .executeTakeFirst();
         if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
-        const access = await resolveTargetAccess(tx, user, 'file', fileId);
-        if (!access || !access.exists || access.deletedAt !== null) {
+        // H-5: Live API token re-verification under FOR SHARE lock.
+        let effectiveUser: OltpAuthUser = user;
+        if (user.apiToken) {
+          const liveToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: user.tenantId,
+            tokenId: user.apiToken.id,
+            userId: user.id,
+            requiredScope: 'files:content:read',
+            folderId: fileRow.folder_id,
+            lockMode: 'share',
+          });
+          if (!liveToken.ok) {
+            if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+              throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
+            }
+            throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+          }
+          effectiveUser = { ...user, apiToken: liveToken.token };
+        }
+        const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileId);
+        if (!access || !access.exists || access.deletedAt !== null || access.accessMode === null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
         const requiredCap = intent === 'download' ? 'item.download' : 'item.preview';
@@ -3459,6 +4647,18 @@ export function registerWebBffRoutes(
         }
         if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
           throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
+        }
+        if (pinnedVersionId) {
+          const versionObj = await tx
+            .selectFrom('file_objects')
+            .select('version_id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('file_id', '=', fileId)
+            .where('version_id', '=', pinnedVersionId)
+            .executeTakeFirst();
+          if (!versionObj) {
+            throw new OltpDomainError('FILE_VERSION_NOT_FOUND', 404, 'File version not found');
+          }
         }
         const policyRow = await tx
           .selectFrom('tenant_policies')
@@ -3476,8 +4676,12 @@ export function registerWebBffRoutes(
 
         // Always return a same-origin BFF bridge URL so delivery tickets are NEVER placed in URLs
         // and the browser sends cookie auth seamlessly whether or not Data Plane Gateway is enabled.
+        const url = pinnedVersionId
+          ? `/api/files/${encodeURIComponent(fileId)}/versions/${encodeURIComponent(pinnedVersionId)}/content?intent=${intent}`
+          : `/api/files/${encodeURIComponent(fileId)}/content?intent=${intent}`;
         return {
-          url: `/api/files/${encodeURIComponent(fileId)}/content?intent=${intent}`,
+          url,
+          ...(pinnedVersionId ? { versionId: pinnedVersionId } : {}),
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
           disposition: intent === 'download' ? 'attachment' : 'inline',
           requireWatermark,
@@ -3494,13 +4698,16 @@ export function registerWebBffRoutes(
       }
       throw err;
     }
-  });
+  };
 
-  app.get('/api/files/:fileId/content', async (c) => {
+  const handleFileContent = async (
+    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+    fileId: string,
+    pinnedVersionId?: string
+  ) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
-    const fileId = c.req.param('fileId');
     const intent = c.req.query('intent') === 'download' ? 'download' : 'preview';
 
     // When Data Plane Gateway is configured, bridge the HMAC ticket via Authorization: Bearer
@@ -3520,6 +4727,7 @@ export function registerWebBffRoutes(
             {
               fileId,
               intent,
+              versionId: pinnedVersionId,
               gatewayBaseUrl: dataPlane.gatewayBaseUrl,
               ticketSecret: dataPlane.ticketSecret,
               ttlSeconds: dataPlane.ticketTtlSeconds,
@@ -3644,7 +4852,7 @@ export function registerWebBffRoutes(
           effectiveUser = { ...user, apiToken: liveToken.token };
         }
         const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileId);
-        if (!access || !access.exists || access.deletedAt !== null) {
+        if (!access || !access.exists || access.deletedAt !== null || access.accessMode === null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
         const requiredCap = intent === 'download' ? 'item.download' : 'item.preview';
@@ -3707,15 +4915,29 @@ export function registerWebBffRoutes(
           }
         }
 
-        const objRow = await tx
-          .selectFrom('file_objects')
-          .select(['object_key', 'content_sha256', 'size_bytes'])
-          .where('tenant_id', '=', user.tenantId)
-          .where('file_id', '=', fileRow.id)
-          .where('file_version', '=', fileRow.version)
-          .executeTakeFirst();
+        const objRow = pinnedVersionId
+          ? await tx
+              .selectFrom('file_objects')
+              .select(['object_key', 'content_sha256', 'size_bytes', 'file_version', 'version_id', 'mime_type'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('file_id', '=', fileRow.id)
+              .where('version_id', '=', pinnedVersionId)
+              .executeTakeFirst()
+          : await tx
+              .selectFrom('file_objects')
+              .select(['object_key', 'content_sha256', 'size_bytes', 'file_version', 'version_id', 'mime_type'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('file_id', '=', fileRow.id)
+              .where('file_version', '=', fileRow.version)
+              .executeTakeFirst();
         if (!objRow) {
-          throw new OltpDomainError('OBJECT_NOT_FOUND', 404, 'Stored file object not found');
+          throw new OltpDomainError(
+            pinnedVersionId ? 'FILE_VERSION_NOT_FOUND' : 'OBJECT_NOT_FOUND',
+            404,
+            pinnedVersionId
+              ? 'File version not found'
+              : 'Stored file object not found'
+          );
         }
 
         const expectedLen = Number(objRow.size_bytes);
@@ -3733,9 +4955,9 @@ export function registerWebBffRoutes(
             verdict = await syncContentInspector.inspect({
               tenantId: user.tenantId,
               fileId: fileRow.id,
-              fileVersion: String(fileRow.version),
+              fileVersion: String(objRow.file_version),
               fileName: fileRow.name,
-              mimeType: fileRow.mime_type,
+              mimeType: objRow.mime_type || fileRow.mime_type,
               classification: fileRow.classification,
               // `bytes` are already loaded & SHA-256 verified above; omit `objectKey` to avoid double fetch.
               expectedSha256: objRow.content_sha256,
@@ -3770,14 +4992,15 @@ export function registerWebBffRoutes(
           classification: fileRow.classification,
           status: 'allowed',
           metadata: {
-            version: fileRow.version,
+            version: objRow.file_version,
+            versionId: objRow.version_id,
             sizeBytes: expectedLen,
           },
         });
 
         return {
           bytes,
-          mimeType: fileRow.mime_type || 'application/octet-stream',
+          mimeType: objRow.mime_type || fileRow.mime_type || 'application/octet-stream',
           name: fileRow.name,
         };
       });
@@ -3803,7 +5026,23 @@ export function registerWebBffRoutes(
       }
       throw err;
     }
-  });
+  };
+
+  app.get('/api/files/:fileId/content-url', (c) =>
+    handleFileContentUrl(c, c.req.param('fileId'))
+  );
+
+  app.get('/api/files/:fileId/content', (c) =>
+    handleFileContent(c, c.req.param('fileId'))
+  );
+
+  app.get('/api/files/:fileId/versions/:versionId/content-url', (c) =>
+    handleFileContentUrl(c, c.req.param('fileId'), c.req.param('versionId'))
+  );
+
+  app.get('/api/files/:fileId/versions/:versionId/content', (c) =>
+    handleFileContent(c, c.req.param('fileId'), c.req.param('versionId'))
+  );
 
   app.get('/api/files/:fileId', async (c) => {
     const auth = await requireWebSession(c);
@@ -6777,6 +8016,23 @@ export function registerWebBffRoutes(
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/upload-operations/:operationId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await getUploadOperation(db, auth.session.user, c.req.param('operationId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
