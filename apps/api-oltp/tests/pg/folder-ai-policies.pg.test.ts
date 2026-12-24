@@ -679,11 +679,32 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as {
-      latestJob: { status: string; versionId: string; policyVersion: string; routeId: string | null };
+      latestJob: Record<string, unknown>;
     };
     expect(statusJson.latestJob.status).toBe('cancelled_revoked');
     expect(statusJson.latestJob.routeId).toBeNull();
     expect(statusJson.latestJob.versionId).toBeTruthy();
+    expect(statusJson.latestJob.allowedRouteIds).toBeUndefined();
+    expect(statusJson.latestJob.effectiveAiMode).toBeUndefined();
+    expect(statusJson.latestJob.operationId).toBeUndefined();
+    expect(statusJson.latestJob.folderId).toBeUndefined();
+
+    // Admin still receives the full job snapshot
+    const adminStatusRes = await app.request(
+      `/v1/oltp/files/${upJson.file.id}/classification-status`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': adminA,
+        },
+      }
+    );
+    expect(adminStatusRes.status).toBe(200);
+    const adminStatusJson = (await adminStatusRes.json()) as {
+      latestJob: Record<string, unknown>;
+    };
+    expect(adminStatusJson.latestJob.effectiveAiMode).toBe('metadata_only');
+    expect(adminStatusJson.latestJob.allowedRouteIds).toEqual(['ext-approved']);
 
     // Audit metadata never leaks raw file body or endpoint URLs
     const audits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
@@ -1557,5 +1578,222 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
       headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
     });
     expect(delRes.status).toBe(200);
+  });
+
+  it('Scenario 9 (Codex PR #56 Regressions): root-level sync update inherits classification, trashed ancestor terminates job, non-admin job response omits policy fields', async () => {
+    let rootFolderId = '';
+    let rootFileId = '';
+    let trashParentId = '';
+    let trashChildId = '';
+    let trashFileId = '';
+    let trashJobId = '';
+
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      rootFolderId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@fai.test',
+          parentId: null,
+          name: 'CodexRootSync',
+          classification: 'unset',
+        })
+      ).folderId;
+
+      trashParentId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@fai.test',
+          parentId: null,
+          name: 'CodexTrashParent',
+          classification: 'unset',
+        })
+      ).folderId;
+
+      trashChildId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@fai.test',
+          parentId: trashParentId,
+          name: 'CodexTrashChild',
+          classification: 'unset',
+        })
+      ).folderId;
+
+      for (const fid of [rootFolderId, trashParentId, trashChildId]) {
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: fid,
+            grantee_type: 'user',
+            grantee_id: memberA,
+            role: 'editor',
+            granted_by: adminA,
+          })
+          .execute();
+      }
+
+      rootFileId = crypto.randomUUID();
+      const rootVerId = crypto.randomUUID();
+      await tx
+        .insertInto('files')
+        .values({
+          id: rootFileId,
+          tenant_id: tenantA,
+          folder_id: rootFolderId,
+          name: 'existing-root.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '5',
+          classification: 'internal',
+          version: '1',
+          current_version_id: rootVerId,
+          upload_state: 'active',
+          created_by: memberA,
+          updated_by: memberA,
+          deleted_at: null,
+        })
+        .execute();
+
+      trashFileId = crypto.randomUUID();
+      const trashVerId = crypto.randomUUID();
+      trashJobId = crypto.randomUUID();
+      await tx
+        .insertInto('files')
+        .values({
+          id: trashFileId,
+          tenant_id: tenantA,
+          folder_id: trashChildId,
+          name: 'pending-trash.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '5',
+          classification: 'unset',
+          version: '1',
+          current_version_id: trashVerId,
+          upload_state: 'active',
+          created_by: memberA,
+          updated_by: memberA,
+          deleted_at: null,
+        })
+        .execute();
+      await tx
+        .insertInto('ai_classification_jobs')
+        .values({
+          id: trashJobId,
+          tenant_id: tenantA,
+          file_id: trashFileId,
+          file_version: '1',
+          version_id: trashVerId,
+          folder_id: trashChildId,
+          operation_id: `op-codex-trash-${crypto.randomUUID()}`,
+          policy_version: '1',
+          policy_fingerprint: 'fp',
+          effective_ai_mode: 'metadata_only',
+          allowed_route_ids: ['local-ollama'],
+          status: 'queued',
+          decision_reason: 'unset_queued_for_ai',
+          attempts: 0,
+          max_attempts: 3,
+          requested_by: adminA,
+        })
+        .execute();
+    });
+
+    // 1. Set explicit_required on rootFolderId, then sync-init an update to existing root-level classified file without passing classification
+    const putPolicyRes = await app.request(
+      `/v1/oltp/governance/folder-ai-policies/${rootFolderId}`,
+      {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': adminA,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          classificationRequirement: 'explicit_required',
+          unsetFallbackAction: 'reject',
+          aiMode: 'disabled',
+          autoEnqueueOnUpload: false,
+        }),
+      }
+    );
+    expect(putPolicyRes.status).toBe(200);
+
+    const payloadBytes = Buffer.from('hello');
+    const syncInitRes = await app.request('/v1/oltp/sync/uploads/init', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        folderId: rootFolderId,
+        relativePath: 'existing-root.txt',
+        expectedFileId: rootFileId,
+        expectedVersion: '1',
+        expectedSha256: sha256Hex(payloadBytes),
+        totalSizeBytes: payloadBytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(syncInitRes.status).toBe(201);
+
+    // 2. Non-admin member cannot see allowedRouteIds/effectiveAiMode on a queued latestJob before inference runs
+    const memberQueuedStatusRes = await app.request(
+      `/v1/oltp/files/${trashFileId}/classification-status`,
+      {
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': memberA,
+        },
+      }
+    );
+    expect(memberQueuedStatusRes.status).toBe(200);
+    const memberQueuedStatusJson = (await memberQueuedStatusRes.json()) as {
+      latestJob: Record<string, unknown>;
+    };
+    expect(memberQueuedStatusJson.latestJob.status).toBe('queued');
+    expect(memberQueuedStatusJson.latestJob.allowedRouteIds).toBeUndefined();
+    expect(memberQueuedStatusJson.latestJob.effectiveAiMode).toBeUndefined();
+    expect(memberQueuedStatusJson.latestJob.operationId).toBeUndefined();
+    expect(memberQueuedStatusJson.latestJob.folderId).toBeUndefined();
+
+    // 3. Soft-delete ancestor folder and verify worker marks job terminal stale_discarded (retryable: false)
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', trashParentId)
+        .execute();
+    });
+    const trashRes = await processAiClassificationJob(
+      dbHandle.db,
+      { aiRuntime },
+      { tenantId: tenantA, jobId: trashJobId }
+    );
+    expect(trashRes.status).toBe('stale_discarded');
+    expect(trashRes.decisionReason).toBe('folder_or_ancestor_deleted');
+    expect(trashRes.retryable).toBe(false);
+
+    const trashJobStatus = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('ai_classification_jobs')
+        .select(['status', 'completed_at', 'attempts'])
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', trashJobId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(trashJobStatus.status).toBe('stale_discarded');
+    expect(trashJobStatus.completed_at).not.toBeNull();
+    expect(trashJobStatus.attempts).toBe(0);
   });
 });

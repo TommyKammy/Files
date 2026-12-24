@@ -111,6 +111,22 @@ export interface ProcessAiJobResult {
   delaySeconds?: number;
 }
 
+export interface FileClassificationJobSummaryDto {
+  id: string;
+  fileId: string;
+  fileVersion: string;
+  versionId: string;
+  policyVersion: string;
+  status: AiClassificationJobStatus;
+  decisionReason: string;
+  routeId: string | null;
+  destinationZone: AiDestinationZone | null;
+  suggestionId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
 export interface FileClassificationPolicySummary {
   classificationRequirement: FolderClassificationRequirement;
   effectiveClassificationFloor: ClassificationLabel;
@@ -358,6 +374,38 @@ function mapJobRow(row: {
     attempts: row.attempts,
     maxAttempts: row.max_attempts,
     lastErrorCode: row.last_error_code,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    completedAt: row.completed_at ? row.completed_at.toISOString() : null,
+  };
+}
+
+function mapJobSummaryRow(row: {
+  id: string;
+  file_id: string;
+  file_version: string;
+  version_id: string;
+  policy_version: string;
+  status: AiClassificationJobStatus;
+  decision_reason: string;
+  route_id: string | null;
+  destination_zone: AiDestinationZone | null;
+  suggestion_id: string | null;
+  created_at: Date;
+  updated_at: Date;
+  completed_at: Date | null;
+}): FileClassificationJobSummaryDto {
+  return {
+    id: row.id,
+    fileId: row.file_id,
+    fileVersion: String(row.file_version),
+    versionId: row.version_id,
+    policyVersion: String(row.policy_version),
+    status: row.status,
+    decisionReason: row.decision_reason,
+    routeId: row.route_id,
+    destinationZone: row.destination_zone,
+    suggestionId: row.suggestion_id,
     createdAt: row.created_at.toISOString(),
     updatedAt: row.updated_at.toISOString(),
     completedAt: row.completed_at ? row.completed_at.toISOString() : null,
@@ -1562,11 +1610,10 @@ export async function processAiClassificationJob(
     );
     if (!livePolicyRes.ok) {
       return transitionTerminal(
-        'deferred_policy_unavailable',
-        'folder_or_policy_unavailable',
-        'ai.classification_job_deferred',
-        String(job.policy_version),
-        { retryable: true, delaySeconds: 10 }
+        'stale_discarded',
+        'folder_or_ancestor_deleted',
+        'ai.classification_job_skipped',
+        String(job.policy_version)
       );
     }
 
@@ -2298,7 +2345,7 @@ export async function getFileClassificationStatus(
   version: string;
   currentVersionId: string | null;
   effectivePolicy: EffectiveFolderAiPolicy | FileClassificationPolicySummary;
-  latestJob: AiClassificationJobDto | null;
+  latestJob: AiClassificationJobDto | FileClassificationJobSummaryDto | null;
   latestSuggestion: {
     id: string;
     fileVersion: string;
@@ -2451,7 +2498,11 @@ export async function getFileClassificationStatus(
               policyRes.effectivePolicy.effectiveClassificationFloor,
             policyVersion: policyRes.effectivePolicy.policyVersion,
           },
-      latestJob: latestJobRow ? mapJobRow(latestJobRow) : null,
+      latestJob: latestJobRow
+        ? canViewFullPolicy
+          ? mapJobRow(latestJobRow)
+          : mapJobSummaryRow(latestJobRow)
+        : null,
       latestSuggestion: latestSuggestionRow
         ? {
             id: latestSuggestionRow.id,

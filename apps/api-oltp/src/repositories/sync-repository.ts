@@ -1100,19 +1100,16 @@ export async function initSyncUpload(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder or ancestor is deleted');
   }
   if (preTargetFolderId !== input.folderId || parsedPath.dirSegments.length === 0) {
-    const existingPreFile =
-      parsedPath.dirSegments.length === 0 || preTargetFolderId === input.folderId
-        ? undefined
-        : await tx
-            .selectFrom('files')
-            .select(['id', 'classification'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('folder_id', '=', preTargetFolderId)
-            .where('name', '=', parsedPath.fileName)
-            .where('deleted_at', 'is', null)
-            .where('upload_state', '=', 'active')
-            .orderBy('id', 'asc')
-            .executeTakeFirst();
+    const existingPreFile = await tx
+      .selectFrom('files')
+      .select(['id', 'classification'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('folder_id', '=', preTargetFolderId)
+      .where('name', '=', parsedPath.fileName)
+      .where('deleted_at', 'is', null)
+      .where('upload_state', '=', 'active')
+      .orderBy('id', 'asc')
+      .executeTakeFirst();
     if (!existingPreFile) {
       const preEval = evaluateUploadClassificationPolicy({
         effectivePolicy: prePolicyRes.effectivePolicy,
