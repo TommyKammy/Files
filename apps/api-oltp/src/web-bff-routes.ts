@@ -2924,6 +2924,12 @@ export function registerWebBffRoutes(
     const getConflictAudit = (): { operationId: string; folderId: string } | null =>
       conflictAudit;
     try {
+      // Run retention/expiry maintenance in its own short transaction BEFORE the reservation TX
+      // so cleanup row locks never overlap with `lockUploadOperationInTx` advisory locks.
+      await withTenantTransaction(db, user.tenantId, (tx) =>
+        cleanupExpiredUploadOperations(tx, user.tenantId)
+      ).catch(() => undefined);
+
       const initRes = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const { user: liveUser, epoch: liveEpochFromDb } = await loadLiveUserAndEpochInTx(
           tx,
@@ -2933,7 +2939,6 @@ export function registerWebBffRoutes(
         const effectiveUser: OltpAuthUser = user.apiToken
           ? { ...liveUser, apiToken: user.apiToken }
           : liveUser;
-        await cleanupExpiredUploadOperations(tx, effectiveUser.tenantId);
         let existingOp: UploadOperationRow | undefined;
         if (operationId && requestFingerprint) {
           await lockUploadOperationInTx(tx, effectiveUser.tenantId, effectiveUser.id, operationId);
@@ -4444,8 +4449,9 @@ export function registerWebBffRoutes(
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
-          if (resolvedOperationId) {
+          if (resolvedOperationId && resolvedSessionId) {
             await withTenantTransaction(db, user.tenantId, async (tx) => {
+              const now = new Date();
               await lockUploadOperationInTx(tx, user.tenantId, user.id, resolvedOperationId!);
               await tx
                 .updateTable('upload_operations')
@@ -4453,11 +4459,13 @@ export function registerWebBffRoutes(
                   status: 'expired',
                   retryable: true,
                   failure_code: 'UPLOAD_SESSION_EXPIRED',
-                  updated_at: new Date(),
+                  updated_at: now,
                 })
                 .where('tenant_id', '=', user.tenantId)
                 .where('actor_id', '=', user.id)
                 .where('operation_id', '=', resolvedOperationId!)
+                .where('session_id', '=', resolvedSessionId)
+                .where('expires_at', '<=', now)
                 .where('status', 'in', ['pending', 'verifying'])
                 .execute();
             }).catch(() => undefined);

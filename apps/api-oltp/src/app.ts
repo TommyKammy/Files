@@ -4127,12 +4127,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'expectedVersion must be a string or null', code: 'INVALID_REQUEST' }, 400);
     }
     try {
+      await withTenantTransaction(db, user.tenantId, (tx) =>
+        cleanupExpiredUploadOperations(tx, user.tenantId)
+      ).catch(() => undefined);
       const { outcome, expiredSessionKeys } = await withTenantTransaction(
         db,
         user.tenantId,
         async (tx) => {
           const expired = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
-          await cleanupExpiredUploadOperations(tx, user.tenantId);
           const initOutcome = await initSyncUpload(
             tx,
             user,
