@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `6467302`, `2026-12-24`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `f19bedb`, `2026-12-24`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -61,7 +61,7 @@
 - **検証**: `AC-04`, `AC-23`, `AC-26`, `AC-34`, `AC-35`（API/PG 側完了。`apps/web` への `<timeline-kit>` 実ブラウザ統合 E2E は Phase 5 Item 1c-1 / PR #29 で完了）。
 
 ### [x] Issue 2.3: `AccessKit` 部分統合（平坦管理認可 + `protector-json` + `enforcement`）（PR #14 / `907cd61`）
-- `@accesskit/core` / `provider-casl` / `protector-json` / `enforcement` / `dlp`（`0.0.0` vendor tarball）を組み込み、既存フォルダ ACL と **AND 合成**。
+- `@accesskit/core` / `provider-casl` / `protector-json` / `enforcement` / `dlp`（`0.0.0` vendor tarball、PR #41 にて `v0.1.0` / `e323125` へ更新）を組み込み、既存フォルダ ACL と **AND 合成**。
 - 平坦管理リソース認可・DTO 許可リスト投影・確定 bytes 配送・epoch 変化時再読込を適用。
 - **検証**: `AC-03`, `AC-05`, `AC-11`, `AC-12`, `AC-13`, `AC-15`, `AC-40`。
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#40 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#41 完了）
 
-### 完了済み（PR #24〜#40）
+### 完了済み（PR #24〜#41）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -192,7 +192,11 @@
   - **トリガ＆ロック規約（デッドロック回避）**: 遷移テーブルトリガ（`files` INSERT/UPDATE/DELETE は `pg_advisory_xact_lock_shared`、メタデータのみ UPDATE はノーロック；`folders.deleted_at` 切替および `reconcileTenantStorageStatsInTx` は `pg_advisory_xact_lock`、いずれも `ORDER BY tenant_id ASC`）。`propagate_folder_trash_before_delete()`（`ON DELETE CASCADE` 前に `COALESCE(OLD.deleted_at, MAX(anc.deleted_at))` を反映）、`moveFolderSubtree` の削除済み祖先拒否（多層防御）、マイグレーションバックフィルはトリガ先行設置→`DELETE`+バックフィル→`ENABLE/FORCE ROW LEVEL SECURITY` 順で実装。
   - **API・可観測性**: `GET /v1/oltp/storage/stats` を `files` フルスキャンから `tenant_storage_stats` O(1) 参照へ切替（後方互換維持の上 `byClassification` 追加）。管理者専用 `POST /v1/oltp/storage/stats/reconcile`（`BigInt` 厳密比較、`AuditCapacityExceededError` 再送出で 503 + `haltReason` 維持、`x-forwarded-for` 先頭 IP 正規化、`storage.stats_reconciled` Retraced `'u'` マッピング、`/v1/oltp/storage/stats/reconcile` OTel サニタイザ登録）を追加。
   - **1M PG 18.7 実測（`pnpm oltp:bench:1m` / シード `38.22s`）**: Case 7（Parallel `Seq Scan`）p50 `93.939 ms` / p95 **`110.851 ms`** / EXPLAIN **`120.312 ms`** (`hit=27,796`) → **Case 7b（O(1) `tenant_storage_stats` API）** p50 `1.434 ms` / p95 **`1.706 ms`** / EXPLAIN **`0.010 ms`** (`hit=1`) — **65.0x p95 / 12,031x EXPLAIN**。`storageStatsMatch: "EXACT"`、`trashed === 0`、`tenant-other` `confidential` 100 件 / `819,200` bytes、`app.tenant_id` 未設定 `0` 件。他ケース維持（Case 1b `17.841 ms` / Case 4b `13.912 ms` / Case 5a `39.197 ms` / Case 5c `22.820 ms` / Case 6 `1.749 ms`）。
-  - **検証（最新 `main` @ `6467302`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **15 ファイル / 63 テスト**・PG 18 統合 **14 ファイル / 68 テスト**（`tenant-storage-stats.pg.test.ts` +7、`0001`〜`0015`、`FORCE RLS` 41 テーブル）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+  - **検証（PR #40 / `6467302`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **15 ファイル / 63 テスト**・PG 18 統合 **14 ファイル / 68 テスト**（`tenant-storage-stats.pg.test.ts` +7、`0001`〜`0015`、`FORCE RLS` 41 テーブル）、Rust **8 クレート / 23 スイート / 144 テスト**・SBOM **99**、`@files/web` 単体 **358/358 PASS**、厳格 nonce CSP 下 Chromium E2E **11/11 PASS**。
+- [x] **AccessKit 5 パッケージ `v0.1.0` 更新（PR #41 / `f19bedb`）**
+  - `vendor/accesskit/` の `@accesskit/{core,dlp,enforcement,protector-json,provider-casl}` を `0.0.0`（`e749425`）からリリース固定タグ **`v0.1.0`（`e323125ea96ce5357bcfbe2495f12d63d663023a`, Developer Preview, MIT）** へ置換し、`SHA256SUMS` / `README.md` / ルート `package.json`（`pnpm.overrides`） / `apps/api-oltp/package.json` / `pnpm-lock.yaml`（`+51 / -51`）を更新（新規外部依存ゼロ、`workspace:` 残存 0）。
+  - `apps/api-oltp/tests/unit/accesskit-integration.test.ts` に 5 パッケージ `version === '0.1.0'` アサート、`listPresenterOf` 封印投影、および構造化自由文読取での必須 DLP 検出器欠落事前拒否（`0ffb6d1` 回帰）テストを追加。
+  - **検証（最新 `main` @ `f19bedb`）**: `SHA256SUMS` **5/5 OK**、CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **15 ファイル / 64 テスト**（`accesskit-integration.test.ts` 6 件）・PG 18 統合 **14 ファイル / 68 テスト**（`0001`〜`0015`、`FORCE RLS` 41 テーブル）。
 
 ### 未完了バックログ（残課題）
 
