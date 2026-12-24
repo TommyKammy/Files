@@ -35,7 +35,10 @@ import { ingestSourceActivityEvent } from './timeline-repository.js';
 import { registerOrReuseCasBlobInTx } from './cas-repository.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 import { lockUploadOperationInTx } from './upload-operation-repository.js';
-import { resolveEffectiveClassification } from '../domain/upload-operations.js';
+import {
+  buildConflictRenamedFileName,
+  resolveEffectiveClassification,
+} from '../domain/upload-operations.js';
 
 const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
   'application/pdf',
@@ -1671,14 +1674,9 @@ export async function commitSyncUpload(
       .where('operation_id', '=', session.operation_id)
       .executeTakeFirst();
     if (linkedOp?.conflict_policy === 'rename') {
-      const dot = session.file_name.lastIndexOf('.');
-      const rawBase = dot > 0 ? session.file_name.slice(0, dot) : session.file_name;
-      const ext = dot > 0 ? session.file_name.slice(dot) : '';
       let renamed: string | null = null;
       for (let attempt = 0; attempt < 8; attempt += 1) {
-        const suffix = `-${crypto.randomBytes(3).toString('hex')}`;
-        const maxBase = Math.max(1, 255 - suffix.length - ext.length);
-        const candidate = `${rawBase.slice(0, maxBase)}${suffix}${ext}`;
+        const candidate = buildConflictRenamedFileName(session.file_name);
         const candidateLockKey = `${user.tenantId}:${session.folder_id}:${candidate}`;
         await sql`SELECT pg_advisory_xact_lock(hashtextextended(${candidateLockKey}, 0))`.execute(tx);
         const existsCandidate = await tx

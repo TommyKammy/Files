@@ -8,6 +8,7 @@ import {
   verifyDeliveryTicket,
 } from '../../src/domain/data-plane-ticket.js';
 import {
+  buildConflictRenamedFileName,
   computeUploadOperationFingerprint,
   normalizeExpectedBaseVersionId,
   normalizeExpectedSha256,
@@ -63,6 +64,13 @@ describe('Issue #2: Upload operations domain, AccessKit protector-json, ticket p
     expect(resolveEffectiveClassification('internal', 'confidential')).toBe('confidential');
     expect(resolveEffectiveClassification('internal', null)).toBe('internal');
     expect(resolveEffectiveClassification('public', 'unset')).toBe('public');
+
+    // Codex P2 5046635046: long extension conflict-rename stays strictly <= 255 chars
+    const longExtName = `a.${'x'.repeat(253)}`;
+    expect(longExtName.length).toBe(255);
+    const renamed = buildConflictRenamedFileName(longExtName);
+    expect(renamed.length).toBeLessThanOrEqual(255);
+    expect(renamed).toMatch(/^a-[0-9a-f]{6}\.x+$/);
   });
 
   it('computes deterministic fingerprints sensitive to payload changes', () => {

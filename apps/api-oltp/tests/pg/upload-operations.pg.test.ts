@@ -1267,5 +1267,281 @@ describe.skipIf(!ADMIN_URL)(
         failureCode: 'FORBIDDEN',
       });
     });
+
+    it('Scenario 8 (Codex PR #43 regressions): outbox enqueue, credential-rebind cleanup fence, long-ext rename, retention enforcement, and historical inspector MIME', async () => {
+      // 1. P1 5046635056: transactional outbox_events created for upload_operation.created & upload_operation.failed
+      const opOutbox = crypto.randomUUID();
+      const initOutboxRes = await app.request('/api/files/upload-init', {
+        method: 'POST',
+        headers: sessionJsonHeaders(userEditorA),
+        body: JSON.stringify({
+          folderId,
+          fileName: 'outbox-check.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 4,
+          expectedSha256: sha256Hex(Buffer.from('good')),
+          operationId: opOutbox,
+        }),
+      });
+      expect(initOutboxRes.status).toBe(200);
+      const initOutboxJson = (await initOutboxRes.json()) as { uploadUrl: string };
+      const badPutOutbox = await app.request(initOutboxJson.uploadUrl, {
+        method: 'PUT',
+        headers: sessionHeaders(userEditorA, 'text/plain'),
+        body: Buffer.from('bad!'),
+      });
+      expect(badPutOutbox.status).toBe(422);
+      const outboxEvents = await withTenantTransaction(dbHandle.db, tenantA, async (tx) =>
+        tx
+          .selectFrom('outbox_events')
+          .select(['event_type', 'sink', 'payload_json'])
+          .where('tenant_id', '=', tenantA)
+          .where(sql<boolean>`payload_json->>'uploadOperationId' = ${opOutbox}`)
+          .execute()
+      );
+      expect(outboxEvents.map((e) => e.event_type)).toEqual(
+        expect.arrayContaining(['upload_operation.created', 'upload_operation.failed'])
+      );
+      expect(outboxEvents.every((e) => e.sink === 'retraced')).toBe(true);
+
+      // 2. P2 5046635012: stale token PUT after upload-init replay rebind does NOT abort replacement token's session
+      const tokOld = await mintToken(userEditorA, ['files:create'], [folderId]);
+      const tokNew = await mintToken(userEditorA, ['files:create'], [folderId]);
+      const opFence = crypto.randomUUID();
+      const fenceBytes = Buffer.from('fenced-bytes');
+      const fencePayload = {
+        folderId,
+        fileName: 'fence-rebind.txt',
+        mimeType: 'text/plain',
+        sizeBytes: fenceBytes.byteLength,
+        expectedSha256: sha256Hex(fenceBytes),
+        operationId: opFence,
+      };
+      const fenceInit1 = (await (
+        await app.request('/api/files/upload-init', {
+          method: 'POST',
+          headers: bearerHeaders(tokOld.token, { 'Content-Type': 'application/json' }),
+          body: JSON.stringify(fencePayload),
+        })
+      ).json()) as { uploadUrl: string };
+      // Rebind session to tokNew via replay
+      const fenceInit2 = await app.request('/api/files/upload-init', {
+        method: 'POST',
+        headers: bearerHeaders(tokNew.token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(fencePayload),
+      });
+      expect(fenceInit2.status).toBe(200);
+      // Stale PUT with tokOld fails 403 but MUST NOT abort tokNew's session or fail opFence
+      const stalePut = await app.request(fenceInit1.uploadUrl, {
+        method: 'PUT',
+        headers: bearerHeaders(tokOld.token, { 'Content-Type': 'text/plain' }),
+        body: fenceBytes,
+      });
+      expect(stalePut.status).toBe(403);
+      const opAfterStale = (await (
+        await app.request(`/api/upload-operations/${opFence}`, {
+          headers: bearerHeaders(tokNew.token),
+        })
+      ).json()) as { operation: { status: string } };
+      expect(opAfterStale.operation.status).toBe('pending');
+      // Replacement token tokNew completes cleanly!
+      expect(
+        (
+          await app.request(fenceInit1.uploadUrl, {
+            method: 'PUT',
+            headers: bearerHeaders(tokNew.token, { 'Content-Type': 'text/plain' }),
+            body: fenceBytes,
+          })
+        ).status
+      ).toBe(200);
+      expect(
+        (
+          await app.request('/api/files/upload-complete', {
+            method: 'POST',
+            headers: bearerHeaders(tokNew.token, { 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ operationId: opFence }),
+          })
+        ).status
+      ).toBe(201);
+
+      // 3. P2 5046635046: long-extension conflict-rename stays <= 255 chars and returns 200
+      const longName = `a.${'x'.repeat(253)}`;
+      const opLong1 = crypto.randomUUID();
+      const lInit1 = (await (
+        await app.request('/api/files/upload-init', {
+          method: 'POST',
+          headers: sessionJsonHeaders(userEditorA),
+          body: JSON.stringify({
+            folderId,
+            fileName: longName,
+            mimeType: 'text/plain',
+            sizeBytes: 2,
+            operationId: opLong1,
+          }),
+        })
+      ).json()) as { uploadUrl: string };
+      await app.request(lInit1.uploadUrl, {
+        method: 'PUT',
+        headers: sessionHeaders(userEditorA, 'text/plain'),
+        body: Buffer.from('ok'),
+      });
+      expect(
+        (
+          await app.request('/api/files/upload-complete', {
+            method: 'POST',
+            headers: sessionJsonHeaders(userEditorA),
+            body: JSON.stringify({ operationId: opLong1 }),
+          })
+        ).status
+      ).toBe(201);
+      const lInit2 = await app.request('/api/files/upload-init', {
+        method: 'POST',
+        headers: sessionJsonHeaders(userEditorA),
+        body: JSON.stringify({
+          folderId,
+          fileName: longName,
+          mimeType: 'text/plain',
+          sizeBytes: 2,
+          conflictPolicy: 'rename',
+        }),
+      });
+      expect(lInit2.status).toBe(200);
+
+      // 4. P2 5046635034: past-retention operation returns 404 and is purged on upload-init
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        const past = new Date(Date.now() - 1000);
+        await tx
+          .updateTable('upload_operations')
+          .set({ expires_at: past, retention_until: past })
+          .where('tenant_id', '=', tenantA)
+          .where('operation_id', '=', opFence)
+          .execute();
+      });
+      const pastGet = await app.request(`/api/upload-operations/${opFence}`, {
+        headers: sessionHeaders(userEditorA),
+      });
+      expect(pastGet.status).toBe(404);
+      // Next upload-init runs production maintenance cleanup and removes opFence row
+      const trigRes = await app.request('/api/files/upload-init', {
+        method: 'POST',
+        headers: sessionJsonHeaders(userEditorA),
+        body: JSON.stringify({
+          folderId,
+          fileName: 'trigger-cleanup.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 1,
+        }),
+      });
+      expect(trigRes.status).toBe(200);
+      const goneCount = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        const rows = await tx
+          .selectFrom('upload_operations')
+          .select('id')
+          .where('tenant_id', '=', tenantA)
+          .where('operation_id', '=', opFence)
+          .execute();
+        return rows.length;
+      });
+      expect(goneCount).toBe(0);
+
+      // 5. P2 5046635020: historical delivery passes stored objRow.mime_type to syncContentInspector
+      const seenMimeTypes: string[] = [];
+      const inspectedApp = createOltpApp({
+        db: dbHandle.db,
+        allowTestHeaderAuth: true,
+        allowDevAuth: true,
+        devAuthTenantId: tenantA,
+        syncObjectStore: syncStore,
+        oidc: {
+          appOrigin: APP_ORIGIN,
+          stateCookieKey: crypto.randomBytes(32).toString('base64'),
+          allowInsecureLocalCookies: true,
+          providers: [],
+        },
+        syncContentInspector: {
+          async inspect(input) {
+            seenMimeTypes.push(input.mimeType);
+            return input.mimeType === 'application/pdf'
+              ? { allowed: true }
+              : { allowed: false, code: 'DLP_UNSUPPORTED_FORMAT', message: 'unexpected mime' };
+          },
+        },
+      });
+      let histInsFileId = '';
+      const histInsV1Id = crypto.randomUUID();
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        histInsFileId = crypto.randomUUID();
+        const pdf = Buffer.from('%PDF-1.4\ninspected-v1');
+        const txt = Buffer.from('v2-bin');
+        const k1 = `${tenantA}/${histInsFileId}/v1.pdf`;
+        const k2 = `${tenantA}/${histInsFileId}/v2.bin`;
+        await syncStore.putObject(k1, pdf);
+        await syncStore.putObject(k2, txt);
+        await tx
+          .insertInto('files')
+          .values({
+            id: histInsFileId,
+            tenant_id: tenantA,
+            folder_id: folderId,
+            name: 'inspected-hist.pdf',
+            extension: 'pdf',
+            mime_type: 'application/octet-stream',
+            size_bytes: String(txt.byteLength),
+            classification: 'internal',
+            upload_state: 'active',
+            current_version_id: crypto.randomUUID(),
+            version: '2',
+            created_by: userEditorA.id,
+            updated_by: userEditorA.id,
+          })
+          .execute();
+        await tx
+          .insertInto('file_objects')
+          .values([
+            {
+              tenant_id: tenantA,
+              file_id: histInsFileId,
+              file_version: '1',
+              version_id: histInsV1Id,
+              mime_type: 'application/pdf',
+              object_key: k1,
+              content_sha256: sha256Hex(pdf),
+              size_bytes: String(pdf.byteLength),
+              created_by: userEditorA.id,
+            },
+            {
+              tenant_id: tenantA,
+              file_id: histInsFileId,
+              file_version: '2',
+              version_id: crypto.randomUUID(),
+              mime_type: 'application/octet-stream',
+              object_key: k2,
+              content_sha256: sha256Hex(txt),
+              size_bytes: String(txt.byteLength),
+              created_by: userEditorA.id,
+            },
+          ])
+          .execute();
+        await tx
+          .insertInto('dlp_rules')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            name: 'block-secret-hist-test',
+            pattern: 'NEVER_MATCH_SECRET',
+            action: 'block',
+            severity: 'high',
+            owner_id: userAdminA.id,
+            enabled: true,
+          })
+          .execute();
+      });
+      const insRes = await inspectedApp.request(
+        `/api/files/${histInsFileId}/versions/${histInsV1Id}/content?intent=download`,
+        { headers: sessionHeaders(userEditorA) }
+      );
+      expect(insRes.status).toBe(200);
+      expect(seenMimeTypes).toEqual(['application/pdf']);
+    });
   }
 );

@@ -137,6 +137,7 @@ import {
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
 import {
+  buildConflictRenamedFileName,
   computeUploadOperationFingerprint,
   normalizeExpectedBaseVersionId,
   normalizeExpectedSha256,
@@ -144,6 +145,7 @@ import {
   normalizeUploadOperationId,
 } from './domain/upload-operations.js';
 import {
+  cleanupExpiredUploadOperations,
   createUploadOperationInTx,
   getUploadOperation,
   loadLiveUserAndEpochInTx,
@@ -2931,6 +2933,7 @@ export function registerWebBffRoutes(
         const effectiveUser: OltpAuthUser = user.apiToken
           ? { ...liveUser, apiToken: user.apiToken }
           : liveUser;
+        await cleanupExpiredUploadOperations(tx, effectiveUser.tenantId);
         let existingOp: UploadOperationRow | undefined;
         if (operationId && requestFingerprint) {
           await lockUploadOperationInTx(tx, effectiveUser.tenantId, effectiveUser.id, operationId);
@@ -2942,6 +2945,15 @@ export function registerWebBffRoutes(
             .where('operation_id', '=', operationId)
             .forUpdate()
             .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
+          if (existingOp && existingOp.retention_until.getTime() <= Date.now()) {
+            await tx
+              .deleteFrom('upload_operations')
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('actor_id', '=', effectiveUser.id)
+              .where('operation_id', '=', operationId)
+              .execute();
+            existingOp = undefined;
+          }
 
           if (existingOp) {
             const opRequiredScope = existingOp.target_file_id
@@ -3274,12 +3286,7 @@ export function registerWebBffRoutes(
             expectedVersion = existing.version;
             resolvedName = existing.name;
           } else if (conflictPolicy === 'rename') {
-            const dot = fileName.lastIndexOf('.');
-            const base = dot > 0 ? fileName.slice(0, dot) : fileName;
-            const ext = dot > 0 ? fileName.slice(dot) : '';
-            const suffix = `-${crypto.randomBytes(3).toString('hex')}`;
-            const maxBase = Math.max(1, 255 - suffix.length - ext.length);
-            resolvedName = `${base.slice(0, maxBase)}${suffix}${ext}`;
+            resolvedName = buildConflictRenamedFileName(fileName);
           } else {
             throw new OltpDomainError('FILE_CONFLICT', 409, 'A file with this name already exists');
           }
@@ -3386,9 +3393,17 @@ export function registerWebBffRoutes(
               now,
             });
           }
+          const auditOpId = `upop-${crypto.randomUUID()}`;
+          const scopeSnapshot: AuditScopeSnapshot = {
+            tenantId: effectiveUser.tenantId,
+            targetType: 'upload_operation',
+            targetId: opRow.id,
+            actorId: effectiveUser.id,
+            capturedAt: now.toISOString(),
+          };
           await recordAuditLog(tx, {
             tenantId: effectiveUser.tenantId,
-            operationId: `upop-${crypto.randomUUID()}`,
+            operationId: auditOpId,
             actorId: effectiveUser.id,
             actorEmail: effectiveUser.email,
             actorIp: auth.session.ipAddress,
@@ -3396,13 +3411,7 @@ export function registerWebBffRoutes(
             targetType: 'upload_operation',
             targetId: opRow.id,
             status: 'allowed',
-            scopeSnapshot: {
-              tenantId: effectiveUser.tenantId,
-              targetType: 'upload_operation',
-              targetId: opRow.id,
-              actorId: effectiveUser.id,
-              capturedAt: now.toISOString(),
-            },
+            scopeSnapshot,
             correlationId: c.get('correlationId'),
             metadata: {
               uploadOperationId: operationId,
@@ -3411,6 +3420,26 @@ export function registerWebBffRoutes(
               retried: Boolean(existingOp),
             },
           });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: effectiveUser.tenantId,
+              operationId: auditOpId,
+              eventType: 'upload_operation.created',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                actorId: effectiveUser.id,
+                uploadOperationId: operationId,
+                folderId,
+                conflictPolicy,
+                retried: Boolean(existingOp),
+                status: 'allowed',
+              },
+            },
+            boss,
+            { capacityPolicy: auditCapacityPolicy }
+          );
           const dto = projectUploadOperationDto(liveUser, liveEpoch, opRow);
           return {
             status: 200 as const,
@@ -3432,10 +3461,18 @@ export function registerWebBffRoutes(
     } catch (err) {
       const auditInfo = getConflictAudit();
       if (auditInfo) {
-        await withTenantTransaction(db, user.tenantId, (tx) =>
-          recordAuditLog(tx, {
+        await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const auditOpId = `upop-${crypto.randomUUID()}`;
+          const scopeSnapshot: AuditScopeSnapshot = {
             tenantId: user.tenantId,
-            operationId: `upop-${crypto.randomUUID()}`,
+            targetType: 'upload_operation',
+            targetId: auditInfo.operationId,
+            actorId: user.id,
+            capturedAt: new Date().toISOString(),
+          };
+          await recordAuditLog(tx, {
+            tenantId: user.tenantId,
+            operationId: auditOpId,
             actorId: user.id,
             actorEmail: user.email,
             actorIp: auth.session.ipAddress,
@@ -3443,21 +3480,34 @@ export function registerWebBffRoutes(
             targetType: 'upload_operation',
             targetId: auditInfo.operationId,
             status: 'blocked',
-            scopeSnapshot: {
-              tenantId: user.tenantId,
-              targetType: 'upload_operation',
-              targetId: auditInfo.operationId,
-              actorId: user.id,
-              capturedAt: new Date().toISOString(),
-            },
+            scopeSnapshot,
             correlationId: c.get('correlationId'),
             metadata: {
               uploadOperationId: auditInfo.operationId,
               folderId: auditInfo.folderId,
               failureCode: 'OPERATION_ID_CONFLICT',
             },
-          })
-        ).catch(() => undefined);
+          });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: user.tenantId,
+              operationId: auditOpId,
+              eventType: 'upload_operation.failed',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                actorId: user.id,
+                uploadOperationId: auditInfo.operationId,
+                folderId: auditInfo.folderId,
+                failureCode: 'OPERATION_ID_CONFLICT',
+                status: 'blocked',
+              },
+            },
+            boss,
+            { capacityPolicy: auditCapacityPolicy }
+          );
+        }).catch(() => undefined);
       }
       if (err instanceof OltpDomainError) {
         return c.json(
@@ -3658,10 +3708,30 @@ export function registerWebBffRoutes(
       // Phase 2: write object chunks under an attempt-specific prefix OUTSIDE PostgreSQL transaction & lock.
       const fullSha256 = sha256Hex(bytes);
       if (prep.expectedSha256Required && !hexEqualConstantTime(fullSha256, prep.expectedSha256)) {
-        await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const callerTokenId = user.apiToken?.id ?? null;
+        const cleanedSessionKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
           // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
           if (prep.operationId) {
             await lockUploadOperationInTx(tx, user.tenantId, user.id, prep.operationId);
+          }
+          // Fence against concurrent credential rebinding (Codex P2 5046635012):
+          // only abort session / fail operation if this caller still owns the session credential.
+          const currentSession = await tx
+            .selectFrom('sync_upload_sessions')
+            .select(['id', 'api_token_id', 'status'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', prep.sessionId)
+            .where('actor_id', '=', user.id)
+            .forUpdate()
+            .executeTakeFirst();
+          if (
+            !currentSession ||
+            currentSession.status !== 'open' ||
+            currentSession.api_token_id !== callerTokenId
+          ) {
+            return null;
+          }
+          if (prep.operationId) {
             await markUploadOperationFailedInTx(tx, {
               tenantId: user.tenantId,
               actorId: user.id,
@@ -3669,9 +3739,17 @@ export function registerWebBffRoutes(
               failureCode: 'FILE_HASH_MISMATCH',
               retryable: true,
             });
+            const auditOpId = `upop-${crypto.randomUUID()}`;
+            const scopeSnapshot: AuditScopeSnapshot = {
+              tenantId: user.tenantId,
+              targetType: 'upload_operation',
+              targetId: prep.operationId,
+              actorId: user.id,
+              capturedAt: new Date().toISOString(),
+            };
             await recordAuditLog(tx, {
               tenantId: user.tenantId,
-              operationId: `upop-${crypto.randomUUID()}`,
+              operationId: auditOpId,
               actorId: user.id,
               actorEmail: user.email,
               actorIp: auth.session.ipAddress,
@@ -3679,13 +3757,7 @@ export function registerWebBffRoutes(
               targetType: 'upload_operation',
               targetId: prep.operationId,
               status: 'failed',
-              scopeSnapshot: {
-                tenantId: user.tenantId,
-                targetType: 'upload_operation',
-                targetId: prep.operationId,
-                actorId: user.id,
-                capturedAt: new Date().toISOString(),
-              },
+              scopeSnapshot,
               correlationId: c.get('correlationId'),
               metadata: {
                 uploadOperationId: prep.operationId,
@@ -3693,6 +3765,25 @@ export function registerWebBffRoutes(
                 retryable: true,
               },
             });
+            await enqueueOutboxEvent(
+              tx,
+              {
+                tenantId: user.tenantId,
+                operationId: auditOpId,
+                eventType: 'upload_operation.failed',
+                sink: 'retraced',
+                scopeSnapshot,
+                payload: {
+                  actorId: user.id,
+                  uploadOperationId: prep.operationId,
+                  failureCode: 'FILE_HASH_MISMATCH',
+                  retryable: true,
+                  status: 'failed',
+                },
+              },
+              boss,
+              { capacityPolicy: auditCapacityPolicy }
+            );
           }
           await tx
             .updateTable('sync_upload_sessions')
@@ -3702,9 +3793,12 @@ export function registerWebBffRoutes(
             .where('actor_id', '=', user.id)
             .where('status', '=', 'open')
             .execute();
-        }).catch(() => undefined);
-        // Clean up any chunks written by an earlier attempt on this session (H-7).
-        await syncObjectStore.deleteSessionChunks(`${user.tenantId}/${prep.sessionId}`).catch(() => undefined);
+          return `${user.tenantId}/${prep.sessionId}`;
+        }).catch(() => null);
+        // Only delete session chunks if this caller still owned and aborted the session.
+        if (cleanedSessionKey) {
+          await syncObjectStore.deleteSessionChunks(cleanedSessionKey).catch(() => undefined);
+        }
         throw new OltpDomainError(
           'FILE_HASH_MISMATCH',
           422,
@@ -3873,6 +3967,7 @@ export function registerWebBffRoutes(
           err.code === 'AUTHZ_EPOCH_STALE' ||
           err.code === 'FORBIDDEN'
         ) {
+          const callerTokenId = user.apiToken?.id ?? null;
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
             const peek = await tx
               .selectFrom('sync_upload_sessions')
@@ -3884,37 +3979,76 @@ export function registerWebBffRoutes(
             // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
             if (peek?.operation_id) {
               await lockUploadOperationInTx(tx, user.tenantId, user.id, peek.operation_id);
+            }
+            // Fence against concurrent credential rebinding (Codex P2 5046635012).
+            const currentSession = await tx
+              .selectFrom('sync_upload_sessions')
+              .select(['id', 'api_token_id', 'status', 'operation_id'])
+              .where('tenant_id', '=', user.tenantId)
+              .where('id', '=', sessionId)
+              .where('actor_id', '=', user.id)
+              .forUpdate()
+              .executeTakeFirst();
+            if (
+              !currentSession ||
+              currentSession.status !== 'open' ||
+              currentSession.api_token_id !== callerTokenId
+            ) {
+              return null;
+            }
+            if (currentSession.operation_id) {
               await markUploadOperationFailedInTx(tx, {
                 tenantId: user.tenantId,
                 actorId: user.id,
-                operationId: peek.operation_id,
+                operationId: currentSession.operation_id,
                 failureCode: err.code,
                 retryable: false,
               });
+              const auditOpId = `upop-${crypto.randomUUID()}`;
+              const scopeSnapshot: AuditScopeSnapshot = {
+                tenantId: user.tenantId,
+                targetType: 'upload_operation',
+                targetId: currentSession.operation_id,
+                actorId: user.id,
+                capturedAt: new Date().toISOString(),
+              };
               await recordAuditLog(tx, {
                 tenantId: user.tenantId,
-                operationId: `upop-${crypto.randomUUID()}`,
+                operationId: auditOpId,
                 actorId: user.id,
                 actorEmail: user.email,
                 actorIp: auth.session.ipAddress,
                 action: 'upload_operation.failed',
                 targetType: 'upload_operation',
-                targetId: peek.operation_id,
+                targetId: currentSession.operation_id,
                 status: 'blocked',
-                scopeSnapshot: {
-                  tenantId: user.tenantId,
-                  targetType: 'upload_operation',
-                  targetId: peek.operation_id,
-                  actorId: user.id,
-                  capturedAt: new Date().toISOString(),
-                },
+                scopeSnapshot,
                 correlationId: c.get('correlationId'),
                 metadata: {
-                  uploadOperationId: peek.operation_id,
+                  uploadOperationId: currentSession.operation_id,
                   failureCode: err.code,
                   retryable: false,
                 },
               });
+              await enqueueOutboxEvent(
+                tx,
+                {
+                  tenantId: user.tenantId,
+                  operationId: auditOpId,
+                  eventType: 'upload_operation.failed',
+                  sink: 'retraced',
+                  scopeSnapshot,
+                  payload: {
+                    actorId: user.id,
+                    uploadOperationId: currentSession.operation_id,
+                    failureCode: err.code,
+                    retryable: false,
+                    status: 'blocked',
+                  },
+                },
+                boss,
+                { capacityPolicy: auditCapacityPolicy }
+              );
             }
             let abortQuery = tx
               .updateTable('sync_upload_sessions')
@@ -3923,11 +4057,9 @@ export function registerWebBffRoutes(
               .where('id', '=', sessionId)
               .where('actor_id', '=', user.id)
               .where('status', '=', 'open');
-            abortQuery = peek?.operation_id
-              ? abortQuery.where('operation_id', '=', peek.operation_id)
-              : user.apiToken
-                ? abortQuery.where('api_token_id', '=', user.apiToken.id)
-                : abortQuery.where('api_token_id', 'is', null);
+            abortQuery = user.apiToken
+              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+              : abortQuery.where('api_token_id', 'is', null);
             const aborted = await abortQuery.returning('id').executeTakeFirst();
             return aborted ? `${user.tenantId}/${sessionId}` : null;
           }).catch(() => null);
@@ -4304,9 +4436,11 @@ export function registerWebBffRoutes(
       }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
-            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
-          ).catch(() => [] as string[]);
+          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+            await cleanupExpiredUploadOperations(tx, user.tenantId);
+            return keys;
+          }).catch(() => [] as string[]);
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
@@ -4348,10 +4482,32 @@ export function registerWebBffRoutes(
             err.code === 'AUTHZ_EPOCH_STALE' ||
             err.code === 'FORBIDDEN';
           if (isRetryableFailure || isTerminalFailure) {
+            const callerTokenId = user.apiToken?.id ?? null;
             const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
               // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
               if (resolvedOperationId) {
                 await lockUploadOperationInTx(tx, user.tenantId, user.id, resolvedOperationId);
+              }
+              // Fence against concurrent credential rebinding (Codex P2 5046635012):
+              // do not abort or fail a session rebound to a different credential.
+              if (resolvedSessionId) {
+                const currentSession = await tx
+                  .selectFrom('sync_upload_sessions')
+                  .select(['id', 'api_token_id', 'status'])
+                  .where('tenant_id', '=', user.tenantId)
+                  .where('id', '=', resolvedSessionId)
+                  .where('actor_id', '=', user.id)
+                  .forUpdate()
+                  .executeTakeFirst();
+                if (
+                  !currentSession ||
+                  currentSession.status !== 'open' ||
+                  currentSession.api_token_id !== callerTokenId
+                ) {
+                  return null;
+                }
+              }
+              if (resolvedOperationId) {
                 await markUploadOperationFailedInTx(tx, {
                   tenantId: user.tenantId,
                   actorId: user.id,
@@ -4359,9 +4515,17 @@ export function registerWebBffRoutes(
                   failureCode: err.code,
                   retryable: isRetryableFailure,
                 });
+                const auditOpId = `upop-${crypto.randomUUID()}`;
+                const scopeSnapshot: AuditScopeSnapshot = {
+                  tenantId: user.tenantId,
+                  targetType: 'upload_operation',
+                  targetId: resolvedOperationId,
+                  actorId: user.id,
+                  capturedAt: new Date().toISOString(),
+                };
                 await recordAuditLog(tx, {
                   tenantId: user.tenantId,
-                  operationId: `upop-${crypto.randomUUID()}`,
+                  operationId: auditOpId,
                   actorId: user.id,
                   actorEmail: user.email,
                   actorIp: ipAddress,
@@ -4369,13 +4533,7 @@ export function registerWebBffRoutes(
                   targetType: 'upload_operation',
                   targetId: resolvedOperationId,
                   status: isRetryableFailure ? 'failed' : 'blocked',
-                  scopeSnapshot: {
-                    tenantId: user.tenantId,
-                    targetType: 'upload_operation',
-                    targetId: resolvedOperationId,
-                    actorId: user.id,
-                    capturedAt: new Date().toISOString(),
-                  },
+                  scopeSnapshot,
                   correlationId: c.get('correlationId'),
                   metadata: {
                     uploadOperationId: resolvedOperationId,
@@ -4383,6 +4541,25 @@ export function registerWebBffRoutes(
                     retryable: isRetryableFailure,
                   },
                 });
+                await enqueueOutboxEvent(
+                  tx,
+                  {
+                    tenantId: user.tenantId,
+                    operationId: auditOpId,
+                    eventType: 'upload_operation.failed',
+                    sink: 'retraced',
+                    scopeSnapshot,
+                    payload: {
+                      actorId: user.id,
+                      uploadOperationId: resolvedOperationId,
+                      failureCode: err.code,
+                      retryable: isRetryableFailure,
+                      status: isRetryableFailure ? 'failed' : 'blocked',
+                    },
+                  },
+                  boss,
+                  { capacityPolicy: auditCapacityPolicy }
+                );
               }
               if (!resolvedSessionId) return null;
               let abortQuery = tx
@@ -4392,11 +4569,9 @@ export function registerWebBffRoutes(
                 .where('id', '=', resolvedSessionId)
                 .where('actor_id', '=', user.id)
                 .where('status', '=', 'open');
-              abortQuery = resolvedOperationId
-                ? abortQuery.where('operation_id', '=', resolvedOperationId)
-                : user.apiToken
-                  ? abortQuery.where('api_token_id', '=', user.apiToken.id)
-                  : abortQuery.where('api_token_id', 'is', null);
+              abortQuery = user.apiToken
+                ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+                : abortQuery.where('api_token_id', 'is', null);
               const aborted = await abortQuery.returning('id').executeTakeFirst();
               return aborted ? `${user.tenantId}/${resolvedSessionId}` : null;
             }).catch(() => null);
@@ -4774,7 +4949,7 @@ export function registerWebBffRoutes(
               fileId: fileRow.id,
               fileVersion: String(objRow.file_version),
               fileName: fileRow.name,
-              mimeType: fileRow.mime_type,
+              mimeType: objRow.mime_type || fileRow.mime_type,
               classification: fileRow.classification,
               // `bytes` are already loaded & SHA-256 verified above; omit `objectKey` to avoid double fetch.
               expectedSha256: objRow.content_sha256,

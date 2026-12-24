@@ -49,7 +49,7 @@ import {
   issueDeliveryTicket,
   reauthorizeDelivery,
 } from './repositories/delivery-repository.js';
-import { getUploadOperation } from './repositories/upload-operation-repository.js';
+import { getUploadOperation, cleanupExpiredUploadOperations } from './repositories/upload-operation-repository.js';
 import {
   AuditCapacityExceededError,
   type OutboxCapacityPolicy,
@@ -4132,6 +4132,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         user.tenantId,
         async (tx) => {
           const expired = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+          await cleanupExpiredUploadOperations(tx, user.tenantId);
           const initOutcome = await initSyncUpload(
             tx,
             user,
@@ -4255,9 +4256,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
-            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
-          ).catch(() => [] as string[]);
+          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+            await cleanupExpiredUploadOperations(tx, user.tenantId);
+            return keys;
+          }).catch(() => [] as string[]);
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
@@ -4349,9 +4352,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       if (err instanceof OltpDomainError) {
         if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, (tx) =>
-            cleanupExpiredSyncUploadSessions(tx, user.tenantId)
-          ).catch(() => [] as string[]);
+          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
+            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+            await cleanupExpiredUploadOperations(tx, user.tenantId);
+            return keys;
+          }).catch(() => [] as string[]);
           for (const key of reclaimed) {
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }

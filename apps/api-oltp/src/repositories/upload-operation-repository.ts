@@ -425,7 +425,7 @@ export async function getUploadOperation(
       .forUpdate()
       .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
 
-    if (!row) {
+    if (!row || row.retention_until.getTime() <= Date.now()) {
       throw new OltpDomainError(
         'UPLOAD_OPERATION_NOT_FOUND',
         404,

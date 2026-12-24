@@ -95,6 +95,24 @@ export function normalizeRequestedClassification(
 }
 
 /**
+ * Generates a collision-avoiding renamed filename strictly bounded to 255 characters
+ * (truncating the extension too when necessary so `base + suffix + ext <= 255`).
+ */
+export function buildConflictRenamedFileName(fileName: string): string {
+  const maxLen = 255;
+  const suffix = `-${crypto.randomBytes(3).toString('hex')}`;
+  const dot = fileName.lastIndexOf('.');
+  const rawBase = dot > 0 ? fileName.slice(0, dot) : fileName;
+  let ext = dot > 0 ? fileName.slice(dot) : '';
+  const maxExt = Math.max(0, maxLen - suffix.length - 1);
+  if (ext.length > maxExt) {
+    ext = ext.slice(0, maxExt);
+  }
+  const maxBase = Math.max(1, maxLen - suffix.length - ext.length);
+  return `${rawBase.slice(0, maxBase)}${suffix}${ext}`;
+}
+
+/**
  * Enforces the folder classification floor: requested classification may elevate
  * sensitivity, never silently downgrade below the parent folder's label.
  */

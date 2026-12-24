@@ -936,7 +936,10 @@ async fn forwards_api_token_id_from_ticket_to_reauthz_request() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         *captured.lock().unwrap(),
-        Some((Some("tok-fwd-001".to_string()), Some("ver-fwd-001".to_string())))
+        Some((
+            Some("tok-fwd-001".to_string()),
+            Some("ver-fwd-001".to_string())
+        ))
     );
 }
 
