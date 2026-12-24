@@ -729,6 +729,57 @@ export interface UploadOperationsTable {
   updated_at: Generated<Date>;
 }
 
+export interface FolderAiPoliciesTable {
+  tenant_id: string;
+  folder_id: string;
+  policy_version: Generated<string>;
+  classification_requirement: Generated<'optional' | 'inherit_or_explicit' | 'explicit_required'>;
+  unset_fallback_action: Generated<'reject' | 'manual_review'>;
+  ai_mode: Generated<'inherit' | 'disabled' | 'metadata_only' | 'content_excerpt'>;
+  allowed_route_ids: string[] | null;
+  auto_enqueue_on_upload: Generated<boolean>;
+  updated_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+}
+
+export interface AiClassificationJobsTable {
+  id: string;
+  tenant_id: string;
+  file_id: string;
+  file_version: string;
+  version_id: string;
+  folder_id: string | null;
+  operation_id: string;
+  policy_version: Generated<string>;
+  policy_fingerprint: string;
+  effective_ai_mode: 'disabled' | 'metadata_only' | 'content_excerpt';
+  allowed_route_ids: string[] | null;
+  status:
+    | 'queued'
+    | 'running'
+    | 'completed'
+    | 'skipped_policy'
+    | 'skipped_classified'
+    | 'cancelled_revoked'
+    | 'stale_discarded'
+    | 'deferred_policy_unavailable'
+    | 'failed';
+  decision_reason: string;
+  route_id: string | null;
+  destination_zone: 'local_closed' | 'external_cloud' | null;
+  suggestion_id: string | null;
+  attempts: Generated<number>;
+  max_attempts: Generated<number>;
+  last_error_code: string | null;
+  lease_token: string | null;
+  lease_expires_at: Date | null;
+  requested_by: string;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+  completed_at: Date | null;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -773,6 +824,8 @@ export interface OltpDatabase {
   upload_operations: UploadOperationsTable;
   ai_classification_suggestions: AiClassificationSuggestionsTable;
   ai_usage_ledger: AiUsageLedgerTable;
+  folder_ai_policies: FolderAiPoliciesTable;
+  ai_classification_jobs: AiClassificationJobsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;

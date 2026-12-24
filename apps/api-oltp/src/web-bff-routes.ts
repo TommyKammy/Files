@@ -48,6 +48,7 @@ import {
 import { AuditCapacityExceededError } from './observability/audit-types.js';
 import { normalizeHttpRoute } from './observability/telemetry-sanitizer.js';
 import {
+  assertAuditCapacityAvailable,
   enqueueOutboxEvent,
   recordAuditLog,
   type AuditScopeSnapshot,
@@ -134,6 +135,7 @@ import {
   commitSyncUpload,
   lockTenantSyncFeed,
   MAX_SYNC_CHUNK_BYTES,
+  UploadClassificationRejectedError,
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
 import {
@@ -155,6 +157,22 @@ import {
   projectUploadOperationDto,
   type UploadOperationRow,
 } from './repositories/upload-operation-repository.js';
+import type { AiModelRuntime } from './domain/ai-egress-guard.js';
+import {
+  evaluateUploadClassificationPolicy,
+  type UploadClassificationDecision,
+} from './domain/folder-ai-policy.js';
+import {
+  cancelQueuedAiJobsForFolder,
+  deleteFolderAiPolicy,
+  dispatchAiClassificationJobQueue,
+  getFileClassificationStatus,
+  getFolderAiPolicyView,
+  listFolderAiPolicies,
+  resolveEffectiveFolderAiPolicyInTx,
+  upsertFolderAiPolicy,
+  type AiClassifyQueuePayload,
+} from './repositories/folder-ai-policy-repository.js';
 import {
   deleteTimelineComment,
   editTimelineComment,
@@ -232,6 +250,7 @@ export interface WebBffDeps {
   syncObjectStore?: SyncObjectStore;
   syncContentInspector?: SyncContentInspector;
   noteAttachmentStore?: NoteAttachmentStore;
+  aiRuntime?: AiModelRuntime;
   dataPlane?: {
     gatewayBaseUrl: string;
     ticketSecret: string;
@@ -953,6 +972,7 @@ export function registerWebBffRoutes(
     syncObjectStore,
     syncContentInspector,
     noteAttachmentStore,
+    aiRuntime,
     dataPlane,
   } = deps;
 
@@ -3075,6 +3095,104 @@ export function registerWebBffRoutes(
                 sessionRow!.expires_at.getTime() > now.getTime();
 
               if (sessionOpen && sessionRow) {
+                // Re-evaluate live folder AI policy on replay before returning uploadUrl (H-5).
+                const replayPolicyRes = await resolveEffectiveFolderAiPolicyInTx(
+                  tx,
+                  effectiveUser.tenantId,
+                  existingOp.folder_id
+                );
+                if (!replayPolicyRes.ok) {
+                  throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
+                }
+                const replayExistingFile =
+                  existingOp.conflict_policy === 'new_version' && existingOp.target_file_id
+                    ? await tx
+                        .selectFrom('files')
+                        .select('classification')
+                        .where('tenant_id', '=', effectiveUser.tenantId)
+                        .where('id', '=', existingOp.target_file_id)
+                        .executeTakeFirst()
+                    : undefined;
+                const replayEval = evaluateUploadClassificationPolicy({
+                  effectivePolicy: replayPolicyRes.effectivePolicy,
+                  existingFileClassification: replayExistingFile?.classification ?? null,
+                  requestedClassification: existingOp.requested_classification ?? null,
+                });
+                if (!replayEval.ok) {
+                  await tx
+                    .updateTable('sync_upload_sessions')
+                    .set({ status: 'aborted', updated_at: now })
+                    .where('tenant_id', '=', effectiveUser.tenantId)
+                    .where('id', '=', sessionRow.id)
+                    .execute();
+                  await markUploadOperationFailedInTx(tx, {
+                    tenantId: effectiveUser.tenantId,
+                    actorId: effectiveUser.id,
+                    operationId,
+                    sessionId: sessionRow.id,
+                    failureCode: replayEval.code,
+                    retryable: false,
+                  });
+                  const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
+                  const scopeSnapshot: AuditScopeSnapshot = {
+                    tenantId: effectiveUser.tenantId,
+                    targetType: 'folder',
+                    targetId: existingOp.folder_id,
+                    actorId: effectiveUser.id,
+                    capturedAt: now.toISOString(),
+                  };
+                  await recordAuditLog(tx, {
+                    tenantId: effectiveUser.tenantId,
+                    operationId: rejectOpId,
+                    actorId: effectiveUser.id,
+                    actorEmail: effectiveUser.email,
+                    actorIp: auth.session.ipAddress,
+                    action: 'upload.classification_rejected',
+                    targetType: 'folder',
+                    targetId: existingOp.folder_id,
+                    status: 'blocked',
+                    scopeSnapshot,
+                    correlationId: c.get('correlationId'),
+                    metadata: {
+                      folderId: existingOp.folder_id,
+                      uploadOperationId: operationId,
+                      policyVersion: replayEval.policyVersion,
+                      decisionReason: replayEval.decisionReason,
+                      errorCode: replayEval.code,
+                    },
+                  });
+                  await enqueueOutboxEvent(
+                    tx,
+                    {
+                      tenantId: effectiveUser.tenantId,
+                      operationId: rejectOpId,
+                      eventType: 'upload.classification_rejected',
+                      sink: 'retraced',
+                      scopeSnapshot,
+                      payload: {
+                        actorId: effectiveUser.id,
+                        folderId: existingOp.folder_id,
+                        uploadOperationId: operationId,
+                        policyVersion: replayEval.policyVersion,
+                        decisionReason: replayEval.decisionReason,
+                        errorCode: replayEval.code,
+                        status: 'blocked',
+                      },
+                    },
+                    boss,
+                    { capacityPolicy: auditCapacityPolicy }
+                  );
+                  return {
+                    status: replayEval.status,
+                    payload: {
+                      error: replayEval.message,
+                      code: replayEval.code,
+                      policyVersion: replayEval.policyVersion,
+                      decisionReason: replayEval.decisionReason,
+                    },
+                  };
+                }
+
                 // Token rotation survival: the caller owns `(tenant_id, actor_id, operation_id)`,
                 // just passed live token/ACL verification and matched the request fingerprint.
                 const nextTokenId = effectiveUser.apiToken?.id ?? null;
@@ -3101,6 +3219,7 @@ export function registerWebBffRoutes(
                         ? `/api/files/upload-put/${encodeURIComponent(sessionRow.id)}`
                         : null,
                     requiredHeaders: { 'Content-Type': existingOp.mime_type },
+                    classificationDecision: replayEval.decision,
                     operationId,
                     operation: dto,
                     replayed: true,
@@ -3256,16 +3375,6 @@ export function registerWebBffRoutes(
             if (await isFileQuarantinedInTx(tx, effectiveUser.tenantId, existing.id)) {
               throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
             }
-            if (
-              requestedClassification !== null &&
-              requestedClassification !== existing.classification
-            ) {
-              throw new OltpDomainError(
-                'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION',
-                400,
-                'Classification cannot be changed via new_version upload'
-              );
-            }
             if (expectedBaseVersionId !== null) {
               const currentVersionId =
                 existing.current_version_id ??
@@ -3315,6 +3424,102 @@ export function registerWebBffRoutes(
           }
         }
 
+        // Serialize hierarchy/policy check with concurrent subtree moves (M-8).
+        await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);
+
+        const folderPolicyRes = await resolveEffectiveFolderAiPolicyInTx(
+          tx,
+          effectiveUser.tenantId,
+          folderId
+        );
+        if (!folderPolicyRes.ok) {
+          throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
+        }
+        const existingClassificationForEval: ClassificationLabel | null = existing && conflictPolicy === 'new_version'
+          ? existing.classification
+          : null;
+        const classificationEval = evaluateUploadClassificationPolicy({
+          effectivePolicy: folderPolicyRes.effectivePolicy,
+          existingFileClassification: existingClassificationForEval,
+          requestedClassification,
+        });
+        if (!classificationEval.ok) {
+          if (existingOp && operationId) {
+            await markUploadOperationFailedInTx(tx, {
+              tenantId: effectiveUser.tenantId,
+              actorId: effectiveUser.id,
+              operationId,
+              failureCode: classificationEval.code,
+              retryable: false,
+            });
+          }
+          const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
+          const scopeSnapshot: AuditScopeSnapshot = {
+            tenantId: effectiveUser.tenantId,
+            targetType: 'folder',
+            targetId: folderId,
+            actorId: effectiveUser.id,
+            capturedAt: new Date().toISOString(),
+          };
+          await recordAuditLog(tx, {
+            tenantId: effectiveUser.tenantId,
+            operationId: rejectOpId,
+            actorId: effectiveUser.id,
+            actorEmail: effectiveUser.email,
+            actorIp: auth.session.ipAddress,
+            action: 'upload.classification_rejected',
+            targetType: 'folder',
+            targetId: folderId,
+            status: 'blocked',
+            scopeSnapshot,
+            correlationId: c.get('correlationId'),
+            metadata: {
+              folderId,
+              policyVersion: classificationEval.policyVersion,
+              decisionReason: classificationEval.decisionReason,
+              errorCode: classificationEval.code,
+            },
+          });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: effectiveUser.tenantId,
+              operationId: rejectOpId,
+              eventType: 'upload.classification_rejected',
+              sink: 'retraced',
+              scopeSnapshot,
+              payload: {
+                actorId: effectiveUser.id,
+                folderId,
+                policyVersion: classificationEval.policyVersion,
+                decisionReason: classificationEval.decisionReason,
+                errorCode: classificationEval.code,
+                status: 'blocked',
+              },
+            },
+            boss,
+            { capacityPolicy: auditCapacityPolicy }
+          );
+          return {
+            status: classificationEval.status,
+            payload: {
+              error: classificationEval.message,
+              code: classificationEval.code,
+              policyVersion: classificationEval.policyVersion,
+              decisionReason: classificationEval.decisionReason,
+            },
+          };
+        }
+        const classificationDecision: UploadClassificationDecision = classificationEval.decision;
+
+        // Fail closed on audit capacity BEFORE opening upload sessions (M-8).
+        await assertAuditCapacityAvailable(
+          tx,
+          effectiveUser.tenantId,
+          auditCapacityPolicy,
+          'retraced'
+        );
+
         const chunkSizeBytes = Math.min(DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES, MAX_SYNC_CHUNK_BYTES);
         const chunkCount = Math.max(1, Math.ceil(sizeBytes / chunkSizeBytes));
         const sessionId = crypto.randomUUID();
@@ -3356,6 +3561,7 @@ export function registerWebBffRoutes(
           requiredHeaders: {
             'Content-Type': mimeType,
           },
+          classificationDecision,
         };
 
         if (operationId && requestFingerprint) {
@@ -4118,6 +4324,8 @@ export function registerWebBffRoutes(
 
     let writtenObjectKey: string | undefined;
     let orphanObjectKey: string | undefined;
+    let aiJobToSchedule: AiClassifyQueuePayload | null = null;
+    let reboundFromTokenId: string | null = null;
     let resolvedOperationId: string | null = operationId;
     let resolvedSessionId: string = sessionId;
     try {
@@ -4255,11 +4463,31 @@ export function registerWebBffRoutes(
             }
           }
           const dto = projectUploadOperationDto(liveUser, liveEpoch, opRow);
+          let replayJobId: string | null = null;
+          if (opRow.file_id && opRow.version_num) {
+            const jobRow = await tx
+              .selectFrom('ai_classification_jobs')
+              .select('id')
+              .where('tenant_id', '=', effectiveUser.tenantId)
+              .where('file_id', '=', opRow.file_id)
+              .where('file_version', '=', opRow.version_num)
+              .executeTakeFirst();
+            replayJobId = jobRow?.id ?? null;
+          }
+          const replayClassification = opRow.classification ?? fileRow?.classification ?? 'unset';
+          const replayStatus =
+            replayJobId !== null
+              ? 'queued_for_ai'
+              : replayClassification !== 'unset'
+                ? 'classified'
+                : 'unclassified';
           return {
             status: 'replayed' as const,
             cleanupSessionKey: undefined,
             payload: {
               file: filePayload,
+              classificationStatus: replayStatus,
+              classificationJobId: replayJobId,
               operation: dto,
               replayed: true,
             },
@@ -4328,6 +4556,21 @@ export function registerWebBffRoutes(
               throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
             }
           }
+          const previousSessionTokenRow = await tx
+            .selectFrom('sync_upload_sessions')
+            .select('api_token_id')
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('id', '=', effectiveSessionId)
+            .where('actor_id', '=', effectiveUser.id)
+            .where('operation_id', '=', opRow.operation_id)
+            .where('status', '=', 'open')
+            .executeTakeFirst();
+          if (
+            previousSessionTokenRow &&
+            previousSessionTokenRow.api_token_id !== effectiveUser.apiToken.id
+          ) {
+            reboundFromTokenId = previousSessionTokenRow.api_token_id;
+          }
           await tx
             .updateTable('sync_upload_sessions')
             .set({
@@ -4354,6 +4597,7 @@ export function registerWebBffRoutes(
         });
         writtenObjectKey = outcome.writtenObjectKey;
         orphanObjectKey = outcome.orphanObjectKey;
+        aiJobToSchedule = outcome.aiJobToSchedule ?? null;
         if (outcome.result.status !== 'committed') {
           return {
             status: 'conflict' as const,
@@ -4401,6 +4645,9 @@ export function registerWebBffRoutes(
                 ? { effectiveRole: access.effectiveRole, capabilities: access.capabilities }
                 : undefined
             ),
+            classificationStatus: outcome.result.classificationStatus,
+            classificationDecision: outcome.result.classificationDecision,
+            classificationJobId: outcome.result.classificationJobId,
             ...(operationDto ? { operation: operationDto, replayed: false } : {}),
           },
         };
@@ -4410,6 +4657,9 @@ export function registerWebBffRoutes(
       }
       if (orphanObjectKey) {
         await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
+      }
+      if (committed.status === 'committed' && aiJobToSchedule) {
+        await dispatchAiClassificationJobQueue(boss, aiJobToSchedule);
       }
       if (committed.status === 'replayed') {
         return c.json(committed.payload, 200);
@@ -4478,6 +4728,8 @@ export function registerWebBffRoutes(
             err.code === 'NOTE_BINARY_SYNC_UNSUPPORTED' ||
             err.code === 'FILE_QUARANTINED' ||
             err.code === 'FOLDER_NOT_FOUND' ||
+            err.code === 'CLASSIFICATION_REQUIRED' ||
+            err.code === 'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION' ||
             err.code === 'ACCOUNT_SUSPENDED' ||
             err.code === 'USER_INACTIVE' ||
             err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
@@ -4493,8 +4745,8 @@ export function registerWebBffRoutes(
               if (resolvedOperationId) {
                 await lockUploadOperationInTx(tx, user.tenantId, user.id, resolvedOperationId);
               }
-              // Fence against concurrent credential rebinding (Codex P2 5046635012):
-              // do not abort or fail a session rebound to a different credential.
+              // Fence against concurrent credential rebinding (Codex P2 5046635012),
+              // while still allowing cleanup when our own C-2 rebind rolled back (H-5).
               if (resolvedSessionId) {
                 const currentSession = await tx
                   .selectFrom('sync_upload_sessions')
@@ -4504,13 +4756,67 @@ export function registerWebBffRoutes(
                   .where('actor_id', '=', user.id)
                   .forUpdate()
                   .executeTakeFirst();
+                const matchesCallerOrRolledBackRebind =
+                  currentSession &&
+                  (currentSession.api_token_id === callerTokenId ||
+                    (reboundFromTokenId !== null &&
+                      currentSession.api_token_id === reboundFromTokenId));
                 if (
                   !currentSession ||
                   currentSession.status !== 'open' ||
-                  currentSession.api_token_id !== callerTokenId
+                  !matchesCallerOrRolledBackRebind
                 ) {
                   return null;
                 }
+              }
+              if (err instanceof UploadClassificationRejectedError) {
+                const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
+                const clsScope: AuditScopeSnapshot = {
+                  tenantId: user.tenantId,
+                  targetType: 'folder',
+                  targetId: err.folderId,
+                  actorId: user.id,
+                  capturedAt: new Date().toISOString(),
+                };
+                await recordAuditLog(tx, {
+                  tenantId: user.tenantId,
+                  operationId: rejectOpId,
+                  actorId: user.id,
+                  actorEmail: user.email,
+                  actorIp: ipAddress,
+                  action: 'upload.classification_rejected',
+                  targetType: 'folder',
+                  targetId: err.folderId,
+                  status: 'blocked',
+                  scopeSnapshot: clsScope,
+                  correlationId: c.get('correlationId'),
+                  metadata: {
+                    folderId: err.folderId,
+                    policyVersion: err.policyVersion,
+                    decisionReason: err.decisionReason,
+                    errorCode: err.code,
+                  },
+                });
+                await enqueueOutboxEvent(
+                  tx,
+                  {
+                    tenantId: user.tenantId,
+                    operationId: rejectOpId,
+                    eventType: 'upload.classification_rejected',
+                    sink: 'retraced',
+                    scopeSnapshot: clsScope,
+                    payload: {
+                      actorId: user.id,
+                      folderId: err.folderId,
+                      policyVersion: err.policyVersion,
+                      decisionReason: err.decisionReason,
+                      errorCode: err.code,
+                      status: 'blocked',
+                    },
+                  },
+                  boss,
+                  { capacityPolicy: auditCapacityPolicy }
+                );
               }
               if (resolvedOperationId && resolvedSessionId) {
                 const markedFailed = await markUploadOperationFailedInTx(tx, {
@@ -7925,7 +8231,10 @@ export function registerWebBffRoutes(
       return c.json(res, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -7942,7 +8251,10 @@ export function registerWebBffRoutes(
       return c.json({ apiToken: token }, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -7991,7 +8303,10 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -8015,7 +8330,10 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -8046,7 +8364,140 @@ export function registerWebBffRoutes(
       return c.json(res, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/files/:fileId/classification-status', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await getFileClassificationStatus(db, auth.session.user, c.req.param('fileId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/admin/folder-ai-policies', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await listFolderAiPolicies(db, auth.session.user, {
+        boss,
+        aiRuntime,
+        auditCapacityPolicy,
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/admin/folder-ai-policies/:folderId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await getFolderAiPolicyView(db, auth.session.user, c.req.param('folderId'), {
+        boss,
+        aiRuntime,
+        auditCapacityPolicy,
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.put('/api/admin/folder-ai-policies/:folderId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const res = await upsertFolderAiPolicy(
+        db,
+        auth.session.user,
+        {
+          folderId: c.req.param('folderId'),
+          rawBody: body,
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/admin/folder-ai-policies/:folderId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await deleteFolderAiPolicy(
+        db,
+        auth.session.user,
+        {
+          folderId: c.req.param('folderId'),
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/admin/folder-ai-policies/:folderId/cancel-queued-jobs', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await cancelQueuedAiJobsForFolder(
+        db,
+        auth.session.user,
+        {
+          folderId: c.req.param('folderId'),
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, aiRuntime, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
       }
       throw err;
     }

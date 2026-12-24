@@ -37,8 +37,42 @@ import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 import { lockUploadOperationInTx } from './upload-operation-repository.js';
 import {
   buildConflictRenamedFileName,
-  resolveEffectiveClassification,
 } from '../domain/upload-operations.js';
+import {
+  evaluateUploadClassificationPolicy,
+  type UploadClassificationDecision,
+  type UploadClassificationStatus,
+} from '../domain/folder-ai-policy.js';
+import {
+  enqueueAiClassificationJobInTx,
+  resolveEffectiveFolderAiPolicyInTx,
+  type AiClassifyQueuePayload,
+} from './folder-ai-policy-repository.js';
+import {
+  checkDetachedClassificationRetentionInTx,
+  formatPurgeProtectionMessage,
+} from './legal-hold-repository.js';
+
+export class UploadClassificationRejectedError extends OltpDomainError {
+  readonly policyVersion: string;
+  readonly decisionReason: string;
+  readonly folderId: string;
+
+  constructor(input: {
+    code: 'CLASSIFICATION_REQUIRED' | 'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION';
+    status: 400 | 422;
+    message: string;
+    policyVersion: string;
+    decisionReason: string;
+    folderId: string;
+  }) {
+    super(input.code, input.status, input.message);
+    this.name = 'UploadClassificationRejectedError';
+    this.policyVersion = input.policyVersion;
+    this.decisionReason = input.decisionReason;
+    this.folderId = input.folderId;
+  }
+}
 
 const OBJECT_KEY_EXTRACTOR_MIMES = new Set([
   'application/pdf',
@@ -898,6 +932,7 @@ export interface InitSyncUploadInput {
   expectedFileId?: string | null;
   expectedVersion?: string | null;
   expectedSha256: string;
+  classification?: ClassificationLabel | null;
   totalSizeBytes: number;
   chunkSizeBytes: number;
   chunkCount: number;
@@ -915,6 +950,7 @@ export type InitSyncUploadResult =
       chunkSizeBytes: number;
       chunkCount: number;
       expiresAt: string;
+      classificationDecision: UploadClassificationDecision;
     }
   | {
       status: 'already_synced';
@@ -1032,6 +1068,82 @@ export async function initSyncUpload(
       400,
       'expectedVersion is required when expectedFileId is specified'
     );
+  }
+
+  // Serialize hierarchy/policy reads with concurrent subtree moves (M-8).
+  await lockTenantFolderHierarchy(tx, user.tenantId);
+
+  // Pre-evaluate ancestor folder classification policy on the deepest existing prefix folder
+  // BEFORE creating any intermediate subfolders (M-3).
+  const preRequestedClassification: ClassificationLabel | null = input.classification ?? null;
+  let preTargetFolderId = input.folderId;
+  for (const seg of parsedPath.dirSegments) {
+    const existingPreSub = await tx
+      .selectFrom('folders')
+      .select(['id', 'name'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('parent_id', '=', preTargetFolderId)
+      .where(sql<boolean>`lower(name) = lower(${seg})`)
+      .where('deleted_at', 'is', null)
+      .executeTakeFirst();
+    if (!existingPreSub || existingPreSub.name !== seg) {
+      break;
+    }
+    preTargetFolderId = existingPreSub.id;
+  }
+  const prePolicyRes = await resolveEffectiveFolderAiPolicyInTx(
+    tx,
+    user.tenantId,
+    preTargetFolderId
+  );
+  if (!prePolicyRes.ok) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder or ancestor is deleted');
+  }
+  if (preTargetFolderId !== input.folderId || parsedPath.dirSegments.length === 0) {
+    const existingPreFile = await tx
+      .selectFrom('files')
+      .select(['id', 'classification'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('folder_id', '=', preTargetFolderId)
+      .where('name', '=', parsedPath.fileName)
+      .where('deleted_at', 'is', null)
+      .where('upload_state', '=', 'active')
+      .orderBy('id', 'asc')
+      .executeTakeFirst();
+    if (!existingPreFile) {
+      const preEval = evaluateUploadClassificationPolicy({
+        effectivePolicy: prePolicyRes.effectivePolicy,
+        existingFileClassification: null,
+        requestedClassification: preRequestedClassification,
+      });
+      if (!preEval.ok) {
+        throw new UploadClassificationRejectedError({
+          code: preEval.code,
+          status: preEval.status,
+          message: preEval.message,
+          policyVersion: preEval.policyVersion,
+          decisionReason: preEval.decisionReason,
+          folderId: preTargetFolderId,
+        });
+      }
+    }
+  } else {
+    // New intermediate subfolders monotonically inherit ancestor policies and cannot hold an existing file.
+    const preEval = evaluateUploadClassificationPolicy({
+      effectivePolicy: prePolicyRes.effectivePolicy,
+      existingFileClassification: null,
+      requestedClassification: preRequestedClassification,
+    });
+    if (!preEval.ok) {
+      throw new UploadClassificationRejectedError({
+        code: preEval.code,
+        status: preEval.status,
+        message: preEval.message,
+        policyVersion: preEval.policyVersion,
+        decisionReason: preEval.decisionReason,
+        folderId: preTargetFolderId,
+      });
+    }
   }
 
   // Traverse or create intermediate subfolders under rootFolderId using the DB's
@@ -1222,6 +1334,33 @@ export async function initSyncUpload(
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists at expected version');
   }
 
+  const requestedClassification: ClassificationLabel | null = input.classification ?? null;
+  const targetPolicyRes = await resolveEffectiveFolderAiPolicyInTx(
+    tx,
+    user.tenantId,
+    targetFolderId
+  );
+  if (!targetPolicyRes.ok) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder or ancestor is deleted');
+  }
+  const initClassificationEval = evaluateUploadClassificationPolicy({
+    effectivePolicy: targetPolicyRes.effectivePolicy,
+    existingFileClassification: existingFile ? existingFile.classification : null,
+    requestedClassification,
+  });
+  if (!initClassificationEval.ok) {
+    throw new UploadClassificationRejectedError({
+      code: initClassificationEval.code,
+      status: initClassificationEval.status,
+      message: initClassificationEval.message,
+      policyVersion: initClassificationEval.policyVersion,
+      decisionReason: initClassificationEval.decisionReason,
+      folderId: targetFolderId,
+    });
+  }
+
+  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy, 'retraced');
+
   const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   const sessionId = crypto.randomUUID();
   const expiresAt = new Date(Date.now() + SYNC_SESSION_TTL_MS);
@@ -1250,6 +1389,7 @@ export async function initSyncUpload(
       mime_type: mimeType,
       expected_version: expectedVersion,
       expected_sha256: expectedSha256,
+      requested_classification: requestedClassification,
       total_size_bytes: String(input.totalSizeBytes),
       chunk_size_bytes: input.chunkSizeBytes,
       chunk_count: input.chunkCount,
@@ -1283,6 +1423,8 @@ export async function initSyncUpload(
       sessionId,
       chunkCount: input.chunkCount,
       totalSizeBytes: input.totalSizeBytes,
+      policyVersion: initClassificationEval.decision.policyVersion,
+      classificationDecisionReason: initClassificationEval.decision.reason,
     },
   });
 
@@ -1294,6 +1436,7 @@ export async function initSyncUpload(
     chunkSizeBytes: input.chunkSizeBytes,
     chunkCount: input.chunkCount,
     expiresAt: expiresAt.toISOString(),
+    classificationDecision: initClassificationEval.decision,
   };
 }
 
@@ -1479,6 +1622,9 @@ export type CommitSyncUploadResult =
       sha256: string;
       sizeBytes: number;
       classification: ClassificationLabel;
+      classificationStatus: UploadClassificationStatus;
+      classificationDecision: UploadClassificationDecision;
+      classificationJobId: string | null;
       completedAt: string;
       seq: string;
       deduplicated: boolean;
@@ -1508,6 +1654,7 @@ export async function commitSyncUpload(
   cleanupSessionKey: string | null;
   writtenObjectKey?: string;
   orphanObjectKey?: string;
+  aiJobToSchedule?: AiClassifyQueuePayload | null;
 }> {
   const user = await ensureActiveUser(tx, caller);
   // Global lock order (C-1): always lock `upload_operations` BEFORE `sync_upload_sessions`
@@ -1880,12 +2027,32 @@ export async function commitSyncUpload(
   const fileId = currentFile?.id ?? crypto.randomUUID();
   const nextVersion = currentFile ? (BigInt(currentFile.version) + 1n).toString() : '1';
   const versionId = crypto.randomUUID();
-  const classification: ClassificationLabel = currentFile
-    ? currentFile.classification
-    : resolveEffectiveClassification(
-        folderRow.classification,
-        session.requested_classification
-      );
+
+  // Re-evaluate live folder AI policy + full ancestor floor on commit (prevents policy drift between init and commit).
+  const livePolicyRes = await resolveEffectiveFolderAiPolicyInTx(
+    tx,
+    user.tenantId,
+    session.folder_id
+  );
+  if (!livePolicyRes.ok) {
+    throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder or ancestor is deleted');
+  }
+  const commitClassificationEval = evaluateUploadClassificationPolicy({
+    effectivePolicy: livePolicyRes.effectivePolicy,
+    existingFileClassification: currentFile ? currentFile.classification : null,
+    requestedClassification: session.requested_classification ?? null,
+  });
+  if (!commitClassificationEval.ok) {
+    throw new UploadClassificationRejectedError({
+      code: commitClassificationEval.code,
+      status: commitClassificationEval.status,
+      message: commitClassificationEval.message,
+      policyVersion: commitClassificationEval.policyVersion,
+      decisionReason: commitClassificationEval.decisionReason,
+      folderId: session.folder_id,
+    });
+  }
+  const classification: ClassificationLabel = commitClassificationEval.effectiveClassification;
 
   // Tenant-scoped CAS: register or reuse `(tenant_id, sha256)` blob safely.
   // `newlyWrittenObjectKey` is only set if THIS call won the INSERT race and wrote the object;
@@ -1899,6 +2066,29 @@ export async function commitSyncUpload(
 
   try {
     if (currentFile) {
+      const classificationElevated = classification !== currentFile.classification;
+      if (classificationElevated) {
+        const createdAtRow = await tx
+          .selectFrom('files')
+          .select('created_at')
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .executeTakeFirst();
+        if (createdAtRow) {
+          const detached = await checkDetachedClassificationRetentionInTx(tx, user.tenantId, {
+            fromClassification: currentFile.classification,
+            toClassification: classification,
+            createdAt: createdAtRow.created_at,
+          });
+          if (detached.blocked) {
+            throw new OltpDomainError(
+              'RETENTION_POLICY_ACTIVE',
+              423,
+              formatPurgeProtectionMessage(detached)
+            );
+          }
+        }
+      }
       await tx
         .updateTable('files')
         .set({
@@ -1906,12 +2096,20 @@ export async function commitSyncUpload(
           size_bytes: String(totalSize),
           current_version_id: versionId,
           version: nextVersion,
+          ...(classificationElevated ? { classification } : {}),
           updated_by: user.id,
           updated_at: now,
         })
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', fileId)
         .execute();
+      if (classificationElevated && classification === 'confidential') {
+        await tx
+          .updateTable('tenants')
+          .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: now })
+          .where('id', '=', user.tenantId)
+          .execute();
+      }
     } else {
       await tx
         .insertInto('files')
@@ -2070,6 +2268,30 @@ export async function commitSyncUpload(
       sourceEventId: operationId,
     });
 
+    let aiJobId: string | null = null;
+    let aiJobToSchedule: AiClassifyQueuePayload | null = null;
+    if (commitClassificationEval.shouldEnqueueAi) {
+      const enq = await enqueueAiClassificationJobInTx(
+        tx,
+        {
+          tenantId: user.tenantId,
+          fileId,
+          fileVersion: nextVersion,
+          versionId,
+          folderId: session.folder_id,
+          requestedBy: user.id,
+          actorEmail: user.email,
+          actorIp: input.actorIp,
+          correlationId: input.correlationId,
+          effectivePolicy: livePolicyRes.effectivePolicy,
+          auditCapacityPolicy: input.auditCapacityPolicy,
+        },
+        boss
+      );
+      aiJobId = enq.jobId;
+      aiJobToSchedule = enq.queuePayload;
+    }
+
     return {
       result: {
         status: 'committed',
@@ -2080,6 +2302,9 @@ export async function commitSyncUpload(
         sha256: actualSha,
         sizeBytes: totalSize,
         classification,
+        classificationStatus: commitClassificationEval.classificationStatus,
+        classificationDecision: commitClassificationEval.decision,
+        classificationJobId: aiJobId,
         completedAt: now.toISOString(),
         seq: String(changeRow.seq),
         deduplicated: cas.deduplicated,
@@ -2087,6 +2312,7 @@ export async function commitSyncUpload(
       cleanupSessionKey,
       writtenObjectKey: cas.newlyWrittenObjectKey,
       orphanObjectKey: cas.orphanObjectKey,
+      aiJobToSchedule,
     };
   } catch (err) {
     // Only delete an object newly written by this call or our losing race candidate —

@@ -15,7 +15,9 @@ import {
   type RetracedPublisher,
 } from './observability/retraced-publisher.js';
 import { OLTP_CAS_GC_QUEUE } from './domain/cas.js';
+import { OLTP_AI_CLASSIFY_QUEUE } from './domain/folder-ai-policy.js';
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
+import { AiClassificationWorker } from './outbox/ai-classification-worker.js';
 import { CasGcWorker } from './outbox/cas-gc-worker.js';
 import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
 import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
@@ -208,6 +210,7 @@ export async function startServer(): Promise<void> {
 
   const startOutboxWorker = process.env.OLTP_OUTBOX_WORKER_ENABLED !== 'false';
   const startCasGcWorker = process.env.OLTP_CAS_GC_WORKER_ENABLED !== 'false';
+  const startAiClassifyWorker = process.env.OLTP_AI_CLASSIFY_WORKER_ENABLED !== 'false';
   const supervise = process.env.OLTP_PG_BOSS_SUPERVISE !== 'false';
 
   const dataPlane = createDataPlaneConfigFromEnv();
@@ -229,6 +232,7 @@ export async function startServer(): Promise<void> {
 
   let worker: OutboxWorker | null = null;
   let casGcWorker: CasGcWorker | null = null;
+  let aiClassifyWorker: AiClassificationWorker | null = null;
   try {
     await boss.start();
 
@@ -267,7 +271,25 @@ export async function startServer(): Promise<void> {
       });
       await casGcWorker.start();
     }
+
+    if (startAiClassifyWorker && aiRuntime) {
+      const existingAiQueue = await boss.getQueue(OLTP_AI_CLASSIFY_QUEUE);
+      if (!existingAiQueue) {
+        throw new Error(
+          `Required pg-boss queue "${OLTP_AI_CLASSIFY_QUEUE}" is not provisioned; run OLTP migrations before starting server`
+        );
+      }
+      aiClassifyWorker = new AiClassificationWorker({
+        db: dbHandle.db,
+        boss,
+        aiRuntime,
+        telemetry,
+        auditCapacityPolicy,
+      });
+      await aiClassifyWorker.start();
+    }
   } catch (err) {
+    if (aiClassifyWorker) await aiClassifyWorker.stop().catch(() => undefined);
     if (casGcWorker) await casGcWorker.stop().catch(() => undefined);
     if (worker) await worker.stop().catch(() => undefined);
     await boss.stop({ graceful: true, timeout: 5_000 }).catch(() => undefined);
@@ -332,6 +354,9 @@ export async function startServer(): Promise<void> {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    if (aiClassifyWorker) {
+      await aiClassifyWorker.stop();
+    }
     if (casGcWorker) {
       await casGcWorker.stop();
     }
