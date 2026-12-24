@@ -368,11 +368,12 @@ export async function markUploadOperationFailedInTx(
     tenantId: string;
     actorId: string;
     operationId: string;
+    sessionId?: string;
     failureCode: string;
     retryable: boolean;
   }
-): Promise<void> {
-  await tx
+): Promise<boolean> {
+  let query = tx
     .updateTable('upload_operations')
     .set({
       status: 'failed',
@@ -383,8 +384,12 @@ export async function markUploadOperationFailedInTx(
     .where('tenant_id', '=', input.tenantId)
     .where('actor_id', '=', input.actorId)
     .where('operation_id', '=', input.operationId)
-    .where('status', 'in', ['pending', 'verifying'])
-    .execute();
+    .where('status', 'in', ['pending', 'verifying']);
+  if (input.sessionId !== undefined) {
+    query = query.where('session_id', '=', input.sessionId);
+  }
+  const updated = await query.returning('id').executeTakeFirst();
+  return Boolean(updated);
 }
 
 /**

@@ -1637,6 +1637,75 @@ export async function commitSyncUpload(
   const now = new Date();
   const cleanupSessionKey = `${user.tenantId}/${session.id}`;
 
+  const failLinkedOperationOnConflict = async (reason: string): Promise<void> => {
+    if (!session.operation_id) return;
+    await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
+    const updated = await tx
+      .updateTable('upload_operations')
+      .set({
+        status: 'failed',
+        retryable: false,
+        failure_code: 'FILE_CONFLICT',
+        updated_at: now,
+      })
+      .where('tenant_id', '=', user.tenantId)
+      .where('actor_id', '=', session.actor_id)
+      .where('operation_id', '=', session.operation_id)
+      .where('session_id', '=', session.id)
+      .where('status', 'in', ['pending', 'verifying'])
+      .returning('id')
+      .executeTakeFirst();
+    if (!updated) return;
+    const auditOpId = `upop-${crypto.randomUUID()}`;
+    const scopeSnapshot: AuditScopeSnapshot = {
+      tenantId: user.tenantId,
+      targetType: 'upload_operation',
+      targetId: session.operation_id,
+      actorId: user.id,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId: auditOpId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'upload_operation.failed',
+      targetType: 'upload_operation',
+      targetId: session.operation_id,
+      status: 'blocked',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        uploadOperationId: session.operation_id,
+        sessionId: session.id,
+        failureCode: 'FILE_CONFLICT',
+        retryable: false,
+        reason,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId: auditOpId,
+        eventType: 'upload_operation.failed',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          uploadOperationId: session.operation_id,
+          failureCode: 'FILE_CONFLICT',
+          retryable: false,
+          reason,
+          status: 'blocked',
+        },
+      },
+      boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+  };
+
   // Serialize concurrent commits targeting the same (tenant, folder, file_name) path so
   // two absent-row `FOR UPDATE` lookups cannot both insert duplicate active files.
   const pathLockKey = `${user.tenantId}:${session.folder_id}:${session.file_name}`;
@@ -1737,21 +1806,7 @@ export async function commitSyncUpload(
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', session.id)
       .execute();
-    if (session.operation_id) {
-      await tx
-        .updateTable('upload_operations')
-        .set({
-          status: 'failed',
-          retryable: false,
-          failure_code: 'FILE_CONFLICT',
-          updated_at: now,
-        })
-        .where('tenant_id', '=', user.tenantId)
-        .where('actor_id', '=', session.actor_id)
-        .where('operation_id', '=', session.operation_id)
-        .where('status', 'in', ['pending', 'verifying'])
-        .execute();
-    }
+    await failLinkedOperationOnConflict('target_moved_or_renamed');
     return {
       result: {
         status: 'conflict',
@@ -1804,21 +1859,7 @@ export async function commitSyncUpload(
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', session.id)
         .execute();
-      if (session.operation_id) {
-        await tx
-          .updateTable('upload_operations')
-          .set({
-            status: 'failed',
-            retryable: false,
-            failure_code: 'FILE_CONFLICT',
-            updated_at: now,
-          })
-          .where('tenant_id', '=', user.tenantId)
-          .where('actor_id', '=', session.actor_id)
-          .where('operation_id', '=', session.operation_id)
-          .where('status', 'in', ['pending', 'verifying'])
-          .execute();
-      }
+      await failLinkedOperationOnConflict('version_conflict');
       return {
         result: {
           status: 'conflict',

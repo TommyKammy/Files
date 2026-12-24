@@ -3737,58 +3737,61 @@ export function registerWebBffRoutes(
             return null;
           }
           if (prep.operationId) {
-            await markUploadOperationFailedInTx(tx, {
+            const markedFailed = await markUploadOperationFailedInTx(tx, {
               tenantId: user.tenantId,
               actorId: user.id,
               operationId: prep.operationId,
+              sessionId: prep.sessionId,
               failureCode: 'FILE_HASH_MISMATCH',
               retryable: true,
             });
-            const auditOpId = `upop-${crypto.randomUUID()}`;
-            const scopeSnapshot: AuditScopeSnapshot = {
-              tenantId: user.tenantId,
-              targetType: 'upload_operation',
-              targetId: prep.operationId,
-              actorId: user.id,
-              capturedAt: new Date().toISOString(),
-            };
-            await recordAuditLog(tx, {
-              tenantId: user.tenantId,
-              operationId: auditOpId,
-              actorId: user.id,
-              actorEmail: user.email,
-              actorIp: auth.session.ipAddress,
-              action: 'upload_operation.failed',
-              targetType: 'upload_operation',
-              targetId: prep.operationId,
-              status: 'failed',
-              scopeSnapshot,
-              correlationId: c.get('correlationId'),
-              metadata: {
-                uploadOperationId: prep.operationId,
-                failureCode: 'FILE_HASH_MISMATCH',
-                retryable: true,
-              },
-            });
-            await enqueueOutboxEvent(
-              tx,
-              {
+            if (markedFailed) {
+              const auditOpId = `upop-${crypto.randomUUID()}`;
+              const scopeSnapshot: AuditScopeSnapshot = {
+                tenantId: user.tenantId,
+                targetType: 'upload_operation',
+                targetId: prep.operationId,
+                actorId: user.id,
+                capturedAt: new Date().toISOString(),
+              };
+              await recordAuditLog(tx, {
                 tenantId: user.tenantId,
                 operationId: auditOpId,
-                eventType: 'upload_operation.failed',
-                sink: 'retraced',
+                actorId: user.id,
+                actorEmail: user.email,
+                actorIp: auth.session.ipAddress,
+                action: 'upload_operation.failed',
+                targetType: 'upload_operation',
+                targetId: prep.operationId,
+                status: 'failed',
                 scopeSnapshot,
-                payload: {
-                  actorId: user.id,
+                correlationId: c.get('correlationId'),
+                metadata: {
                   uploadOperationId: prep.operationId,
                   failureCode: 'FILE_HASH_MISMATCH',
                   retryable: true,
-                  status: 'failed',
                 },
-              },
-              boss,
-              { capacityPolicy: auditCapacityPolicy }
-            );
+              });
+              await enqueueOutboxEvent(
+                tx,
+                {
+                  tenantId: user.tenantId,
+                  operationId: auditOpId,
+                  eventType: 'upload_operation.failed',
+                  sink: 'retraced',
+                  scopeSnapshot,
+                  payload: {
+                    actorId: user.id,
+                    uploadOperationId: prep.operationId,
+                    failureCode: 'FILE_HASH_MISMATCH',
+                    retryable: true,
+                    status: 'failed',
+                  },
+                },
+                boss,
+                { capacityPolicy: auditCapacityPolicy }
+              );
+            }
           }
           await tx
             .updateTable('sync_upload_sessions')
@@ -4002,58 +4005,61 @@ export function registerWebBffRoutes(
               return null;
             }
             if (currentSession.operation_id) {
-              await markUploadOperationFailedInTx(tx, {
+              const markedFailed = await markUploadOperationFailedInTx(tx, {
                 tenantId: user.tenantId,
                 actorId: user.id,
                 operationId: currentSession.operation_id,
+                sessionId,
                 failureCode: err.code,
                 retryable: false,
               });
-              const auditOpId = `upop-${crypto.randomUUID()}`;
-              const scopeSnapshot: AuditScopeSnapshot = {
-                tenantId: user.tenantId,
-                targetType: 'upload_operation',
-                targetId: currentSession.operation_id,
-                actorId: user.id,
-                capturedAt: new Date().toISOString(),
-              };
-              await recordAuditLog(tx, {
-                tenantId: user.tenantId,
-                operationId: auditOpId,
-                actorId: user.id,
-                actorEmail: user.email,
-                actorIp: auth.session.ipAddress,
-                action: 'upload_operation.failed',
-                targetType: 'upload_operation',
-                targetId: currentSession.operation_id,
-                status: 'blocked',
-                scopeSnapshot,
-                correlationId: c.get('correlationId'),
-                metadata: {
-                  uploadOperationId: currentSession.operation_id,
-                  failureCode: err.code,
-                  retryable: false,
-                },
-              });
-              await enqueueOutboxEvent(
-                tx,
-                {
+              if (markedFailed) {
+                const auditOpId = `upop-${crypto.randomUUID()}`;
+                const scopeSnapshot: AuditScopeSnapshot = {
+                  tenantId: user.tenantId,
+                  targetType: 'upload_operation',
+                  targetId: currentSession.operation_id,
+                  actorId: user.id,
+                  capturedAt: new Date().toISOString(),
+                };
+                await recordAuditLog(tx, {
                   tenantId: user.tenantId,
                   operationId: auditOpId,
-                  eventType: 'upload_operation.failed',
-                  sink: 'retraced',
+                  actorId: user.id,
+                  actorEmail: user.email,
+                  actorIp: auth.session.ipAddress,
+                  action: 'upload_operation.failed',
+                  targetType: 'upload_operation',
+                  targetId: currentSession.operation_id,
+                  status: 'blocked',
                   scopeSnapshot,
-                  payload: {
-                    actorId: user.id,
+                  correlationId: c.get('correlationId'),
+                  metadata: {
                     uploadOperationId: currentSession.operation_id,
                     failureCode: err.code,
                     retryable: false,
-                    status: 'blocked',
                   },
-                },
-                boss,
-                { capacityPolicy: auditCapacityPolicy }
-              );
+                });
+                await enqueueOutboxEvent(
+                  tx,
+                  {
+                    tenantId: user.tenantId,
+                    operationId: auditOpId,
+                    eventType: 'upload_operation.failed',
+                    sink: 'retraced',
+                    scopeSnapshot,
+                    payload: {
+                      actorId: user.id,
+                      uploadOperationId: currentSession.operation_id,
+                      failureCode: err.code,
+                      retryable: false,
+                      status: 'blocked',
+                    },
+                  },
+                  boss,
+                  { capacityPolicy: auditCapacityPolicy }
+                );
+              }
             }
             let abortQuery = tx
               .updateTable('sync_upload_sessions')
@@ -4349,15 +4355,6 @@ export function registerWebBffRoutes(
         writtenObjectKey = outcome.writtenObjectKey;
         orphanObjectKey = outcome.orphanObjectKey;
         if (outcome.result.status !== 'committed') {
-          if (opRow) {
-            await markUploadOperationFailedInTx(tx, {
-              tenantId: effectiveUser.tenantId,
-              actorId: effectiveUser.id,
-              operationId: opRow.operation_id,
-              failureCode: 'FILE_CONFLICT',
-              retryable: false,
-            });
-          }
           return {
             status: 'conflict' as const,
             cleanupSessionKey: outcome.cleanupSessionKey,
@@ -4515,59 +4512,62 @@ export function registerWebBffRoutes(
                   return null;
                 }
               }
-              if (resolvedOperationId) {
-                await markUploadOperationFailedInTx(tx, {
+              if (resolvedOperationId && resolvedSessionId) {
+                const markedFailed = await markUploadOperationFailedInTx(tx, {
                   tenantId: user.tenantId,
                   actorId: user.id,
                   operationId: resolvedOperationId,
+                  sessionId: resolvedSessionId,
                   failureCode: err.code,
                   retryable: isRetryableFailure,
                 });
-                const auditOpId = `upop-${crypto.randomUUID()}`;
-                const scopeSnapshot: AuditScopeSnapshot = {
-                  tenantId: user.tenantId,
-                  targetType: 'upload_operation',
-                  targetId: resolvedOperationId,
-                  actorId: user.id,
-                  capturedAt: new Date().toISOString(),
-                };
-                await recordAuditLog(tx, {
-                  tenantId: user.tenantId,
-                  operationId: auditOpId,
-                  actorId: user.id,
-                  actorEmail: user.email,
-                  actorIp: ipAddress,
-                  action: 'upload_operation.failed',
-                  targetType: 'upload_operation',
-                  targetId: resolvedOperationId,
-                  status: isRetryableFailure ? 'failed' : 'blocked',
-                  scopeSnapshot,
-                  correlationId: c.get('correlationId'),
-                  metadata: {
-                    uploadOperationId: resolvedOperationId,
-                    failureCode: err.code,
-                    retryable: isRetryableFailure,
-                  },
-                });
-                await enqueueOutboxEvent(
-                  tx,
-                  {
+                if (markedFailed) {
+                  const auditOpId = `upop-${crypto.randomUUID()}`;
+                  const scopeSnapshot: AuditScopeSnapshot = {
+                    tenantId: user.tenantId,
+                    targetType: 'upload_operation',
+                    targetId: resolvedOperationId,
+                    actorId: user.id,
+                    capturedAt: new Date().toISOString(),
+                  };
+                  await recordAuditLog(tx, {
                     tenantId: user.tenantId,
                     operationId: auditOpId,
-                    eventType: 'upload_operation.failed',
-                    sink: 'retraced',
+                    actorId: user.id,
+                    actorEmail: user.email,
+                    actorIp: ipAddress,
+                    action: 'upload_operation.failed',
+                    targetType: 'upload_operation',
+                    targetId: resolvedOperationId,
+                    status: isRetryableFailure ? 'failed' : 'blocked',
                     scopeSnapshot,
-                    payload: {
-                      actorId: user.id,
+                    correlationId: c.get('correlationId'),
+                    metadata: {
                       uploadOperationId: resolvedOperationId,
                       failureCode: err.code,
                       retryable: isRetryableFailure,
-                      status: isRetryableFailure ? 'failed' : 'blocked',
                     },
-                  },
-                  boss,
-                  { capacityPolicy: auditCapacityPolicy }
-                );
+                  });
+                  await enqueueOutboxEvent(
+                    tx,
+                    {
+                      tenantId: user.tenantId,
+                      operationId: auditOpId,
+                      eventType: 'upload_operation.failed',
+                      sink: 'retraced',
+                      scopeSnapshot,
+                      payload: {
+                        actorId: user.id,
+                        uploadOperationId: resolvedOperationId,
+                        failureCode: err.code,
+                        retryable: isRetryableFailure,
+                        status: isRetryableFailure ? 'failed' : 'blocked',
+                      },
+                    },
+                    boss,
+                    { capacityPolicy: auditCapacityPolicy }
+                  );
+                }
               }
               if (!resolvedSessionId) return null;
               let abortQuery = tx
