@@ -15,23 +15,46 @@ export async function up(db: Kysely<unknown>): Promise<void> {
       ON file_objects (tenant_id, file_id, version_id)
   `.execute(db);
 
+  // Backfill `file_objects.mime_type` and `files.current_version_id` safely even when
+  // migrations run under a non-BYPASSRLS schema-owner role.
+  // Inside a single atomic DO block, temporarily relaxing FORCE RLS under ACCESS EXCLUSIVE
+  // lock lets the table owner update every tenant row without exposing unlocked state;
+  // non-owners fail loudly instead of silently updating 0 rows.
   await sql`
-    UPDATE file_objects fo
-       SET mime_type = f.mime_type
-      FROM files f
-     WHERE f.tenant_id = fo.tenant_id
-       AND f.id = fo.file_id
-       AND fo.mime_type IS NULL
-  `.execute(db);
+    DO $$
+    DECLARE
+      v_can_bypass boolean;
+    BEGIN
+      SELECT (rolsuper OR rolbypassrls) INTO v_can_bypass
+        FROM pg_roles
+       WHERE rolname = current_user;
 
-  await sql`
-    UPDATE files f
-       SET current_version_id = fo.version_id
-      FROM file_objects fo
-     WHERE fo.tenant_id = f.tenant_id
-       AND fo.file_id = f.id
-       AND fo.file_version = f.version
-       AND f.current_version_id IS DISTINCT FROM fo.version_id
+      IF NOT COALESCE(v_can_bypass, false) THEN
+        ALTER TABLE public.files NO FORCE ROW LEVEL SECURITY;
+        ALTER TABLE public.file_objects NO FORCE ROW LEVEL SECURITY;
+      END IF;
+
+      UPDATE public.file_objects fo
+         SET mime_type = f.mime_type
+        FROM public.files f
+       WHERE f.tenant_id = fo.tenant_id
+         AND f.id = fo.file_id
+         AND fo.mime_type IS NULL;
+
+      UPDATE public.files f
+         SET current_version_id = fo.version_id
+        FROM public.file_objects fo
+       WHERE fo.tenant_id = f.tenant_id
+         AND fo.file_id = f.id
+         AND fo.file_version = f.version
+         AND f.current_version_id IS DISTINCT FROM fo.version_id;
+
+      IF NOT COALESCE(v_can_bypass, false) THEN
+        ALTER TABLE public.files FORCE ROW LEVEL SECURITY;
+        ALTER TABLE public.file_objects FORCE ROW LEVEL SECURITY;
+      END IF;
+    END
+    $$;
   `.execute(db);
 
   // 2. Extend `sync_upload_sessions` for enforced server-side SHA-256 verification,
