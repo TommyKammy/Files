@@ -14,7 +14,7 @@ import {
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { verifyDeliveryTicket } from '../../src/domain/data-plane-ticket.js';
 import { sha256Hex } from '../../src/domain/oidc.js';
-import { listApiTokens, verifyApiTokenLiveInTx } from '../../src/repositories/api-token-repository.js';
+import { listApiTokens, revokeApiToken, verifyApiTokenLiveInTx } from '../../src/repositories/api-token-repository.js';
 import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 import { reauthorizeDelivery } from '../../src/repositories/delivery-repository.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
@@ -873,7 +873,21 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
     });
     expect(adminRotateRes.status).toBe(404);
 
-    // H-2: folders:read-only token calling GET /api/folders/:folderId/children leaks ZERO file metadata
+    // H-2 + Codex P2: folders:read-only token lists FolderA on folder endpoints, while children leaks ZERO file metadata
+    const oltpFoldersRes = await app.request('/v1/oltp/folders', {
+      headers: bearerHeaders(memberTok),
+    });
+    expect(oltpFoldersRes.status).toBe(200);
+    const oltpFoldersJson = (await oltpFoldersRes.json()) as { items: Array<{ id: string }> };
+    expect(oltpFoldersJson.items.map((f) => f.id)).toContain(folderAId);
+
+    const rootsRes = await app.request('/api/folders/roots', {
+      headers: bearerHeaders(memberTok),
+    });
+    expect(rootsRes.status).toBe(200);
+    const rootsJson = (await rootsRes.json()) as { folders: Array<{ id: string }> };
+    expect(rootsJson.folders.map((f) => f.id)).toContain(folderAId);
+
     const childrenRes = await app.request(`/api/folders/${folderAId}/children`, {
       headers: bearerHeaders(memberTok),
     });
@@ -1144,5 +1158,145 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
       headers: { Authorization: 'Bearer not_an_fls_token' },
     });
     expect(badBearerBff.status).toBe(401);
+  });
+
+  it('Scenario 7 (Codex PR #42 regressions): out-of-scope token cannot abort another credential session, and FOR SHARE serializes live verification with revocation', async () => {
+    const tokARes = await issueTokenViaApi(userAdminA, {
+      name: 'FolderA Uploader',
+      scopes: ['files:create'],
+      folderIds: [folderAId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    });
+    const tokBRes = await issueTokenViaApi(userAdminA, {
+      name: 'FolderB Uploader',
+      scopes: ['files:create'],
+      folderIds: [folderBId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    });
+    expect(tokARes.status).toBe(201);
+    expect(tokBRes.status).toBe(201);
+    const tokA = tokARes.json.token as string;
+    const tokB = tokBRes.json.token as string;
+    const tokBId = (tokBRes.json.apiToken as { id: string }).id;
+
+    // Create an open upload session in FolderB bound to tokB and upload chunk 0
+    const payload = Buffer.from('folder B protected upload payload', 'utf8');
+    const sha = await sha256Hex(payload.toString('utf8'));
+    const initB = await app.request('/v1/oltp/sync/uploads/init', {
+      method: 'POST',
+      headers: bearerHeaders(tokB, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        folderId: folderBId,
+        relativePath: `protected-${crypto.randomUUID().slice(0, 6)}.txt`,
+        totalSizeBytes: payload.byteLength,
+        chunkSizeBytes: 1024 * 1024,
+        chunkCount: 1,
+        expectedSha256: sha,
+        mimeType: 'text/plain',
+      }),
+    });
+    expect(initB.status).toBe(201);
+    const { sessionId: sessionBId } = (await initB.json()) as { sessionId: string };
+    expect(
+      (
+        await app.request(`/v1/oltp/sync/uploads/${sessionBId}/chunks/0`, {
+          method: 'PUT',
+          headers: bearerHeaders(tokB, {
+            'Content-Type': 'application/octet-stream',
+            'X-Chunk-Sha256': sha,
+          }),
+          body: payload,
+        })
+      ).status
+    ).toBe(200);
+
+    // tokA (same user, scoped to FolderA) attempts chunk PUT and commit on FolderB session -> 403 and sessionB MUST stay open!
+    const hijackPut = await app.request(`/v1/oltp/sync/uploads/${sessionBId}/chunks/0`, {
+      method: 'PUT',
+      headers: bearerHeaders(tokA, {
+        'Content-Type': 'application/octet-stream',
+        'X-Chunk-Sha256': sha,
+      }),
+      body: payload,
+    });
+    expect(hijackPut.status).toBe(403);
+    const hijackCommit = await app.request(`/v1/oltp/sync/uploads/${sessionBId}/commit`, {
+      method: 'POST',
+      headers: bearerHeaders(tokA),
+    });
+    expect(hijackCommit.status).toBe(403);
+
+    const sessionRow = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('sync_upload_sessions')
+        .select(['status', 'api_token_id'])
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', sessionBId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(sessionRow.status).toBe('open');
+    expect(sessionRow.api_token_id).toBe(tokBId);
+
+    // tokB can still commit its intact session
+    const commitB = await app.request(`/v1/oltp/sync/uploads/${sessionBId}/commit`, {
+      method: 'POST',
+      headers: bearerHeaders(tokB),
+    });
+    expect(commitB.status).toBe(200);
+
+    // Codex P1: verifyApiTokenLiveInTx(..., lockMode: 'share') blocks concurrent revokeApiToken until tx commits
+    let releaseHolder!: () => void;
+    let holderAcquired!: () => void;
+    const holderReady = new Promise<void>((r) => {
+      holderAcquired = r;
+    });
+    const holderGate = new Promise<void>((r) => {
+      releaseHolder = r;
+    });
+
+    let revokeFinished = false;
+    const holderPromise = withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      const verified = await verifyApiTokenLiveInTx(tx, {
+        tenantId: tenantA,
+        tokenId: tokBId,
+        userId: userAdminA.id,
+        requiredScope: 'files:create',
+        folderId: folderBId,
+        lockMode: 'share',
+      });
+      expect(verified.ok).toBe(true);
+      holderAcquired();
+      await holderGate;
+    });
+
+    await holderReady;
+    const revokePromise = revokeApiToken(dbHandle.db, userAdminA, tokBId, {}).then((res) => {
+      revokeFinished = true;
+      return res;
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    expect(revokeFinished).toBe(false);
+
+    releaseHolder();
+    await holderPromise;
+    await revokePromise;
+    expect(revokeFinished).toBe(true);
+
+    const postRevoke = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      verifyApiTokenLiveInTx(tx, {
+        tenantId: tenantA,
+        tokenId: tokBId,
+        userId: userAdminA.id,
+        requiredScope: 'files:create',
+        folderId: folderBId,
+        lockMode: 'share',
+      })
+    );
+    expect(postRevoke.ok).toBe(false);
+    if (!postRevoke.ok) {
+      expect(postRevoke.code).toBe('TOKEN_EXPIRED_OR_REVOKED');
+    }
   });
 });

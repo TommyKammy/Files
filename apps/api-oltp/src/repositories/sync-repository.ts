@@ -1251,6 +1251,7 @@ export async function initSyncUpload(
       uploaded_chunks_json: {},
       status: 'open',
       authz_epoch: authzEpoch,
+      api_token_id: user.apiToken?.id ?? null,
       expires_at: expiresAt,
     })
     .execute();
@@ -1322,6 +1323,9 @@ export async function uploadSyncChunk(
   if (session.actor_id !== user.id) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
   }
+  if (user.apiToken && session.api_token_id !== user.apiToken.id) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another credential');
+  }
   if (session.status !== 'open') {
     throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is no longer open');
   }
@@ -1341,6 +1345,7 @@ export async function uploadSyncChunk(
       userId: user.id,
       requiredScope,
       folderId: session.folder_id,
+      lockMode: 'share',
     });
     if (!liveToken.ok) {
       throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
@@ -1491,6 +1496,9 @@ export async function commitSyncUpload(
   if (session.actor_id !== user.id) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
   }
+  if (user.apiToken && session.api_token_id !== user.apiToken.id) {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another credential');
+  }
   if (session.status !== 'open') {
     throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is no longer open');
   }
@@ -1510,6 +1518,7 @@ export async function commitSyncUpload(
       userId: user.id,
       requiredScope,
       folderId: session.folder_id,
+      lockMode: 'share',
     });
     if (!liveToken.ok) {
       throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);

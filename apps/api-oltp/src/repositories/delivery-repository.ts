@@ -285,6 +285,7 @@ export async function issueDeliveryTicket(
       userId: user.id,
       requiredScope: 'files:content:read',
       folderId: fileRow.folder_id,
+      lockMode: 'share',
     });
     if (!liveToken.ok) {
       return {
@@ -495,6 +496,7 @@ export async function reauthorizeDelivery(
       userId: user.id,
       requiredScope: 'files:content:read',
       folderId: fileRow.folder_id,
+      lockMode: 'share',
     });
     if (!liveToken.ok) {
       return deny(

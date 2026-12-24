@@ -478,8 +478,25 @@ export async function verifyApiTokenLiveInTx(
     userId: string;
     requiredScope: ApiTokenScope;
     folderId: string | null;
+    /**
+     * When `'share'`, holds a `FOR SHARE` row lock on `api_tokens` through the end of
+     * the transaction so concurrent `revokeApiToken`/`rotateApiToken` (`FOR UPDATE`)
+     * cannot complete before an already-authorized commit/delivery finishes.
+     */
+    lockMode?: 'none' | 'share';
   }
 ): Promise<LiveApiTokenVerificationResult> {
+  if (input.lockMode === 'share') {
+    await sql`
+      SELECT 1
+        FROM api_tokens
+       WHERE tenant_id = ${input.tenantId}
+         AND id = ${input.tokenId}
+         AND user_id = ${input.userId}
+         FOR SHARE
+    `.execute(tx);
+  }
+
   const row = await tx
     .selectFrom('api_tokens as t')
     .innerJoin('users as u', (join) =>

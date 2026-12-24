@@ -2923,6 +2923,7 @@ export function registerWebBffRoutes(
             uploaded_chunks_json: {},
             status: 'open',
             authz_epoch: liveEpoch,
+            api_token_id: user.apiToken?.id ?? null,
             expires_at: expiresAt,
           })
           .execute();
@@ -2976,7 +2977,7 @@ export function registerWebBffRoutes(
       expectedSize = await withTenantTransaction(db, user.tenantId, async (tx) => {
         const session = await tx
           .selectFrom('sync_upload_sessions')
-          .select(['id', 'actor_id', 'status', 'expires_at', 'total_size_bytes'])
+          .select(['id', 'actor_id', 'api_token_id', 'status', 'expires_at', 'total_size_bytes'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', sessionId)
           .executeTakeFirst();
@@ -2985,6 +2986,9 @@ export function registerWebBffRoutes(
         }
         if (session.actor_id !== user.id) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
+        }
+        if (user.apiToken && session.api_token_id !== user.apiToken.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another credential');
         }
         if (session.status !== 'open') {
           throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
@@ -3072,6 +3076,9 @@ export function registerWebBffRoutes(
         if (session.actor_id !== user.id) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
         }
+        if (user.apiToken && session.api_token_id !== user.apiToken.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another credential');
+        }
         if (session.status !== 'open') {
           throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
         }
@@ -3086,6 +3093,7 @@ export function registerWebBffRoutes(
             userId: user.id,
             requiredScope,
             folderId: session.folder_id,
+            lockMode: 'share',
           });
           if (!liveToken.ok) {
             throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
@@ -3150,6 +3158,7 @@ export function registerWebBffRoutes(
           .select([
             'id',
             'actor_id',
+            'api_token_id',
             'status',
             'expires_at',
             'folder_id',
@@ -3167,6 +3176,9 @@ export function registerWebBffRoutes(
         if (session.actor_id !== user.id) {
           throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another user');
         }
+        if (user.apiToken && session.api_token_id !== user.apiToken.id) {
+          throw new OltpDomainError('FORBIDDEN', 403, 'Upload session belongs to another credential');
+        }
         if (session.status !== 'open') {
           throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
         }
@@ -3181,6 +3193,7 @@ export function registerWebBffRoutes(
             userId: user.id,
             requiredScope,
             folderId: session.folder_id,
+            lockMode: 'share',
           });
           if (!liveToken.ok) {
             throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
@@ -3250,15 +3263,17 @@ export function registerWebBffRoutes(
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            const aborted = await tx
+            let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
               .where('tenant_id', '=', user.tenantId)
               .where('id', '=', sessionId)
               .where('actor_id', '=', user.id)
-              .where('status', '=', 'open')
-              .returning('id')
-              .executeTakeFirst();
+              .where('status', '=', 'open');
+            abortQuery = user.apiToken
+              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+              : abortQuery.where('api_token_id', 'is', null);
+            const aborted = await abortQuery.returning('id').executeTakeFirst();
             return aborted ? `${user.tenantId}/${sessionId}` : null;
           }).catch(() => null);
           if (abortedKey) {
@@ -3390,15 +3405,17 @@ export function registerWebBffRoutes(
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            const aborted = await tx
+            let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
               .where('tenant_id', '=', user.tenantId)
               .where('id', '=', sessionId)
               .where('actor_id', '=', user.id)
-              .where('status', '=', 'open')
-              .returning('id')
-              .executeTakeFirst();
+              .where('status', '=', 'open');
+            abortQuery = user.apiToken
+              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+              : abortQuery.where('api_token_id', 'is', null);
+            const aborted = await abortQuery.returning('id').executeTakeFirst();
             return aborted ? `${user.tenantId}/${sessionId}` : null;
           }).catch(() => null);
           if (abortedKey) {

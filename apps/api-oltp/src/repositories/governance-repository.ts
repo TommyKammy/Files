@@ -1220,6 +1220,7 @@ export async function enforceFileGovernanceRead(
             userId: params.user.id,
             requiredScope: 'files:metadata:read',
             folderId: fileRow.folder_id,
+            lockMode: 'share',
           });
           if (!liveToken.ok) return false;
         }

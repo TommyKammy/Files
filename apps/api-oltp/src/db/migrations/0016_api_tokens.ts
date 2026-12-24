@@ -65,6 +65,31 @@ export async function up(db: Kysely<unknown>): Promise<void> {
       WHERE rotated_from_id IS NOT NULL
   `.execute(db);
 
+  // Bind API-token upload sessions to their originating token so out-of-scope
+  // tokens cannot hijack or abort another credential's open upload session.
+  await sql`
+    ALTER TABLE sync_upload_sessions
+      ADD COLUMN IF NOT EXISTS api_token_id TEXT NULL
+  `.execute(db);
+  await sql`
+    DO $$
+    BEGIN
+      IF NOT EXISTS (
+        SELECT 1
+          FROM pg_constraint
+         WHERE conname = 'fk_sync_upload_sessions_api_token'
+           AND conrelid = 'public.sync_upload_sessions'::regclass
+      ) THEN
+        ALTER TABLE sync_upload_sessions
+          ADD CONSTRAINT fk_sync_upload_sessions_api_token
+          FOREIGN KEY (tenant_id, api_token_id)
+          REFERENCES api_tokens(tenant_id, id)
+          ON DELETE SET NULL (api_token_id);
+      END IF;
+    END
+    $$;
+  `.execute(db);
+
   await sql`ALTER TABLE api_tokens ENABLE ROW LEVEL SECURITY`.execute(db);
   await sql`ALTER TABLE api_tokens FORCE ROW LEVEL SECURITY`.execute(db);
   await sql`DROP POLICY IF EXISTS tenant_isolation_api_tokens ON api_tokens`.execute(db);
@@ -118,6 +143,14 @@ export async function up(db: Kysely<unknown>): Promise<void> {
 }
 
 export async function down(db: Kysely<unknown>): Promise<void> {
+  await sql`
+    ALTER TABLE sync_upload_sessions
+      DROP CONSTRAINT IF EXISTS fk_sync_upload_sessions_api_token
+  `.execute(db);
+  await sql`
+    ALTER TABLE sync_upload_sessions
+      DROP COLUMN IF EXISTS api_token_id
+  `.execute(db);
   await sql`DROP FUNCTION IF EXISTS public.lookup_api_token_by_hash(TEXT)`.execute(db);
   await sql`DROP TABLE IF EXISTS api_tokens CASCADE`.execute(db);
 }

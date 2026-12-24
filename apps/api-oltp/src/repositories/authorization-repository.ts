@@ -701,7 +701,14 @@ export async function listAuthorizedFolders(
   }
   if (
     user.apiToken &&
-    !can(intersectCapabilitiesWithTokenScopes(['item.preview'], user.apiToken.scopes), 'item.preview')
+    !can(
+      intersectCapabilitiesWithTokenScopes(['folder.list', 'folder.traverse'], user.apiToken.scopes),
+      'folder.list'
+    ) &&
+    !can(
+      intersectCapabilitiesWithTokenScopes(['folder.list', 'folder.traverse'], user.apiToken.scopes),
+      'folder.traverse'
+    )
   ) {
     return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
   }

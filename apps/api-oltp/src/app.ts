@@ -4227,15 +4227,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            const aborted = await tx
+            let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
               .where('tenant_id', '=', user.tenantId)
               .where('id', '=', sessionId)
               .where('actor_id', '=', user.id)
-              .where('status', '=', 'open')
-              .returning('id')
-              .executeTakeFirst();
+              .where('status', '=', 'open');
+            abortQuery = user.apiToken
+              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+              : abortQuery.where('api_token_id', 'is', null);
+            const aborted = await abortQuery.returning('id').executeTakeFirst();
             return aborted ? `${user.tenantId}/${sessionId}` : null;
           }).catch(() => null);
           if (abortedKey) {
@@ -4319,15 +4321,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            const aborted = await tx
+            let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
               .where('tenant_id', '=', user.tenantId)
               .where('id', '=', sessionId)
               .where('actor_id', '=', user.id)
-              .where('status', '=', 'open')
-              .returning('id')
-              .executeTakeFirst();
+              .where('status', '=', 'open');
+            abortQuery = user.apiToken
+              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
+              : abortQuery.where('api_token_id', 'is', null);
+            const aborted = await abortQuery.returning('id').executeTakeFirst();
             return aborted ? `${user.tenantId}/${sessionId}` : null;
           }).catch(() => null);
           if (abortedKey) {

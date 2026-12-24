@@ -584,6 +584,7 @@ export interface SyncUploadSessionsTable {
   uploaded_chunks_json: Generated<Record<string, { chunkKey: string; sha256: string; sizeBytes: number }>>;
   status: Generated<SyncUploadSessionStatus>;
   authz_epoch: string;
+  api_token_id: Generated<string | null>;
   expires_at: Date;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
