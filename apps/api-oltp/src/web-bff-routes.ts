@@ -98,7 +98,10 @@ import {
   type CreateFolderResult,
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
-import { isCasBlobCommittedInDb } from './repositories/cas-repository.js';
+import {
+  drainStorageBlobDeletions,
+  isCasBlobCommittedInDb,
+} from './repositories/cas-repository.js';
 import {
   checkDetachedClassificationRetentionInTx,
   checkDetachedSubtreeClassificationRetentionInTx,
@@ -173,6 +176,18 @@ import {
   upsertFolderAiPolicy,
   type AiClassifyQueuePayload,
 } from './repositories/folder-ai-policy-repository.js';
+import {
+  backfillVersionRetentions,
+  executeBulkOrFolderPurge,
+  getPurgeJob,
+  getRetentionGuarantees,
+  listFileVersionsWithRetention,
+  previewFileVersionRestore,
+  previewTrashRestore,
+  pruneOldFileVersions,
+  restoreFileVersion,
+  restoreFromTrash,
+} from './repositories/version-retention-repository.js';
 import {
   deleteTimelineComment,
   editTimelineComment,
@@ -5637,17 +5652,27 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
         }
         const now = new Date();
+        const prevVersion = String(row.version);
+        const nextVersion = String(Number(row.version) + 1);
         await tx
           .updateTable('files')
           .set({
             deleted_at: now,
             updated_by: user.id,
             updated_at: now,
-            version: sql<string>`version + 1`,
+            version: nextVersion,
           })
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', fileId)
           .execute();
+        await carryForwardFileObjectMappingInTx(
+          tx,
+          user.tenantId,
+          row.id,
+          prevVersion,
+          nextVersion,
+          user.id
+        );
         await lockTenantSyncFeed(tx, user.tenantId);
         await tx
           .insertInto('sync_changes')
@@ -8360,7 +8385,11 @@ export function registerWebBffRoutes(
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     try {
-      const res = await listFileVersions(db, auth.session.user, c.req.param('fileId'));
+      const res = await listFileVersionsWithRetention(
+        db,
+        auth.session.user,
+        c.req.param('fileId')
+      );
       return c.json(res, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
@@ -8368,6 +8397,360 @@ export function registerWebBffRoutes(
           { error: err.message, code: err.code },
           err.status as 400 | 401 | 403 | 404 | 409 | 500
         );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/governance/retention-guarantees', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await getRetentionGuarantees(db, auth.session.user);
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/governance/version-retentions/backfill', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      fileIds?: unknown;
+      folderId?: unknown;
+    };
+    const fileIds = Array.isArray(body?.fileIds)
+      ? body.fileIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : undefined;
+    const folderId = typeof body?.folderId === 'string' && body.folderId.trim() ? body.folderId.trim() : undefined;
+    try {
+      const res = await backfillVersionRetentions(
+        db,
+        auth.session.user,
+        {
+          fileIds,
+          folderId,
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/files/:fileId/versions/:versionId/restore-preview', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await previewFileVersionRestore(db, auth.session.user, {
+        fileId: c.req.param('fileId'),
+        versionId: c.req.param('versionId'),
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/files/:fileId/versions/:versionId/restore', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      reason?: unknown;
+      expectedVersion?: unknown;
+      expectedCurrentVersionId?: unknown;
+    };
+    const reason = typeof body?.reason === 'string' ? body.reason.slice(0, 500) : undefined;
+    const expectedVersion =
+      typeof body?.expectedVersion === 'number' && Number.isSafeInteger(body.expectedVersion)
+        ? body.expectedVersion
+        : undefined;
+    const expectedCurrentVersionId =
+      typeof body?.expectedCurrentVersionId === 'string' && body.expectedCurrentVersionId.trim()
+        ? body.expectedCurrentVersionId.trim()
+        : undefined;
+    try {
+      const res = await restoreFileVersion(
+        db,
+        auth.session.user,
+        {
+          fileId: c.req.param('fileId'),
+          versionId: c.req.param('versionId'),
+          expectedVersion,
+          expectedCurrentVersionId,
+          reason,
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, syncObjectStore, auditCapacityPolicy }
+      );
+      if (!res.ok) {
+        return c.json(
+          { error: res.message, code: res.code, incidentId: res.incidentId },
+          res.status
+        );
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/files/:fileId/versions/prune', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      versionIds?: unknown;
+      keepLatest?: unknown;
+      dryRun?: unknown;
+    };
+    const versionIds = Array.isArray(body?.versionIds)
+      ? body.versionIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : undefined;
+    const keepLatest =
+      typeof body?.keepLatest === 'number' && Number.isSafeInteger(body.keepLatest)
+        ? body.keepLatest
+        : undefined;
+    try {
+      const res = await pruneOldFileVersions(
+        db,
+        auth.session.user,
+        {
+          fileId: c.req.param('fileId'),
+          versionIds,
+          keepLatest,
+          dryRun: Boolean(body?.dryRun),
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (syncObjectStore && !res.dryRun && res.prunedCount > 0) {
+        await drainStorageBlobDeletions(db, syncObjectStore, auth.session.user.tenantId, {
+          limit: Math.max(20, res.prunedCount),
+        }).catch(() => undefined);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/trash/restore-preview', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => null)) as {
+      targetType?: unknown;
+      targetId?: unknown;
+      destinationFolderId?: unknown;
+    } | null;
+    if (
+      !body ||
+      (body.targetType !== 'file' && body.targetType !== 'folder') ||
+      typeof body.targetId !== 'string' ||
+      !body.targetId.trim()
+    ) {
+      return c.json({ error: 'Invalid targetType or targetId', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const res = await previewTrashRestore(db, auth.session.user, {
+        targetType: body.targetType,
+        targetId: body.targetId.trim(),
+        destinationFolderId:
+          typeof body.destinationFolderId === 'string'
+            ? body.destinationFolderId
+            : body.destinationFolderId === null
+              ? null
+              : undefined,
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/trash/restore', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => null)) as {
+      targetType?: unknown;
+      targetId?: unknown;
+      conflictStrategy?: unknown;
+      reason?: unknown;
+    } | null;
+    if (
+      !body ||
+      (body.targetType !== 'file' && body.targetType !== 'folder') ||
+      typeof body.targetId !== 'string' ||
+      !body.targetId.trim()
+    ) {
+      return c.json({ error: 'Invalid targetType or targetId', code: 'INVALID_REQUEST' }, 400);
+    }
+    const conflictStrategy = body.conflictStrategy === 'rename' ? 'rename' : 'fail';
+    try {
+      const res = await restoreFromTrash(
+        db,
+        auth.session.user,
+        {
+          targetType: body.targetType,
+          targetId: body.targetId.trim(),
+          conflictStrategy,
+          reason: typeof body.reason === 'string' ? body.reason.slice(0, 500) : undefined,
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/trash/bulk-purge', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => null)) as {
+      operationId?: unknown;
+      fileIds?: unknown;
+      dryRun?: unknown;
+      maxItemsPerPass?: unknown;
+    } | null;
+    if (!body || typeof body.operationId !== 'string' || !body.operationId.trim()) {
+      return c.json({ error: 'operationId is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const fileIds = Array.isArray(body.fileIds)
+      ? body.fileIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      : [];
+    if (fileIds.length > 500) {
+      return c.json(
+        { error: 'fileIds cannot exceed 500 entries per request', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    try {
+      const res = await executeBulkOrFolderPurge(
+        db,
+        auth.session.user,
+        {
+          operationId: body.operationId.trim(),
+          jobKind: 'bulk_purge',
+          fileIds,
+          dryRun: Boolean(body.dryRun),
+          maxItemsPerPass:
+            typeof body.maxItemsPerPass === 'number' && Number.isSafeInteger(body.maxItemsPerPass)
+              ? body.maxItemsPerPass
+              : undefined,
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (syncObjectStore && !res.dryRun && res.purgedCount > 0) {
+        await drainStorageBlobDeletions(db, syncObjectStore, auth.session.user.tenantId, {
+          limit: Math.max(20, res.purgedCount),
+        }).catch(() => undefined);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/trash/purge-jobs/:jobId', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    try {
+      const res = await getPurgeJob(db, auth.session.user, c.req.param('jobId'));
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.delete('/api/folders/:folderId/purge', async (c) => {
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      operationId?: unknown;
+      dryRun?: unknown;
+      maxItemsPerPass?: unknown;
+    };
+    const operationId =
+      typeof body?.operationId === 'string' && body.operationId.trim()
+        ? body.operationId.trim()
+        : c.req.query('operationId')?.trim() || `folder-purge-${crypto.randomUUID()}`;
+    const dryRun = body?.dryRun === true || c.req.query('dryRun') === 'true';
+    const rawQueryMax = c.req.query('maxItemsPerPass');
+    const parsedQueryMax =
+      rawQueryMax && /^[0-9]+$/.test(rawQueryMax) ? Number.parseInt(rawQueryMax, 10) : undefined;
+    try {
+      const res = await executeBulkOrFolderPurge(
+        db,
+        auth.session.user,
+        {
+          operationId,
+          jobKind: 'folder_purge',
+          targetFolderId: c.req.param('folderId'),
+          dryRun,
+          maxItemsPerPass:
+            typeof body?.maxItemsPerPass === 'number' && Number.isSafeInteger(body.maxItemsPerPass)
+              ? body.maxItemsPerPass
+              : parsedQueryMax,
+          actorIp: auth.session.ipAddress,
+          correlationId: c.get('correlationId'),
+        },
+        { boss, auditCapacityPolicy }
+      );
+      if (syncObjectStore && !res.dryRun && res.purgedCount > 0) {
+        await drainStorageBlobDeletions(db, syncObjectStore, auth.session.user.tenantId, {
+          limit: Math.max(20, res.purgedCount),
+        }).catch(() => undefined);
+      }
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
       }
       throw err;
     }

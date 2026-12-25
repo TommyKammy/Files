@@ -43,6 +43,7 @@ import {
   type UploadClassificationDecision,
   type UploadClassificationStatus,
 } from '../domain/folder-ai-policy.js';
+import { snapshotVersionRetentionInTx } from './version-retention-repository.js';
 import {
   enqueueAiClassificationJobInTx,
   resolveEffectiveFolderAiPolicyInTx,
@@ -2145,8 +2146,20 @@ export async function commitSyncUpload(
         blob_sha256: cas.blobSha256,
         size_bytes: String(totalSize),
         created_by: user.id,
+        created_at: now,
       })
       .execute();
+
+    // Anchor immutable UTC retention snapshot for this newly finalized version (Issue #4).
+    await snapshotVersionRetentionInTx(tx, {
+      tenantId: user.tenantId,
+      fileId,
+      versionId,
+      fileVersion: nextVersion,
+      folderId: session.folder_id,
+      classification,
+      anchoredAt: now,
+    });
 
     await lockTenantSyncFeed(tx, user.tenantId);
 

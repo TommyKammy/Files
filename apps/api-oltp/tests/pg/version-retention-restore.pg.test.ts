@@ -1,0 +1,1176 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Pool } from 'pg';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createOltpApp } from '../../src/app.js';
+import {
+  createOltpDb,
+  withTenantTransaction,
+  type OltpDbHandle,
+} from '../../src/db/connection.js';
+import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
+import { createApiToken } from '../../src/repositories/api-token-repository.js';
+import { purgeTrashedFileInTx } from '../../src/repositories/cas-repository.js';
+import { createFolder } from '../../src/repositories/folder-repository.js';
+import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
+import {
+  executeBulkOrFolderPurge,
+  pruneOldFileVersions,
+  restoreFileVersion,
+  runScheduledTrashPurgeCycle,
+} from '../../src/repositories/version-retention-repository.js';
+
+const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
+const APP_ROLE = 'files_app_ver_ret';
+const APP_PASSWORD = `app_${crypto.randomBytes(12).toString('hex')}`;
+
+function buildRoleUrl(adminUrl: string, roleName: string, password: string): string {
+  const url = new URL(adminUrl);
+  url.username = roleName;
+  url.password = password;
+  return url.toString();
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+const describePg = ADMIN_URL ? describe : describe.skip;
+
+describePg('Issue #4: per-version retention snapshots, verified restore, and unified purge control (PG + FORCE RLS)', () => {
+  let adminPool: Pool;
+  let dbHandle: OltpDbHandle;
+  let tempDir: string;
+  let syncObjectStore: ReturnType<typeof createFsSyncObjectStore>;
+
+  const tenantA = `tenant-vr-a-${crypto.randomUUID().slice(0, 8)}`;
+  const tenantB = `tenant-vr-b-${crypto.randomUUID().slice(0, 8)}`;
+  const adminA = 'u-vr-admin-a';
+  const memberA = 'u-vr-member-a';
+  const viewerA = 'u-vr-viewer-a';
+  const adminB = 'u-vr-admin-b';
+
+  let readOnlyToken = '';
+  let folderProtectedId = '';
+  let folderMixedParentId = '';
+  let folderMixedChildId = '';
+  let folderDestId = '';
+  let app: ReturnType<typeof createOltpApp>;
+
+  async function uploadViaSync(
+    userId: string,
+    folderId: string,
+    name: string,
+    bytes: Buffer,
+    expected?: { fileId: string; version: string }
+  ): Promise<{ fileId: string; version: string; versionId: string }> {
+    const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': userId,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        folderId,
+        relativePath: name,
+        expectedSha256: sha256Hex(bytes),
+        ...(expected ? { expectedFileId: expected.fileId, expectedVersion: expected.version } : {}),
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(initRes.status).toBe(201);
+    const { sessionId } = (await initRes.json()) as { sessionId: string };
+
+    const putRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+      method: 'PUT',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': userId,
+        'x-chunk-sha256': sha256Hex(bytes),
+        'content-type': 'application/octet-stream',
+      },
+      body: new Uint8Array(bytes),
+    });
+    expect(putRes.status).toBe(200);
+
+    const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': userId,
+      },
+    });
+    expect(commitRes.status).toBe(200);
+    const json = (await commitRes.json()) as {
+      fileId: string;
+      version: string;
+      versionId?: string;
+    };
+    const versionId =
+      json.versionId ??
+      (
+        await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+          tx
+            .selectFrom('file_objects')
+            .select('version_id')
+            .where('tenant_id', '=', tenantA)
+            .where('file_id', '=', json.fileId)
+            .where('file_version', '=', json.version)
+            .executeTakeFirstOrThrow()
+        )
+      ).version_id;
+    return { fileId: json.fileId, version: json.version, versionId };
+  }
+
+  beforeAll(async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-oltp-vr-'));
+    syncObjectStore = createFsSyncObjectStore(path.join(tempDir, 'sync'));
+
+    adminPool = new Pool({ connectionString: ADMIN_URL, max: 4 });
+    await runOltpMigrations(adminPool, { installPgBoss: true });
+    await provisionAppRuntimeRole(adminPool, {
+      roleName: APP_ROLE,
+      password: APP_PASSWORD,
+    });
+    dbHandle = createOltpDb(buildRoleUrl(ADMIN_URL!, APP_ROLE, APP_PASSWORD), { max: 8 });
+
+    app = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      allowTestHeaderAuth: true,
+    });
+
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantA, name: 'Tenant VR A', slug: `vr-a-${tenantA.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantA, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values([
+          { id: adminA, tenant_id: tenantA, email: 'admin@vr.test', display_name: 'Admin A', role: 'sys_admin' },
+          { id: memberA, tenant_id: tenantA, email: 'member@vr.test', display_name: 'Member A', role: 'member' },
+          { id: viewerA, tenant_id: tenantA, email: 'viewer@vr.test', display_name: 'Viewer A', role: 'member' },
+        ])
+        .execute();
+
+      folderProtectedId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'RetainedContracts',
+          classification: 'internal',
+        })
+      ).folderId;
+      folderMixedParentId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'MixedParent',
+          classification: 'unset',
+        })
+      ).folderId;
+      folderMixedChildId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: folderMixedParentId,
+          name: 'MixedChild',
+          classification: 'unset',
+        })
+      ).folderId;
+      folderDestId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'UnprotectedDest',
+          classification: 'public',
+        })
+      ).folderId;
+
+      for (const fid of [folderProtectedId, folderMixedParentId, folderMixedChildId, folderDestId]) {
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantA,
+              target_type: 'folder',
+              target_id: fid,
+              grantee_type: 'user',
+              grantee_id: memberA,
+              role: 'editor',
+              granted_by: adminA,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantA,
+              target_type: 'folder',
+              target_id: fid,
+              grantee_type: 'user',
+              grantee_id: viewerA,
+              role: 'viewer',
+              granted_by: adminA,
+            },
+          ])
+          .execute();
+      }
+    });
+
+    await withTenantTransaction(dbHandle.db, tenantB, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantB, name: 'Tenant VR B', slug: `vr-b-${tenantB.slice(-6)}` })
+        .execute();
+      await tx
+        .insertInto('users')
+        .values({ id: adminB, tenant_id: tenantB, email: 'admin@vrb.test', display_name: 'Admin B', role: 'sys_admin' })
+        .execute();
+    });
+
+    const tok = await createApiToken(
+      dbHandle.db,
+      {
+        id: memberA,
+        tenantId: tenantA,
+        email: 'member@vr.test',
+        role: 'member',
+        userType: 'member',
+        status: 'active',
+      },
+      {
+        name: 'ro-versions',
+        scopes: ['files:versions:read'],
+        folderIds: [folderProtectedId],
+        includeSubfolders: true,
+        expiresInDays: 30,
+      },
+      {}
+    );
+    readOnlyToken = tok.token;
+  });
+
+  afterAll(async () => {
+    await dbHandle?.close().catch(() => undefined);
+    await adminPool?.end();
+    if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('AC-1: restores an older version via verified CoW while preserving source & previous current references', async () => {
+    const v1Bytes = Buffer.from('contract-draft-version-1');
+    const v2Bytes = Buffer.from('contract-draft-version-2-revised');
+
+    const v1 = await uploadViaSync(memberA, folderDestId, 'restore-test.txt', v1Bytes);
+    const v2 = await uploadViaSync(memberA, folderDestId, 'restore-test.txt', v2Bytes, {
+      fileId: v1.fileId,
+      version: v1.version,
+    });
+    expect(v2.versionId).not.toBe(v1.versionId);
+
+    // Viewer cannot preview/execute restore; guarantee scope is exposed via /versions
+    const viewerPreview = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore-preview`,
+      { headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': viewerA } }
+    );
+    expect(viewerPreview.status).toBe(403);
+
+    const previewRes = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore-preview`,
+      { headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': memberA } }
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      sourceVersionId: string;
+      currentVersionId: string;
+      nextVersionNum: number;
+      guaranteeScope: { storageLifecycleDependency: string };
+    };
+    expect(previewJson.sourceVersionId).toBe(v1.versionId);
+    expect(previewJson.currentVersionId).toBe(v2.versionId);
+    expect(previewJson.nextVersionNum).toBe(3);
+    expect(previewJson.guaranteeScope.storageLifecycleDependency).toBe('unknown_no_guarantee');
+
+    const restoreRes = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': memberA,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ reason: 'rollback to approved v1' }),
+      }
+    );
+    expect(restoreRes.status).toBe(200);
+    const restored = (await restoreRes.json()) as {
+      ok: true;
+      sourceVersionId: string;
+      previousCurrentVersionId: string;
+      restoredVersionId: string;
+      restoredVersionNum: number;
+      sha256Verified: true;
+      contentSha256: string;
+    };
+    expect(restored.sourceVersionId).toBe(v1.versionId);
+    expect(restored.previousCurrentVersionId).toBe(v2.versionId);
+    expect(restored.restoredVersionNum).toBe(3);
+    expect(restored.sha256Verified).toBe(true);
+    expect(restored.contentSha256).toBe(sha256Hex(v1Bytes));
+
+    // All 3 versions remain traceable via GET /versions
+    const listRes = await app.request(`/v1/oltp/files/${v1.fileId}/versions`, {
+      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': memberA },
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      currentVersionId: string;
+      versions: Array<{
+        versionId: string;
+        restoredFromVersionId: string | null;
+        isCurrent: boolean;
+      }>;
+    };
+    expect(listJson.currentVersionId).toBe(restored.restoredVersionId);
+    expect(listJson.versions.map((v) => v.versionId)).toEqual([
+      restored.restoredVersionId,
+      v2.versionId,
+      v1.versionId,
+    ]);
+    expect(listJson.versions[0]?.restoredFromVersionId).toBe(v1.versionId);
+
+    const audits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', v1.fileId)
+        .where('action', '=', 'file.version_restored')
+        .execute()
+    );
+    expect(audits).toHaveLength(1);
+    const meta = audits[0]!.metadata_json as Record<string, unknown>;
+    expect(meta.sourceVersionId).toBe(v1.versionId);
+    expect(meta.previousCurrentVersionId).toBe(v2.versionId);
+    expect(meta.sha256Verified).toBe(true);
+  });
+
+  it('AC-2 & AC-3: enforces fixed-clock boundaries, DB non-shortening trigger, disabled policy respect, and non-widening trash restore', async () => {
+    // Create a 10-day retention policy on folderProtectedId
+    const policyRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Contracts 10d',
+        targetType: 'folder',
+        targetValue: folderProtectedId,
+        retentionDays: 10,
+        enabled: true,
+      }),
+    });
+    expect(policyRes.status).toBe(201);
+    const { retentionPolicy: policy } = (await policyRes.json()) as {
+      retentionPolicy: { id: string };
+    };
+
+    // Upload v1 (snapshotted at 10 days), then v2
+    const v1 = await uploadViaSync(memberA, folderProtectedId, 'retained.txt', Buffer.from('v1-retained'));
+    const v2 = await uploadViaSync(memberA, folderProtectedId, 'retained.txt', Buffer.from('v2-retained'), {
+      fileId: v1.fileId,
+      version: v1.version,
+    });
+
+    // API token with files:versions:read can inspect retention metadata but cannot restore/prune/purge
+    const tokVersions = await app.request(`/v1/oltp/files/${v1.fileId}/versions`, {
+      headers: { authorization: `Bearer ${readOnlyToken}` },
+    });
+    expect(tokVersions.status).toBe(200);
+    const tokJson = (await tokVersions.json()) as {
+      versions: Array<{
+        versionId: string;
+        restorable: boolean;
+        retention: { retainUntil: string | null; status: string; objectKey?: unknown };
+      }>;
+    };
+    const v1Snap = tokJson.versions.find((v) => v.versionId === v1.versionId)!;
+    expect(v1Snap.retention.retainUntil).toBeTruthy();
+    expect(v1Snap.retention.status).toBe('protected');
+    expect(v1Snap.retention.objectKey).toBeUndefined();
+    expect(v1Snap.restorable).toBe(false);
+
+    const tokRestore = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      { method: 'POST', headers: { authorization: `Bearer ${readOnlyToken}` } }
+    );
+    expect(tokRestore.status).toBe(403);
+
+    const retainUntilDate = new Date(v1Snap.retention.retainUntil!);
+
+    // DB trigger rejects shortening retain_until or modifying anchored_at
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .updateTable('file_version_retentions')
+          .set({ retain_until: new Date(retainUntilDate.getTime() - 1000) })
+          .where('tenant_id', '=', tenantA)
+          .where('file_id', '=', v1.fileId)
+          .where('version_id', '=', v1.versionId)
+          .execute()
+      )
+    ).rejects.toThrow(/cannot be shortened/i);
+
+    // Disable & shorten retention policy (simulating feature stop / policy relaxation)
+    const relaxRes = await app.request(`/v1/oltp/governance/retention-policies/${policy.id}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ retentionDays: 1, enabled: false }),
+    });
+    expect(relaxRes.status).toBe(200);
+
+    // Move file into trash
+    const trashAt = new Date(retainUntilDate.getTime() - 31 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ deleted_at: trashAt })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', v1.fileId)
+        .execute()
+    );
+
+    const adminUser = {
+      id: adminA,
+      tenantId: tenantA,
+      email: 'admin@vr.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    // Fixed clock: -1ms before retain_until -> PROTECTED on manual purge, version prune, and scheduled purge!
+    const beforeMs = new Date(retainUntilDate.getTime() - 1);
+    const manualBlocked = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      purgeTrashedFileInTx(tx, adminUser, { fileId: v1.fileId, now: beforeMs })
+    );
+    expect(manualBlocked.purged).toBe(false);
+
+    const pruneBlocked = await pruneOldFileVersions(
+      dbHandle.db,
+      adminUser,
+      { fileId: v1.fileId, versionIds: [v1.versionId] },
+      { now: beforeMs }
+    );
+    expect(pruneBlocked.prunedCount).toBe(0);
+    expect(pruneBlocked.skippedCount).toBe(1);
+
+    const schedBlocked = await runScheduledTrashPurgeCycle(dbHandle.db, adminUser, {
+      now: beforeMs,
+    });
+    expect(schedBlocked.purgedCount).toBe(0);
+    expect(schedBlocked.skippedCount).toBeGreaterThanOrEqual(1);
+
+    // Trash restore preview & restore dynamically detect newer folder permissions relative to back-dated trashAt
+    const trashPreview = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: v1.fileId }),
+    });
+    expect(trashPreview.status).toBe(200);
+    const trashPreviewJson = (await trashPreview.json()) as { expandsSharingScope: boolean };
+    expect(trashPreviewJson.expandsSharingScope).toBe(true);
+
+    const trashRestore = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: v1.fileId }),
+    });
+    expect(trashRestore.status).toBe(200);
+    expect(((await trashRestore.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(
+      true
+    );
+
+    // Fixed clock: exact retain_until -> v1 becomes eligible for version prune (v2 current stays)
+    const v2Snap = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('file_version_retentions')
+        .select('retain_until')
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', v1.fileId)
+        .where('version_id', '=', v2.versionId)
+        .executeTakeFirstOrThrow()
+    );
+    const pruneAtExact = await pruneOldFileVersions(
+      dbHandle.db,
+      adminUser,
+      { fileId: v1.fileId, versionIds: [v1.versionId] },
+      { now: new Date(retainUntilDate.getTime()) }
+    );
+    expect(pruneAtExact.prunedCount).toBe(1);
+    expect(pruneAtExact.prunedVersionIds).toEqual([v1.versionId]);
+
+    // Fixed clock: +1ms after v2 retain_until -> manual purge succeeds once trashed
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ deleted_at: trashAt })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', v1.fileId)
+        .execute()
+    );
+    const manualAfter = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      purgeTrashedFileInTx(tx, adminUser, {
+        fileId: v1.fileId,
+        now: new Date(v2Snap.retain_until.getTime() + 1),
+      })
+    );
+    expect(manualAfter.purged).toBe(true);
+  });
+
+  it('AC-4: fails closed with incidentId and zero substitution on missing object or SHA-256 mismatch', async () => {
+    const v1 = await uploadViaSync(memberA, folderDestId, 'corrupt.txt', Buffer.from('good-v1'));
+    await uploadViaSync(memberA, folderDestId, 'corrupt.txt', Buffer.from('good-v2'), {
+      fileId: v1.fileId,
+      version: v1.version,
+    });
+
+    const v1Obj = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select('object_key')
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', v1.fileId)
+        .where('version_id', '=', v1.versionId)
+        .executeTakeFirstOrThrow()
+    );
+
+    const adminUser = {
+      id: adminA,
+      tenantId: tenantA,
+      email: 'admin@vr.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    // Corrupt bytes in place -> 422 VERSION_HASH_MISMATCH + incidentId
+    await syncObjectStore.putObject(v1Obj.object_key, Buffer.from('tamper!'));
+    const mismatchRes = await restoreFileVersion(
+      dbHandle.db,
+      adminUser,
+      { fileId: v1.fileId, versionId: v1.versionId },
+      { syncObjectStore }
+    );
+    expect(mismatchRes.ok).toBe(false);
+    if (!mismatchRes.ok) {
+      expect(mismatchRes.status).toBe(422);
+      expect(mismatchRes.code).toBe('VERSION_HASH_MISMATCH');
+      expect(mismatchRes.incidentId).toMatch(/^inc-/);
+    }
+
+    // Delete object -> 409 VERSION_OBJECT_MISSING + incidentId
+    await syncObjectStore.deleteObject(v1Obj.object_key);
+    const missingRes = await restoreFileVersion(
+      dbHandle.db,
+      adminUser,
+      { fileId: v1.fileId, versionId: v1.versionId },
+      { syncObjectStore }
+    );
+    expect(missingRes.ok).toBe(false);
+    if (!missingRes.ok) {
+      expect(missingRes.status).toBe(409);
+      expect(missingRes.code).toBe('VERSION_OBJECT_MISSING');
+      expect(missingRes.incidentId).toMatch(/^inc-/);
+    }
+
+    // Current version remained v2 (no silent substitution)
+    const fileAfter = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('files')
+        .select('version')
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', v1.fileId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(String(fileAfter.version)).toBe('2');
+  });
+
+  it('AC-5: supports dryRun, resumable idempotent bulk/folder purge with zero duplicate counting, and FORCE RLS isolation', async () => {
+    const f1 = await uploadViaSync(memberA, folderMixedChildId, 'bulk-1.txt', Buffer.from('b1'));
+    const f2 = await uploadViaSync(memberA, folderMixedChildId, 'bulk-2.txt', Buffer.from('b2'));
+
+    // Explicitly protect f2 via folder retention policy + backfill
+    const polRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Mixed Child 5d',
+        targetType: 'folder',
+        targetValue: folderMixedChildId,
+        retentionDays: 5,
+        enabled: true,
+      }),
+    });
+    expect(polRes.status).toBe(201);
+    const { retentionPolicy: mixedPol } = (await polRes.json()) as {
+      retentionPolicy: { id: string };
+    };
+    const backfillRes = await app.request('/v1/oltp/governance/version-retentions/backfill', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ fileIds: [f2.fileId] }),
+    });
+    expect(backfillRes.status).toBe(200);
+    expect(((await backfillRes.json()) as { snapshottedCount: number }).snapshottedCount).toBe(1);
+
+    // Disable the dynamic policy so only f2 remains protected via its immutable snapshot (true mixed folder)
+    const disableMixedRes = await app.request(
+      `/v1/oltp/governance/retention-policies/${mixedPol.id}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': adminA,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ enabled: false }),
+      }
+    );
+    expect(disableMixedRes.status).toBe(200);
+
+    // Trash files & folder
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .updateTable('files')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', 'in', [f1.fileId, f2.fileId])
+        .execute();
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', 'in', [folderMixedParentId, folderMixedChildId])
+        .execute();
+    });
+
+    const adminUser = {
+      id: adminA,
+      tenantId: tenantA,
+      email: 'admin@vr.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    // Dry-run reports 1 eligible + 1 skipped without deleting either
+    const dryRes = await executeBulkOrFolderPurge(dbHandle.db, adminUser, {
+      operationId: 'bulk-dry-1',
+      jobKind: 'folder_purge',
+      targetFolderId: folderMixedParentId,
+      dryRun: true,
+    });
+    expect(dryRes.totalCount).toBe(2);
+    expect(dryRes.purgedCount).toBe(1);
+    expect(dryRes.skippedCount).toBe(1);
+    expect(dryRes.resultSummary.folderDeleted).toBe(false);
+
+    // Pass 1 processes only 1 item (partial)
+    const pass1 = await executeBulkOrFolderPurge(dbHandle.db, adminUser, {
+      operationId: 'bulk-resume-1',
+      jobKind: 'folder_purge',
+      targetFolderId: folderMixedParentId,
+      maxItemsPerPass: 1,
+    });
+    expect(pass1.status).toBe('partial');
+    expect(pass1.processedItemIds).toHaveLength(1);
+
+    // Pass 2 resumes cleanly; total counts never double-count item 1; folder stays because f2 is protected
+    const pass2 = await executeBulkOrFolderPurge(dbHandle.db, adminUser, {
+      operationId: 'bulk-resume-1',
+      jobKind: 'folder_purge',
+      targetFolderId: folderMixedParentId,
+      maxItemsPerPass: 1,
+    });
+    expect(pass2.status).toBe('completed');
+    expect(pass2.processedItemIds).toHaveLength(2);
+    expect(pass2.purgedCount + pass2.skippedCount + pass2.rejectedCount).toBe(2);
+    expect(pass2.resultSummary.folderDeleted).toBe(false);
+
+    // Idempotent replay of completed job returns identical counts
+    const replay = await executeBulkOrFolderPurge(dbHandle.db, adminUser, {
+      operationId: 'bulk-resume-1',
+      jobKind: 'folder_purge',
+      targetFolderId: folderMixedParentId,
+    });
+    expect(replay.id).toBe(pass2.id);
+    expect(replay.purgedCount).toBe(pass2.purgedCount);
+    expect(replay.skippedCount).toBe(pass2.skippedCount);
+
+    // FORCE RLS: tenant B sees zero snapshots/purge jobs from tenant A
+    const tenantBSnaps = await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
+      tx.selectFrom('file_version_retentions').select('file_id').execute()
+    );
+    const tenantBJobs = await withTenantTransaction(dbHandle.db, tenantB, (tx) =>
+      tx.selectFrom('purge_jobs').select('id').execute()
+    );
+    expect(tenantBSnaps).toEqual([]);
+    expect(tenantBJobs).toEqual([]);
+  });
+
+  it('Plan A Review Regressions (C-1..C-5, H-1..H-10, M-1..M-6): authz, dryRun non-persistence, IDOR, TOCTOU, trigger delete/PK guard, guest isolation, quarantine, folder restore, scheduled parent-trash purge', async () => {
+    const guestId = 'u-vr-guest-a';
+    const outsiderId = 'u-vr-outsider-a';
+    let secretFolderId = '';
+    let emptyTrashFolderId = '';
+    let confFolderId = '';
+    let trashAncParentId = '';
+    let trashAncChildId = '';
+    let trashAncFileId = '';
+
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values([
+          { id: guestId, tenant_id: tenantA, email: 'guest@vr.test', display_name: 'Guest A', role: 'member', user_type: 'guest' },
+          { id: outsiderId, tenant_id: tenantA, email: 'outsider@vr.test', display_name: 'Outsider A', role: 'member', user_type: 'member' },
+        ])
+        .execute();
+
+      secretFolderId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'SecretAdminOnly',
+          classification: 'confidential',
+        })
+      ).folderId;
+      emptyTrashFolderId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'EmptyTrashedFolder',
+          classification: 'unset',
+        })
+      ).folderId;
+      confFolderId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'ConfGuestCheck',
+          classification: 'confidential',
+        })
+      ).folderId;
+      trashAncParentId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: null,
+          name: 'SchedTrashParent',
+          classification: 'unset',
+        })
+      ).folderId;
+      trashAncChildId = (
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@vr.test',
+          parentId: trashAncParentId,
+          name: 'SchedTrashChild',
+          classification: 'unset',
+        })
+      ).folderId;
+
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: confFolderId,
+            grantee_type: 'user',
+            grantee_id: guestId,
+            role: 'viewer',
+            granted_by: adminA,
+          },
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: emptyTrashFolderId,
+            grantee_type: 'user',
+            grantee_id: viewerA,
+            role: 'viewer',
+            granted_by: adminA,
+          },
+        ])
+        .execute();
+    });
+
+    const secretFile = await uploadViaSync(adminA, secretFolderId, 'secret.txt', Buffer.from('top-secret'));
+    const confFile = await uploadViaSync(adminA, confFolderId, 'conf.txt', Buffer.from('conf-body'));
+    const ancestorFile = await uploadViaSync(adminA, trashAncChildId, 'nested-trash.txt', Buffer.from('nested'));
+    trashAncFileId = ancestorFile.fileId;
+
+    // Trash emptyTrashFolderId
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', emptyTrashFolderId)
+        .execute()
+    );
+
+    // C-1: unauthorized outsider gets 404 on folder purge & cannot destroy empty trashed folder
+    const outsiderFolderPurge = await app.request(`/v1/oltp/folders/${emptyTrashFolderId}/purge`, {
+      method: 'DELETE',
+      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': outsiderId },
+    });
+    expect(outsiderFolderPurge.status).toBe(404);
+
+    // C-1: dryRun bulk-purge does NOT leak active secret file existence/protection to outsider
+    const outsiderDryBulk = await app.request('/v1/oltp/trash/bulk-purge', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': outsiderId,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        operationId: 'outsider-probe-1',
+        fileIds: [secretFile.fileId],
+        dryRun: true,
+      }),
+    });
+    expect(outsiderDryBulk.status).toBe(200);
+    const outsiderDryJson = (await outsiderDryBulk.json()) as {
+      purgedCount: number;
+      resultSummary: { skippedReasons: Array<{ id: string; code: string }> };
+    };
+    expect(outsiderDryJson.purgedCount).toBe(0);
+    expect(outsiderDryJson.resultSummary.skippedReasons[0]?.code).toBe('FILE_NOT_FOUND');
+
+    // C-5: dryRun folder purge does NOT persist or block subsequent real delete, and real delete emits audit + cleans permissions
+    const dryFolder = await app.request(
+      `/v1/oltp/folders/${emptyTrashFolderId}/purge?dryRun=true&operationId=fp-reusable`,
+      {
+        method: 'DELETE',
+        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
+      }
+    );
+    expect(dryFolder.status).toBe(200);
+    expect(((await dryFolder.json()) as { resultSummary: { folderDeleted: boolean } }).resultSummary.folderDeleted).toBe(true);
+
+    const realFolder = await app.request(
+      `/v1/oltp/folders/${emptyTrashFolderId}/purge?operationId=fp-reusable`,
+      {
+        method: 'DELETE',
+        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
+      }
+    );
+    expect(realFolder.status).toBe(200);
+    const realFolderJson = (await realFolder.json()) as {
+      resultSummary: { folderDeleted: boolean };
+    };
+    expect(realFolderJson.resultSummary.folderDeleted).toBe(true);
+
+    // H-10: orphaned permissions cleaned and folder.purged audit recorded
+    const orphanPerms = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('permissions')
+        .select('id')
+        .where('tenant_id', '=', tenantA)
+        .where('target_type', '=', 'folder')
+        .where('target_id', '=', emptyTrashFolderId)
+        .execute()
+    );
+    expect(orphanPerms).toEqual([]);
+
+    const folderAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select('action')
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', emptyTrashFolderId)
+        .where('action', '=', 'folder.purged')
+        .execute()
+    );
+    expect(folderAudit).toHaveLength(1);
+
+    // C-1 / C-5: outsider cannot hijack admin operationId or replay with mismatched params
+    const hijackRes = await app.request('/v1/oltp/trash/bulk-purge', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': outsiderId,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        operationId: 'fp-reusable',
+        fileIds: [],
+      }),
+    });
+    expect(hijackRes.status).toBe(409);
+
+    const mismatchRes = await app.request('/v1/oltp/trash/bulk-purge', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        operationId: 'fp-reusable',
+        fileIds: [secretFile.fileId],
+      }),
+    });
+    expect(mismatchRes.status).toBe(409);
+
+    // C-2: cross-folder destinationFolderId in trash restore preview rejected (400)
+    const ownFile = await uploadViaSync(memberA, folderDestId, 'own-trash.txt', Buffer.from('own'));
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', ownFile.fileId)
+        .execute()
+    );
+    const idorPreview = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetType: 'file',
+        targetId: ownFile.fileId,
+        destinationFolderId: secretFolderId,
+      }),
+    });
+    expect(idorPreview.status).toBe(400);
+
+    // Same-folder preview on freshly trashed file reports expandsSharingScope: false
+    const ownValidPreview = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        targetType: 'file',
+        targetId: ownFile.fileId,
+      }),
+    });
+    expect(ownValidPreview.status).toBe(200);
+    expect(
+      ((await ownValidPreview.json()) as { expandsSharingScope: boolean }).expandsSharingScope
+    ).toBe(false);
+
+    // H-6: guest denied confidential /versions and /governance/retention-guarantees
+    const guestVersions = await app.request(`/v1/oltp/files/${confFile.fileId}/versions`, {
+      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': guestId },
+    });
+    expect(guestVersions.status).toBe(403);
+    const guestGuarantees = await app.request('/v1/oltp/governance/retention-guarantees', {
+      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': guestId },
+    });
+    expect(guestGuarantees.status).toBe(403);
+
+    // H-5: outsider gets 404 (not 403) on pruneOldFileVersions & trash/restore
+    const outsiderPrune = await app.request(`/v1/oltp/files/${secretFile.fileId}/versions/prune`, {
+      method: 'POST',
+      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': outsiderId },
+    });
+    expect(outsiderPrune.status).toBe(404);
+    const outsiderRestore = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': outsiderId,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: ownFile.fileId }),
+    });
+    expect(outsiderRestore.status).toBe(404);
+
+    // H-3: quarantined file blocks non-admin version restore
+    const qFile = await uploadViaSync(memberA, folderDestId, 'q.txt', Buffer.from('q-v1'));
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('file_tags')
+        .values({ tenant_id: tenantA, file_id: qFile.fileId, tag: 'quarantined', applied_by: adminA, operation_id: null })
+        .execute()
+    );
+    const qRestore = await app.request(
+      `/v1/oltp/files/${qFile.fileId}/versions/${qFile.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': memberA },
+      }
+    );
+    expect(qRestore.status).toBe(403);
+
+    // M-1 & M-2: 0-byte restore succeeds, expectedVersion conflict returns 409, trailing bytes return 422
+    const emptyFile = await uploadViaSync(memberA, folderDestId, 'zero.txt', Buffer.alloc(0));
+    const zeroRestore = await app.request(
+      `/v1/oltp/files/${emptyFile.fileId}/versions/${emptyFile.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': memberA,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1 }),
+      }
+    );
+    expect(zeroRestore.status).toBe(200);
+
+    const staleRestore = await app.request(
+      `/v1/oltp/files/${emptyFile.fileId}/versions/${emptyFile.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': memberA,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1 }),
+      }
+    );
+    expect(staleRestore.status).toBe(409);
+
+    const extFile = await uploadViaSync(memberA, folderDestId, 'ext.txt', Buffer.from('abc'));
+    const extObj = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select('object_key')
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', extFile.fileId)
+        .where('version_id', '=', extFile.versionId)
+        .executeTakeFirstOrThrow()
+    );
+    await syncObjectStore.putObject(extObj.object_key, Buffer.from('abc-extra'));
+    const extRestore = await app.request(
+      `/v1/oltp/files/${extFile.fileId}/versions/${extFile.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': memberA },
+      }
+    );
+    expect(extRestore.status).toBe(422);
+
+    // H-1: DB trigger blocks direct DELETE and identity-column UPDATE on file_version_retentions
+    const snapPolRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': adminA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'TriggerTest 7d',
+        targetType: 'folder',
+        targetValue: secretFolderId,
+        retentionDays: 7,
+        enabled: true,
+      }),
+    });
+    expect(snapPolRes.status).toBe(201);
+    const snapFile = await uploadViaSync(adminA, secretFolderId, 'snap.txt', Buffer.from('snap'));
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .deleteFrom('file_version_retentions')
+          .where('tenant_id', '=', tenantA)
+          .where('file_id', '=', snapFile.fileId)
+          .where('version_id', '=', snapFile.versionId)
+          .execute()
+      )
+    ).rejects.toThrow(/cannot be directly deleted/i);
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .updateTable('file_version_retentions')
+          .set({ version_id: 'fake-ver' })
+          .where('tenant_id', '=', tenantA)
+          .where('file_id', '=', snapFile.fileId)
+          .where('version_id', '=', snapFile.versionId)
+          .execute()
+      )
+    ).rejects.toThrow(/immutable/i);
+
+    // H-9: runScheduledTrashPurgeCycle picks up file inside trashed parent folder (files.deleted_at IS NULL)
+    const oldTrashAt = new Date(Date.now() - 35 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('folders')
+        .set({ deleted_at: oldTrashAt })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', trashAncParentId)
+        .execute()
+    );
+    const schedRes = await app.request('/v1/oltp/governance/trash-purge/run', {
+      method: 'POST',
+      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
+    });
+    expect(schedRes.status).toBe(200);
+    const remainingNested = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('files')
+        .select('id')
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', trashAncFileId)
+        .executeTakeFirst()
+    );
+    expect(remainingNested).toBeUndefined();
+  });
+});

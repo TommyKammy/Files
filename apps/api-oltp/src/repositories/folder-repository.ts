@@ -18,6 +18,7 @@ import {
   checkDetachedFolderProtectionsInTx,
   checkDetachedSubtreeClassificationRetentionInTx,
 } from './legal-hold-repository.js';
+import { carryForwardOrSnapshotVersionRetentionInTx } from './version-retention-repository.js';
 
 export const MAX_FOLDER_DEPTH = 20;
 
@@ -762,12 +763,20 @@ export async function moveFolderSubtree(
     for (const rf of raisedFiles.rows) {
       const prevObj = await tx
         .selectFrom('file_objects')
-        .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes', 'mime_type'])
+        .select([
+          'version_id',
+          'object_key',
+          'content_sha256',
+          'blob_sha256',
+          'size_bytes',
+          'mime_type',
+        ])
         .where('tenant_id', '=', input.tenantId)
         .where('file_id', '=', rf.id)
         .where('file_version', '=', rf.prev_version)
         .executeTakeFirst();
       if (prevObj) {
+        const objNow = new Date();
         const nextVersionId = crypto.randomUUID();
         const inserted = await tx
           .insertInto('file_objects')
@@ -782,6 +791,7 @@ export async function moveFolderSubtree(
             blob_sha256: prevObj.blob_sha256,
             size_bytes: prevObj.size_bytes,
             created_by: input.actorId,
+            created_at: objNow,
           })
           .onConflict((oc) =>
             oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing()
@@ -807,6 +817,24 @@ export async function moveFolderSubtree(
             .where('id', '=', rf.id)
             .where('version', '=', rf.next_version)
             .execute();
+          const fileMeta = await tx
+            .selectFrom('files')
+            .select(['folder_id', 'classification'])
+            .where('tenant_id', '=', input.tenantId)
+            .where('id', '=', rf.id)
+            .executeTakeFirst();
+          if (fileMeta) {
+            await carryForwardOrSnapshotVersionRetentionInTx(tx, {
+              tenantId: input.tenantId,
+              fileId: rf.id,
+              sourceVersionId: prevObj.version_id,
+              targetVersionId: resolvedVersionId,
+              targetFileVersion: rf.next_version,
+              folderId: fileMeta.folder_id,
+              classification: fileMeta.classification,
+              anchoredAt: objNow,
+            });
+          }
         }
       }
     }

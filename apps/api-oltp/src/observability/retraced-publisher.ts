@@ -222,11 +222,19 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'stats_reconciled':
     case 'completed':
     case 'failed':
+    case 'backfill':
+    case 'backfilled':
+    case 'restore':
+    case 'restored':
+    case 'version_restored':
+    case 'version_restore_failed':
+    case 'prune_blocked':
       return 'u';
     case 'delete':
     case 'deleted':
     case 'purge':
     case 'purged':
+    case 'versions_pruned':
     case 'gc_scheduled':
     case 'revoke':
     case 'revoked':
@@ -364,6 +372,36 @@ export function buildRetracedEventPayload(
   if (payloadObj.ruleId !== undefined) candidateFields.ruleId = payloadObj.ruleId;
   if (payloadObj.action !== undefined) candidateFields.action = payloadObj.action;
   if (payloadObj.audience !== undefined) candidateFields.audience = payloadObj.audience;
+  if (payloadObj.incidentId !== undefined) candidateFields.incidentId = payloadObj.incidentId;
+  if (payloadObj.code !== undefined) candidateFields.code = payloadObj.code;
+  if (payloadObj.sourceVersionId !== undefined) {
+    candidateFields.sourceVersionId = payloadObj.sourceVersionId;
+  }
+  if (payloadObj.previousCurrentVersionId !== undefined && payloadObj.previousCurrentVersionId !== null) {
+    candidateFields.previousCurrentVersionId = payloadObj.previousCurrentVersionId;
+  }
+  if (payloadObj.restoredVersionId !== undefined) {
+    candidateFields.restoredVersionId = payloadObj.restoredVersionId;
+  }
+  if (payloadObj.sha256Verified !== undefined) {
+    candidateFields.sha256Verified = payloadObj.sha256Verified;
+  }
+  if (payloadObj.prunedCount !== undefined) candidateFields.prunedCount = payloadObj.prunedCount;
+  if (payloadObj.skippedCount !== undefined) candidateFields.skippedCount = payloadObj.skippedCount;
+  if (payloadObj.purgedCount !== undefined) candidateFields.purgedCount = payloadObj.purgedCount;
+  if (payloadObj.rejectedCount !== undefined) candidateFields.rejectedCount = payloadObj.rejectedCount;
+  if (payloadObj.evaluatedVersions !== undefined) {
+    candidateFields.evaluatedVersions = payloadObj.evaluatedVersions;
+  }
+  if (payloadObj.snapshottedCount !== undefined) {
+    candidateFields.snapshottedCount = payloadObj.snapshottedCount;
+  }
+  if (payloadObj.folderDeleted !== undefined) {
+    candidateFields.folderDeleted = payloadObj.folderDeleted;
+  }
+  if (payloadObj.expandsSharingScope !== undefined) {
+    candidateFields.expandsSharingScope = payloadObj.expandsSharingScope;
+  }
 
   const scrubbed = sanitizeTelemetryAttributes(candidateFields);
   const fields: Record<string, string> = {};

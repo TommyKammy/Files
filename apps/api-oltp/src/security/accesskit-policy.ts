@@ -351,6 +351,49 @@ export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
         },
       ],
     },
+    {
+      type: 'version_retention_record',
+      attributes: [
+        { name: 'fileId', type: 'string' },
+        { name: 'versionId', type: 'string' },
+        { name: 'status', type: 'string' },
+        { name: 'classification', type: 'string' },
+      ],
+      fields: [
+        { name: 'fileId', type: 'string' },
+        { name: 'versionId', type: 'string' },
+        { name: 'versionNum', type: 'string' },
+        { name: 'status', type: 'string' },
+        { name: 'policyId', type: 'string' },
+        { name: 'policyName', type: 'string' },
+        { name: 'policyVersion', type: 'string' },
+        { name: 'policySource', type: 'string' },
+        { name: 'anchoredAt', type: 'string' },
+        { name: 'retainUntil', type: 'string' },
+        { name: 'objectKey', type: 'string' },
+        { name: 'signedUrl', type: 'string' },
+        { name: 'storageBucket', type: 'string' },
+      ],
+      hardProhibitedFields: ['objectKey', 'signedUrl', 'storageBucket'],
+      actions: [
+        {
+          id: 'version_retention_read',
+          direction: 'read',
+          fields: [
+            'fileId',
+            'versionId',
+            'versionNum',
+            'status',
+            'policyId',
+            'policyName',
+            'policyVersion',
+            'policySource',
+            'anchoredAt',
+            'retainUntil',
+          ],
+        },
+      ],
+    },
   ],
 };
 
@@ -377,6 +420,7 @@ export interface TenantAccessKitBundle {
   readonly apiTokenReadProtection: CompiledProtection;
   readonly uploadOperationReadProtection: CompiledProtection;
   readonly folderAiPolicyReadProtection: CompiledProtection;
+  readonly versionRetentionReadProtection: CompiledProtection;
 }
 
 const compiledBundleCache = new Map<string, TenantAccessKitBundle>();
@@ -431,6 +475,14 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         roles: ['guest'],
         action: 'file_governance_read',
         subjectType: 'file_governance_record',
+        conditions: [{ field: 'classification', op: 'eq', value: 'confidential' }],
+      },
+      {
+        id: 'deny_guest_confidential_version_retention',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'version_retention_read',
+        subjectType: 'version_retention_record',
         conditions: [{ field: 'classification', op: 'eq', value: 'confidential' }],
       },
       {
@@ -811,6 +863,26 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         conditions: [],
         fields: ['folderId'],
       },
+      {
+        id: 'grant_human_version_retention_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member', 'guest'],
+        action: 'version_retention_read',
+        subjectType: 'version_retention_record',
+        conditions: [],
+        fields: [
+          'fileId',
+          'versionId',
+          'versionNum',
+          'status',
+          'policyId',
+          'policyName',
+          'policyVersion',
+          'policySource',
+          'anchoredAt',
+          'retainUntil',
+        ],
+      },
     ],
   };
 }
@@ -948,6 +1020,23 @@ export function compileTenantAccessKitBundle(
     );
   }
 
+  const versionRetentionReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-version-retention-read-v1',
+      revision: 1,
+      resourceType: 'version_retention_record',
+      action: 'version_retention_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (versionRetentionReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `version_retention_record protection compile failed: ${versionRetentionReadProtectionRes.detail}`
+    );
+  }
+
   const bundle: TenantAccessKitBundle = Object.freeze({
     tenantId,
     policy,
@@ -960,6 +1049,7 @@ export function compileTenantAccessKitBundle(
     apiTokenReadProtection: apiTokenReadProtectionRes.protection,
     uploadOperationReadProtection: uploadOperationReadProtectionRes.protection,
     folderAiPolicyReadProtection: folderAiPolicyReadProtectionRes.protection,
+    versionRetentionReadProtection: versionRetentionReadProtectionRes.protection,
   });
 
   if (!options?.bypassCache) {

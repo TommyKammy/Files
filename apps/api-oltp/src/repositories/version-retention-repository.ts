@@ -1,0 +1,3478 @@
+import crypto from 'node:crypto';
+import { authorize, type ResourceSnapshot } from '@accesskit/core';
+import { protectRead } from '@accesskit/protector-json';
+import { sql, type Kysely, type Transaction } from 'kysely';
+import type { PgBoss } from 'pg-boss';
+import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
+import type { OltpDatabase } from '../db/types.js';
+import {
+  can,
+  isTenantAdmin,
+  pickStricterClassification,
+  type ClassificationLabel,
+} from '../domain/capabilities.js';
+import {
+  DEFAULT_CAS_GC_GRACE_SECONDS,
+  OLTP_CAS_GC_QUEUE,
+} from '../domain/cas.js';
+import { buildConflictRenamedFileName } from '../domain/upload-operations.js';
+import {
+  buildRetentionGuaranteeScope,
+  evaluateVersionRetentionStatus,
+  selectStrictestRetentionSnapshot,
+  type PurgeJobKind,
+  type PurgeJobStatus,
+  type RetentionGuaranteeScope,
+  type RetentionPolicyCandidate,
+  type VersionRetentionPolicySource,
+  type VersionRetentionStatus,
+} from '../domain/version-retention.js';
+import {
+  assertAuditCapacityAvailable,
+  enqueueOutboxEvent,
+  recordAuditLog,
+  type OutboxCapacityPolicy,
+} from '../outbox/outbox-service.js';
+import {
+  compileTenantAccessKitBundle,
+  formatAccessEpoch,
+  toPrincipalSnapshot,
+} from '../security/accesskit-policy.js';
+import { verifyApiTokenLiveInTx } from './api-token-repository.js';
+import {
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './authorization-repository.js';
+import { purgeTrashedFileInTx } from './cas-repository.js';
+import {
+  lockTenantFolderHierarchy,
+  lockTenantSyncFeed,
+  OltpDomainError,
+} from './folder-repository.js';
+import {
+  checkPurgeProtectionInTx,
+  checkVersionPurgeProtectionInTx,
+  formatPurgeProtectionMessage,
+} from './legal-hold-repository.js';
+import type { SyncObjectStore } from './sync-object-store.js';
+
+export interface VersionRetentionSummaryDto {
+  policyId: string | null;
+  policyName: string | null;
+  policyVersion: string | null;
+  policySource: VersionRetentionPolicySource | null;
+  anchoredAt: string | null;
+  retainUntil: string | null;
+  status: VersionRetentionStatus;
+}
+
+export interface FileVersionWithRetentionDto {
+  versionId: string;
+  versionNum: number;
+  sizeBytes: number;
+  contentSha256: string;
+  mimeType: string | null;
+  restoredFromVersionId: string | null;
+  createdBy: string;
+  createdAt: string;
+  isCurrent: boolean;
+  restorable: boolean;
+  retention: VersionRetentionSummaryDto;
+}
+
+export interface PurgeJobDto {
+  id: string;
+  operationId: string;
+  jobKind: PurgeJobKind;
+  status: PurgeJobStatus;
+  dryRun: boolean;
+  targetFolderId: string | null;
+  totalCount: number;
+  purgedCount: number;
+  skippedCount: number;
+  rejectedCount: number;
+  cursorIndex: number;
+  processedItemIds: string[];
+  resultSummary: Record<string, unknown>;
+  requestedBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}
+
+export interface VersionRetentionDeps {
+  boss?: PgBoss;
+  syncObjectStore?: SyncObjectStore;
+  auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  now?: Date;
+}
+
+function sha256EqualsConstantTime(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+function computePurgePayloadHash(input: {
+  jobKind: string;
+  targetFolderId: string | null;
+  fileIds: readonly string[];
+}): string {
+  const canonical = JSON.stringify({
+    jobKind: input.jobKind,
+    targetFolderId: input.targetFolderId,
+    fileIds: [...input.fileIds].sort(),
+  });
+  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+function isPgErrorCode(err: unknown, code: string): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const candidate = err as { code?: unknown; cause?: { code?: unknown } };
+  return candidate.code === code || candidate.cause?.code === code;
+}
+
+function assertNoApiToken(user: OltpAuthUser, action: string): void {
+  if (user.apiToken) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      `API tokens are not permitted to perform ${action}`
+    );
+  }
+}
+
+async function isFileQuarantinedInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string
+): Promise<boolean> {
+  const row = await tx
+    .selectFrom('file_tags')
+    .select('tag')
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('tag', '=', 'quarantined')
+    .executeTakeFirst();
+  return Boolean(row);
+}
+
+async function hasTrashedFolderPurgeGrantInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string,
+  folderId: string
+): Promise<boolean> {
+  const res = await sql<{ allowed: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+        FROM folder_closures fc
+        JOIN permissions p
+          ON p.tenant_id = fc.tenant_id
+         AND p.target_type = 'folder'
+         AND p.target_id = fc.ancestor_id
+       WHERE fc.tenant_id = ${tenantId}
+         AND fc.descendant_id = ${folderId}
+         AND p.role IN ('owner', 'co_owner')
+         AND (
+           (p.grantee_type = 'user' AND p.grantee_id = ${userId})
+           OR (
+             p.grantee_type = 'group'
+             AND EXISTS (
+               SELECT 1
+                 FROM group_members gm
+                WHERE gm.tenant_id = fc.tenant_id
+                  AND gm.group_id = p.grantee_id
+                  AND gm.user_id = ${userId}
+             )
+           )
+         )
+    ) AS allowed
+  `.execute(tx);
+  return Boolean(res.rows[0]?.allowed);
+}
+
+async function loadLiveUserAndEpochInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string
+): Promise<{ user: OltpAuthUser; epoch: string }> {
+  const row = await tx
+    .selectFrom('users as u')
+    .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+    .select([
+      'u.id',
+      'u.tenant_id',
+      'u.email',
+      'u.role',
+      'u.user_type',
+      'u.status',
+      't.authz_epoch',
+      'u.permission_epoch',
+    ])
+    .where('u.tenant_id', '=', tenantId)
+    .where('u.id', '=', userId)
+    .executeTakeFirst();
+  if (!row || row.status !== 'active') {
+    throw new OltpDomainError('UNAUTHORIZED', 401, 'Active user required');
+  }
+  return {
+    user: {
+      id: row.id,
+      tenantId: row.tenant_id,
+      email: row.email,
+      role: row.role,
+      userType: row.user_type,
+      status: row.status,
+    },
+    epoch: formatAccessEpoch(row.authz_epoch, row.permission_epoch),
+  };
+}
+
+async function loadTrashRetentionDaysInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<number> {
+  const row = await tx
+    .selectFrom('tenant_policies')
+    .select('trash_retention_days')
+    .where('tenant_id', '=', tenantId)
+    .executeTakeFirst();
+  return row?.trash_retention_days ?? 30;
+}
+
+async function computeAncestorClassificationFloorInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string | null
+): Promise<ClassificationLabel> {
+  if (!folderId) return 'unset';
+  const rows = await sql<{ classification: ClassificationLabel }>`
+    SELECT f.classification
+      FROM folder_closures fc
+      JOIN folders f
+        ON f.tenant_id = fc.tenant_id
+       AND f.id = fc.ancestor_id
+     WHERE fc.tenant_id = ${tenantId}
+       AND fc.descendant_id = ${folderId}
+  `.execute(tx);
+  let floor: ClassificationLabel = 'unset';
+  for (const r of rows.rows) {
+    floor = pickStricterClassification(floor, r.classification);
+  }
+  return floor;
+}
+
+function assertAccessKitVersionRetentionRead(
+  user: OltpAuthUser,
+  epoch: string,
+  classification: ClassificationLabel,
+  fileId: string
+) {
+  const bundle = compileTenantAccessKitBundle(user.tenantId);
+  const resource: ResourceSnapshot = {
+    type: 'version_retention_record',
+    id: `${fileId}:meta`,
+    tenantId: user.tenantId,
+    version: '1',
+    attributes: {
+      fileId,
+      versionId: 'meta',
+      status: 'no_guarantee',
+      classification,
+    },
+  };
+  const decision = authorize(bundle.compiled, {
+    principal: toPrincipalSnapshot(user, epoch),
+    resource,
+    action: 'version_retention_read',
+    expectedAccessEpoch: epoch,
+  });
+  if (decision.outcome !== 'allow') {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      `AccessKit denied version_retention_read: ${decision.reasonCode}`
+    );
+  }
+  return bundle;
+}
+
+function protectVersionRetentionRecord(
+  user: OltpAuthUser,
+  epoch: string,
+  classification: ClassificationLabel,
+  record: {
+    fileId: string;
+    versionId: string;
+    versionNum: number;
+    status: VersionRetentionStatus;
+    policyId: string | null;
+    policyName: string | null;
+    policyVersion: string | null;
+    policySource: VersionRetentionPolicySource | null;
+    anchoredAt: string | null;
+    retainUntil: string | null;
+  }
+): VersionRetentionSummaryDto {
+  const bundle = compileTenantAccessKitBundle(user.tenantId);
+  const resource: ResourceSnapshot = {
+    type: 'version_retention_record',
+    id: `${record.fileId}:${record.versionId}`,
+    tenantId: user.tenantId,
+    version: record.policyVersion ?? '1',
+    attributes: {
+      fileId: record.fileId,
+      versionId: record.versionId,
+      status: record.status,
+      classification,
+    },
+  };
+  const decision = authorize(bundle.compiled, {
+    principal: toPrincipalSnapshot(user, epoch),
+    resource,
+    action: 'version_retention_read',
+    expectedAccessEpoch: epoch,
+  });
+  if (decision.outcome !== 'allow') {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      `AccessKit denied version_retention_read: ${decision.reasonCode}`
+    );
+  }
+  const protectedRes = protectRead(bundle.versionRetentionReadProtection, decision, {
+    type: 'version_retention_record',
+    id: `${record.fileId}:${record.versionId}`,
+    tenantId: user.tenantId,
+    version: record.policyVersion ?? '1',
+    values: {
+      fileId: record.fileId,
+      versionId: record.versionId,
+      versionNum: String(record.versionNum),
+      status: record.status,
+      policyId: record.policyId ?? '',
+      policyName: record.policyName ?? '',
+      policyVersion: record.policyVersion ?? '',
+      policySource: record.policySource ?? '',
+      anchoredAt: record.anchoredAt ?? '',
+      retainUntil: record.retainUntil ?? '',
+    },
+  });
+  if (protectedRes.status !== 'protected') {
+    throw new OltpDomainError('PROJECTION_FAILED', 500, protectedRes.reasonCode);
+  }
+  const parsed = JSON.parse(Buffer.from(protectedRes.response.copyBytes()).toString('utf8')) as {
+    status: VersionRetentionStatus;
+    policyId: string;
+    policyName: string;
+    policyVersion: string;
+    policySource: string;
+    anchoredAt: string;
+    retainUntil: string;
+  };
+  return {
+    policyId: parsed.policyId || null,
+    policyName: parsed.policyName || null,
+    policyVersion: parsed.policyVersion || null,
+    policySource: parsed.policySource
+      ? (parsed.policySource as VersionRetentionPolicySource)
+      : null,
+    anchoredAt: parsed.anchoredAt || null,
+    retainUntil: parsed.retainUntil || null,
+    status: parsed.status,
+  };
+}
+
+function toPurgeJobDto(row: {
+  id: string;
+  operation_id: string;
+  job_kind: PurgeJobKind;
+  status: PurgeJobStatus;
+  dry_run: boolean;
+  target_folder_id: string | null;
+  total_count: number;
+  purged_count: number;
+  skipped_count: number;
+  rejected_count: number;
+  cursor_index: number;
+  processed_item_ids: unknown;
+  result_summary_json: unknown;
+  requested_by: string | null;
+  created_at: Date;
+  updated_at: Date;
+  completed_at: Date | null;
+}): PurgeJobDto {
+  return {
+    id: row.id,
+    operationId: row.operation_id,
+    jobKind: row.job_kind,
+    status: row.status,
+    dryRun: row.dry_run,
+    targetFolderId: row.target_folder_id,
+    totalCount: row.total_count,
+    purgedCount: row.purged_count,
+    skippedCount: row.skipped_count,
+    rejectedCount: row.rejected_count,
+    cursorIndex: row.cursor_index,
+    processedItemIds: Array.isArray(row.processed_item_ids)
+      ? row.processed_item_ids.filter((v): v is string => typeof v === 'string')
+      : [],
+    resultSummary:
+      row.result_summary_json &&
+      typeof row.result_summary_json === 'object' &&
+      !Array.isArray(row.result_summary_json)
+        ? (row.result_summary_json as Record<string, unknown>)
+        : {},
+    requestedBy: row.requested_by,
+    createdAt: row.created_at.toISOString(),
+    updatedAt: row.updated_at.toISOString(),
+    completedAt: row.completed_at ? row.completed_at.toISOString() : null,
+  };
+}
+
+async function loadRetentionCandidatesInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string | null,
+  classification: ClassificationLabel
+): Promise<RetentionPolicyCandidate[]> {
+  const rows = folderId
+    ? await sql<{
+        id: string;
+        name: string;
+        target_type: 'folder' | 'classification';
+        retention_days: number;
+        policy_version: string;
+      }>`
+        SELECT id, name, target_type, retention_days, policy_version::text AS policy_version
+          FROM retention_policies
+         WHERE tenant_id = ${tenantId}
+           AND enabled = true
+           AND (
+             (target_type = 'classification' AND target_value = ${classification})
+             OR (
+               target_type = 'folder'
+               AND target_value IN (
+                 SELECT ancestor_id
+                   FROM folder_closures
+                  WHERE tenant_id = ${tenantId}
+                    AND descendant_id = ${folderId}
+               )
+             )
+           )
+         ORDER BY retention_days DESC, created_at ASC
+      `.execute(tx)
+    : await sql<{
+        id: string;
+        name: string;
+        target_type: 'folder' | 'classification';
+        retention_days: number;
+        policy_version: string;
+      }>`
+        SELECT id, name, target_type, retention_days, policy_version::text AS policy_version
+          FROM retention_policies
+         WHERE tenant_id = ${tenantId}
+           AND enabled = true
+           AND target_type = 'classification'
+           AND target_value = ${classification}
+         ORDER BY retention_days DESC, created_at ASC
+      `.execute(tx);
+
+  return rows.rows.map((r) => ({
+    policyId: r.id,
+    policyName: r.name,
+    policyVersion: String(r.policy_version),
+    policySource: r.target_type === 'folder' ? 'folder_policy' : 'classification_policy',
+    retentionDays: r.retention_days,
+  }));
+}
+
+/**
+ * Anchors an immutable UTC retention snapshot onto a newly finalized file version.
+ * Existing versions are never retroactively modified unless `explicitBackfill` is requested.
+ */
+export async function snapshotVersionRetentionInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    fileId: string;
+    versionId: string;
+    fileVersion: string;
+    folderId: string | null;
+    classification: ClassificationLabel;
+    anchoredAt?: Date;
+    explicitBackfill?: boolean;
+  }
+): Promise<VersionRetentionSummaryDto | null> {
+  const candidates = await loadRetentionCandidatesInTx(
+    tx,
+    input.tenantId,
+    input.folderId,
+    input.classification
+  );
+  if (candidates.length === 0) {
+    return null;
+  }
+
+  const existing = await tx
+    .selectFrom('file_version_retentions')
+    .select(['anchored_at', 'retain_until'])
+    .where('tenant_id', '=', input.tenantId)
+    .where('file_id', '=', input.fileId)
+    .where('version_id', '=', input.versionId)
+    .forUpdate()
+    .executeTakeFirst();
+
+  const anchoredAt = existing?.anchored_at ?? input.anchoredAt ?? new Date();
+  const selected = selectStrictestRetentionSnapshot({
+    anchoredAt,
+    candidates,
+    existingRetainUntil: existing?.retain_until ?? null,
+    policySourceOverride: input.explicitBackfill ? 'explicit_backfill' : undefined,
+  });
+  if (!selected) {
+    return null;
+  }
+
+  if (existing) {
+    const updated = await tx
+      .updateTable('file_version_retentions')
+      .set({
+        policy_id: selected.policyId,
+        policy_name: selected.policyName,
+        policy_version: selected.policyVersion,
+        policy_source: selected.policySource,
+        retain_until: selected.retainUntil,
+      })
+      .where('tenant_id', '=', input.tenantId)
+      .where('file_id', '=', input.fileId)
+      .where('version_id', '=', input.versionId)
+      .returning(['anchored_at', 'retain_until'])
+      .executeTakeFirst();
+    if (!updated) return null;
+    return {
+      policyId: selected.policyId,
+      policyName: selected.policyName,
+      policyVersion: selected.policyVersion,
+      policySource: selected.policySource,
+      anchoredAt: updated.anchored_at.toISOString(),
+      retainUntil: updated.retain_until.toISOString(),
+      status: evaluateVersionRetentionStatus(updated.retain_until, anchoredAt),
+    };
+  }
+
+  const inserted = await tx
+    .insertInto('file_version_retentions')
+    .values({
+      tenant_id: input.tenantId,
+      file_id: input.fileId,
+      version_id: input.versionId,
+      file_version: input.fileVersion,
+      policy_id: selected.policyId,
+      policy_name: selected.policyName,
+      policy_version: selected.policyVersion,
+      policy_source: selected.policySource,
+      anchored_at: selected.anchoredAt,
+      retain_until: selected.retainUntil,
+    })
+    .onConflict((oc) =>
+      oc.columns(['tenant_id', 'file_id', 'version_id']).doNothing()
+    )
+    .returning(['anchored_at', 'retain_until'])
+    .executeTakeFirst();
+
+  if (!inserted) {
+    return null;
+  }
+
+  return {
+    policyId: selected.policyId,
+    policyName: selected.policyName,
+    policyVersion: selected.policyVersion,
+    policySource: selected.policySource,
+    anchoredAt: inserted.anchored_at.toISOString(),
+    retainUntil: inserted.retain_until.toISOString(),
+    status: evaluateVersionRetentionStatus(inserted.retain_until, anchoredAt),
+  };
+}
+
+/**
+ * Carries forward any retention snapshot from `sourceVersionId` onto `targetVersionId`
+ * (used by move classification escalation, Draflow actions, rename, manual/AI classify)
+ * and upgrades to the strictest currently applicable policy without ever shortening.
+ */
+export async function carryForwardOrSnapshotVersionRetentionInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    fileId: string;
+    sourceVersionId: string;
+    targetVersionId: string;
+    targetFileVersion: string;
+    folderId: string | null;
+    classification: ClassificationLabel;
+    anchoredAt?: Date;
+  }
+): Promise<VersionRetentionSummaryDto | null> {
+  const anchoredAt = input.anchoredAt ?? new Date();
+  const prevSnap = await tx
+    .selectFrom('file_version_retentions')
+    .select([
+      'policy_id',
+      'policy_name',
+      'policy_version',
+      'policy_source',
+      'retain_until',
+    ])
+    .where('tenant_id', '=', input.tenantId)
+    .where('file_id', '=', input.fileId)
+    .where('version_id', '=', input.sourceVersionId)
+    .executeTakeFirst();
+
+  const candidates = await loadRetentionCandidatesInTx(
+    tx,
+    input.tenantId,
+    input.folderId,
+    input.classification
+  );
+  const dynamicSelected = selectStrictestRetentionSnapshot({
+    anchoredAt,
+    candidates,
+    existingRetainUntil: prevSnap?.retain_until ?? null,
+  });
+
+  if (dynamicSelected) {
+    const inserted = await tx
+      .insertInto('file_version_retentions')
+      .values({
+        tenant_id: input.tenantId,
+        file_id: input.fileId,
+        version_id: input.targetVersionId,
+        file_version: input.targetFileVersion,
+        policy_id: dynamicSelected.policyId,
+        policy_name: dynamicSelected.policyName,
+        policy_version: dynamicSelected.policyVersion,
+        policy_source: dynamicSelected.policySource,
+        anchored_at: dynamicSelected.anchoredAt,
+        retain_until: dynamicSelected.retainUntil,
+      })
+      .onConflict((oc) =>
+        oc.columns(['tenant_id', 'file_id', 'version_id']).doNothing()
+      )
+      .returning(['anchored_at', 'retain_until'])
+      .executeTakeFirst();
+    if (!inserted) return null;
+    return {
+      policyId: dynamicSelected.policyId,
+      policyName: dynamicSelected.policyName,
+      policyVersion: dynamicSelected.policyVersion,
+      policySource: dynamicSelected.policySource,
+      anchoredAt: inserted.anchored_at.toISOString(),
+      retainUntil: inserted.retain_until.toISOString(),
+      status: evaluateVersionRetentionStatus(inserted.retain_until, anchoredAt),
+    };
+  }
+
+  if (prevSnap && prevSnap.retain_until.getTime() > anchoredAt.getTime()) {
+    const inserted = await tx
+      .insertInto('file_version_retentions')
+      .values({
+        tenant_id: input.tenantId,
+        file_id: input.fileId,
+        version_id: input.targetVersionId,
+        file_version: input.targetFileVersion,
+        policy_id: prevSnap.policy_id,
+        policy_name: prevSnap.policy_name,
+        policy_version: String(prevSnap.policy_version),
+        policy_source: prevSnap.policy_source,
+        anchored_at: anchoredAt,
+        retain_until: prevSnap.retain_until,
+      })
+      .onConflict((oc) =>
+        oc.columns(['tenant_id', 'file_id', 'version_id']).doNothing()
+      )
+      .returning(['anchored_at', 'retain_until'])
+      .executeTakeFirst();
+    if (!inserted) return null;
+    return {
+      policyId: prevSnap.policy_id,
+      policyName: prevSnap.policy_name,
+      policyVersion: String(prevSnap.policy_version),
+      policySource: prevSnap.policy_source,
+      anchoredAt: inserted.anchored_at.toISOString(),
+      retainUntil: inserted.retain_until.toISOString(),
+      status: evaluateVersionRetentionStatus(inserted.retain_until, anchoredAt),
+    };
+  }
+
+  return null;
+}
+
+export async function getRetentionGuarantees(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser
+): Promise<RetentionGuaranteeScope> {
+  assertNoApiToken(caller, 'retention guarantee read');
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    if (user.userType === 'guest') {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Guest users cannot access tenant retention guarantee policies'
+      );
+    }
+    const trashRetentionDays = await loadTrashRetentionDaysInTx(tx, caller.tenantId);
+    return buildRetentionGuaranteeScope({ trashRetentionDays });
+  });
+}
+
+export async function backfillVersionRetentions(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    fileIds?: string[];
+    folderId?: string;
+    actorIp?: string;
+    correlationId?: string;
+  },
+  deps?: VersionRetentionDeps
+): Promise<{ evaluatedVersions: number; snapshottedCount: number; skippedCount: number }> {
+  assertNoApiToken(caller, 'version retention backfill');
+  if (input.fileIds && input.fileIds.length > 0 && input.folderId) {
+    throw new OltpDomainError(
+      'INVALID_REQUEST',
+      400,
+      'Specify either fileIds or folderId, not both'
+    );
+  }
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    if (!isTenantAdmin(user)) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Tenant administrator role required for version retention backfill'
+      );
+    }
+
+    await assertAuditCapacityAvailable(tx, user.tenantId, deps?.auditCapacityPolicy, 'retraced');
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+    let query = tx
+      .selectFrom('file_objects as fo')
+      .innerJoin('files as fl', (join) =>
+        join
+          .onRef('fl.tenant_id', '=', 'fo.tenant_id')
+          .onRef('fl.id', '=', 'fo.file_id')
+      )
+      .select([
+        'fo.file_id',
+        'fo.version_id',
+        'fo.file_version',
+        'fo.created_at',
+        'fl.folder_id',
+        'fl.classification',
+      ])
+      .where('fo.tenant_id', '=', user.tenantId);
+
+    if (input.fileIds && input.fileIds.length > 0) {
+      query = query.where('fo.file_id', 'in', input.fileIds);
+    } else if (input.folderId) {
+      query = query.where(
+        sql<boolean>`fl.folder_id IN (
+          SELECT ancestor_desc.descendant_id
+            FROM folder_closures ancestor_desc
+           WHERE ancestor_desc.tenant_id = ${user.tenantId}
+             AND ancestor_desc.ancestor_id = ${input.folderId}
+        )`
+      );
+    }
+
+    const rows = await query.orderBy('fo.created_at', 'asc').execute();
+    let snapshottedCount = 0;
+    let skippedCount = 0;
+    for (const row of rows) {
+      const res = await snapshotVersionRetentionInTx(tx, {
+        tenantId: user.tenantId,
+        fileId: row.file_id,
+        versionId: row.version_id,
+        fileVersion: String(row.file_version),
+        folderId: row.folder_id,
+        classification: row.classification,
+        anchoredAt: row.created_at,
+        explicitBackfill: true,
+      });
+      if (res) {
+        snapshottedCount += 1;
+      } else {
+        skippedCount += 1;
+      }
+    }
+
+    const operationId = crypto.randomUUID();
+    const now = deps?.now ?? new Date();
+    const scopeSnapshot = {
+      tenantId: user.tenantId,
+      targetType: 'retention_policy',
+      targetId: input.folderId ?? 'tenant',
+      actorId: user.id,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'version_retention.backfill',
+      targetType: 'retention_policy',
+      targetId: input.folderId ?? 'tenant',
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        evaluatedVersions: rows.length,
+        snapshottedCount,
+        skippedCount,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'version_retention.backfilled',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          evaluatedVersions: rows.length,
+          snapshottedCount,
+          skippedCount,
+        },
+      },
+      deps?.boss,
+      { capacityPolicy: deps?.auditCapacityPolicy }
+    );
+
+    return {
+      evaluatedVersions: rows.length,
+      snapshottedCount,
+      skippedCount,
+    };
+  });
+}
+
+export async function listFileVersionsWithRetention(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  fileId: string,
+  opts?: { now?: Date }
+): Promise<{
+  fileId: string;
+  currentVersion: number;
+  currentVersionId: string | null;
+  evaluatedAt: string;
+  guaranteeScope: RetentionGuaranteeScope;
+  versions: FileVersionWithRetentionDto[];
+}> {
+  const now = opts?.now ?? new Date();
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
+      tx,
+      caller.tenantId,
+      caller.id
+    );
+    const effectiveUser: OltpAuthUser = caller.apiToken
+      ? { ...liveUser, apiToken: caller.apiToken }
+      : liveUser;
+
+    const fileRow = await tx
+      .selectFrom('files')
+      .select([
+        'id',
+        'folder_id',
+        'classification',
+        'version',
+        'current_version_id',
+        'deleted_at',
+        'upload_state',
+      ])
+      .where('tenant_id', '=', effectiveUser.tenantId)
+      .where('id', '=', fileId)
+      .executeTakeFirst();
+    if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    if (effectiveUser.apiToken) {
+      const liveToken = await verifyApiTokenLiveInTx(tx, {
+        tenantId: effectiveUser.tenantId,
+        tokenId: effectiveUser.apiToken.id,
+        userId: effectiveUser.id,
+        requiredScope: 'files:versions:read',
+        folderId: fileRow.folder_id,
+        lockMode: 'share',
+      });
+      if (!liveToken.ok) {
+        if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+          throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+        }
+        throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+      }
+    }
+
+    const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileId);
+    if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+    if (!can(access.capabilities, 'item.preview')) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.preview required');
+    }
+
+    // Enforce AccessKit `version_retention_read` BEFORE iterating rows (handles 0-row files & guest confidential isolation).
+    assertAccessKitVersionRetentionRead(liveUser, epoch, fileRow.classification, fileRow.id);
+
+    const canRestoreVersion =
+      !effectiveUser.apiToken &&
+      can(access.capabilities, 'item.upload_version') &&
+      can(access.capabilities, 'item.edit_content');
+
+    const rows = await tx
+      .selectFrom('file_objects as fo')
+      .leftJoin('file_version_retentions as fvr', (join) =>
+        join
+          .onRef('fvr.tenant_id', '=', 'fo.tenant_id')
+          .onRef('fvr.file_id', '=', 'fo.file_id')
+          .onRef('fvr.version_id', '=', 'fo.version_id')
+      )
+      .select([
+        'fo.version_id',
+        'fo.file_version',
+        'fo.size_bytes',
+        'fo.content_sha256',
+        'fo.mime_type',
+        'fo.restored_from_version_id',
+        'fo.created_by',
+        'fo.created_at',
+        'fvr.policy_id',
+        'fvr.policy_name',
+        'fvr.policy_version',
+        'fvr.policy_source',
+        'fvr.anchored_at',
+        'fvr.retain_until',
+      ])
+      .where('fo.tenant_id', '=', effectiveUser.tenantId)
+      .where('fo.file_id', '=', fileId)
+      .orderBy('fo.file_version', 'desc')
+      .execute();
+
+    // Load active dynamic retention policies once so un-snapshotted versions report consistent status.
+    const dynamicCandidates = await loadRetentionCandidatesInTx(
+      tx,
+      effectiveUser.tenantId,
+      fileRow.folder_id,
+      fileRow.classification
+    );
+
+    const trashRetentionDays = await loadTrashRetentionDaysInTx(tx, effectiveUser.tenantId);
+    const currentObj = rows.find((r) => String(r.file_version) === String(fileRow.version));
+    const versions: FileVersionWithRetentionDto[] = rows.map((row) => {
+      let policyId = row.policy_id ?? null;
+      let policyName = row.policy_name ?? null;
+      let policyVersion = row.policy_version ? String(row.policy_version) : null;
+      let policySource: VersionRetentionPolicySource | null = row.policy_source ?? null;
+      let anchoredAt = row.anchored_at ? row.anchored_at.toISOString() : null;
+      let retainUntilDate = row.retain_until ?? null;
+
+      if (!retainUntilDate && dynamicCandidates.length > 0) {
+        const dyn = selectStrictestRetentionSnapshot({
+          anchoredAt: row.created_at,
+          candidates: dynamicCandidates,
+        });
+        if (dyn) {
+          policyId = dyn.policyId;
+          policyName = dyn.policyName;
+          policyVersion = dyn.policyVersion;
+          policySource = dyn.policySource;
+          anchoredAt = dyn.anchoredAt.toISOString();
+          retainUntilDate = dyn.retainUntil;
+        }
+      }
+
+      const status = evaluateVersionRetentionStatus(retainUntilDate, now);
+      const retention = protectVersionRetentionRecord(liveUser, epoch, fileRow.classification, {
+        fileId: fileRow.id,
+        versionId: row.version_id,
+        versionNum: Number(row.file_version),
+        status,
+        policyId,
+        policyName,
+        policyVersion,
+        policySource,
+        anchoredAt,
+        retainUntil: retainUntilDate ? retainUntilDate.toISOString() : null,
+      });
+      return {
+        versionId: row.version_id,
+        versionNum: Number(row.file_version),
+        sizeBytes: Number(row.size_bytes),
+        contentSha256: row.content_sha256,
+        mimeType: row.mime_type ?? null,
+        restoredFromVersionId: row.restored_from_version_id ?? null,
+        createdBy: row.created_by,
+        createdAt: row.created_at.toISOString(),
+        isCurrent: String(row.file_version) === String(fileRow.version),
+        restorable: canRestoreVersion,
+        retention,
+      };
+    });
+
+    return {
+      fileId: fileRow.id,
+      currentVersion: Number(fileRow.version),
+      currentVersionId: currentObj?.version_id ?? fileRow.current_version_id ?? null,
+      evaluatedAt: now.toISOString(),
+      guaranteeScope: buildRetentionGuaranteeScope({ trashRetentionDays }),
+      versions,
+    };
+  });
+}
+
+async function loadFolderAccessScopeSummaryInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string,
+  opts?: { fileId?: string; includeSubtreeShares?: boolean; now?: Date }
+): Promise<{
+  folderId: string;
+  folderName: string;
+  folderClassification: ClassificationLabel;
+  inheritedAndDirectPermissionCount: number;
+  activeShareLinkCount: number;
+}> {
+  const now = opts?.now ?? new Date();
+  const folderRow = await tx
+    .selectFrom('folders')
+    .select(['id', 'name', 'classification'])
+    .where('tenant_id', '=', tenantId)
+    .where('id', '=', folderId)
+    .executeTakeFirstOrThrow();
+
+  const permCountRes = await sql<{ cnt: string }>`
+    SELECT COUNT(*)::text AS cnt
+      FROM permissions p
+     WHERE p.tenant_id = ${tenantId}
+       AND (
+         (
+           p.target_type = 'folder'
+           AND p.target_id IN (
+             SELECT ancestor_id
+               FROM folder_closures
+              WHERE tenant_id = ${tenantId}
+                AND descendant_id = ${folderId}
+           )
+         )
+         ${opts?.fileId ? sql`OR (p.target_type = 'file' AND p.target_id = ${opts.fileId})` : sql``}
+       )
+  `.execute(tx);
+
+  let activeShareLinkCount = 0;
+  if (opts?.fileId) {
+    const shareRes = await sql<{ cnt: string }>`
+      SELECT COUNT(*)::text AS cnt
+        FROM file_share_grants
+       WHERE tenant_id = ${tenantId}
+         AND file_id = ${opts.fileId}
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > ${now})
+    `.execute(tx);
+    activeShareLinkCount = Number(shareRes.rows[0]?.cnt ?? 0);
+  } else if (opts?.includeSubtreeShares) {
+    const shareRes = await sql<{ cnt: string }>`
+      SELECT COUNT(*)::text AS cnt
+        FROM file_share_grants sg
+        JOIN files fl
+          ON fl.tenant_id = sg.tenant_id
+         AND fl.id = sg.file_id
+        JOIN folder_closures fc
+          ON fc.tenant_id = fl.tenant_id
+         AND fc.descendant_id = fl.folder_id
+       WHERE sg.tenant_id = ${tenantId}
+         AND fc.ancestor_id = ${folderId}
+         AND sg.revoked_at IS NULL
+         AND (sg.expires_at IS NULL OR sg.expires_at > ${now})
+    `.execute(tx);
+    activeShareLinkCount = Number(shareRes.rows[0]?.cnt ?? 0);
+  }
+
+  return {
+    folderId: folderRow.id,
+    folderName: folderRow.name,
+    folderClassification: folderRow.classification,
+    inheritedAndDirectPermissionCount: Number(permCountRes.rows[0]?.cnt ?? 0),
+    activeShareLinkCount,
+  };
+}
+
+async function computeExpandsSharingScopeInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string | null,
+  trashedAt: Date | null,
+  fileId?: string
+): Promise<boolean> {
+  if (!trashedAt) return false;
+  if (folderId) {
+    const newerPerms = await sql<{ found: boolean }>`
+      SELECT EXISTS (
+        SELECT 1
+          FROM permissions p
+         WHERE p.tenant_id = ${tenantId}
+           AND p.created_at > ${trashedAt}
+           AND (
+             (
+               p.target_type = 'folder'
+               AND p.target_id IN (
+                 SELECT ancestor_id
+                   FROM folder_closures
+                  WHERE tenant_id = ${tenantId}
+                    AND descendant_id = ${folderId}
+               )
+             )
+             ${fileId ? sql`OR (p.target_type = 'file' AND p.target_id = ${fileId})` : sql``}
+           )
+      ) AS found
+    `.execute(tx);
+    if (newerPerms.rows[0]?.found) return true;
+  }
+  return false;
+}
+
+export async function previewFileVersionRestore(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: { fileId: string; versionId: string },
+  opts?: { now?: Date }
+) {
+  assertNoApiToken(caller, 'version restore preview');
+  const now = opts?.now ?? new Date();
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const fileRow = await tx
+      .selectFrom('files')
+      .select([
+        'id',
+        'name',
+        'folder_id',
+        'classification',
+        'version',
+        'current_version_id',
+        'deleted_at',
+        'upload_state',
+      ])
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', input.fileId)
+      .executeTakeFirst();
+    if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+    if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+    if (!can(access.capabilities, 'item.upload_version') || !can(access.capabilities, 'item.edit_content')) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Forbidden: item.upload_version and item.edit_content required'
+      );
+    }
+
+    assertAccessKitVersionRetentionRead(user, epoch, fileRow.classification, fileRow.id);
+
+    if (!isTenantAdmin(user) && (await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id))) {
+      throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be restored');
+    }
+
+    const sourceObj = await tx
+      .selectFrom('file_objects as fo')
+      .leftJoin('file_version_retentions as fvr', (join) =>
+        join
+          .onRef('fvr.tenant_id', '=', 'fo.tenant_id')
+          .onRef('fvr.file_id', '=', 'fo.file_id')
+          .onRef('fvr.version_id', '=', 'fo.version_id')
+      )
+      .select([
+        'fo.version_id',
+        'fo.file_version',
+        'fo.size_bytes',
+        'fo.content_sha256',
+        'fvr.retain_until',
+      ])
+      .where('fo.tenant_id', '=', user.tenantId)
+      .where('fo.file_id', '=', fileRow.id)
+      .where('fo.version_id', '=', input.versionId)
+      .executeTakeFirst();
+    if (!sourceObj) {
+      throw new OltpDomainError('VERSION_NOT_FOUND', 404, 'Source version not found');
+    }
+
+    const accessScope = fileRow.folder_id
+      ? await loadFolderAccessScopeSummaryInTx(tx, user.tenantId, fileRow.folder_id, {
+          fileId: fileRow.id,
+          now,
+        })
+      : null;
+    const trashRetentionDays = await loadTrashRetentionDaysInTx(tx, user.tenantId);
+
+    return {
+      fileId: fileRow.id,
+      fileName: fileRow.name,
+      sourceVersionId: sourceObj.version_id,
+      sourceVersionNum: Number(sourceObj.file_version),
+      sourceSha256: sourceObj.content_sha256,
+      sourceSizeBytes: Number(sourceObj.size_bytes),
+      sourceRetentionStatus: evaluateVersionRetentionStatus(sourceObj.retain_until, now),
+      sourceRetainUntil: sourceObj.retain_until ? sourceObj.retain_until.toISOString() : null,
+      currentVersionId: fileRow.current_version_id,
+      currentVersionNum: Number(fileRow.version),
+      nextVersionNum: Number(fileRow.version) + 1,
+      hasSameNameConflict: false,
+      targetScope: accessScope,
+      guaranteeScope: buildRetentionGuaranteeScope({ trashRetentionDays }),
+    };
+  });
+}
+
+export async function restoreFileVersion(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    fileId: string;
+    versionId: string;
+    expectedVersion?: number;
+    expectedCurrentVersionId?: string;
+    reason?: string;
+    actorIp?: string;
+    correlationId?: string;
+  },
+  deps: VersionRetentionDeps
+): Promise<
+  | {
+      ok: true;
+      fileId: string;
+      sourceVersionId: string;
+      previousCurrentVersionId: string | null;
+      restoredVersionId: string;
+      restoredVersionNum: number;
+      sha256Verified: true;
+      contentSha256: string;
+      retention: VersionRetentionSummaryDto | null;
+    }
+  | {
+      ok: false;
+      status: 409 | 422;
+      code: 'VERSION_OBJECT_MISSING' | 'VERSION_HASH_MISMATCH';
+      message: string;
+      incidentId: string;
+    }
+> {
+  assertNoApiToken(caller, 'version restore');
+  if (!deps.syncObjectStore) {
+    throw new OltpDomainError(
+      'SYNC_STORE_UNAVAILABLE',
+      503,
+      'Object store is required to verify and restore file versions'
+    );
+  }
+  const store = deps.syncObjectStore;
+  const now = deps.now ?? new Date();
+
+  const pre = await withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const fileRow = await tx
+      .selectFrom('files')
+      .select([
+        'id',
+        'folder_id',
+        'classification',
+        'version',
+        'current_version_id',
+        'deleted_at',
+        'upload_state',
+      ])
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', input.fileId)
+      .executeTakeFirst();
+    if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+    if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+    if (!can(access.capabilities, 'item.upload_version') || !can(access.capabilities, 'item.edit_content')) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Forbidden: item.upload_version and item.edit_content required'
+      );
+    }
+
+    assertAccessKitVersionRetentionRead(user, epoch, fileRow.classification, fileRow.id);
+
+    if (!isTenantAdmin(user) && (await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id))) {
+      throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be restored');
+    }
+
+    if (
+      input.expectedVersion !== undefined &&
+      Number(fileRow.version) !== input.expectedVersion
+    ) {
+      throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
+    }
+    if (
+      input.expectedCurrentVersionId !== undefined &&
+      fileRow.current_version_id !== input.expectedCurrentVersionId
+    ) {
+      throw new OltpDomainError('VERSION_CONFLICT', 409, 'File currentVersionId conflict');
+    }
+
+    // Fail fast before expensive storage reads if audit capacity is halted.
+    await assertAuditCapacityAvailable(tx, user.tenantId, deps.auditCapacityPolicy, 'retraced');
+
+    const sourceObj = await tx
+      .selectFrom('file_objects')
+      .select([
+        'version_id',
+        'file_version',
+        'object_key',
+        'content_sha256',
+        'blob_sha256',
+        'size_bytes',
+        'mime_type',
+      ])
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', fileRow.id)
+      .where('version_id', '=', input.versionId)
+      .executeTakeFirst();
+    if (!sourceObj) {
+      throw new OltpDomainError('VERSION_NOT_FOUND', 404, 'Source version not found');
+    }
+    return { user, fileRow, sourceObj };
+  });
+
+  // Read & verify the exact source object bytes BEFORE mutating the file.
+  // 0-byte objects pass `length = 0`; non-empty objects request `expectedSize + 1`
+  // so both truncation AND trailing-byte corruption are detected (Issue #4 AC #4).
+  const expectedSize = Number(pre.sourceObj.size_bytes);
+  const readLength = expectedSize === 0 ? 0 : expectedSize + 1;
+  const bytes = await store.getObjectSlice(pre.sourceObj.object_key, 0, readLength);
+  if (!bytes || bytes.byteLength < expectedSize) {
+    const incidentId = `inc-${crypto.randomUUID()}`;
+    await withTenantTransaction(db, caller.tenantId, async (tx) => {
+      const scopeSnapshot = {
+        tenantId: pre.user.tenantId,
+        targetType: 'file',
+        targetId: pre.fileRow.id,
+        actorId: pre.user.id,
+        capturedAt: now.toISOString(),
+      };
+      await recordAuditLog(tx, {
+        tenantId: pre.user.tenantId,
+        operationId: incidentId,
+        actorId: pre.user.id,
+        actorEmail: pre.user.email,
+        actorIp: input.actorIp,
+        action: 'file.version_restore_failed',
+        targetType: 'file',
+        targetId: pre.fileRow.id,
+        status: 'failed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          incidentId,
+          code: 'VERSION_OBJECT_MISSING',
+          sourceVersionId: pre.sourceObj.version_id,
+          expectedSizeBytes: expectedSize,
+          actualSizeBytes: bytes ? bytes.byteLength : null,
+          reason: input.reason ?? null,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: pre.user.tenantId,
+          operationId: incidentId,
+          eventType: 'file.version_restore_failed',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: pre.user.id,
+            fileId: pre.fileRow.id,
+            sourceVersionId: pre.sourceObj.version_id,
+            incidentId,
+            code: 'VERSION_OBJECT_MISSING',
+            status: 'failed',
+          },
+        },
+        deps.boss,
+        { capacityPolicy: deps.auditCapacityPolicy }
+      );
+    });
+    return {
+      ok: false,
+      status: 409,
+      code: 'VERSION_OBJECT_MISSING',
+      message: 'Source version object is missing or truncated; restore aborted without substitution',
+      incidentId,
+    };
+  }
+
+  if (bytes.byteLength > expectedSize) {
+    const incidentId = `inc-${crypto.randomUUID()}`;
+    await withTenantTransaction(db, caller.tenantId, async (tx) => {
+      const scopeSnapshot = {
+        tenantId: pre.user.tenantId,
+        targetType: 'file',
+        targetId: pre.fileRow.id,
+        actorId: pre.user.id,
+        capturedAt: now.toISOString(),
+      };
+      await recordAuditLog(tx, {
+        tenantId: pre.user.tenantId,
+        operationId: incidentId,
+        actorId: pre.user.id,
+        actorEmail: pre.user.email,
+        actorIp: input.actorIp,
+        action: 'file.version_restore_failed',
+        targetType: 'file',
+        targetId: pre.fileRow.id,
+        status: 'failed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          incidentId,
+          code: 'VERSION_HASH_MISMATCH',
+          sourceVersionId: pre.sourceObj.version_id,
+          expectedSizeBytes: expectedSize,
+          actualSizeBytes: bytes.byteLength,
+          reason: input.reason ?? null,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: pre.user.tenantId,
+          operationId: incidentId,
+          eventType: 'file.version_restore_failed',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: pre.user.id,
+            fileId: pre.fileRow.id,
+            sourceVersionId: pre.sourceObj.version_id,
+            incidentId,
+            code: 'VERSION_HASH_MISMATCH',
+            status: 'failed',
+          },
+        },
+        deps.boss,
+        { capacityPolicy: deps.auditCapacityPolicy }
+      );
+    });
+    return {
+      ok: false,
+      status: 422,
+      code: 'VERSION_HASH_MISMATCH',
+      message: 'Source version object exceeds recorded size; restore aborted without substitution',
+      incidentId,
+    };
+  }
+
+  const actualSha = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (!sha256EqualsConstantTime(actualSha, pre.sourceObj.content_sha256)) {
+    const incidentId = `inc-${crypto.randomUUID()}`;
+    await withTenantTransaction(db, caller.tenantId, async (tx) => {
+      const scopeSnapshot = {
+        tenantId: pre.user.tenantId,
+        targetType: 'file',
+        targetId: pre.fileRow.id,
+        actorId: pre.user.id,
+        capturedAt: now.toISOString(),
+      };
+      await recordAuditLog(tx, {
+        tenantId: pre.user.tenantId,
+        operationId: incidentId,
+        actorId: pre.user.id,
+        actorEmail: pre.user.email,
+        actorIp: input.actorIp,
+        action: 'file.version_restore_failed',
+        targetType: 'file',
+        targetId: pre.fileRow.id,
+        status: 'failed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          incidentId,
+          code: 'VERSION_HASH_MISMATCH',
+          sourceVersionId: pre.sourceObj.version_id,
+          expectedSha256: pre.sourceObj.content_sha256,
+          actualSha256: actualSha,
+          reason: input.reason ?? null,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: pre.user.tenantId,
+          operationId: incidentId,
+          eventType: 'file.version_restore_failed',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: pre.user.id,
+            fileId: pre.fileRow.id,
+            sourceVersionId: pre.sourceObj.version_id,
+            incidentId,
+            code: 'VERSION_HASH_MISMATCH',
+            status: 'failed',
+          },
+        },
+        deps.boss,
+        { capacityPolicy: deps.auditCapacityPolicy }
+      );
+    });
+    return {
+      ok: false,
+      status: 422,
+      code: 'VERSION_HASH_MISMATCH',
+      message: 'Source version SHA-256 verification failed; restore aborted without substitution',
+      incidentId,
+    };
+  }
+
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+
+    const fileNow = await tx
+      .selectFrom('files')
+      .select([
+        'id',
+        'folder_id',
+        'classification',
+        'version',
+        'current_version_id',
+        'deleted_at',
+        'upload_state',
+      ])
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', input.fileId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!fileNow || fileNow.deleted_at !== null || fileNow.upload_state !== 'active') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    const accessNow = await resolveTargetAccess(tx, user, 'file', fileNow.id);
+    if (!accessNow || !accessNow.exists || accessNow.deletedAt !== null || accessNow.accessMode !== 'full') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+    if (!can(accessNow.capabilities, 'item.upload_version') || !can(accessNow.capabilities, 'item.edit_content')) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Forbidden: item.upload_version and item.edit_content required'
+      );
+    }
+
+    assertAccessKitVersionRetentionRead(user, epoch, fileNow.classification, fileNow.id);
+
+    if (!isTenantAdmin(user) && (await isFileQuarantinedInTx(tx, user.tenantId, fileNow.id))) {
+      throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be restored');
+    }
+
+    if (
+      String(fileNow.version) !== String(pre.fileRow.version) ||
+      (input.expectedVersion !== undefined && Number(fileNow.version) !== input.expectedVersion) ||
+      (input.expectedCurrentVersionId !== undefined &&
+        fileNow.current_version_id !== input.expectedCurrentVersionId)
+    ) {
+      throw new OltpDomainError(
+        'VERSION_CONFLICT',
+        409,
+        'File was modified concurrently during restore verification'
+      );
+    }
+
+    // Re-lock source file_objects row and guard against concurrent prune / CAS GC / legacy tombstone (C-3).
+    const sourceNow = await tx
+      .selectFrom('file_objects')
+      .select([
+        'version_id',
+        'file_version',
+        'object_key',
+        'content_sha256',
+        'blob_sha256',
+        'size_bytes',
+        'mime_type',
+      ])
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', fileNow.id)
+      .where('version_id', '=', pre.sourceObj.version_id)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!sourceNow || sourceNow.object_key !== pre.sourceObj.object_key) {
+      const incidentId = `inc-${crypto.randomUUID()}`;
+      return {
+        ok: false as const,
+        status: 409 as const,
+        code: 'VERSION_OBJECT_MISSING' as const,
+        message: 'Source version was removed concurrently before restore commit',
+        incidentId,
+      };
+    }
+
+    if (sourceNow.blob_sha256 !== null) {
+      const blobRow = await tx
+        .selectFrom('storage_blobs')
+        .select(['sha256'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('sha256', '=', sourceNow.blob_sha256)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!blobRow) {
+        const incidentId = `inc-${crypto.randomUUID()}`;
+        return {
+          ok: false as const,
+          status: 409 as const,
+          code: 'VERSION_OBJECT_MISSING' as const,
+          message: 'Source CAS blob was reclaimed concurrently before restore commit',
+          incidentId,
+        };
+      }
+      await tx
+        .updateTable('storage_blobs')
+        .set({ gc_eligible_at: null, updated_at: now })
+        .where('tenant_id', '=', user.tenantId)
+        .where('sha256', '=', sourceNow.blob_sha256)
+        .execute();
+    } else {
+      const tombstone = await tx
+        .selectFrom('storage_blob_deletions')
+        .select(['id'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('object_key', '=', sourceNow.object_key)
+        .forUpdate()
+        .executeTakeFirst();
+      if (tombstone) {
+        const incidentId = `inc-${crypto.randomUUID()}`;
+        return {
+          ok: false as const,
+          status: 409 as const,
+          code: 'VERSION_OBJECT_MISSING' as const,
+          message: 'Source legacy object is scheduled for deletion; restore aborted',
+          incidentId,
+        };
+      }
+    }
+
+    await assertAuditCapacityAvailable(tx, user.tenantId, deps.auditCapacityPolicy, 'retraced');
+
+    const previousCurrentVersionId = fileNow.current_version_id;
+    const restoredVersionNum = Number(fileNow.version) + 1;
+    const restoredVersionStr = String(restoredVersionNum);
+    const restoredVersionId = crypto.randomUUID();
+
+    // CoW insert: reuse immutable source object_key / blob_sha256 (CAS trigger increments ref_count).
+    await tx
+      .insertInto('file_objects')
+      .values({
+        tenant_id: user.tenantId,
+        file_id: fileNow.id,
+        file_version: restoredVersionStr,
+        version_id: restoredVersionId,
+        mime_type: sourceNow.mime_type,
+        object_key: sourceNow.object_key,
+        content_sha256: sourceNow.content_sha256,
+        blob_sha256: sourceNow.blob_sha256,
+        restored_from_version_id: sourceNow.version_id,
+        size_bytes: sourceNow.size_bytes,
+        created_by: user.id,
+        created_at: now,
+      })
+      .execute();
+
+    await tx
+      .updateTable('files')
+      .set({
+        version: restoredVersionStr,
+        current_version_id: restoredVersionId,
+        size_bytes: sourceNow.size_bytes,
+        ...(sourceNow.mime_type ? { mime_type: sourceNow.mime_type } : {}),
+        updated_by: user.id,
+        updated_at: now,
+      })
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', fileNow.id)
+      .execute();
+
+    const retention = await carryForwardOrSnapshotVersionRetentionInTx(tx, {
+      tenantId: user.tenantId,
+      fileId: fileNow.id,
+      sourceVersionId: sourceNow.version_id,
+      targetVersionId: restoredVersionId,
+      targetFileVersion: restoredVersionStr,
+      folderId: fileNow.folder_id,
+      classification: fileNow.classification,
+      anchoredAt: now,
+    });
+
+    await lockTenantSyncFeed(tx, user.tenantId);
+    await tx
+      .insertInto('sync_changes')
+      .values({
+        tenant_id: user.tenantId,
+        entity_type: 'file',
+        entity_id: fileNow.id,
+        folder_id: fileNow.folder_id,
+        action: 'file.version_restored',
+        payload_json: {
+          sourceVersionId: sourceNow.version_id,
+          previousCurrentVersionId,
+          restoredVersionId,
+          restoredVersionNum,
+          sha256Verified: true,
+        },
+      })
+      .execute();
+
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = {
+      tenantId: user.tenantId,
+      targetType: 'file',
+      targetId: fileNow.id,
+      actorId: user.id,
+      classification: fileNow.classification,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'file.version_restored',
+      targetType: 'file',
+      targetId: fileNow.id,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        sourceVersionId: sourceNow.version_id,
+        previousCurrentVersionId,
+        restoredVersionId,
+        restoredVersionNum,
+        contentSha256: sourceNow.content_sha256,
+        sha256Verified: true,
+        reason: input.reason ?? null,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'file.version_restored',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          fileId: fileNow.id,
+          sourceVersionId: sourceNow.version_id,
+          previousCurrentVersionId,
+          restoredVersionId,
+          sha256Verified: true,
+          status: 'allowed',
+        },
+      },
+      deps.boss,
+      { capacityPolicy: deps.auditCapacityPolicy }
+    );
+
+    return {
+      ok: true,
+      fileId: fileNow.id,
+      sourceVersionId: sourceNow.version_id,
+      previousCurrentVersionId,
+      restoredVersionId,
+      restoredVersionNum,
+      sha256Verified: true,
+      contentSha256: sourceNow.content_sha256,
+      retention,
+    };
+  });
+}
+
+async function hasTrashedTrashRestoreGrantInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string,
+  target: { targetType: 'file' | 'folder'; targetId: string; folderId: string | null }
+): Promise<boolean> {
+  if (target.targetType === 'file') {
+    const directFile = await sql<{ allowed: boolean }>`
+      SELECT EXISTS (
+        SELECT 1
+          FROM permissions p
+         WHERE p.tenant_id = ${tenantId}
+           AND p.target_type = 'file'
+           AND p.target_id = ${target.targetId}
+           AND p.role IN ('owner', 'co_owner', 'editor')
+           AND (
+             (p.grantee_type = 'user' AND p.grantee_id = ${userId})
+             OR (
+               p.grantee_type = 'group'
+               AND EXISTS (
+                 SELECT 1
+                   FROM group_members gm
+                  WHERE gm.tenant_id = p.tenant_id
+                    AND gm.group_id = p.grantee_id
+                    AND gm.user_id = ${userId}
+               )
+             )
+           )
+      ) AS allowed
+    `.execute(tx);
+    if (directFile.rows[0]?.allowed) {
+      return true;
+    }
+  }
+  const lookupFolderId = target.targetType === 'folder' ? target.targetId : target.folderId;
+  if (!lookupFolderId) return false;
+  const res = await sql<{ allowed: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+        FROM folder_closures fc
+        JOIN permissions p
+          ON p.tenant_id = fc.tenant_id
+         AND p.target_type = 'folder'
+         AND p.target_id = fc.ancestor_id
+       WHERE fc.tenant_id = ${tenantId}
+         AND fc.descendant_id = ${lookupFolderId}
+         AND p.role IN ('owner', 'co_owner', 'editor')
+         AND (
+           (p.grantee_type = 'user' AND p.grantee_id = ${userId})
+           OR (
+             p.grantee_type = 'group'
+             AND EXISTS (
+               SELECT 1
+                 FROM group_members gm
+                WHERE gm.tenant_id = fc.tenant_id
+                  AND gm.group_id = p.grantee_id
+                  AND gm.user_id = ${userId}
+             )
+           )
+         )
+    ) AS allowed
+  `.execute(tx);
+  return Boolean(res.rows[0]?.allowed);
+}
+
+async function hasDeletedStrictAncestorInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string | null,
+  includeSelf: boolean
+): Promise<boolean> {
+  if (!folderId) return false;
+  const minDepth = includeSelf ? 0 : 1;
+  const res = await sql<{ id: string }>`
+    SELECT f.id
+      FROM folder_closures fc
+      JOIN folders f
+        ON f.tenant_id = fc.tenant_id
+       AND f.id = fc.ancestor_id
+     WHERE fc.tenant_id = ${tenantId}
+       AND fc.descendant_id = ${folderId}
+       AND fc.depth >= ${minDepth}
+       AND f.deleted_at IS NOT NULL
+     LIMIT 1
+  `.execute(tx);
+  return Boolean(res.rows[0]);
+}
+
+export async function previewTrashRestore(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    targetType: 'file' | 'folder';
+    targetId: string;
+    destinationFolderId?: string | null;
+  },
+  opts?: { now?: Date }
+) {
+  assertNoApiToken(caller, 'trash restore preview');
+  const now = opts?.now ?? new Date();
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const isAdmin = isTenantAdmin(user);
+
+    if (input.targetType === 'file') {
+      const fileRow = await tx
+        .selectFrom('files')
+        .select(['id', 'name', 'folder_id', 'deleted_at', 'classification', 'upload_state'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', input.targetId)
+        .executeTakeFirst();
+      if (!fileRow) {
+        throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+      }
+      const allowed =
+        isAdmin ||
+        (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
+          targetType: 'file',
+          targetId: fileRow.id,
+          folderId: fileRow.folder_id,
+        }));
+      if (!allowed) {
+        // Return 404 before checking trash state to avoid existence oracles (`SEC-01`).
+        throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+      }
+      if (
+        input.destinationFolderId !== undefined &&
+        input.destinationFolderId !== fileRow.folder_id
+      ) {
+        throw new OltpDomainError(
+          'INVALID_REQUEST',
+          400,
+          'Cross-folder destinationFolderId is not permitted for trash restore preview'
+        );
+      }
+      if (fileRow.deleted_at === null || fileRow.upload_state !== 'active') {
+        throw new OltpDomainError('NOT_IN_TRASH', 409, 'File is not in trash');
+      }
+      const destFolderId = fileRow.folder_id;
+      const parentDeleted =
+        !destFolderId || (await hasDeletedStrictAncestorInTx(tx, user.tenantId, destFolderId, true));
+      const conflictRow =
+        !parentDeleted && destFolderId
+          ? await tx
+              .selectFrom('files')
+              .select('id')
+              .where('tenant_id', '=', user.tenantId)
+              .where('folder_id', '=', destFolderId)
+              .where(sql<boolean>`lower(name) = lower(${fileRow.name})`)
+              .where('deleted_at', 'is', null)
+              .where('upload_state', '=', 'active')
+              .executeTakeFirst()
+          : undefined;
+      const targetScope =
+        !parentDeleted && destFolderId
+          ? await loadFolderAccessScopeSummaryInTx(tx, user.tenantId, destFolderId, {
+              fileId: fileRow.id,
+              now,
+            })
+          : null;
+      const expandsSharingScope = await computeExpandsSharingScopeInTx(
+        tx,
+        user.tenantId,
+        destFolderId,
+        fileRow.deleted_at,
+        fileRow.id
+      );
+      return {
+        targetType: 'file' as const,
+        targetId: fileRow.id,
+        name: fileRow.name,
+        originFolderId: fileRow.folder_id,
+        destinationFolderId: destFolderId,
+        parentDeleted,
+        hasSameNameConflict: Boolean(conflictRow),
+        targetScope,
+        expandsSharingScope,
+      };
+    }
+
+    const folderRow = await tx
+      .selectFrom('folders')
+      .select(['id', 'name', 'parent_id', 'deleted_at'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', input.targetId)
+      .executeTakeFirst();
+    if (!folderRow) {
+      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+    }
+    const allowed =
+      isAdmin ||
+      (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
+        targetType: 'folder',
+        targetId: folderRow.id,
+        folderId: folderRow.id,
+      }));
+    if (!allowed) {
+      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+    }
+    if (
+      input.destinationFolderId !== undefined &&
+      input.destinationFolderId !== folderRow.parent_id
+    ) {
+      throw new OltpDomainError(
+        'INVALID_REQUEST',
+        400,
+        'Cross-folder destinationFolderId is not permitted for trash restore preview'
+      );
+    }
+    if (folderRow.deleted_at === null) {
+      throw new OltpDomainError('NOT_IN_TRASH', 409, 'Folder is not in trash');
+    }
+    const destParentId = folderRow.parent_id;
+    const parentDeleted = destParentId
+      ? await hasDeletedStrictAncestorInTx(tx, user.tenantId, destParentId, true)
+      : false;
+    const targetScope =
+      destParentId && !parentDeleted
+        ? await loadFolderAccessScopeSummaryInTx(tx, user.tenantId, destParentId, {
+            includeSubtreeShares: true,
+            now,
+          })
+        : null;
+    const conflictFolder = !parentDeleted
+      ? await tx
+          .selectFrom('folders')
+          .select('id')
+          .where('tenant_id', '=', user.tenantId)
+          .where((eb) =>
+            destParentId ? eb('parent_id', '=', destParentId) : eb('parent_id', 'is', null)
+          )
+          .where(sql<boolean>`lower(name) = lower(${folderRow.name})`)
+          .where('deleted_at', 'is', null)
+          .executeTakeFirst()
+      : undefined;
+    const expandsSharingScope = await computeExpandsSharingScopeInTx(
+      tx,
+      user.tenantId,
+      destParentId,
+      folderRow.deleted_at
+    );
+    return {
+      targetType: 'folder' as const,
+      targetId: folderRow.id,
+      name: folderRow.name,
+      originParentId: folderRow.parent_id,
+      destinationFolderId: destParentId,
+      parentDeleted,
+      hasSameNameConflict: Boolean(conflictFolder),
+      targetScope,
+      expandsSharingScope,
+    };
+  });
+}
+
+export async function restoreFromTrash(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    targetType: 'file' | 'folder';
+    targetId: string;
+    conflictStrategy?: 'fail' | 'rename';
+    reason?: string;
+    actorIp?: string;
+    correlationId?: string;
+  },
+  deps?: VersionRetentionDeps
+): Promise<{
+  targetType: 'file' | 'folder';
+  targetId: string;
+  restoredName: string;
+  folderId: string | null;
+  expandsSharingScope: boolean;
+}> {
+  assertNoApiToken(caller, 'trash restore');
+  const now = deps?.now ?? new Date();
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const isAdmin = isTenantAdmin(user);
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+
+    if (input.targetType === 'file') {
+      const fileRow = await tx
+        .selectFrom('files')
+        .select([
+          'id',
+          'name',
+          'folder_id',
+          'deleted_at',
+          'classification',
+          'upload_state',
+          'version',
+          'current_version_id',
+        ])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', input.targetId)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!fileRow) {
+        throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+      }
+      const allowed =
+        isAdmin ||
+        (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
+          targetType: 'file',
+          targetId: fileRow.id,
+          folderId: fileRow.folder_id,
+        }));
+      if (!allowed) {
+        throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+      }
+      if (fileRow.deleted_at === null || fileRow.upload_state !== 'active') {
+        throw new OltpDomainError('NOT_IN_TRASH', 409, 'File is not in trash');
+      }
+      if (!isAdmin && (await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id))) {
+        throw new OltpDomainError(
+          'FILE_QUARANTINED',
+          403,
+          'Quarantined files cannot be restored by non-administrators'
+        );
+      }
+
+      if (await hasDeletedStrictAncestorInTx(tx, user.tenantId, fileRow.folder_id, true)) {
+        throw new OltpDomainError(
+          'PARENT_FOLDER_DELETED',
+          409,
+          'Restore the deleted parent folder before restoring this file'
+        );
+      }
+
+      let restoredName = fileRow.name;
+      const conflict = fileRow.folder_id
+        ? await tx
+            .selectFrom('files')
+            .select('id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('folder_id', '=', fileRow.folder_id)
+            .where(sql<boolean>`lower(name) = lower(${restoredName})`)
+            .where('deleted_at', 'is', null)
+            .where('upload_state', '=', 'active')
+            .executeTakeFirst()
+        : undefined;
+      if (conflict) {
+        if ((input.conflictStrategy ?? 'fail') === 'rename') {
+          restoredName = buildConflictRenamedFileName(fileRow.name);
+        } else {
+          throw new OltpDomainError(
+            'NAME_CONFLICT',
+            409,
+            'An active file with the same name already exists in the destination folder'
+          );
+        }
+      }
+
+      await assertAuditCapacityAvailable(tx, user.tenantId, deps?.auditCapacityPolicy, 'retraced');
+
+      // Enforce parent folder classification floor on restore (H-7).
+      const parentFloor = await computeAncestorClassificationFloorInTx(
+        tx,
+        user.tenantId,
+        fileRow.folder_id
+      );
+      const nextClassification = pickStricterClassification(fileRow.classification, parentFloor);
+      const dotIdx = restoredName.lastIndexOf('.');
+      const nextExtension = dotIdx > 0 && dotIdx < restoredName.length - 1
+        ? restoredName.slice(dotIdx + 1).toLowerCase()
+        : null;
+
+      // Auto-repair missing `file_objects` row for `files.version` caused by legacy soft-deletes (H-4).
+      let currentObj = await tx
+        .selectFrom('file_objects')
+        .select(['version_id'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('file_id', '=', fileRow.id)
+        .where('file_version', '=', String(fileRow.version))
+        .executeTakeFirst();
+      if (!currentObj) {
+        const latestObj = await tx
+          .selectFrom('file_objects')
+          .select([
+            'version_id',
+            'object_key',
+            'content_sha256',
+            'blob_sha256',
+            'size_bytes',
+            'mime_type',
+          ])
+          .where('tenant_id', '=', user.tenantId)
+          .where('file_id', '=', fileRow.id)
+          .orderBy('file_version', 'desc')
+          .executeTakeFirst();
+        if (latestObj) {
+          const repairedVersionId = crypto.randomUUID();
+          await tx
+            .insertInto('file_objects')
+            .values({
+              tenant_id: user.tenantId,
+              file_id: fileRow.id,
+              file_version: String(fileRow.version),
+              version_id: repairedVersionId,
+              mime_type: latestObj.mime_type,
+              object_key: latestObj.object_key,
+              content_sha256: latestObj.content_sha256,
+              blob_sha256: latestObj.blob_sha256,
+              size_bytes: latestObj.size_bytes,
+              created_by: user.id,
+              created_at: now,
+            })
+            .onConflict((oc) =>
+              oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing()
+            )
+            .execute();
+          await carryForwardOrSnapshotVersionRetentionInTx(tx, {
+            tenantId: user.tenantId,
+            fileId: fileRow.id,
+            sourceVersionId: latestObj.version_id,
+            targetVersionId: repairedVersionId,
+            targetFileVersion: String(fileRow.version),
+            folderId: fileRow.folder_id,
+            classification: nextClassification,
+            anchoredAt: now,
+          });
+          currentObj = { version_id: repairedVersionId };
+        }
+      }
+
+      const expandsSharingScope = await computeExpandsSharingScopeInTx(
+        tx,
+        user.tenantId,
+        fileRow.folder_id,
+        fileRow.deleted_at,
+        fileRow.id
+      );
+
+      await tx
+        .updateTable('files')
+        .set({
+          deleted_at: null,
+          name: restoredName,
+          ...(nextExtension !== null ? { extension: nextExtension } : {}),
+          classification: nextClassification,
+          ...(currentObj ? { current_version_id: currentObj.version_id } : {}),
+          updated_by: user.id,
+          updated_at: now,
+        })
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', fileRow.id)
+        .execute();
+
+      await lockTenantSyncFeed(tx, user.tenantId);
+      await tx
+        .insertInto('sync_changes')
+        .values({
+          tenant_id: user.tenantId,
+          entity_type: 'file',
+          entity_id: fileRow.id,
+          folder_id: fileRow.folder_id,
+          action: 'file.restored',
+          payload_json: { restoredName, expandsSharingScope },
+        })
+        .execute();
+
+      const operationId = crypto.randomUUID();
+      const scopeSnapshot = {
+        tenantId: user.tenantId,
+        targetType: 'file',
+        targetId: fileRow.id,
+        actorId: user.id,
+        classification: nextClassification,
+        capturedAt: now.toISOString(),
+      };
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'trash.restore',
+        targetType: 'file',
+        targetId: fileRow.id,
+        status: 'allowed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          targetType: 'file',
+          restoredName,
+          folderId: fileRow.folder_id,
+          reason: input.reason ?? null,
+          expandsSharingScope,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: user.tenantId,
+          operationId,
+          eventType: 'trash.restored',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: user.id,
+            targetType: 'file',
+            targetId: fileRow.id,
+            expandsSharingScope,
+            status: 'allowed',
+          },
+        },
+        deps?.boss,
+        { capacityPolicy: deps?.auditCapacityPolicy }
+      );
+
+      return {
+        targetType: 'file',
+        targetId: fileRow.id,
+        restoredName,
+        folderId: fileRow.folder_id,
+        expandsSharingScope,
+      };
+    }
+
+    const folderRow = await tx
+      .selectFrom('folders')
+      .select(['id', 'name', 'parent_id', 'deleted_at', 'classification'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', input.targetId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!folderRow) {
+      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+    }
+    const allowed =
+      isAdmin ||
+      (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
+        targetType: 'folder',
+        targetId: folderRow.id,
+        folderId: folderRow.id,
+      }));
+    if (!allowed) {
+      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+    }
+    if (folderRow.deleted_at === null) {
+      throw new OltpDomainError('NOT_IN_TRASH', 409, 'Folder is not in trash');
+    }
+    if (folderRow.parent_id && (await hasDeletedStrictAncestorInTx(tx, user.tenantId, folderRow.parent_id, true))) {
+      throw new OltpDomainError(
+        'PARENT_FOLDER_DELETED',
+        409,
+        'Restore the deleted parent folder before restoring this folder'
+      );
+    }
+
+    let restoredName = folderRow.name;
+    const conflict = await tx
+      .selectFrom('folders')
+      .select('id')
+      .where('tenant_id', '=', user.tenantId)
+      .where((eb) =>
+        folderRow.parent_id ? eb('parent_id', '=', folderRow.parent_id) : eb('parent_id', 'is', null)
+      )
+      .where(sql<boolean>`lower(name) = lower(${restoredName})`)
+      .where('deleted_at', 'is', null)
+      .executeTakeFirst();
+    if (conflict) {
+      if ((input.conflictStrategy ?? 'fail') === 'rename') {
+        const suffix = ` (restored-${crypto.randomUUID().slice(0, 6)})`;
+        restoredName = `${folderRow.name.slice(0, Math.max(1, 255 - suffix.length))}${suffix}`;
+      } else {
+        throw new OltpDomainError(
+          'NAME_CONFLICT',
+          409,
+          'An active folder with the same name already exists in the destination'
+        );
+      }
+    }
+
+    await assertAuditCapacityAvailable(tx, user.tenantId, deps?.auditCapacityPolicy, 'retraced');
+
+    const parentFloor = await computeAncestorClassificationFloorInTx(
+      tx,
+      user.tenantId,
+      folderRow.parent_id
+    );
+    const nextClassification = pickStricterClassification(folderRow.classification, parentFloor);
+    const expandsSharingScope = await computeExpandsSharingScopeInTx(
+      tx,
+      user.tenantId,
+      folderRow.parent_id,
+      folderRow.deleted_at
+    );
+
+    try {
+      await tx
+        .updateTable('folders')
+        .set({
+          deleted_at: null,
+          name: restoredName,
+          classification: nextClassification,
+          updated_at: now,
+        })
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', folderRow.id)
+        .execute();
+    } catch (err) {
+      if (isPgErrorCode(err, '23505')) {
+        throw new OltpDomainError(
+          'NAME_CONFLICT',
+          409,
+          'An active folder with the same name already exists in the destination'
+        );
+      }
+      throw err;
+    }
+
+    // Bump tenant authz_epoch so cached folder trees/cursors refresh cleanly.
+    await tx
+      .updateTable('tenants')
+      .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: now })
+      .where('id', '=', user.tenantId)
+      .execute();
+
+    await lockTenantSyncFeed(tx, user.tenantId);
+    await tx
+      .insertInto('sync_changes')
+      .values({
+        tenant_id: user.tenantId,
+        entity_type: 'folder',
+        entity_id: folderRow.id,
+        folder_id: folderRow.parent_id,
+        action: 'folder.restored',
+        payload_json: { restoredName, expandsSharingScope },
+      })
+      .execute();
+
+    const operationId = crypto.randomUUID();
+    const scopeSnapshot = {
+      tenantId: user.tenantId,
+      targetType: 'folder',
+      targetId: folderRow.id,
+      actorId: user.id,
+      classification: nextClassification,
+      capturedAt: now.toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: user.tenantId,
+      operationId,
+      actorId: user.id,
+      actorEmail: user.email,
+      actorIp: input.actorIp,
+      action: 'trash.restore',
+      targetType: 'folder',
+      targetId: folderRow.id,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId ?? null,
+      metadata: {
+        targetType: 'folder',
+        restoredName,
+        parentId: folderRow.parent_id,
+        reason: input.reason ?? null,
+        expandsSharingScope,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: user.tenantId,
+        operationId,
+        eventType: 'trash.restored',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: user.id,
+          targetType: 'folder',
+          targetId: folderRow.id,
+          expandsSharingScope,
+          status: 'allowed',
+        },
+      },
+      deps?.boss,
+      { capacityPolicy: deps?.auditCapacityPolicy }
+    );
+
+    return {
+      targetType: 'folder',
+      targetId: folderRow.id,
+      restoredName,
+      folderId: folderRow.parent_id,
+      expandsSharingScope,
+    };
+  });
+}
+
+export async function pruneOldFileVersions(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    fileId: string;
+    versionIds?: string[];
+    keepLatest?: number;
+    dryRun?: boolean;
+    actorIp?: string;
+    correlationId?: string;
+  },
+  deps?: VersionRetentionDeps
+): Promise<{
+  fileId: string;
+  dryRun: boolean;
+  prunedVersionIds: string[];
+  skipped: Array<{ versionId: string; reason: string; retainUntil?: string }>;
+  prunedCount: number;
+  skippedCount: number;
+}> {
+  assertNoApiToken(caller, 'version prune');
+  const now = deps?.now ?? new Date();
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+
+    const fileRow = await tx
+      .selectFrom('files')
+      .select([
+        'id',
+        'folder_id',
+        'version',
+        'current_version_id',
+        'deleted_at',
+        'classification',
+        'upload_state',
+      ])
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', input.fileId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!fileRow || fileRow.upload_state !== 'active') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+    const isAdmin = isTenantAdmin(user);
+    const isTrashed = fileRow.deleted_at !== null || (access?.deletedAt ?? null) !== null;
+    const hasFolderTrashPurge =
+      isTrashed && !isAdmin && fileRow.folder_id !== null
+        ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id)
+        : false;
+    const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
+    if (!hasVisibility) {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    const canPurge =
+      isAdmin ||
+      (access?.accessMode === 'full' && can(access.capabilities, 'trash.purge')) ||
+      hasFolderTrashPurge;
+    if (!canPurge) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: trash.purge capability required');
+    }
+
+    if (!isAdmin && (await isFileQuarantinedInTx(tx, user.tenantId, fileRow.id))) {
+      throw new OltpDomainError(
+        'FILE_QUARANTINED',
+        403,
+        'Quarantined file versions can only be pruned by a tenant administrator'
+      );
+    }
+
+    if (!input.dryRun) {
+      await assertAuditCapacityAvailable(tx, user.tenantId, deps?.auditCapacityPolicy, 'retraced');
+    }
+
+    const versions = await tx
+      .selectFrom('file_objects')
+      .select(['version_id', 'file_version', 'object_key', 'blob_sha256', 'content_sha256', 'size_bytes'])
+      .where('tenant_id', '=', user.tenantId)
+      .where('file_id', '=', fileRow.id)
+      .orderBy('file_version', 'desc')
+      .execute();
+
+    const keepLatest = Math.max(1, input.keepLatest ?? 1);
+    const explicitSet =
+      input.versionIds && input.versionIds.length > 0 ? new Set(input.versionIds) : null;
+
+    const prunedVersionIds: string[] = [];
+    const skipped: Array<{ versionId: string; reason: string; retainUntil?: string }> = [];
+    const dereferencedBlobSha256s: string[] = [];
+    let legacyTombstonesCreated = 0;
+
+    for (let i = 0; i < versions.length; i += 1) {
+      const ver = versions[i]!;
+      if (explicitSet && !explicitSet.has(ver.version_id)) {
+        continue;
+      }
+      if (
+        String(ver.file_version) === String(fileRow.version) ||
+        ver.version_id === fileRow.current_version_id ||
+        (!explicitSet && i < keepLatest)
+      ) {
+        skipped.push({ versionId: ver.version_id, reason: 'current_or_retained_latest' });
+        continue;
+      }
+
+      const protection = await checkVersionPurgeProtectionInTx(
+        tx,
+        user.tenantId,
+        fileRow.id,
+        ver.version_id,
+        { now }
+      );
+      if (protection.blocked) {
+        skipped.push({
+          versionId: ver.version_id,
+          reason: protection.reason ?? 'protected',
+          ...(protection.retainUntil ? { retainUntil: protection.retainUntil } : {}),
+        });
+        continue;
+      }
+
+      if (!input.dryRun) {
+        await tx
+          .deleteFrom('file_objects')
+          .where('tenant_id', '=', user.tenantId)
+          .where('file_id', '=', fileRow.id)
+          .where('version_id', '=', ver.version_id)
+          .execute();
+        if (ver.blob_sha256 !== null) {
+          dereferencedBlobSha256s.push(ver.blob_sha256);
+        } else {
+          const stillUsed = await tx
+            .selectFrom('file_objects')
+            .select('object_key')
+            .where('tenant_id', '=', user.tenantId)
+            .where('blob_sha256', 'is', null)
+            .where('object_key', '=', ver.object_key)
+            .executeTakeFirst();
+          if (!stillUsed) {
+            await tx
+              .insertInto('storage_blob_deletions')
+              .values({
+                id: crypto.randomUUID(),
+                tenant_id: user.tenantId,
+                store_kind: 'sync',
+                sha256: /^[0-9a-f]{64}$/.test(ver.content_sha256.toLowerCase())
+                  ? ver.content_sha256.toLowerCase()
+                  : '0'.repeat(64),
+                object_key: ver.object_key,
+                size_bytes: String(ver.size_bytes),
+                status: 'pending',
+                attempts: 0,
+                lease_token: null,
+                lease_expires_at: null,
+                last_error: null,
+                deleted_at: null,
+              })
+              .onConflict((oc) => oc.column('object_key').doNothing())
+              .execute();
+            legacyTombstonesCreated += 1;
+          }
+        }
+      }
+      prunedVersionIds.push(ver.version_id);
+    }
+
+    if (!input.dryRun && deps?.boss) {
+      let casEligibleCount = 0;
+      if (dereferencedBlobSha256s.length > 0) {
+        const eligibleNow = await tx
+          .selectFrom('storage_blobs')
+          .select('sha256')
+          .where('tenant_id', '=', user.tenantId)
+          .where('sha256', 'in', [...new Set(dereferencedBlobSha256s)])
+          .where('ref_count', '=', '0')
+          .execute();
+        casEligibleCount = eligibleNow.length;
+      }
+      if (casEligibleCount > 0 || legacyTombstonesCreated > 0) {
+        let startAfter = 0;
+        if (legacyTombstonesCreated === 0) {
+          const policy = await tx
+            .selectFrom('tenant_policies')
+            .select('cas_gc_grace_seconds')
+            .where('tenant_id', '=', user.tenantId)
+            .executeTakeFirst();
+          startAfter = Math.max(0, policy?.cas_gc_grace_seconds ?? DEFAULT_CAS_GC_GRACE_SECONDS);
+        }
+        await deps.boss.send(
+          OLTP_CAS_GC_QUEUE,
+          { tenantId: user.tenantId },
+          {
+            db: kyselyTxAsBossDb(tx),
+            startAfter,
+            singletonKey: `cas-gc:${user.tenantId}`,
+            retryLimit: 3,
+            expireInSeconds: 120,
+          }
+        );
+      }
+    }
+
+    if (!input.dryRun && (prunedVersionIds.length > 0 || skipped.length > 0)) {
+      const operationId = crypto.randomUUID();
+      const scopeSnapshot = {
+        tenantId: user.tenantId,
+        targetType: 'file',
+        targetId: fileRow.id,
+        actorId: user.id,
+        classification: fileRow.classification,
+        capturedAt: now.toISOString(),
+      };
+      const isBlockedOnly = prunedVersionIds.length === 0;
+      const action = isBlockedOnly ? 'file.prune_blocked' : 'file.versions_pruned';
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action,
+        targetType: 'file',
+        targetId: fileRow.id,
+        status: isBlockedOnly ? 'blocked' : 'allowed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          prunedCount: prunedVersionIds.length,
+          skippedCount: skipped.length,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: user.tenantId,
+          operationId,
+          eventType: action,
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: user.id,
+            fileId: fileRow.id,
+            prunedCount: prunedVersionIds.length,
+            skippedCount: skipped.length,
+            status: isBlockedOnly ? 'blocked' : 'allowed',
+          },
+        },
+        deps?.boss,
+        { capacityPolicy: deps?.auditCapacityPolicy }
+      );
+    }
+
+    return {
+      fileId: fileRow.id,
+      dryRun: Boolean(input.dryRun),
+      prunedVersionIds,
+      skipped,
+      prunedCount: prunedVersionIds.length,
+      skippedCount: skipped.length,
+    };
+  });
+}
+
+export async function getPurgeJob(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  jobId: string
+): Promise<PurgeJobDto> {
+  assertNoApiToken(caller, 'purge job read');
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    if (!isTenantAdmin(user)) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Tenant administrator role required');
+    }
+    const row = await tx
+      .selectFrom('purge_jobs')
+      .selectAll()
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', jobId)
+      .executeTakeFirst();
+    if (!row) {
+      throw new OltpDomainError('PURGE_JOB_NOT_FOUND', 404, 'Purge job not found');
+    }
+    return toPurgeJobDto(row);
+  });
+}
+
+export async function executeBulkOrFolderPurge(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: {
+    operationId: string;
+    jobKind: 'folder_purge' | 'bulk_purge' | 'scheduled_trash_purge';
+    targetFolderId?: string;
+    fileIds?: string[];
+    dryRun?: boolean;
+    maxItemsPerPass?: number;
+    actorIp?: string;
+    correlationId?: string;
+  },
+  deps?: VersionRetentionDeps
+): Promise<PurgeJobDto> {
+  assertNoApiToken(caller, 'bulk/folder purge');
+  const opId = input.operationId.trim();
+  if (!opId || opId.length > 128) {
+    throw new OltpDomainError('INVALID_REQUEST', 400, 'operationId must be 1..128 characters');
+  }
+  const now = deps?.now ?? new Date();
+  const dryRun = Boolean(input.dryRun);
+  const maxItemsPerPass =
+    input.maxItemsPerPass && input.maxItemsPerPass > 0
+      ? Math.min(input.maxItemsPerPass, 500)
+      : 500;
+
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const isAdmin = isTenantAdmin(user);
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+
+    const normalizedInputFileIds = [
+      ...new Set((input.fileIds ?? []).map((id) => id.trim()).filter(Boolean)),
+    ].sort();
+    const requestPayloadHash = computePurgePayloadHash({
+      jobKind: input.jobKind,
+      targetFolderId: input.targetFolderId ?? null,
+      fileIds: normalizedInputFileIds,
+    });
+
+    // Authorize `folder_purge` BEFORE checking `deleted_at`, reading `subFiles`, or touching `purge_jobs` (C-1).
+    let folderRowForPurge: { id: string; classification: ClassificationLabel; deleted_at: Date | null } | undefined;
+    if (input.jobKind === 'folder_purge') {
+      if (!input.targetFolderId) {
+        throw new OltpDomainError('INVALID_REQUEST', 400, 'targetFolderId is required');
+      }
+      folderRowForPurge = await tx
+        .selectFrom('folders')
+        .select(['id', 'classification', 'deleted_at'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', input.targetFolderId)
+        .executeTakeFirst();
+      if (!folderRowForPurge) {
+        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+      }
+      const access = await resolveTargetAccess(tx, user, 'folder', folderRowForPurge.id);
+      const isTrashed =
+        folderRowForPurge.deleted_at !== null || (access?.deletedAt ?? null) !== null;
+      const hasFolderTrashPurge =
+        isTrashed && !isAdmin
+          ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, folderRowForPurge.id)
+          : false;
+      const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
+      if (!hasVisibility) {
+        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+      }
+      const canPurgeFolder =
+        isAdmin ||
+        (access?.accessMode === 'full' && can(access.capabilities, 'trash.purge')) ||
+        hasFolderTrashPurge;
+      if (!canPurgeFolder) {
+        throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: trash.purge capability required');
+      }
+      if (!isTrashed) {
+        throw new OltpDomainError(
+          'FOLDER_NOT_IN_TRASH',
+          409,
+          'Folder must be moved to trash before permanent purge'
+        );
+      }
+    }
+
+    // `dryRun: true` NEVER persists to `purge_jobs` (prevents blocking subsequent real runs, C-5).
+    const existingJob = !dryRun
+      ? await tx
+          .selectFrom('purge_jobs')
+          .selectAll()
+          .where('tenant_id', '=', user.tenantId)
+          .where('operation_id', '=', opId)
+          .forUpdate()
+          .executeTakeFirst()
+      : undefined;
+
+    if (existingJob) {
+      if (!isAdmin && existingJob.requested_by !== user.id) {
+        throw new OltpDomainError(
+          'IDEMPOTENCY_CONFLICT',
+          409,
+          'operationId is already in use by another principal'
+        );
+      }
+      const storedSummary =
+        existingJob.result_summary_json &&
+        typeof existingJob.result_summary_json === 'object' &&
+        !Array.isArray(existingJob.result_summary_json)
+          ? (existingJob.result_summary_json as Record<string, unknown>)
+          : {};
+      if (
+        existingJob.job_kind !== input.jobKind ||
+        existingJob.dry_run !== false ||
+        (typeof storedSummary.payloadHash === 'string' &&
+          storedSummary.payloadHash !== requestPayloadHash)
+      ) {
+        throw new OltpDomainError(
+          'IDEMPOTENCY_CONFLICT',
+          409,
+          'operationId was already used with different purge parameters'
+        );
+      }
+      if (existingJob.status === 'completed') {
+        return toPurgeJobDto(existingJob);
+      }
+    }
+
+    let targetFileIds: string[];
+    let targetFolderId: string | null = input.targetFolderId ?? null;
+    if (existingJob) {
+      targetFileIds = Array.isArray(existingJob.target_ids_json)
+        ? existingJob.target_ids_json.filter((v): v is string => typeof v === 'string')
+        : [];
+      targetFolderId = existingJob.target_folder_id;
+    } else if (input.jobKind === 'folder_purge' && folderRowForPurge) {
+      const subFiles = await sql<{ id: string }>`
+        SELECT fl.id
+          FROM folder_closures fc
+          JOIN files fl
+            ON fl.tenant_id = fc.tenant_id
+           AND fl.folder_id = fc.descendant_id
+         WHERE fc.tenant_id = ${user.tenantId}
+           AND fc.ancestor_id = ${folderRowForPurge.id}
+         ORDER BY fl.id ASC
+      `.execute(tx);
+      targetFileIds = subFiles.rows.map((r) => r.id);
+    } else {
+      targetFileIds = normalizedInputFileIds;
+    }
+
+    const processedSet = new Set<string>(
+      existingJob && Array.isArray(existingJob.processed_item_ids)
+        ? existingJob.processed_item_ids.filter((v): v is string => typeof v === 'string')
+        : []
+    );
+    let purgedCount = existingJob?.purged_count ?? 0;
+    let skippedCount = existingJob?.skipped_count ?? 0;
+    let rejectedCount = existingJob?.rejected_count ?? 0;
+
+    const prevSummary =
+      existingJob?.result_summary_json &&
+      typeof existingJob.result_summary_json === 'object' &&
+      !Array.isArray(existingJob.result_summary_json)
+        ? (existingJob.result_summary_json as Record<string, unknown>)
+        : {};
+    const skippedReasons = Array.isArray(prevSummary.skippedReasons)
+      ? [...(prevSummary.skippedReasons as Array<{ id: string; code: string; retainUntil?: string }>)]
+      : [];
+
+    const jobId = existingJob?.id ?? crypto.randomUUID();
+    if (!dryRun && !existingJob) {
+      await tx
+        .insertInto('purge_jobs')
+        .values({
+          id: jobId,
+          tenant_id: user.tenantId,
+          operation_id: opId,
+          job_kind: input.jobKind,
+          status: 'running',
+          dry_run: false,
+          target_folder_id: targetFolderId,
+          target_ids_json: JSON.stringify(targetFileIds),
+          processed_item_ids: JSON.stringify([]),
+          total_count: targetFileIds.length,
+          purged_count: 0,
+          skipped_count: 0,
+          rejected_count: 0,
+          cursor_index: 0,
+          result_summary_json: JSON.stringify({
+            payloadHash: requestPayloadHash,
+            skippedReasons: [],
+          }),
+          requested_by: user.id,
+          created_at: now,
+          updated_at: now,
+        })
+        .execute();
+    }
+
+    let processedThisPass = 0;
+    for (const fileId of targetFileIds) {
+      if (processedSet.has(fileId)) {
+        continue;
+      }
+      if (processedThisPass >= maxItemsPerPass) {
+        break;
+      }
+      processedThisPass += 1;
+
+      if (dryRun) {
+        // Mirror purgeTrashedFileInTx visibility/RBAC/trash/quarantine gates BEFORE calling checkPurgeProtectionInTx (C-1).
+        const existsFile = await tx
+          .selectFrom('files')
+          .select(['id', 'folder_id', 'deleted_at'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .executeTakeFirst();
+        if (!existsFile) {
+          skippedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'FILE_NOT_FOUND' });
+          processedSet.add(fileId);
+          continue;
+        }
+        const fileAccess = await resolveTargetAccess(tx, user, 'file', existsFile.id);
+        const fileTrashed =
+          existsFile.deleted_at !== null || (fileAccess?.deletedAt ?? null) !== null;
+        const hasFileFolderPurge =
+          fileTrashed && !isAdmin && existsFile.folder_id !== null
+            ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, existsFile.folder_id)
+            : false;
+        const canSeeFile = isAdmin || fileAccess?.accessMode === 'full' || hasFileFolderPurge;
+        if (!canSeeFile) {
+          skippedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'FILE_NOT_FOUND' });
+          processedSet.add(fileId);
+          continue;
+        }
+        const canPurgeFile =
+          isAdmin ||
+          (fileAccess?.accessMode === 'full' && can(fileAccess.capabilities, 'trash.purge')) ||
+          hasFileFolderPurge;
+        if (!canPurgeFile) {
+          rejectedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'FORBIDDEN' });
+          processedSet.add(fileId);
+          continue;
+        }
+        if (!fileTrashed) {
+          skippedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'FILE_NOT_IN_TRASH' });
+          processedSet.add(fileId);
+          continue;
+        }
+        if (!isAdmin && (await isFileQuarantinedInTx(tx, user.tenantId, existsFile.id))) {
+          rejectedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'FILE_QUARANTINED' });
+          processedSet.add(fileId);
+          continue;
+        }
+        const protection = await checkPurgeProtectionInTx(tx, user.tenantId, 'file', fileId, {
+          now,
+        });
+        if (protection.blocked) {
+          skippedCount += 1;
+          skippedReasons.push({
+            id: fileId,
+            code:
+              protection.reason === 'retention_policy'
+                ? 'RETENTION_POLICY_ACTIVE'
+                : 'LEGAL_HOLD_ACTIVE',
+            ...(protection.retainUntil ? { retainUntil: protection.retainUntil } : {}),
+          });
+        } else {
+          purgedCount += 1;
+        }
+        processedSet.add(fileId);
+        continue;
+      }
+
+      try {
+        const res = await purgeTrashedFileInTx(
+          tx,
+          user,
+          {
+            fileId,
+            actorIp: input.actorIp,
+            correlationId: input.correlationId,
+            now,
+            auditCapacityPolicy: deps?.auditCapacityPolicy,
+          },
+          deps?.boss
+        );
+        if (res.purged) {
+          purgedCount += 1;
+        } else {
+          skippedCount += 1;
+          skippedReasons.push({
+            id: fileId,
+            code: res.code,
+            ...(res.protection.retainUntil ? { retainUntil: res.protection.retainUntil } : {}),
+          });
+        }
+      } catch (err) {
+        if (err instanceof OltpDomainError) {
+          if (err.code === 'FILE_NOT_FOUND' || err.code === 'FILE_NOT_IN_TRASH') {
+            skippedCount += 1;
+            skippedReasons.push({ id: fileId, code: err.code });
+          } else {
+            rejectedCount += 1;
+            skippedReasons.push({ id: fileId, code: err.code });
+          }
+        } else {
+          throw err;
+        }
+      }
+      processedSet.add(fileId);
+    }
+
+    const allFilesProcessed = processedSet.size >= targetFileIds.length;
+    let folderDeleted = false;
+    let folderBlockedReason: string | null = null;
+    if (input.jobKind === 'folder_purge' && targetFolderId && allFilesProcessed) {
+      const folderProtection = await checkPurgeProtectionInTx(
+        tx,
+        user.tenantId,
+        'folder',
+        targetFolderId,
+        { now }
+      );
+      if (folderProtection.blocked) {
+        folderBlockedReason = formatPurgeProtectionMessage(folderProtection);
+      } else if (dryRun) {
+        if (skippedCount === 0 && rejectedCount === 0) {
+          folderDeleted = true;
+        } else {
+          folderBlockedReason = 'Protected or remaining files still reside inside this folder';
+        }
+      } else {
+        const remainingFiles = await sql<{ cnt: string }>`
+          SELECT COUNT(*)::text AS cnt
+            FROM folder_closures fc
+            JOIN files fl
+              ON fl.tenant_id = fc.tenant_id
+             AND fl.folder_id = fc.descendant_id
+           WHERE fc.tenant_id = ${user.tenantId}
+             AND fc.ancestor_id = ${targetFolderId}
+        `.execute(tx);
+        if (Number(remainingFiles.rows[0]?.cnt ?? 0) === 0) {
+          await assertAuditCapacityAvailable(
+            tx,
+            user.tenantId,
+            deps?.auditCapacityPolicy,
+            'retraced'
+          );
+
+          // Collect folder + descendant IDs BEFORE cascading delete to remove orphaned permissions.
+          const subtreeRes = await sql<{ descendant_id: string }>`
+            SELECT descendant_id
+              FROM folder_closures
+             WHERE tenant_id = ${user.tenantId}
+               AND ancestor_id = ${targetFolderId}
+          `.execute(tx);
+          const subtreeIds = subtreeRes.rows.map((r) => r.descendant_id);
+          if (subtreeIds.length > 0) {
+            await tx
+              .deleteFrom('permissions')
+              .where('tenant_id', '=', user.tenantId)
+              .where('target_type', '=', 'folder')
+              .where('target_id', 'in', subtreeIds)
+              .execute();
+          }
+
+          await tx
+            .deleteFrom('folders')
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', targetFolderId)
+            .execute();
+
+          await tx
+            .updateTable('tenants')
+            .set({ authz_epoch: sql<string>`authz_epoch + 1`, updated_at: now })
+            .where('id', '=', user.tenantId)
+            .execute();
+
+          await lockTenantSyncFeed(tx, user.tenantId);
+          await tx
+            .insertInto('sync_changes')
+            .values({
+              tenant_id: user.tenantId,
+              entity_type: 'folder',
+              entity_id: targetFolderId,
+              folder_id: null,
+              action: 'folder.purged',
+              payload_json: { subtreeCount: subtreeIds.length },
+            })
+            .execute();
+
+          const folderOpId = crypto.randomUUID();
+          const folderScope = {
+            tenantId: user.tenantId,
+            targetType: 'folder',
+            targetId: targetFolderId,
+            actorId: user.id,
+            classification: folderRowForPurge?.classification,
+            capturedAt: now.toISOString(),
+          };
+          await recordAuditLog(tx, {
+            tenantId: user.tenantId,
+            operationId: folderOpId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: input.actorIp,
+            action: 'folder.purged',
+            targetType: 'folder',
+            targetId: targetFolderId,
+            status: 'allowed',
+            scopeSnapshot: folderScope,
+            correlationId: input.correlationId ?? null,
+            metadata: {
+              purgedCount,
+              skippedCount,
+              rejectedCount,
+              subtreeCount: subtreeIds.length,
+            },
+          });
+          await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId: user.tenantId,
+              operationId: folderOpId,
+              eventType: 'folder.purged',
+              sink: 'retraced',
+              scopeSnapshot: folderScope,
+              payload: {
+                actorId: user.id,
+                folderId: targetFolderId,
+                purgedCount,
+                skippedCount,
+                rejectedCount,
+                folderDeleted: true,
+                status: 'allowed',
+              },
+            },
+            deps?.boss,
+            { capacityPolicy: deps?.auditCapacityPolicy }
+          );
+
+          folderDeleted = true;
+        } else {
+          folderBlockedReason = 'Protected or remaining files still reside inside this folder';
+        }
+      }
+    }
+
+    const finalStatus: PurgeJobStatus = !allFilesProcessed
+      ? 'partial'
+      : targetFileIds.length > 0 && purgedCount === 0 && rejectedCount === targetFileIds.length
+        ? 'failed'
+        : 'completed';
+
+    const resultSummary: Record<string, unknown> = {
+      dryRun,
+      payloadHash: requestPayloadHash,
+      folderDeleted,
+      folderBlockedReason,
+      skippedReasons,
+    };
+
+    if (dryRun) {
+      return {
+        id: `dryrun-${crypto.randomUUID()}`,
+        operationId: opId,
+        jobKind: input.jobKind,
+        status: finalStatus,
+        dryRun: true,
+        targetFolderId,
+        totalCount: targetFileIds.length,
+        purgedCount,
+        skippedCount,
+        rejectedCount,
+        cursorIndex: processedSet.size,
+        processedItemIds: [...processedSet],
+        resultSummary,
+        requestedBy: user.id,
+        createdAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        completedAt: allFilesProcessed ? now.toISOString() : null,
+      };
+    }
+
+    const updated = await tx
+      .updateTable('purge_jobs')
+      .set({
+        status: finalStatus,
+        processed_item_ids: JSON.stringify([...processedSet]),
+        purged_count: purgedCount,
+        skipped_count: skippedCount,
+        rejected_count: rejectedCount,
+        cursor_index: processedSet.size,
+        result_summary_json: JSON.stringify(resultSummary),
+        updated_at: now,
+        completed_at: allFilesProcessed ? now : null,
+      })
+      .where('tenant_id', '=', user.tenantId)
+      .where('id', '=', jobId)
+      .returningAll()
+      .executeTakeFirstOrThrow();
+
+    return toPurgeJobDto(updated);
+  });
+}
+
+export async function runScheduledTrashPurgeCycle(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  deps?: VersionRetentionDeps & { maxItems?: number }
+): Promise<PurgeJobDto> {
+  assertNoApiToken(caller, 'scheduled trash purge');
+  const now = deps?.now ?? new Date();
+  const limit = Math.max(1, Math.min(deps?.maxItems ?? 200, 1000));
+
+  const { candidateIds, protectedWaitingCount, emptyExpiredFolderIds } =
+    await withTenantTransaction(db, caller.tenantId, async (tx) => {
+      const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+      if (!isTenantAdmin(user)) {
+        throw new OltpDomainError('FORBIDDEN', 403, 'Tenant administrator role required');
+      }
+      const trashDays = await loadTrashRetentionDaysInTx(tx, user.tenantId);
+      const cutoff = new Date(now.getTime() - trashDays * 86_400_000);
+
+      // Include BOTH directly trashed files (`fl.deleted_at <= cutoff`) AND files inside
+      // trashed ancestor folders (`anc.deleted_at <= cutoff`, where `fl.deleted_at IS NULL`) (H-9).
+      // Filter out files with active direct legal holds or unexpired `file_version_retentions`
+      // so protected files cannot starve eligible files behind `limit` (M-6).
+      const eligibleRows = await sql<{ id: string }>`
+        SELECT fl.id
+          FROM files fl
+         WHERE fl.tenant_id = ${user.tenantId}
+           AND (
+             (fl.deleted_at IS NOT NULL AND fl.deleted_at <= ${cutoff})
+             OR EXISTS (
+               SELECT 1
+                 FROM folder_closures fc
+                 JOIN folders anc
+                   ON anc.tenant_id = fc.tenant_id
+                  AND anc.id = fc.ancestor_id
+                WHERE fc.tenant_id = fl.tenant_id
+                  AND fc.descendant_id = fl.folder_id
+                  AND anc.deleted_at IS NOT NULL
+                  AND anc.deleted_at <= ${cutoff}
+             )
+           )
+           AND NOT EXISTS (
+             SELECT 1
+               FROM legal_holds lh
+              WHERE lh.tenant_id = fl.tenant_id
+                AND lh.status = 'active'
+                AND lh.target_type = 'file'
+                AND lh.target_id = fl.id
+           )
+           AND NOT EXISTS (
+             SELECT 1
+               FROM file_version_retentions fvr
+              WHERE fvr.tenant_id = fl.tenant_id
+                AND fvr.file_id = fl.id
+                AND fvr.retain_until > ${now}
+           )
+         ORDER BY COALESCE(fl.deleted_at, fl.created_at) ASC, fl.id ASC
+         LIMIT ${limit}
+      `.execute(tx);
+
+      const protectedRows = await sql<{ cnt: string }>`
+        SELECT COUNT(*)::text AS cnt
+          FROM files fl
+         WHERE fl.tenant_id = ${user.tenantId}
+           AND (
+             (fl.deleted_at IS NOT NULL AND fl.deleted_at <= ${cutoff})
+             OR EXISTS (
+               SELECT 1
+                 FROM folder_closures fc
+                 JOIN folders anc
+                   ON anc.tenant_id = fc.tenant_id
+                  AND anc.id = fc.ancestor_id
+                WHERE fc.tenant_id = fl.tenant_id
+                  AND fc.descendant_id = fl.folder_id
+                  AND anc.deleted_at IS NOT NULL
+                  AND anc.deleted_at <= ${cutoff}
+             )
+           )
+           AND (
+             EXISTS (
+               SELECT 1
+                 FROM legal_holds lh
+                WHERE lh.tenant_id = fl.tenant_id
+                  AND lh.status = 'active'
+                  AND lh.target_type = 'file'
+                  AND lh.target_id = fl.id
+             )
+             OR EXISTS (
+               SELECT 1
+                 FROM file_version_retentions fvr
+                WHERE fvr.tenant_id = fl.tenant_id
+                  AND fvr.file_id = fl.id
+                  AND fvr.retain_until > ${now}
+             )
+           )
+      `.execute(tx);
+
+      const expiredFolders = await sql<{ id: string }>`
+        SELECT f.id
+          FROM folders f
+         WHERE f.tenant_id = ${user.tenantId}
+           AND f.deleted_at IS NOT NULL
+           AND f.deleted_at <= ${cutoff}
+           AND NOT EXISTS (
+             SELECT 1
+               FROM folder_closures fc
+               JOIN files fl
+                 ON fl.tenant_id = fc.tenant_id
+                AND fl.folder_id = fc.descendant_id
+              WHERE fc.tenant_id = f.tenant_id
+                AND fc.ancestor_id = f.id
+           )
+         ORDER BY f.depth DESC, f.deleted_at ASC
+         LIMIT ${limit}
+      `.execute(tx);
+
+      return {
+        candidateIds: eligibleRows.rows.map((r) => r.id),
+        protectedWaitingCount: Number(protectedRows.rows[0]?.cnt ?? 0),
+        emptyExpiredFolderIds: expiredFolders.rows.map((r) => r.id),
+      };
+    });
+
+  const opId = `scheduled-trash-purge-${now.toISOString()}-${crypto.randomUUID().slice(0, 8)}`;
+  const fileJob = await executeBulkOrFolderPurge(
+    db,
+    caller,
+    {
+      operationId: opId,
+      jobKind: 'scheduled_trash_purge',
+      fileIds: candidateIds,
+      dryRun: false,
+      maxItemsPerPass: limit,
+    },
+    { ...deps, now }
+  );
+
+  // Purge eligible empty expired trashed folders using the same folder_purge protection checks.
+  for (const folderId of emptyExpiredFolderIds) {
+    try {
+      await executeBulkOrFolderPurge(
+        db,
+        caller,
+        {
+          operationId: `${opId}-fld-${folderId}`,
+          jobKind: 'folder_purge',
+          targetFolderId: folderId,
+          dryRun: false,
+        },
+        { ...deps, now }
+      );
+    } catch {
+      // Ignore concurrent restore or parent already cascaded.
+    }
+  }
+
+  return {
+    ...fileJob,
+    skippedCount: fileJob.skippedCount + protectedWaitingCount,
+    resultSummary: {
+      ...fileJob.resultSummary,
+      protectedWaitingCount,
+      emptyExpiredFolderCount: emptyExpiredFolderIds.length,
+    },
+  };
+}

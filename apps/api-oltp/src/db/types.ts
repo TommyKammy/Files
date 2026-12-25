@@ -476,6 +476,7 @@ export interface FileObjectsTable {
   object_key: string;
   content_sha256: string;
   blob_sha256: Generated<string | null>;
+  restored_from_version_id: Generated<string | null>;
   size_bytes: string;
   created_by: string;
   created_at: Generated<Date>;
@@ -543,6 +544,7 @@ export interface RetentionPoliciesTable {
   target_type: RetentionPolicyTargetType;
   target_value: string;
   retention_days: number;
+  policy_version: Generated<string>;
   enabled: Generated<boolean>;
   created_by: string;
   created_at: Generated<Date>;
@@ -780,6 +782,42 @@ export interface AiClassificationJobsTable {
   completed_at: Date | null;
 }
 
+export interface FileVersionRetentionsTable {
+  tenant_id: string;
+  file_id: string;
+  version_id: string;
+  file_version: string;
+  policy_id: string | null;
+  policy_name: string;
+  policy_version: Generated<string>;
+  policy_source: 'folder_policy' | 'classification_policy' | 'explicit_backfill';
+  anchored_at: Date;
+  retain_until: Date;
+  created_at: Generated<Date>;
+}
+
+export interface PurgeJobsTable {
+  id: string;
+  tenant_id: string;
+  operation_id: string;
+  job_kind: 'folder_purge' | 'bulk_purge' | 'version_prune' | 'scheduled_trash_purge';
+  status: 'pending' | 'running' | 'completed' | 'partial' | 'failed';
+  dry_run: Generated<boolean>;
+  target_folder_id: string | null;
+  target_ids_json: Generated<unknown>;
+  processed_item_ids: Generated<unknown>;
+  total_count: Generated<number>;
+  purged_count: Generated<number>;
+  skipped_count: Generated<number>;
+  rejected_count: Generated<number>;
+  cursor_index: Generated<number>;
+  result_summary_json: Generated<unknown>;
+  requested_by: string | null;
+  created_at: Generated<Date>;
+  updated_at: Generated<Date>;
+  completed_at: Date | null;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
@@ -826,6 +864,8 @@ export interface OltpDatabase {
   ai_usage_ledger: AiUsageLedgerTable;
   folder_ai_policies: FolderAiPoliciesTable;
   ai_classification_jobs: AiClassificationJobsTable;
+  file_version_retentions: FileVersionRetentionsTable;
+  purge_jobs: PurgeJobsTable;
 }
 
 export type FolderRow = Selectable<FoldersTable>;
