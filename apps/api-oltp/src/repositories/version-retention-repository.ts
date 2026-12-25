@@ -6,6 +6,10 @@ import type { PgBoss } from 'pg-boss';
 import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
 import type { OltpDatabase } from '../db/types.js';
 import {
+  parseStoredApiTokenScopes,
+  tokenHasScope,
+} from '../domain/api-tokens.js';
+import {
   can,
   isTenantAdmin,
   pickStricterClassification,
@@ -41,11 +45,14 @@ import {
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 import {
   resolveTargetAccess,
+  signOpaqueCursorPayload,
+  verifyOpaqueCursorSignature,
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { purgeTrashedFileInTx } from './cas-repository.js';
 import {
   lockTenantFolderHierarchy,
+  lockTenantFolderHierarchyShared,
   lockTenantSyncFeed,
   OltpDomainError,
 } from './folder-repository.js';
@@ -106,6 +113,22 @@ export interface VersionRetentionDeps {
   syncObjectStore?: SyncObjectStore;
   auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   now?: Date;
+  /** Optional dynamic clock (used by deterministic expiry-drift regression tests). */
+  nowFn?: () => Date;
+  /**
+   * Host-owned allow-list of synthetic tenants permitted for read-only MCP delivery.
+   * When omitted, falls back to `process.env.OLTP_MCP_SYNTHETIC_TENANT_IDS` (default empty = deny all).
+   */
+  mcpSyntheticAllowedTenantIds?: readonly string[];
+  /**
+   * Test-only synchronization hook invoked right after acquiring the shared hierarchy lock
+   * and BEFORE locking `users FOR SHARE` (used for deterministic 3-way deadlock tests).
+   */
+  onAfterHierarchyLock?: () => Promise<void>;
+  /**
+   * Test-only synchronization hook invoked right after acquiring verification locks.
+   */
+  onAfterMcpVerifyLock?: () => Promise<void>;
 }
 
 function sha256EqualsConstantTime(a: string, b: string): boolean {
@@ -197,11 +220,11 @@ async function loadLiveUserAndEpochInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,
-  opts?: { lockUser?: boolean }
+  opts?: { lockUser?: boolean; lockTenant?: boolean }
 ): Promise<{ user: OltpAuthUser; epoch: string }> {
   // Use single-table `FOR SHARE` when requested so concurrent `scimUpdateUser` / `scimDeleteUser`
   // (`FOR NO KEY UPDATE` on `users`) serialize with destructive mutations without blocking
-  // unrelated tenant `authz_epoch` updates.
+  // unrelated tenant `authz_epoch` updates. Always lock `users` BEFORE `tenants`.
   const userQuery = tx
     .selectFrom('users')
     .select([
@@ -219,11 +242,11 @@ async function loadLiveUserAndEpochInTx(
   if (!row || row.status !== 'active') {
     throw new OltpDomainError('UNAUTHORIZED', 401, 'Active user required');
   }
-  const tenantRow = await tx
+  const tenantQuery = tx
     .selectFrom('tenants')
     .select(['authz_epoch'])
-    .where('id', '=', tenantId)
-    .executeTakeFirstOrThrow();
+    .where('id', '=', tenantId);
+  const tenantRow = await (opts?.lockTenant ? tenantQuery.forShare() : tenantQuery).executeTakeFirstOrThrow();
   return {
     user: {
       id: row.id,
@@ -892,11 +915,75 @@ export async function backfillVersionRetentions(
   });
 }
 
+interface VersionListCursor {
+  versionNum: number;
+  versionId: string;
+  authzEpoch: string;
+  principalHash: string;
+}
+
+const VERSION_CURSOR_HASH_RE = /^[0-9a-f]{32}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+function computeVersionCursorPrincipalHash(
+  tenantId: string,
+  userId: string,
+  apiTokenId: string | null,
+  fileId: string
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ tenantId, userId, apiTokenId, fileId }), 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function encodeVersionListCursor(cursor: VersionListCursor): string {
+  const payloadB64 = Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+  return `${payloadB64}.${signOpaqueCursorPayload(payloadB64)}`;
+}
+
+function decodeVersionListCursor(raw: string): VersionListCursor | null {
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx <= 0 || dotIdx !== raw.lastIndexOf('.')) {
+    return null;
+  }
+  const payloadB64 = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  if (!verifyOpaqueCursorSignature(payloadB64, sig)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<VersionListCursor>;
+    if (
+      typeof parsed.versionNum !== 'number' ||
+      !Number.isSafeInteger(parsed.versionNum) ||
+      parsed.versionNum < 1 ||
+      typeof parsed.versionId !== 'string' ||
+      parsed.versionId.length === 0 ||
+      typeof parsed.authzEpoch !== 'string' ||
+      parsed.authzEpoch.length === 0 ||
+      typeof parsed.principalHash !== 'string' ||
+      !VERSION_CURSOR_HASH_RE.test(parsed.principalHash)
+    ) {
+      return null;
+    }
+    return {
+      versionNum: parsed.versionNum,
+      versionId: parsed.versionId,
+      authzEpoch: parsed.authzEpoch,
+      principalHash: parsed.principalHash,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function listFileVersionsWithRetention(
   db: Kysely<OltpDatabase>,
   caller: OltpAuthUser,
   fileId: string,
-  opts?: { now?: Date }
+  opts?: { now?: Date; limit?: number; cursor?: string }
 ): Promise<{
   fileId: string;
   currentVersion: number;
@@ -904,8 +991,20 @@ export async function listFileVersionsWithRetention(
   evaluatedAt: string;
   guaranteeScope: RetentionGuaranteeScope;
   versions: FileVersionWithRetentionDto[];
+  nextCursor: string | null;
+  accessEpoch: string;
 }> {
   const now = opts?.now ?? new Date();
+  const paginated = opts?.limit !== undefined || opts?.cursor !== undefined;
+  const rawLimit = opts?.limit ?? 10;
+  if (paginated && (!Number.isSafeInteger(rawLimit) || rawLimit < 1 || rawLimit > 50)) {
+    throw new OltpDomainError('INVALID_LIMIT', 400, 'Invalid limit (1..50)');
+  }
+  const decodedCursor = opts?.cursor !== undefined ? decodeVersionListCursor(opts.cursor) : null;
+  if (opts?.cursor !== undefined && !decodedCursor) {
+    throw new OltpDomainError('INVALID_CURSOR', 400, 'Invalid version pagination cursor');
+  }
+
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
     const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
       tx,
@@ -963,12 +1062,31 @@ export async function listFileVersionsWithRetention(
     // Enforce AccessKit `version_retention_read` BEFORE iterating rows (handles 0-row files & guest confidential isolation).
     assertAccessKitVersionRetentionRead(liveUser, epoch, fileRow.classification, fileRow.id);
 
+    const expectedPrincipalHash = computeVersionCursorPrincipalHash(
+      effectiveUser.tenantId,
+      effectiveUser.id,
+      effectiveUser.apiToken?.id ?? null,
+      fileRow.id
+    );
+    if (decodedCursor) {
+      if (
+        decodedCursor.authzEpoch !== epoch ||
+        decodedCursor.principalHash !== expectedPrincipalHash
+      ) {
+        throw new OltpDomainError(
+          'STALE_CURSOR',
+          409,
+          'Version pagination cursor is stale or does not match principal'
+        );
+      }
+    }
+
     const canRestoreVersion =
       !effectiveUser.apiToken &&
       can(access.capabilities, 'item.upload_version') &&
       can(access.capabilities, 'item.edit_content');
 
-    const rows = await tx
+    let query = tx
       .selectFrom('file_objects as fo')
       .leftJoin('file_version_retentions as fvr', (join) =>
         join
@@ -993,9 +1111,28 @@ export async function listFileVersionsWithRetention(
         'fvr.retain_until',
       ])
       .where('fo.tenant_id', '=', effectiveUser.tenantId)
-      .where('fo.file_id', '=', fileId)
-      .orderBy('fo.file_version', 'desc')
-      .execute();
+      .where('fo.file_id', '=', fileId);
+
+    if (decodedCursor) {
+      query = query.where((eb) =>
+        eb.or([
+          eb('fo.file_version', '<', String(decodedCursor.versionNum)),
+          eb.and([
+            eb('fo.file_version', '=', String(decodedCursor.versionNum)),
+            eb('fo.version_id', '<', decodedCursor.versionId),
+          ]),
+        ])
+      );
+    }
+
+    query = query.orderBy('fo.file_version', 'desc').orderBy('fo.version_id', 'desc');
+    if (paginated) {
+      query = query.limit(rawLimit + 1);
+    }
+
+    const fetchedRows = await query.execute();
+    const hasMore = paginated && fetchedRows.length > rawLimit;
+    const rows = hasMore ? fetchedRows.slice(0, rawLimit) : fetchedRows;
 
     // Load active dynamic retention policies and legal holds once so reported status matches
     // `checkVersionPurgeProtectionInTx` without inventing a fake deadline for indefinite holds.
@@ -1070,6 +1207,17 @@ export async function listFileVersionsWithRetention(
       };
     });
 
+    const lastRow = rows[rows.length - 1];
+    const nextCursor =
+      hasMore && lastRow
+        ? encodeVersionListCursor({
+            versionNum: Number(lastRow.file_version),
+            versionId: lastRow.version_id,
+            authzEpoch: epoch,
+            principalHash: expectedPrincipalHash,
+          })
+        : null;
+
     return {
       fileId: fileRow.id,
       currentVersion: Number(fileRow.version),
@@ -1077,7 +1225,755 @@ export async function listFileVersionsWithRetention(
       evaluatedAt: now.toISOString(),
       guaranteeScope: buildRetentionGuaranteeScope({ trashRetentionDays }),
       versions,
+      nextCursor,
+      accessEpoch: epoch,
     };
+  }, { isolationLevel: 'repeatable read' });
+}
+
+export interface FileVersionSingleMetadataDto {
+  fileId: string;
+  displayName: string;
+  classification: ClassificationLabel;
+  currentVersion: number;
+  currentVersionId: string | null;
+  evaluatedAt: string;
+  accessEpoch: string;
+  version: {
+    versionId: string;
+    versionNum: number;
+    sizeBytes: number;
+    mimeType: string | null;
+    sha256Status: 'verified' | 'unknown';
+    verifiedSha256: string | null;
+    restoredFromVersionId: string | null;
+    createdAt: string;
+    isCurrent: boolean;
+    retention: VersionRetentionSummaryDto;
+  };
+}
+
+/**
+ * Retrieve metadata for a specific immutable file version (`fileId`, `versionId`).
+ * NEVER falls back to the latest version when `versionId` does not match.
+ */
+export async function getFileVersionMetadata(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: { fileId: string; versionId: string },
+  opts?: { now?: Date }
+): Promise<FileVersionSingleMetadataDto> {
+  const now = opts?.now ?? new Date();
+  const fileId = input.fileId.trim();
+  const versionId = input.versionId.trim();
+  if (!fileId || !versionId) {
+    throw new OltpDomainError('INVALID_REQUEST', 400, 'fileId and versionId are required');
+  }
+
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
+      tx,
+      caller.tenantId,
+      caller.id
+    );
+    const effectiveUser: OltpAuthUser = caller.apiToken
+      ? { ...liveUser, apiToken: caller.apiToken }
+      : liveUser;
+
+    const fileRow = await tx
+      .selectFrom('files')
+      .select([
+        'id',
+        'folder_id',
+        'name',
+        'classification',
+        'version',
+        'current_version_id',
+        'deleted_at',
+        'upload_state',
+        'created_by',
+      ])
+      .where('tenant_id', '=', effectiveUser.tenantId)
+      .where('id', '=', fileId)
+      .executeTakeFirst();
+    if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+
+    if (effectiveUser.apiToken) {
+      const liveToken = await verifyApiTokenLiveInTx(tx, {
+        tenantId: effectiveUser.tenantId,
+        tokenId: effectiveUser.apiToken.id,
+        userId: effectiveUser.id,
+        requiredScope: 'files:versions:read',
+        folderId: fileRow.folder_id,
+        lockMode: 'share',
+      });
+      if (!liveToken.ok) {
+        if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+          throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+        }
+        throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+      }
+    }
+
+    const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileId);
+    if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
+      throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
+    }
+    if (!can(access.capabilities, 'item.preview')) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.preview required');
+    }
+
+    assertAccessKitVersionRetentionRead(liveUser, epoch, fileRow.classification, fileRow.id);
+
+    const row = await tx
+      .selectFrom('file_objects as fo')
+      .leftJoin('file_version_retentions as fvr', (join) =>
+        join
+          .onRef('fvr.tenant_id', '=', 'fo.tenant_id')
+          .onRef('fvr.file_id', '=', 'fo.file_id')
+          .onRef('fvr.version_id', '=', 'fo.version_id')
+      )
+      .select([
+        'fo.version_id',
+        'fo.file_version',
+        'fo.size_bytes',
+        'fo.content_sha256',
+        'fo.mime_type',
+        'fo.restored_from_version_id',
+        'fo.created_by',
+        'fo.created_at',
+        'fvr.policy_id',
+        'fvr.policy_name',
+        'fvr.policy_version',
+        'fvr.policy_source',
+        'fvr.anchored_at',
+        'fvr.retain_until',
+      ])
+      .where('fo.tenant_id', '=', effectiveUser.tenantId)
+      .where('fo.file_id', '=', fileId)
+      .where('fo.version_id', '=', versionId)
+      .executeTakeFirst();
+
+    if (!row) {
+      throw new OltpDomainError('VERSION_NOT_FOUND', 404, 'File version not found');
+    }
+
+    const dynamicCandidates = await loadRetentionCandidatesInTx(
+      tx,
+      effectiveUser.tenantId,
+      fileRow.folder_id,
+      fileRow.classification
+    );
+    const legalHoldCoverage = await loadActiveVersionLegalHoldCoverageInTx(
+      tx,
+      effectiveUser.tenantId,
+      fileRow,
+      [row.created_by]
+    );
+
+    let policyId = row.policy_id ?? null;
+    let policyName = row.policy_name ?? null;
+    let policyVersion = row.policy_version ? String(row.policy_version) : null;
+    let policySource: VersionRetentionPolicySource | null = row.policy_source ?? null;
+    let anchoredAt = row.anchored_at ? row.anchored_at.toISOString() : null;
+    let retainUntilDate = row.retain_until ?? null;
+
+    if (dynamicCandidates.length > 0) {
+      const dyn = selectStrictestRetentionSnapshot({
+        anchoredAt: row.created_at,
+        candidates: dynamicCandidates,
+        existingRetainUntil: retainUntilDate,
+      });
+      if (dyn) {
+        policyId = dyn.policyId;
+        policyName = dyn.policyName;
+        policyVersion = dyn.policyVersion;
+        policySource = dyn.policySource;
+        anchoredAt = dyn.anchoredAt.toISOString();
+        retainUntilDate = dyn.retainUntil;
+      }
+    }
+
+    const baseStatus = evaluateVersionRetentionStatus(retainUntilDate, now);
+    const status =
+      legalHoldCoverage.hasFileLevelHold || legalHoldCoverage.heldCreatorIds.has(row.created_by)
+        ? 'protected'
+        : baseStatus;
+    const retention = protectVersionRetentionRecord(liveUser, epoch, fileRow.classification, {
+      fileId: fileRow.id,
+      versionId: row.version_id,
+      versionNum: Number(row.file_version),
+      status,
+      policyId,
+      policyName,
+      policyVersion,
+      policySource,
+      anchoredAt,
+      retainUntil: retainUntilDate ? retainUntilDate.toISOString() : null,
+    });
+
+    const rawSha = typeof row.content_sha256 === 'string' ? row.content_sha256.trim() : '';
+    const hasVerifiedSha = SHA256_HEX_RE.test(rawSha);
+
+    return {
+      fileId: fileRow.id,
+      displayName: fileRow.name,
+      classification: fileRow.classification,
+      currentVersion: Number(fileRow.version),
+      currentVersionId: fileRow.current_version_id ?? null,
+      evaluatedAt: now.toISOString(),
+      accessEpoch: epoch,
+      version: {
+        versionId: row.version_id,
+        versionNum: Number(row.file_version),
+        sizeBytes: Number(row.size_bytes),
+        mimeType: row.mime_type ?? null,
+        sha256Status: hasVerifiedSha ? 'verified' : 'unknown',
+        verifiedSha256: hasVerifiedSha ? rawSha.toLowerCase() : null,
+        restoredFromVersionId: row.restored_from_version_id ?? null,
+        createdAt: row.created_at.toISOString(),
+        isCurrent: String(row.file_version) === String(fileRow.version),
+        retention,
+      },
+    };
+  }, { isolationLevel: 'repeatable read' });
+}
+
+export interface McpAuditAndVerifyInput {
+  toolName: 'get_file_version' | 'list_file_versions' | 'find_files';
+  expectedAccessEpoch: string;
+  syntheticOnly: boolean;
+  fileId?: string;
+  versionId?: string;
+  deliveredVersionIds?: string[];
+  expectedCurrentVersionId?: string | null;
+  folderId?: string;
+  includeSubfolders?: boolean;
+  deliveredFileIds?: string[];
+  deliveredFileCurrentVersionIds?: Array<string | null>;
+  resultCount: number;
+  correlationId: string;
+  actorIp?: string | null;
+}
+
+export type McpAuditAndVerifyResult =
+  | { ok: true; accessEpoch: string }
+  | { ok: false; status: 403 | 404 | 409; code: string; message: string; accessEpoch: string };
+
+export function resolveSyntheticAllowedTenantIds(
+  explicit?: readonly string[]
+): Set<string> {
+  if (explicit !== undefined) {
+    return new Set(explicit.map((t) => t.trim()).filter((t) => t.length > 0));
+  }
+  const raw = process.env.OLTP_MCP_SYNTHETIC_TENANT_IDS?.trim() ?? '';
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((t) => t.trim())
+      .filter((t) => t.length > 0)
+  );
+}
+
+/**
+ * Host-owned final freshness revalidation + durable fail-closed audit record for
+ * external read-only MCP tool delivery (`SEC-01`, `SEC-08`, `DAT-03`, `OBS-01`, `AI-04`).
+ * Never logs filenames, search queries, signed URLs, or API tokens.
+ *
+ * Lock order (deadlock-free with hierarchy & SCIM mutations):
+ * 1. `lockTenantFolderHierarchyShared` (shared advisory lock on tenant hierarchy)
+ * 2. `users FOR SHARE` then `tenants FOR SHARE`
+ * 3. `api_tokens FOR SHARE`
+ * 4. `folders FOR SHARE` (when applicable)
+ * 5. `files FOR SHARE` (sorted ascending by `id`)
+ * 6. `file_objects FOR SHARE` (sorted ascending by `version_id`)
+ */
+export async function verifyAndAuditMcpDelivery(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: McpAuditAndVerifyInput,
+  deps?: VersionRetentionDeps
+): Promise<McpAuditAndVerifyResult> {
+  const getNow = () => (deps?.nowFn ? deps.nowFn() : (deps?.now ?? new Date()));
+  if (!caller.apiToken) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'MCP audit-and-verify requires an API token principal'
+    );
+  }
+
+  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    // 1. Serialize with concurrent folder hierarchy, ACL, and user/epoch mutations through audit commit.
+    await lockTenantFolderHierarchyShared(tx, caller.tenantId);
+    if (deps?.onAfterHierarchyLock) {
+      await deps.onAfterHierarchyLock();
+    }
+    const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
+      tx,
+      caller.tenantId,
+      caller.id,
+      { lockUser: true, lockTenant: true }
+    );
+    const effectiveUser: OltpAuthUser = { ...liveUser, apiToken: caller.apiToken };
+    const tokenId = caller.apiToken!.id;
+    const operationId = `mcp-audit-${crypto.randomUUID()}`;
+    // R3-P2-03: Never persist raw caller-supplied IDs before eligibility + DB authorization verification.
+    let verifiedTargetId = 'mcp:unverified';
+    const buildScopeSnapshot = () => ({
+      tenantId: effectiveUser.tenantId,
+      targetType: 'mcp_tool',
+      targetId: verifiedTargetId,
+      actorId: effectiveUser.id,
+      capturedAt: getNow().toISOString(),
+    });
+
+    if (deps?.onAfterMcpVerifyLock) {
+      await deps.onAfterMcpVerifyLock();
+    }
+
+    // Enforce durable audit capacity BEFORE writing or delivering metadata (fail closed -> 503).
+    await assertAuditCapacityAvailable(
+      tx,
+      effectiveUser.tenantId,
+      deps?.auditCapacityPolicy,
+      'retraced'
+    );
+
+    const persistDenied = async (
+      auditReasonCode: string,
+      status: 403 | 404 | 409,
+      publicCode: string,
+      publicMessage: string
+    ) => {
+      const scopeSnapshot = buildScopeSnapshot();
+      await recordAuditLog(tx, {
+        tenantId: effectiveUser.tenantId,
+        operationId,
+        actorId: effectiveUser.id,
+        actorEmail: effectiveUser.email,
+        actorIp: input.actorIp ?? null,
+        action: 'mcp.metadata_denied',
+        targetType: 'mcp_tool',
+        targetId: verifiedTargetId,
+        status: 'blocked',
+        scopeSnapshot,
+        correlationId: input.correlationId,
+        metadata: {
+          toolName: input.toolName,
+          apiTokenId: tokenId,
+          policyProfile: 'readonly_mcp_synthetic_v1',
+          syntheticOnly: input.syntheticOnly,
+          reasonCode: auditReasonCode,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: effectiveUser.tenantId,
+          operationId,
+          eventType: 'mcp.metadata_denied',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: effectiveUser.id,
+            toolName: input.toolName,
+            apiTokenId: tokenId,
+            policyProfile: 'readonly_mcp_synthetic_v1',
+            syntheticOnly: input.syntheticOnly,
+            reasonCode: auditReasonCode,
+            status: 'blocked',
+          },
+        },
+        deps?.boss,
+        { capacityPolicy: deps?.auditCapacityPolicy }
+      );
+      return {
+        ok: false as const,
+        status,
+        code: publicCode,
+        message: publicMessage,
+        accessEpoch: epoch,
+      };
+    };
+
+    // 2. Host-owned synthetic-only eligibility gate (default deny; never trust client assertion alone).
+    if (!input.syntheticOnly) {
+      return persistDenied(
+        'MCP_SYNTHETIC_ONLY_REQUIRED',
+        403,
+        'MCP_SYNTHETIC_ONLY_REQUIRED',
+        'Read-only MCP delivery requires synthetic-only mode'
+      );
+    }
+    const allowedSyntheticTenants = resolveSyntheticAllowedTenantIds(
+      deps?.mcpSyntheticAllowedTenantIds
+    );
+    if (!allowedSyntheticTenants.has(effectiveUser.tenantId)) {
+      return persistDenied(
+        'MCP_TENANT_NOT_SYNTHETIC_ELIGIBLE',
+        403,
+        'MCP_TENANT_NOT_SYNTHETIC_ELIGIBLE',
+        'Tenant is not enabled for synthetic-only MCP delivery'
+      );
+    }
+
+    // 3. Resource-independent live token FOR SHARE + tool-specific scope check FIRST.
+    await sql`
+      SELECT 1
+        FROM api_tokens
+       WHERE tenant_id = ${effectiveUser.tenantId}
+         AND id = ${tokenId}
+         AND user_id = ${effectiveUser.id}
+         FOR SHARE
+    `.execute(tx);
+    const liveTokenRow = await tx
+      .selectFrom('api_tokens as t')
+      .innerJoin('users as u', (join) =>
+        join.onRef('u.tenant_id', '=', 't.tenant_id').onRef('u.id', '=', 't.user_id')
+      )
+      .select(['t.revoked_at', 't.expires_at', 't.scopes', 'u.status as user_status', 'u.user_type'])
+      .where('t.tenant_id', '=', effectiveUser.tenantId)
+      .where('t.id', '=', tokenId)
+      .where('t.user_id', '=', effectiveUser.id)
+      .executeTakeFirst();
+    const lockedTokenExpiresAtMs = liveTokenRow ? liveTokenRow.expires_at.getTime() : 0;
+    if (!liveTokenRow || liveTokenRow.revoked_at !== null || lockedTokenExpiresAtMs <= getNow().getTime()) {
+      return persistDenied(
+        'TOKEN_EXPIRED_OR_REVOKED',
+        403,
+        'FORBIDDEN',
+        'Access denied by policy'
+      );
+    }
+    if (liveTokenRow.user_status !== 'active') {
+      return persistDenied(
+        'ACCOUNT_SUSPENDED',
+        403,
+        'FORBIDDEN',
+        'Access denied by policy'
+      );
+    }
+    if (liveTokenRow.user_type === 'guest') {
+      return persistDenied(
+        'GUEST_FORBIDDEN',
+        403,
+        'FORBIDDEN',
+        'Access denied by policy'
+      );
+    }
+    const storedScopes = parseStoredApiTokenScopes(liveTokenRow.scopes);
+    const requiredScope =
+      input.toolName === 'find_files' ? 'search:read' : 'files:versions:read';
+    if (!tokenHasScope(storedScopes, requiredScope)) {
+      return persistDenied(
+        'TOKEN_SCOPE_INSUFFICIENT',
+        403,
+        'FORBIDDEN',
+        'Access denied by policy'
+      );
+    }
+
+    // 4. Epoch freshness check under locked users + tenants rows.
+    if (epoch !== input.expectedAccessEpoch) {
+      return persistDenied(
+        'STALE_CONTEXT',
+        409,
+        'STALE_CONTEXT',
+        'Authorization context changed before delivery'
+      );
+    }
+
+    const RESOURCE_NOT_FOUND_MSG = 'Resource not found or inaccessible';
+    const STALE_CONTEXT_MSG = 'Authorization context changed before delivery';
+    const FORBIDDEN_MSG = 'Access denied by policy';
+
+    if (input.toolName === 'get_file_version' || input.toolName === 'list_file_versions') {
+      const fileId = input.fileId?.trim();
+      if (!fileId) {
+        throw new OltpDomainError('INVALID_REQUEST', 400, 'fileId is required');
+      }
+      const fileRow = await tx
+        .selectFrom('files')
+        .select(['id', 'folder_id', 'classification', 'deleted_at', 'upload_state', 'current_version_id'])
+        .where('tenant_id', '=', effectiveUser.tenantId)
+        .where('id', '=', fileId)
+        .forShare()
+        .executeTakeFirst();
+      if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
+        return persistDenied('FILE_MISSING_OR_INACTIVE', 404, 'RESOURCE_NOT_FOUND', RESOURCE_NOT_FOUND_MSG);
+      }
+      const liveToken = await verifyApiTokenLiveInTx(tx, {
+        tenantId: effectiveUser.tenantId,
+        tokenId,
+        userId: effectiveUser.id,
+        requiredScope: 'files:versions:read',
+        folderId: fileRow.folder_id,
+        lockMode: 'none',
+      });
+      if (!liveToken.ok) {
+        return liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE'
+          ? persistDenied('TOKEN_FOLDER_OUT_OF_SCOPE', 404, 'RESOURCE_NOT_FOUND', RESOURCE_NOT_FOUND_MSG)
+          : persistDenied(liveToken.code, 403, 'FORBIDDEN', FORBIDDEN_MSG);
+      }
+      const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id);
+      if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
+        return persistDenied('FILE_ACL_NO_VISIBILITY', 404, 'RESOURCE_NOT_FOUND', RESOURCE_NOT_FOUND_MSG);
+      }
+      if (!can(access.capabilities, 'item.preview')) {
+        return persistDenied('ITEM_PREVIEW_REQUIRED', 403, 'FORBIDDEN', FORBIDDEN_MSG);
+      }
+      verifiedTargetId = fileRow.id;
+      if (input.toolName === 'get_file_version') {
+        const versionId = input.versionId?.trim();
+        if (!versionId) {
+          throw new OltpDomainError('INVALID_REQUEST', 400, 'versionId is required');
+        }
+        const bundle = compileTenantAccessKitBundle(effectiveUser.tenantId);
+        const decision = authorize(bundle.compiled, {
+          principal: toPrincipalSnapshot(liveUser, epoch),
+          resource: {
+            type: 'mcp_file_version_metadata',
+            id: `${fileRow.id}:${versionId}`,
+            tenantId: effectiveUser.tenantId,
+            version: versionId,
+            attributes: { classification: fileRow.classification },
+          },
+          action: 'mcp_file_version_read',
+          expectedAccessEpoch: epoch,
+        });
+        if (decision.outcome !== 'allow') {
+          return persistDenied(decision.reasonCode, 403, 'FORBIDDEN', FORBIDDEN_MSG);
+        }
+        const verRow = await tx
+          .selectFrom('file_objects')
+          .select('version_id')
+          .where('tenant_id', '=', effectiveUser.tenantId)
+          .where('file_id', '=', fileRow.id)
+          .where('version_id', '=', versionId)
+          .forShare()
+          .executeTakeFirst();
+        if (!verRow) {
+          return persistDenied('VERSION_NOT_FOUND', 404, 'RESOURCE_NOT_FOUND', RESOURCE_NOT_FOUND_MSG);
+        }
+        // R3-P2-05: Bind single-version isCurrent metadata to the live current_version_id.
+        if (
+          input.expectedCurrentVersionId !== undefined &&
+          input.expectedCurrentVersionId !== fileRow.current_version_id
+        ) {
+          return persistDenied('CURRENT_VERSION_CHANGED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+        }
+      } else {
+        try {
+          assertAccessKitVersionRetentionRead(liveUser, epoch, fileRow.classification, fileRow.id);
+        } catch (err) {
+          if (err instanceof OltpDomainError) {
+            return persistDenied(err.code, 403, 'FORBIDDEN', FORBIDDEN_MSG);
+          }
+          throw err;
+        }
+        if (
+          input.expectedCurrentVersionId !== undefined &&
+          input.expectedCurrentVersionId !== fileRow.current_version_id
+        ) {
+          return persistDenied('CURRENT_VERSION_CHANGED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+        }
+        const sortedVersionIds = [...new Set((input.deliveredVersionIds ?? []).filter(Boolean))].sort();
+        if (sortedVersionIds.length > 0) {
+          const lockedVersions = await tx
+            .selectFrom('file_objects')
+            .select('version_id')
+            .where('tenant_id', '=', effectiveUser.tenantId)
+            .where('file_id', '=', fileRow.id)
+            .where('version_id', 'in', sortedVersionIds)
+            .orderBy('version_id', 'asc')
+            .forShare()
+            .execute();
+          if (lockedVersions.length !== sortedVersionIds.length) {
+            return persistDenied('DELIVERED_VERSION_PRUNED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+          }
+        }
+      }
+    } else if (input.toolName === 'find_files') {
+      const folderId = input.folderId?.trim();
+      if (!folderId) {
+        throw new OltpDomainError('INVALID_REQUEST', 400, 'folderId is required');
+      }
+      const rawDeliveredIds = input.deliveredFileIds ?? [];
+      const expectedCurrentByFileId = new Map<string, string | null>();
+      if (input.deliveredFileCurrentVersionIds !== undefined) {
+        for (let i = 0; i < rawDeliveredIds.length; i += 1) {
+          const fid = rawDeliveredIds[i];
+          if (fid) {
+            expectedCurrentByFileId.set(fid, input.deliveredFileCurrentVersionIds[i] ?? null);
+          }
+        }
+      }
+      const deliveredIds = [...new Set(rawDeliveredIds.filter(Boolean))].sort();
+      if (deliveredIds.length > 0) {
+        // Non-empty branch: verify folder scope, lock folder + sorted files FOR SHARE,
+        // and verify closure/direct membership + live token + full ACL before commit.
+        // All failures return an indistinguishable 409 STALE_CONTEXT publicly.
+        const liveToken = await verifyApiTokenLiveInTx(tx, {
+          tenantId: effectiveUser.tenantId,
+          tokenId,
+          userId: effectiveUser.id,
+          requiredScope: 'search:read',
+          folderId,
+          lockMode: 'none',
+        });
+        if (!liveToken.ok) {
+          return persistDenied(liveToken.code, 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+        }
+        const folderRow = await tx
+          .selectFrom('folders')
+          .select(['id', 'deleted_at'])
+          .where('tenant_id', '=', effectiveUser.tenantId)
+          .where('id', '=', folderId)
+          .forShare()
+          .executeTakeFirst();
+        if (!folderRow || folderRow.deleted_at !== null) {
+          return persistDenied('FOLDER_MISSING_OR_DELETED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+        }
+        verifiedTargetId = folderRow.id;
+        const lockedFiles = await tx
+          .selectFrom('files')
+          .select(['id', 'folder_id', 'deleted_at', 'upload_state', 'current_version_id'])
+          .where('tenant_id', '=', effectiveUser.tenantId)
+          .where('id', 'in', deliveredIds)
+          .orderBy('id', 'asc')
+          .forShare()
+          .execute();
+        if (lockedFiles.length !== deliveredIds.length) {
+          return persistDenied('LISTED_FILE_MISSING', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+        }
+        for (const fRow of lockedFiles) {
+          if (fRow.deleted_at !== null || fRow.upload_state !== 'active' || !fRow.folder_id) {
+            return persistDenied('LISTED_FILE_CHANGED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+          }
+          // R3-P2-05: Ensure delivered currentVersionId matches the live file row.
+          if (
+            input.deliveredFileCurrentVersionIds !== undefined &&
+            expectedCurrentByFileId.get(fRow.id) !== fRow.current_version_id
+          ) {
+            return persistDenied('LISTED_FILE_CURRENT_VERSION_CHANGED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+          }
+          const inFolderScope = input.includeSubfolders
+            ? Boolean(
+                await tx
+                  .selectFrom('folder_closures')
+                  .select('descendant_id')
+                  .where('tenant_id', '=', effectiveUser.tenantId)
+                  .where('ancestor_id', '=', folderId)
+                  .where('descendant_id', '=', fRow.folder_id)
+                  .executeTakeFirst()
+              )
+            : fRow.folder_id === folderId;
+          if (!inFolderScope) {
+            return persistDenied('LISTED_FILE_OUT_OF_SCOPE', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+          }
+          const fToken = await verifyApiTokenLiveInTx(tx, {
+            tenantId: effectiveUser.tenantId,
+            tokenId,
+            userId: effectiveUser.id,
+            requiredScope: 'search:read',
+            folderId: fRow.folder_id,
+            lockMode: 'none',
+          });
+          if (!fToken.ok) {
+            return persistDenied('LISTED_FILE_TOKEN_REVOKED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+          }
+          const access = await resolveTargetAccess(tx, effectiveUser, 'file', fRow.id);
+          if (
+            !access ||
+            !access.exists ||
+            access.deletedAt !== null ||
+            access.accessMode !== 'full' ||
+            !can(access.capabilities, 'item.preview')
+          ) {
+            return persistDenied('LISTED_FILE_ACL_REVOKED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+          }
+        }
+      }
+    }
+
+    // 5. Final epoch reread FIRST, then token-expiry recheck BEFORE and AFTER allowed audit writes
+    // using a savepoint so expiry during the audit/outbox writes rolls back cleanly (`R4-P1-02`).
+    const { epoch: finalEpoch } = await loadLiveUserAndEpochInTx(
+      tx,
+      effectiveUser.tenantId,
+      effectiveUser.id,
+      { lockUser: false, lockTenant: false }
+    );
+    if (finalEpoch !== input.expectedAccessEpoch) {
+      return persistDenied('EPOCH_DRIFT_BEFORE_COMMIT', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
+    }
+    if (lockedTokenExpiresAtMs <= getNow().getTime()) {
+      return persistDenied('TOKEN_EXPIRED_BEFORE_COMMIT', 403, 'FORBIDDEN', FORBIDDEN_MSG);
+    }
+
+    const scopeSnapshot = buildScopeSnapshot();
+    const deliveredCount =
+      input.toolName === 'find_files'
+        ? (input.deliveredFileIds?.length ?? 0)
+        : input.toolName === 'list_file_versions'
+          ? (input.deliveredVersionIds?.length ?? 0)
+          : input.resultCount;
+    await sql`SAVEPOINT mcp_allowed_audit`.execute(tx);
+    await recordAuditLog(tx, {
+      tenantId: effectiveUser.tenantId,
+      operationId,
+      actorId: effectiveUser.id,
+      actorEmail: effectiveUser.email,
+      actorIp: input.actorIp ?? null,
+      action: 'mcp.metadata_read',
+      targetType: 'mcp_tool',
+      targetId: verifiedTargetId,
+      status: 'allowed',
+      scopeSnapshot,
+      correlationId: input.correlationId,
+      metadata: {
+        toolName: input.toolName,
+        apiTokenId: tokenId,
+        policyProfile: 'readonly_mcp_synthetic_v1',
+        syntheticOnly: true,
+        resultCount: input.resultCount,
+        deliveredCount,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: effectiveUser.tenantId,
+        operationId,
+        eventType: 'mcp.metadata_read',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: effectiveUser.id,
+          toolName: input.toolName,
+          apiTokenId: tokenId,
+          policyProfile: 'readonly_mcp_synthetic_v1',
+          syntheticOnly: true,
+          resultCount: input.resultCount,
+          deliveredCount,
+          status: 'allowed',
+        },
+      },
+      deps?.boss,
+      { capacityPolicy: deps?.auditCapacityPolicy }
+    );
+    if (lockedTokenExpiresAtMs <= getNow().getTime()) {
+      await sql`ROLLBACK TO SAVEPOINT mcp_allowed_audit`.execute(tx);
+      await sql`RELEASE SAVEPOINT mcp_allowed_audit`.execute(tx);
+      return persistDenied('TOKEN_EXPIRED_BEFORE_COMMIT', 403, 'FORBIDDEN', FORBIDDEN_MSG);
+    }
+    await sql`RELEASE SAVEPOINT mcp_allowed_audit`.execute(tx);
+
+    return { ok: true as const, accessEpoch: finalEpoch };
   });
 }
 

@@ -130,7 +130,9 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files/search',
   '/v1/oltp/files/:fileId/governance',
   '/v1/oltp/files/:fileId/versions',
+  '/v1/oltp/files/:fileId/versions/:versionId',
   '/v1/oltp/files/:fileId/versions/prune',
+  '/v1/oltp/mcp/audit-and-verify',
   '/v1/oltp/files/:fileId/versions/:versionId/restore-preview',
   '/v1/oltp/files/:fileId/versions/:versionId/restore',
   '/v1/oltp/upload-operations/:operationId',
@@ -305,6 +307,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/v1\/oltp\/files\/[^/]+\/versions$/.test(pathOnly)) {
     return '/v1/oltp/files/:fileId/versions';
   }
+  if (/^\/v1\/oltp\/files\/[^/]+\/versions\/(?!prune$)[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/versions/:versionId';
+  }
   if (/^\/v1\/oltp\/upload-operations\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/upload-operations/:operationId';
   }
@@ -328,6 +333,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (pathOnly === '/v1/oltp/internal/delivery/reauthorize') {
     return '/v1/oltp/internal/delivery/reauthorize';
+  }
+  if (pathOnly === '/v1/oltp/mcp/audit-and-verify') {
+    return '/v1/oltp/mcp/audit-and-verify';
   }
   if (pathOnly === '/v1/oltp/timeline') return '/v1/oltp/timeline';
   if (/^\/v1\/oltp\/files\/[^/]+\/ai-classify$/.test(pathOnly)) {

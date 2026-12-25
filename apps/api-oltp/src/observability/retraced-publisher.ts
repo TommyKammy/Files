@@ -230,6 +230,9 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'version_restore_failed':
     case 'prune_blocked':
       return 'u';
+    case 'metadata_read':
+    case 'metadata_denied':
+      return 'r';
     case 'delete':
     case 'deleted':
     case 'purge':

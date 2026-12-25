@@ -46,7 +46,7 @@ import {
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 import { resolveTargetAccess, type OltpAuthUser } from './authorization-repository.js';
 import { carryForwardFileObjectMappingInTx } from './draflow-governance-repository.js';
-import { OltpDomainError } from './folder-repository.js';
+import { lockTenantFolderHierarchy, OltpDomainError } from './folder-repository.js';
 import { checkDetachedClassificationRetentionInTx } from './legal-hold-repository.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
 
@@ -1930,6 +1930,8 @@ export async function processAiClassificationJob(
   // Phase 3: Re-verify live file + live policy + fresh `dataScopeNow` + lease ownership (C-2, C-3, H-8).
   try {
     return await withTenantTransaction(db, payload.tenantId, async (tx): Promise<ProcessAiJobResult> => {
+      // Hold exclusive hierarchy lock before locking `files` / updating `tenants.authz_epoch` (`R3-P1-02` Cycle B).
+      await lockTenantFolderHierarchy(tx, payload.tenantId);
       const now = new Date();
       const jobNow = await tx
         .selectFrom('ai_classification_jobs')

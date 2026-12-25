@@ -94,6 +94,15 @@ async function main() {
 
     console.log(`[test:pg:docker] PostgreSQL ready at 127.0.0.1:${port} (${containerName})`);
 
+    // Ensure dist/ artifacts (e.g. dist/mcp/stdio-server.js) are freshly built from current source.
+    const buildRes = run('pnpm', ['exec', 'tsc', '-p', 'tsconfig.build.json'], {
+      stdio: 'inherit',
+    });
+    if ((buildRes.status ?? 1) !== 0) {
+      process.exitCode = buildRes.status ?? 1;
+      return;
+    }
+
     const testRes = run('pnpm', ['exec', 'vitest', 'run', '--no-file-parallelism', 'tests/pg'], {
       stdio: 'inherit',
       env: {

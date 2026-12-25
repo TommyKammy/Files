@@ -381,13 +381,11 @@ function scopeForTenant(
 
 function needsHierarchyLock(
   purpose: GovernancePurpose,
-  actionPayload: GovernanceActionPayload
+  _actionPayload: GovernanceActionPayload
 ): boolean {
-  return (
-    purpose === 'move' ||
-    (purpose === 'quarantine' &&
-      Boolean((actionPayload as { targetFolderId?: string }).targetFolderId))
-  );
+  // Always hold exclusive hierarchy lock for quarantine (including in-place quarantine)
+  // to stay deadlock-free with MCP shared-hierarchy verification (`R3-P1-02` Cycle B).
+  return purpose === 'move' || purpose === 'quarantine';
 }
 
 function isPgUniqueViolation(err: unknown): boolean {

@@ -153,6 +153,23 @@ export async function lockTenantFolderHierarchy(
 }
 
 /**
+ * Shared counterpart to {@link lockTenantFolderHierarchy} for read-verification
+ * transactions (e.g. MCP final delivery verification) that must block concurrent
+ * hierarchy mutations until audit commit without serializing concurrent readers.
+ */
+export async function lockTenantFolderHierarchyShared(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  await sql`
+    SELECT pg_advisory_xact_lock_shared(
+      hashtext('oltp_folder_hierarchy'),
+      hashtext(${tenantId})
+    )
+  `.execute(tx);
+}
+
+/**
  * Serializes `sync_changes` sequence allocation per tenant through transaction commit
  * so concurrent commits cannot expose `BIGSERIAL` sequence values out of commit order.
  */
