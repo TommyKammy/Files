@@ -1209,9 +1209,11 @@ async function computeExpandsSharingScopeInTx(
   tenantId: string,
   folderId: string | null,
   trashedAt: Date | null,
-  fileId?: string
+  fileId?: string,
+  options?: { includeSubtree?: boolean }
 ): Promise<boolean> {
   if (!trashedAt || (!folderId && !fileId)) return false;
+  const includeSubtree = Boolean(folderId && options?.includeSubtree);
   const newerAccess = await sql<{ found: boolean }>`
     SELECT EXISTS (
       SELECT 1
@@ -1222,16 +1224,75 @@ async function computeExpandsSharingScopeInTx(
              folderId
                ? sql`(
                    p.target_type = 'folder'
-                   AND p.target_id IN (
-                     SELECT ancestor_id
-                       FROM folder_closures
-                      WHERE tenant_id = ${tenantId}
-                        AND descendant_id = ${folderId}
+                   AND (
+                     p.target_id IN (
+                       SELECT ancestor_id
+                         FROM folder_closures
+                        WHERE tenant_id = ${tenantId}
+                          AND descendant_id = ${folderId}
+                     )
+                     ${
+                       includeSubtree
+                         ? sql`OR p.target_id IN (
+                             SELECT fc_desc.descendant_id
+                               FROM folder_closures fc_desc
+                              WHERE fc_desc.tenant_id = ${tenantId}
+                                AND fc_desc.ancestor_id = ${folderId}
+                                AND NOT EXISTS (
+                                  SELECT 1
+                                    FROM folder_closures fc_mid
+                                    JOIN folder_closures fc_under
+                                      ON fc_under.tenant_id = fc_mid.tenant_id
+                                     AND fc_under.ancestor_id = ${folderId}
+                                     AND fc_under.descendant_id = fc_mid.ancestor_id
+                                    JOIN folders f_mid
+                                      ON f_mid.tenant_id = fc_mid.tenant_id
+                                     AND f_mid.id = fc_mid.ancestor_id
+                                   WHERE fc_mid.tenant_id = fc_desc.tenant_id
+                                     AND fc_mid.descendant_id = fc_desc.descendant_id
+                                     AND fc_mid.ancestor_id <> ${folderId}
+                                     AND f_mid.deleted_at IS NOT NULL
+                                )
+                           )`
+                         : sql``
+                     }
                    )
                  )`
                : sql`false`
            }
            ${fileId ? sql`OR (p.target_type = 'file' AND p.target_id = ${fileId})` : sql``}
+           ${
+             includeSubtree && folderId
+               ? sql`OR (
+                   p.target_type = 'file'
+                   AND p.target_id IN (
+                     SELECT fl.id
+                       FROM files fl
+                       JOIN folder_closures fc_desc
+                         ON fc_desc.tenant_id = fl.tenant_id
+                        AND fc_desc.descendant_id = fl.folder_id
+                      WHERE fl.tenant_id = ${tenantId}
+                        AND fc_desc.ancestor_id = ${folderId}
+                        AND fl.deleted_at IS NULL
+                        AND NOT EXISTS (
+                          SELECT 1
+                            FROM folder_closures fc_mid
+                            JOIN folder_closures fc_under
+                              ON fc_under.tenant_id = fc_mid.tenant_id
+                             AND fc_under.ancestor_id = ${folderId}
+                             AND fc_under.descendant_id = fc_mid.ancestor_id
+                            JOIN folders f_mid
+                              ON f_mid.tenant_id = fc_mid.tenant_id
+                             AND f_mid.id = fc_mid.ancestor_id
+                           WHERE fc_mid.tenant_id = fc_desc.tenant_id
+                             AND fc_mid.descendant_id = fc_desc.descendant_id
+                             AND fc_mid.ancestor_id <> ${folderId}
+                             AND f_mid.deleted_at IS NOT NULL
+                        )
+                   )
+                 )`
+               : sql``
+           }
          )
          AND (
            p.created_at > ${trashedAt}
@@ -2289,7 +2350,9 @@ export async function previewTrashRestore(
       tx,
       user.tenantId,
       folderRow.id,
-      folderRow.deleted_at
+      folderRow.deleted_at,
+      undefined,
+      { includeSubtree: true }
     );
     return {
       targetType: 'folder' as const,
@@ -2682,7 +2745,9 @@ export async function restoreFromTrash(
       tx,
       user.tenantId,
       folderRow.id,
-      folderRow.deleted_at
+      folderRow.deleted_at,
+      undefined,
+      { includeSubtree: true }
     );
 
     try {

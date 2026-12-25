@@ -3266,5 +3266,194 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         { syncObjectStore }
       )
     ).rejects.toMatchObject({ code: 'FOLDER_NOT_FOUND', status: 404 });
+
+    // 4. Codex 5052405910: folder-restore expandsSharingScope includes reachable descendant grants
+    //    (group membership added while parent folder is trashed), while excluding individually trashed descendants.
+    const newMemberI = `u-vr-newmem-i-${crypto.randomUUID().slice(0, 8)}`;
+    const descGroupId = crypto.randomUUID();
+    const trashedSubGroupId = crypto.randomUUID();
+    let subtreeParentId = '';
+    let subtreeChildId = '';
+    let indivTrashedChildId = '';
+    let negParentId = '';
+
+    await withTenantTransaction(dbHandle.db, tenantI, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: newMemberI,
+          tenant_id: tenantI,
+          email: 'newmem@vri.test',
+          display_name: 'New Member I',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      await tx
+        .insertInto('groups')
+        .values([
+          { id: descGroupId, tenant_id: tenantI, name: 'SubtreeDescGroupI' },
+          { id: trashedSubGroupId, tenant_id: tenantI, name: 'TrashedSubGroupI' },
+        ])
+        .execute();
+
+      subtreeParentId = (
+        await createFolder(tx, {
+          tenantId: tenantI,
+          actorId: adminI,
+          actorEmail: 'admin@vri.test',
+          parentId: null,
+          name: 'SubtreeParentI',
+          classification: 'unset',
+        })
+      ).folderId;
+      subtreeChildId = (
+        await createFolder(tx, {
+          tenantId: tenantI,
+          actorId: adminI,
+          actorEmail: 'admin@vri.test',
+          parentId: subtreeParentId,
+          name: 'SubtreeChildI',
+          classification: 'unset',
+        })
+      ).folderId;
+
+      negParentId = (
+        await createFolder(tx, {
+          tenantId: tenantI,
+          actorId: adminI,
+          actorEmail: 'admin@vri.test',
+          parentId: null,
+          name: 'NegParentI',
+          classification: 'unset',
+        })
+      ).folderId;
+      indivTrashedChildId = (
+        await createFolder(tx, {
+          tenantId: tenantI,
+          actorId: adminI,
+          actorEmail: 'admin@vri.test',
+          parentId: negParentId,
+          name: 'IndivTrashedChildI',
+          classification: 'unset',
+        })
+      ).folderId;
+    });
+
+    // Upload a file inside subtreeChildId and grant group access on that descendant file
+    const descFile = await uploadI(subtreeChildId, 'desc.txt', Buffer.from('subtree-secret'));
+    const parentTrashedAt = new Date(Date.now() - 2 * 86_400_000);
+    const oldGrantTime = new Date(Date.now() - 5 * 86_400_000);
+    const earlierChildTrashAt = new Date(Date.now() - 4 * 86_400_000);
+
+    await withTenantTransaction(dbHandle.db, tenantI, async (tx) => {
+      // Backdate auto-created folder permissions so only the group_members addition is newer than parentTrashedAt
+      await tx
+        .updateTable('permissions')
+        .set({ created_at: oldGrantTime })
+        .where('tenant_id', '=', tenantI)
+        .where('target_type', '=', 'folder')
+        .where('target_id', 'in', [subtreeParentId, subtreeChildId, negParentId, indivTrashedChildId])
+        .execute();
+
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tenantI,
+            target_type: 'file',
+            target_id: descFile.fileId,
+            grantee_type: 'group',
+            grantee_id: descGroupId,
+            role: 'viewer',
+            granted_by: adminI,
+            created_at: oldGrantTime,
+          },
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tenantI,
+            target_type: 'folder',
+            target_id: indivTrashedChildId,
+            grantee_type: 'group',
+            grantee_id: trashedSubGroupId,
+            role: 'viewer',
+            granted_by: adminI,
+            created_at: oldGrantTime,
+          },
+        ])
+        .execute();
+
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: parentTrashedAt })
+        .where('tenant_id', '=', tenantI)
+        .where('id', 'in', [subtreeParentId, negParentId])
+        .execute();
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: earlierChildTrashAt })
+        .where('tenant_id', '=', tenantI)
+        .where('id', '=', indivTrashedChildId)
+        .execute();
+
+      // Add new member to both groups AFTER parent folders were trashed
+      await tx
+        .insertInto('group_members')
+        .values([
+          {
+            tenant_id: tenantI,
+            group_id: descGroupId,
+            user_id: newMemberI,
+            created_at: new Date(),
+          },
+          {
+            tenant_id: tenantI,
+            group_id: trashedSubGroupId,
+            user_id: newMemberI,
+            created_at: new Date(),
+          },
+        ])
+        .execute();
+    });
+
+    // Negative check: individually trashed child stays trashed when negParentId is restored
+    const negPrevRes = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantI,
+        'X-Oltp-User-Id': adminI,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'folder', targetId: negParentId }),
+    });
+    expect(negPrevRes.status).toBe(200);
+    expect(((await negPrevRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(false);
+
+    // Positive check: descendant file grant expanded via group membership warns in both preview & restore
+    const subPrevRes = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantI,
+        'X-Oltp-User-Id': adminI,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'folder', targetId: subtreeParentId }),
+    });
+    expect(subPrevRes.status).toBe(200);
+    expect(((await subPrevRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
+
+    const subRestRes = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantI,
+        'X-Oltp-User-Id': adminI,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'folder', targetId: subtreeParentId }),
+    });
+    expect(subRestRes.status).toBe(200);
+    expect(((await subRestRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
   });
 });
