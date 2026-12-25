@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `75b529d`, `2026-12-25`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `29ab8aa`, `2026-12-25`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#58 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#59 完了）
 
-### 完了済み（PR #24〜#58）
+### 完了済み（PR #24〜#59）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -220,6 +220,10 @@
   - 既定無効・HTTP 経由限定・ランタイム DB/オブジェクトストア import ゼロの読取専用メタデータ MCP（`stdio`）アダプタ（`apps/api-oltp/src/mcp/{config,http-client,protocol,server,stdio-server}.ts`、4 ツール: `files_list_folders`, `files_search_metadata`, `files_get_file_metadata`, `files_get_version_metadata`）、および契約 Runbook [oltp-readonly-mcp-contract.md](runbooks/oltp-readonly-mcp-contract.md) を追加。
   - ホスト側 `GET /v1/oltp/auth/me`（`accessEpoch`・既定拒否 `OLTP_MCP_SYNTHETIC_TENANT_IDS` による `mcpSyntheticEligible`）、`POST /v1/oltp/mcp/audit-and-verify`（正規 ID / 厳密キー検証・ツール別スコープ事前検証・統一エラー `(404, RESOURCE_NOT_FOUND)` / `(409, STALE_CONTEXT)`・`SAVEPOINT mcp_allowed_audit` によるコミット直前失効再検証 `TOKEN_EXPIRED_BEFORE_COMMIT`）、`recordApiTokenAccessDeniedStrict`（監査永続化失敗時 `503 AUDIT_PERSISTENCE_UNAVAILABLE`）、AccessKit `v0.1.0` `revision: 2`（MCP メタデータ保護プロファイル・秘匿フィールド除去）、`OLTP_CURSOR_SIGNING_SECRET` 本番 32 文字以上起動ゲート、グローバル厳密全順序ロック規約統一（`upload_operations → sync_upload_sessions → oltp_folder_hierarchy → users → tenants → api_tokens → folders → files → file_objects`）、および `Retraced`/`OTel` マッピング（`metadata_read`/`metadata_denied` `'r'`・`/v1/oltp/mcp/audit-and-verify`）を実装。
   - **検証（PR #58 / `75b529d`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation` [初回既存 Flaky のため再実行 1 回で通過], `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）6 ラウンド（**`LGTM with P3 notes`: 0 P0 / 0 P1 / 0 P2**）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **20 ファイル / 99 テスト**（`readonly-mcp.test.ts` +8）・PG 18 統合 **19 ファイル / 103 テスト**（`readonly-mcp.pg.test.ts` +1 総合ライブ HTTP + stdio E2E、`FORCE RLS` 47 テーブル維持）。
+- [x] **`AC-24` Outbox Flaky 解消 ＆ `PgBoss`/`OutboxWorker` 有界テアダウン回帰テスト（PR #59 / `29ab8aa`）**
+  - テスト／ヘルパー 3 ファイルのみ変更（`apps/api-oltp/tests/pg/oltp-foundation.pg.test.ts`・`tests/helpers/outbox-test-cleanup.ts`・`tests/unit/outbox-test-cleanup.test.ts`）。本番コード・新規依存・新規マイグレーション **0**（`FORCE RLS` 47 テーブル維持）。
+  - `AC-24` における DB `outbox_events.status === 'delivered'` コミット待機修正（`AbortSignal` 対応 `sleep`・`SET LOCAL statement_timeout = '3000'`）、`createCancellablePgBossDb` / `createCancellableOltpTestDb` による接続・ハンドシェイク開始前ストリーム追跡と `close` イベント待機・予期せぬ `pool.on('error')` 収集、`registerBossCleanup` による `start()`/`stop()` `try/finally` + `onTestFinished` 重複/逐次境界回収・厳格キャンセルサフィックス判定 `CANCELLATION_SUFFIX_RE`・`toError()` メタデータ/`stack` 保持、`flaky_five` イベント別＋drain 後アサーション、および回帰単体テスト 11 件を実装。
+  - **検証（PR #59 / `29ab8aa`）**: CI **4/4 一発 `SUCCESS`**（リトライ 0 回：`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）7 ラウンド（**`LGTM`: 0 P0 / 0 P1 / 0 P2、P3×2**）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **21 ファイル / 110 テスト**（`outbox-test-cleanup.test.ts` +11）・PG 18 統合 **19 ファイル / 103 テスト**（`FORCE RLS` 47 テーブル維持）。
 
 ### 未完了バックログ（残課題）
 
