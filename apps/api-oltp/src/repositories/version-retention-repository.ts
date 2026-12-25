@@ -616,6 +616,7 @@ export async function carryForwardOrSnapshotVersionRetentionInTx(
     tenantId: string;
     fileId: string;
     sourceVersionId: string;
+    additionalSourceVersionIds?: readonly string[];
     targetVersionId: string;
     targetFileVersion: string;
     folderId: string | null;
@@ -624,6 +625,12 @@ export async function carryForwardOrSnapshotVersionRetentionInTx(
   }
 ): Promise<VersionRetentionSummaryDto | null> {
   const anchoredAt = input.anchoredAt ?? new Date();
+  const sourceVersionIds = [
+    ...new Set([
+      input.sourceVersionId,
+      ...(input.additionalSourceVersionIds ?? []),
+    ].filter(Boolean)),
+  ];
   const prevSnap = await tx
     .selectFrom('file_version_retentions')
     .select([
@@ -635,7 +642,8 @@ export async function carryForwardOrSnapshotVersionRetentionInTx(
     ])
     .where('tenant_id', '=', input.tenantId)
     .where('file_id', '=', input.fileId)
-    .where('version_id', '=', input.sourceVersionId)
+    .where('version_id', 'in', sourceVersionIds)
+    .orderBy('retain_until', 'desc')
     .executeTakeFirst();
 
   const candidates = await loadRetentionCandidatesInTx(
@@ -1939,6 +1947,9 @@ export async function restoreFileVersion(
       tenantId: user.tenantId,
       fileId: fileNow.id,
       sourceVersionId: sourceNow.version_id,
+      additionalSourceVersionIds: previousCurrentVersionId
+        ? [previousCurrentVersionId]
+        : undefined,
       targetVersionId: restoredVersionId,
       targetFileVersion: restoredVersionStr,
       folderId: fileNow.folder_id,

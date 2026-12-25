@@ -2795,5 +2795,78 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     });
     expect(restMoveRes.status).toBe(200);
     expect(((await restMoveRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
+
+    // 3. Codex 5052215137: Restoring an un-snapshotted v1 while current v2 has an unexpired snapshot
+    //    carries v2's deadline onto v3 even after the policy is disabled.
+    const noPolFolderId = await withTenantTransaction(dbHandle.db, tenantH, (tx) =>
+      createFolder(tx, {
+        tenantId: tenantH,
+        actorId: adminH,
+        actorEmail: 'admin@vrh.test',
+        parentId: null,
+        name: 'RestoreCarryH',
+        classification: 'unset',
+      }).then((r) => r.folderId)
+    );
+    const rc1 = await uploadH(noPolFolderId, 'rc.txt', Buffer.from('old-no-snap'));
+    const rcPolRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantH,
+        'X-Oltp-User-Id': adminH,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'RcPolicy90d',
+        targetType: 'folder',
+        targetValue: noPolFolderId,
+        retentionDays: 90,
+        enabled: true,
+      }),
+    });
+    expect(rcPolRes.status).toBe(201);
+    const rcPolId = ((await rcPolRes.json()) as { retentionPolicy: { id: string } }).retentionPolicy.id;
+    const rc2 = await uploadH(noPolFolderId, 'rc.txt', Buffer.from('new-with-snap'), {
+      fileId: rc1.fileId,
+      version: rc1.version,
+    });
+    await app.request(`/v1/oltp/governance/retention-policies/${rcPolId}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantH,
+        'X-Oltp-User-Id': adminH,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ enabled: false }),
+    });
+    const rcRestoreRes = await app.request(
+      `/v1/oltp/files/${rc1.fileId}/versions/${rc1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantH, 'X-Oltp-User-Id': adminH },
+      }
+    );
+    expect(rcRestoreRes.status).toBe(200);
+    const rcRestoreJson = (await rcRestoreRes.json()) as { restoredVersionId: string };
+    const [rcSnap2, rcSnap3] = await withTenantTransaction(dbHandle.db, tenantH, (tx) =>
+      Promise.all([
+        tx
+          .selectFrom('file_version_retentions')
+          .select('retain_until')
+          .where('tenant_id', '=', tenantH)
+          .where('file_id', '=', rc1.fileId)
+          .where('version_id', '=', rc2.versionId)
+          .executeTakeFirstOrThrow(),
+        tx
+          .selectFrom('file_version_retentions')
+          .select('retain_until')
+          .where('tenant_id', '=', tenantH)
+          .where('file_id', '=', rc1.fileId)
+          .where('version_id', '=', rcRestoreJson.restoredVersionId)
+          .executeTakeFirst(),
+      ])
+    );
+    expect(rcSnap3).toBeDefined();
+    expect(rcSnap3!.retain_until.getTime()).toBe(rcSnap2.retain_until.getTime());
   });
 });
