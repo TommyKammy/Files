@@ -2489,5 +2489,79 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         .execute()
     );
     expect(selObjs).toHaveLength(2);
+
+    // 4. Codex 5052107169 & 5052107177: Strict folder-purge dryRun validation and empty backfill selector
+    const strictFolderId = await withTenantTransaction(dbHandle.db, tenantG, async (tx) => {
+      const fId = (
+        await createFolder(tx, {
+          tenantId: tenantG,
+          actorId: adminG,
+          actorEmail: 'admin@vrg.test',
+          parentId: rootGId,
+          name: 'StrictPurgeG',
+          classification: 'unset',
+        })
+      ).folderId;
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date(Date.now() - 40 * 86_400_000) })
+        .where('tenant_id', '=', tenantG)
+        .where('id', '=', fId)
+        .execute();
+      return fId;
+    });
+    for (const [qs, body] of [
+      ['', { dryRun: 'true' }],
+      ['?dryRun=yes', {}],
+      ['?dryRun=false', { dryRun: true }],
+      ['?maxItemsPerPass=0', {}],
+    ] as const) {
+      const badFolderPurge = await app.request(`/v1/oltp/folders/${strictFolderId}/purge${qs}`, {
+        method: 'DELETE',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantG,
+          'X-Oltp-User-Id': adminG,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      expect(badFolderPurge.status).toBe(400);
+      expect(((await badFolderPurge.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    }
+    const strictFolderStillPresent = await withTenantTransaction(dbHandle.db, tenantG, (tx) =>
+      tx
+        .selectFrom('folders')
+        .select('id')
+        .where('tenant_id', '=', tenantG)
+        .where('id', '=', strictFolderId)
+        .executeTakeFirst()
+    );
+    expect(strictFolderStillPresent).toBeDefined();
+
+    // Backfill rejects invalid fileIds and treats explicit [] as a 0-row no-op
+    for (const badBf of [{ fileIds: [null] }, { fileIds: 'not-array' }, { folderId: '  ' }]) {
+      const badBfRes = await app.request('/v1/oltp/governance/version-retentions/backfill', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantG,
+          'X-Oltp-User-Id': adminG,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(badBf),
+      });
+      expect(badBfRes.status).toBe(400);
+      expect(((await badBfRes.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    }
+    const emptyBfRes = await app.request('/v1/oltp/governance/version-retentions/backfill', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantG,
+        'X-Oltp-User-Id': adminG,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ fileIds: [] }),
+    });
+    expect(emptyBfRes.status).toBe(200);
+    expect(((await emptyBfRes.json()) as { evaluatedVersions: number }).evaluatedVersions).toBe(0);
   });
 });

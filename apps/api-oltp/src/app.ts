@@ -1703,10 +1703,36 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       fileIds?: unknown;
       folderId?: unknown;
     };
-    const fileIds = Array.isArray(body?.fileIds)
-      ? body.fileIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : undefined;
-    const folderId = typeof body?.folderId === 'string' && body.folderId.trim() ? body.folderId.trim() : undefined;
+    let fileIds: string[] | undefined;
+    if (body.fileIds !== undefined) {
+      if (!Array.isArray(body.fileIds)) {
+        return c.json(
+          { error: 'fileIds must be an array of non-empty strings', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      const normalized: string[] = [];
+      for (const entry of body.fileIds) {
+        if (typeof entry !== 'string' || entry.trim().length === 0) {
+          return c.json(
+            { error: 'fileIds must contain only non-empty strings', code: 'INVALID_REQUEST' },
+            400
+          );
+        }
+        normalized.push(entry.trim());
+      }
+      fileIds = normalized;
+    }
+    let folderId: string | undefined;
+    if (body.folderId !== undefined) {
+      if (typeof body.folderId !== 'string' || body.folderId.trim().length === 0) {
+        return c.json(
+          { error: 'folderId must be a non-empty string', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      folderId = body.folderId.trim();
+    }
     try {
       const res = await backfillVersionRetentions(
         db,
@@ -1963,9 +1989,38 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!body || typeof body.operationId !== 'string' || !body.operationId.trim()) {
       return c.json({ error: 'operationId is required', code: 'INVALID_REQUEST' }, 400);
     }
-    const fileIds = Array.isArray(body.fileIds)
-      ? body.fileIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : [];
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      return c.json({ error: 'dryRun must be a boolean', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      body.maxItemsPerPass !== undefined &&
+      (typeof body.maxItemsPerPass !== 'number' ||
+        !Number.isSafeInteger(body.maxItemsPerPass) ||
+        body.maxItemsPerPass < 1)
+    ) {
+      return c.json(
+        { error: 'maxItemsPerPass must be a positive integer', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    let fileIds: string[] = [];
+    if (body.fileIds !== undefined) {
+      if (!Array.isArray(body.fileIds)) {
+        return c.json(
+          { error: 'fileIds must be an array of non-empty strings', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      for (const entry of body.fileIds) {
+        if (typeof entry !== 'string' || entry.trim().length === 0) {
+          return c.json(
+            { error: 'fileIds must contain only non-empty strings', code: 'INVALID_REQUEST' },
+            400
+          );
+        }
+        fileIds.push(entry.trim());
+      }
+    }
     if (fileIds.length > 500) {
       return c.json(
         { error: 'fileIds cannot exceed 500 entries per request', code: 'INVALID_REQUEST' },
@@ -1980,11 +2035,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           operationId: body.operationId.trim(),
           jobKind: 'bulk_purge',
           fileIds,
-          dryRun: Boolean(body.dryRun),
+          dryRun: body.dryRun === true,
           maxItemsPerPass:
-            typeof body.maxItemsPerPass === 'number' && Number.isSafeInteger(body.maxItemsPerPass)
-              ? body.maxItemsPerPass
-              : undefined,
+            typeof body.maxItemsPerPass === 'number' ? body.maxItemsPerPass : undefined,
           actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
           correlationId: c.get('correlationId'),
         },
@@ -2029,14 +2082,63 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       dryRun?: unknown;
       maxItemsPerPass?: unknown;
     };
+    if (
+      body.operationId !== undefined &&
+      (typeof body.operationId !== 'string' || body.operationId.trim().length === 0)
+    ) {
+      return c.json(
+        { error: 'operationId must be a non-empty string', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      return c.json({ error: 'dryRun must be a boolean', code: 'INVALID_REQUEST' }, 400);
+    }
+    const rawQueryDryRun = c.req.query('dryRun');
+    if (
+      rawQueryDryRun !== undefined &&
+      rawQueryDryRun !== 'true' &&
+      rawQueryDryRun !== 'false'
+    ) {
+      return c.json(
+        { error: 'dryRun query parameter must be "true" or "false"', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const queryDryRun = rawQueryDryRun !== undefined ? rawQueryDryRun === 'true' : undefined;
+    if (body.dryRun !== undefined && queryDryRun !== undefined && body.dryRun !== queryDryRun) {
+      return c.json(
+        { error: 'Conflicting dryRun values in body and query', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const dryRun = body.dryRun ?? queryDryRun ?? false;
+    if (
+      body.maxItemsPerPass !== undefined &&
+      (typeof body.maxItemsPerPass !== 'number' ||
+        !Number.isSafeInteger(body.maxItemsPerPass) ||
+        body.maxItemsPerPass < 1)
+    ) {
+      return c.json(
+        { error: 'maxItemsPerPass must be a positive integer', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const rawQueryMax = c.req.query('maxItemsPerPass');
+    let parsedQueryMax: number | undefined;
+    if (rawQueryMax !== undefined) {
+      if (!/^[1-9][0-9]*$/.test(rawQueryMax) || !Number.isSafeInteger(Number(rawQueryMax))) {
+        return c.json(
+          { error: 'maxItemsPerPass query parameter must be a positive integer', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      parsedQueryMax = Number.parseInt(rawQueryMax, 10);
+    }
     const operationId =
-      typeof body?.operationId === 'string' && body.operationId.trim()
+      typeof body.operationId === 'string'
         ? body.operationId.trim()
         : c.req.query('operationId')?.trim() || `folder-purge-${crypto.randomUUID()}`;
-    const dryRun = body?.dryRun === true || c.req.query('dryRun') === 'true';
-    const rawQueryMax = c.req.query('maxItemsPerPass');
-    const parsedQueryMax =
-      rawQueryMax && /^[0-9]+$/.test(rawQueryMax) ? Number.parseInt(rawQueryMax, 10) : undefined;
     try {
       const res = await executeBulkOrFolderPurge(
         db,
@@ -2047,9 +2149,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           targetFolderId: c.req.param('folderId'),
           dryRun,
           maxItemsPerPass:
-            typeof body?.maxItemsPerPass === 'number' && Number.isSafeInteger(body.maxItemsPerPass)
-              ? body.maxItemsPerPass
-              : parsedQueryMax,
+            typeof body.maxItemsPerPass === 'number' ? body.maxItemsPerPass : parsedQueryMax,
           actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
           correlationId: c.get('correlationId'),
         },
@@ -2077,14 +2177,22 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
     }
     const body = parsedBody.body as { maxItems?: unknown };
+    if (
+      body.maxItems !== undefined &&
+      (typeof body.maxItems !== 'number' ||
+        !Number.isSafeInteger(body.maxItems) ||
+        body.maxItems < 1)
+    ) {
+      return c.json(
+        { error: 'maxItems must be a positive integer', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
     try {
       const res = await runScheduledTrashPurgeCycle(db, c.get('authUser'), {
         boss,
         auditCapacityPolicy,
-        maxItems:
-          typeof body?.maxItems === 'number' && Number.isSafeInteger(body.maxItems)
-            ? body.maxItems
-            : undefined,
+        maxItems: typeof body.maxItems === 'number' ? body.maxItems : undefined,
       });
       if (syncObjectStore && res.purgedCount > 0) {
         await drainStorageBlobDeletions(db, syncObjectStore, c.get('authUser').tenantId, {

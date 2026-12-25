@@ -784,20 +784,32 @@ export async function backfillVersionRetentions(
       ])
       .where('fo.tenant_id', '=', user.tenantId);
 
-    if (input.fileIds && input.fileIds.length > 0) {
-      query = query.where('fo.file_id', 'in', input.fileIds);
-    } else if (input.folderId) {
-      query = query.where(
-        sql<boolean>`fl.folder_id IN (
-          SELECT ancestor_desc.descendant_id
-            FROM folder_closures ancestor_desc
-           WHERE ancestor_desc.tenant_id = ${user.tenantId}
-             AND ancestor_desc.ancestor_id = ${input.folderId}
-        )`
-      );
+    let rows: Array<{
+      file_id: string;
+      version_id: string;
+      file_version: string;
+      created_at: Date;
+      folder_id: string | null;
+      classification: ClassificationLabel;
+    }>;
+    if (input.fileIds !== undefined && input.fileIds.length === 0) {
+      // Distinguish an explicitly empty selection (`[]`) from an omitted selector (`undefined`).
+      rows = [];
+    } else {
+      if (input.fileIds !== undefined) {
+        query = query.where('fo.file_id', 'in', input.fileIds);
+      } else if (input.folderId) {
+        query = query.where(
+          sql<boolean>`fl.folder_id IN (
+            SELECT ancestor_desc.descendant_id
+              FROM folder_closures ancestor_desc
+             WHERE ancestor_desc.tenant_id = ${user.tenantId}
+               AND ancestor_desc.ancestor_id = ${input.folderId}
+          )`
+        );
+      }
+      rows = await query.orderBy('fo.created_at', 'asc').execute();
     }
-
-    const rows = await query.orderBy('fo.created_at', 'asc').execute();
     let snapshottedCount = 0;
     let skippedCount = 0;
     for (const row of rows) {
