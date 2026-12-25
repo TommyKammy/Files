@@ -2818,7 +2818,7 @@ export async function pruneOldFileVersions(
 
     const keepLatest = Math.max(1, input.keepLatest ?? 1);
     const explicitSet =
-      input.versionIds && input.versionIds.length > 0 ? new Set(input.versionIds) : null;
+      input.versionIds !== undefined ? new Set(input.versionIds) : null;
 
     const prunedVersionIds: string[] = [];
     const skipped: Array<{ versionId: string; reason: string; retainUntil?: string }> = [];

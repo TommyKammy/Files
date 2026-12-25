@@ -1810,13 +1810,43 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       keepLatest?: unknown;
       dryRun?: unknown;
     };
-    const versionIds = Array.isArray(body?.versionIds)
-      ? body.versionIds.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      : undefined;
-    const keepLatest =
-      typeof body?.keepLatest === 'number' && Number.isSafeInteger(body.keepLatest)
-        ? body.keepLatest
-        : undefined;
+    let versionIds: string[] | undefined;
+    if (body.versionIds !== undefined) {
+      if (!Array.isArray(body.versionIds)) {
+        return c.json(
+          { error: 'versionIds must be an array of non-empty strings', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      const normalized: string[] = [];
+      for (const entry of body.versionIds) {
+        if (typeof entry !== 'string' || entry.trim().length === 0) {
+          return c.json(
+            { error: 'versionIds must contain only non-empty strings', code: 'INVALID_REQUEST' },
+            400
+          );
+        }
+        normalized.push(entry.trim());
+      }
+      versionIds = normalized;
+    }
+    let keepLatest: number | undefined;
+    if (body.keepLatest !== undefined) {
+      if (
+        typeof body.keepLatest !== 'number' ||
+        !Number.isSafeInteger(body.keepLatest) ||
+        body.keepLatest < 1
+      ) {
+        return c.json(
+          { error: 'keepLatest must be a positive integer', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      keepLatest = body.keepLatest;
+    }
+    if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+      return c.json({ error: 'dryRun must be a boolean', code: 'INVALID_REQUEST' }, 400);
+    }
     try {
       const res = await pruneOldFileVersions(
         db,
@@ -1825,7 +1855,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           fileId: c.req.param('fileId'),
           versionIds,
           keepLatest,
-          dryRun: Boolean(body?.dryRun),
+          dryRun: body.dryRun === true,
           actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
           correlationId: c.get('correlationId'),
         },

@@ -2440,5 +2440,54 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     const rootPrevJson = (await rootPrevRes.json()) as { parentDeleted: boolean; destinationFolderId: string | null };
     expect(rootPrevJson.destinationFolderId).toBeNull();
     expect(rootPrevJson.parentDeleted).toBe(false);
+
+    // 3. Codex 5052057086: Invalid or explicitly empty prune selectors never default to full prune
+    const selFile1 = await uploadG(rootGId, 'sel-prune.txt', Buffer.from('s1'), undefined, adminG);
+    await uploadG(
+      rootGId,
+      'sel-prune.txt',
+      Buffer.from('s2'),
+      { fileId: selFile1.fileId, version: selFile1.version },
+      adminG
+    );
+    for (const badBody of [
+      { versionIds: [null] },
+      { versionIds: 'some-version-id' },
+      { versionIds: ['   '] },
+      { keepLatest: 0 },
+      { dryRun: 'true' },
+    ]) {
+      const badSelRes = await app.request(`/v1/oltp/files/${selFile1.fileId}/versions/prune`, {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantG,
+          'X-Oltp-User-Id': adminG,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(badBody),
+      });
+      expect(badSelRes.status).toBe(400);
+      expect(((await badSelRes.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    }
+    const emptySelRes = await app.request(`/v1/oltp/files/${selFile1.fileId}/versions/prune`, {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantG,
+        'X-Oltp-User-Id': adminG,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ versionIds: [] }),
+    });
+    expect(emptySelRes.status).toBe(200);
+    expect(((await emptySelRes.json()) as { prunedCount: number }).prunedCount).toBe(0);
+    const selObjs = await withTenantTransaction(dbHandle.db, tenantG, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select('version_id')
+        .where('tenant_id', '=', tenantG)
+        .where('file_id', '=', selFile1.fileId)
+        .execute()
+    );
+    expect(selObjs).toHaveLength(2);
   });
 });
