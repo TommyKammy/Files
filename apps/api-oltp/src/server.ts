@@ -25,6 +25,7 @@ import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js'
 import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
 import { createAiModelRuntimeFromEnv } from './domain/ai-egress-guard.js';
 import { createOidcConfigFromEnv } from './domain/oidc.js';
+import { hasConfiguredCursorSigningSecret } from './repositories/authorization-repository.js';
 import { createSyncContentInspectorFromEnv } from './repositories/sync-content-inspector.js';
 import { createOltpObjectStoresFromEnv } from './repositories/s3-object-store.js';
 
@@ -169,6 +170,22 @@ export async function startServer(): Promise<void> {
   }
 
   const { hostname, port } = parseBindAddr();
+  const isProdOrNonLoopback =
+    process.env.NODE_ENV === 'production' || process.env.OLTP_ALLOW_NON_LOOPBACK === 'true';
+  if (!hasConfiguredCursorSigningSecret(32)) {
+    if (isProdOrNonLoopback) {
+      throw new Error(
+        'OLTP_CURSOR_SIGNING_SECRET (>= 32 chars) is required in production or non-loopback deployments'
+      );
+    }
+    console.warn(
+      JSON.stringify({
+        level: 'warn',
+        event: 'oltp.cursor_secret_ephemeral',
+        message: 'OLTP_CURSOR_SIGNING_SECRET is unset or <32 chars; cursors will not survive restarts or multi-process hops.',
+      })
+    );
+  }
   const dbHandle = createOltpDb(databaseUrl);
 
   const sampleRatioRaw = process.env.OTEL_TRACES_SAMPLE_RATIO?.trim();
@@ -342,6 +359,10 @@ export async function startServer(): Promise<void> {
     process.env.DEFAULT_TENANT_ID?.trim() ||
     process.env.OIDC_DEFAULT_TENANT_ID?.trim() ||
     undefined;
+  const mcpSyntheticAllowedTenantIds = (process.env.OLTP_MCP_SYNTHETIC_TENANT_IDS ?? '')
+    .split(',')
+    .map((t) => t.trim())
+    .filter((t) => t.length > 0);
   const app = createOltpApp({
     db: dbHandle.db,
     boss,
@@ -356,6 +377,7 @@ export async function startServer(): Promise<void> {
     oidc,
     allowDevAuth,
     devAuthTenantId,
+    mcpSyntheticAllowedTenantIds,
   });
   const server = serve(
     {

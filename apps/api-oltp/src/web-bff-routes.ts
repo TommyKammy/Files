@@ -3014,6 +3014,18 @@ export function registerWebBffRoutes(
           }
 
           if (existingOp) {
+            // R5-P1-01: Enforce strict global order `operation -> session -> hierarchy -> token`.
+            if (existingOp.session_id) {
+              await sql`
+                SELECT id
+                  FROM sync_upload_sessions
+                 WHERE tenant_id = ${effectiveUser.tenantId}
+                   AND id = ${existingOp.session_id}
+                   FOR UPDATE
+              `.execute(tx);
+            }
+            await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);
+
             const opRequiredScope = existingOp.target_file_id
               ? 'files:version:create'
               : 'files:create';
@@ -3271,6 +3283,10 @@ export function registerWebBffRoutes(
           }
         }
 
+        // R4-P1-01: Hold exclusive hierarchy lock BEFORE acquiring API token FOR SHARE
+        // (eliminates 3-way upload/token/MCP deadlock cycle; re-entrant with downstream locks).
+        await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);
+
         // H-5: Live API token verification under FOR SHARE BEFORE probing folders/files.
         if (effectiveUser.apiToken) {
           const initialScope =
@@ -3457,8 +3473,8 @@ export function registerWebBffRoutes(
           }
         }
 
-        // Serialize hierarchy/policy check with concurrent subtree moves (M-8).
-        await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);
+        // Hierarchy lock already acquired above (before API token FOR SHARE) to serialize
+        // policy checks and avoid the 3-way upload/token/MCP deadlock cycle (M-8, R4-P1-01).
 
         const folderPolicyRes = await resolveEffectiveFolderAiPolicyInTx(
           tx,
@@ -4540,10 +4556,19 @@ export function registerWebBffRoutes(
         }
         resolvedSessionId = effectiveSessionId;
 
-        // C-2: Allow token rotation survival between upload-put and upload-complete for
-        // BOTH `{ operationId }` and `{ versionId }` calls by updating BOTH `api_token_id`
-        // AND `authz_epoch` after live token + folder/file ACL verification.
+        // C-2 / R5-P2-01: Only lock hierarchy here for operation-linked API-token calls,
+        // strictly in `operation -> session -> hierarchy -> token` order. Unlinked sessions
+        // delegate session -> hierarchy -> token locking to `commitSyncUpload`.
         if (resolvedOperationId && opRow && effectiveUser.apiToken) {
+          await sql`
+            SELECT id
+              FROM sync_upload_sessions
+             WHERE tenant_id = ${effectiveUser.tenantId}
+               AND id = ${effectiveSessionId}
+               FOR UPDATE
+          `.execute(tx);
+          await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);
+
           const requiredScope = opRow.target_file_id ? 'files:version:create' : 'files:create';
           const liveToken = await verifyApiTokenLiveInTx(tx, {
             tenantId: effectiveUser.tenantId,

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { sql, type Transaction } from 'kysely';
 import type { OltpDatabase } from '../db/types.js';
 import {
@@ -63,6 +64,8 @@ export interface AuthorizedFileItem {
   mimeType: string;
   sizeBytes: string;
   classification: ClassificationLabel;
+  updatedAt: string;
+  currentVersionId: string | null;
   effectiveRole: ResourceRole;
   capabilities: Capability[];
 }
@@ -90,6 +93,35 @@ const VALID_DIRECTORY_SORT_DIR = new Set<DirectorySortDir>(['asc', 'desc']);
 const CLASSIFICATION_SORT_RE = /^[0-3]$/;
 const SIZE_SORT_RE = /^[0-9]+$/;
 const UPDATED_AT_SORT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+const PRINCIPAL_HASH_RE = /^[0-9a-f]{32}$/;
+const CURSOR_SIG_RE = /^[0-9a-f]{32}$/;
+const EPHEMERAL_CURSOR_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getCursorSigningKey(): string {
+  const configured = process.env.OLTP_CURSOR_SIGNING_SECRET?.trim();
+  return configured && configured.length >= 32 ? configured : EPHEMERAL_CURSOR_SECRET;
+}
+
+export function hasConfiguredCursorSigningSecret(minLength = 32): boolean {
+  const configured = process.env.OLTP_CURSOR_SIGNING_SECRET?.trim();
+  return Boolean(configured && configured.length >= minLength);
+}
+
+export function signOpaqueCursorPayload(payloadB64: string): string {
+  return crypto
+    .createHmac('sha256', getCursorSigningKey())
+    .update(payloadB64, 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+}
+
+export function verifyOpaqueCursorSignature(payloadB64: string, sig: string): boolean {
+  if (!CURSOR_SIG_RE.test(sig)) return false;
+  const expected = signOpaqueCursorPayload(payloadB64);
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
 
 export interface KeysetCursor {
   sortVal: string;
@@ -97,16 +129,40 @@ export interface KeysetCursor {
   authzEpoch: string;
   sortBy?: DirectorySortBy;
   sortDir?: DirectorySortDir;
+  principalHash?: string;
+}
+
+export function computeKeysetPrincipalHash(
+  tenantId: string,
+  userId: string,
+  apiTokenId: string | null,
+  scopeKey: string
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ tenantId, userId, apiTokenId, scopeKey }), 'utf8')
+    .digest('hex')
+    .slice(0, 32);
 }
 
 export function encodeKeysetCursor(cursor: KeysetCursor): string {
-  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+  const payloadB64 = Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+  return `${payloadB64}.${signOpaqueCursorPayload(payloadB64)}`;
 }
 
 export function decodeKeysetCursor(raw: string | undefined | null): KeysetCursor | null {
   if (!raw) return null;
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx <= 0 || dotIdx !== raw.lastIndexOf('.')) {
+    return null;
+  }
+  const payloadB64 = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  if (!verifyOpaqueCursorSignature(payloadB64, sig)) {
+    return null;
+  }
   try {
-    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<KeysetCursor>;
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as Partial<KeysetCursor>;
     if (
       typeof parsed.sortVal !== 'string' ||
       typeof parsed.id !== 'string' ||
@@ -134,10 +190,14 @@ export function decodeKeysetCursor(raw: string | undefined | null): KeysetCursor
     ) {
       return null;
     }
+    if (parsed.principalHash !== undefined && (typeof parsed.principalHash !== 'string' || !PRINCIPAL_HASH_RE.test(parsed.principalHash))) {
+      return null;
+    }
     return {
       sortVal: parsed.sortVal,
       id: parsed.id,
       authzEpoch: parsed.authzEpoch,
+      ...(parsed.principalHash !== undefined ? { principalHash: parsed.principalHash } : {}),
       ...(parsed.sortBy ? { sortBy: parsed.sortBy } : {}),
       ...(parsed.sortDir ? { sortDir: parsed.sortDir } : {}),
     };
@@ -1006,6 +1066,7 @@ export async function listAndSearchAuthorizedFiles(
   items: AuthorizedFileItem[];
   totalCount: number;
   nextCursor: string | null;
+  accessEpoch: string;
 }>;
 export async function listAndSearchAuthorizedFiles(
   tx: Transaction<OltpDatabase>,
@@ -1015,6 +1076,7 @@ export async function listAndSearchAuthorizedFiles(
   items: AuthorizedFileItem[];
   totalCount: null;
   nextCursor: string | null;
+  accessEpoch: string;
 }>;
 export async function listAndSearchAuthorizedFiles(
   tx: Transaction<OltpDatabase>,
@@ -1024,21 +1086,51 @@ export async function listAndSearchAuthorizedFiles(
   items: AuthorizedFileItem[];
   totalCount: number | null;
   nextCursor: string | null;
+  accessEpoch: string;
 }> {
   const includeTotalCount = options?.includeTotalCount !== false;
+  const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   if (user.status !== 'active') {
-    return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
+    return {
+      items: [],
+      totalCount: includeTotalCount ? 0 : null,
+      nextCursor: null,
+      accessEpoch: currentAuthzEpoch,
+    };
   }
   if (
     user.apiToken &&
     !can(intersectCapabilitiesWithTokenScopes(['item.preview'], user.apiToken.scopes), 'item.preview')
   ) {
-    return { items: [], totalCount: includeTotalCount ? 0 : null, nextCursor: null };
+    return {
+      items: [],
+      totalCount: includeTotalCount ? 0 : null,
+      nextCursor: null,
+      accessEpoch: currentAuthzEpoch,
+    };
   }
-
-  const currentAuthzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
   const sortBy: DirectorySortBy = options?.sortBy ?? 'name';
   const sortDir: DirectorySortDir = options?.sortDir ?? 'asc';
+  const normalizedScopeKey = JSON.stringify({
+    sortBy,
+    sortDir,
+    folderId: options?.folderId === undefined ? '__any__' : options.folderId,
+    subtreeAncestorId: options?.subtreeAncestorId ?? null,
+    classification: options?.classification ?? null,
+    query: options?.query?.trim() ?? '',
+    queryTerms: (options?.queryTerms ?? []).map((t) => t.trim()).filter(Boolean),
+    extension: options?.extension ?? null,
+    updatedFrom: options?.updatedFrom ?? null,
+    updatedTo: options?.updatedTo ?? null,
+    minSize: options?.minSize ?? null,
+    maxSize: options?.maxSize ?? null,
+  });
+  const expectedPrincipalHash = computeKeysetPrincipalHash(
+    user.tenantId,
+    user.id,
+    user.apiToken?.id ?? null,
+    normalizedScopeKey
+  );
   const cursor = options?.cursor ?? null;
   if (cursor && cursor.authzEpoch !== currentAuthzEpoch) {
     throw new StaleCursorError();
@@ -1049,6 +1141,9 @@ export async function listAndSearchAuthorizedFiles(
   ) {
     throw new StaleCursorError('Pagination cursor sort order does not match request');
   }
+  if (cursor && cursor.principalHash !== expectedPrincipalHash) {
+    throw new StaleCursorError('Pagination cursor principal or filter scope does not match request');
+  }
 
   const limit = Math.max(1, Math.min(200, options?.limit ?? 50));
   const folderFilter =
@@ -1058,11 +1153,35 @@ export async function listAndSearchAuthorizedFiles(
         ? sql`fl.folder_id IS NULL`
         : sql`fl.folder_id = ${options.folderId}`;
   const subtreeFilter = options?.subtreeAncestorId
-    ? sql`fl.folder_id IN (
-        SELECT fc.descendant_id
-          FROM folder_closures fc
-         WHERE fc.tenant_id = fl.tenant_id
-           AND fc.ancestor_id = ${options.subtreeAncestorId}
+    ? sql`(
+        fl.folder_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+            FROM folders f_anc
+           WHERE f_anc.tenant_id = fl.tenant_id
+             AND f_anc.id = ${options.subtreeAncestorId}
+             AND f_anc.deleted_at IS NULL
+        )
+        AND fl.folder_id IN (
+          SELECT fc.descendant_id
+            FROM folder_closures fc
+           WHERE fc.tenant_id = fl.tenant_id
+             AND fc.ancestor_id = ${options.subtreeAncestorId}
+        )
+        AND NOT EXISTS (
+          SELECT 1
+            FROM folder_closures fc_mid
+            JOIN folder_closures fc_under
+              ON fc_under.tenant_id = fc_mid.tenant_id
+             AND fc_under.ancestor_id = ${options.subtreeAncestorId}
+             AND fc_under.descendant_id = fc_mid.ancestor_id
+            JOIN folders f_mid
+              ON f_mid.tenant_id = fc_mid.tenant_id
+             AND f_mid.id = fc_mid.ancestor_id
+           WHERE fc_mid.tenant_id = fl.tenant_id
+             AND fc_mid.descendant_id = fl.folder_id
+             AND f_mid.deleted_at IS NOT NULL
+        )
       )`
     : sql`TRUE`;
   const classFilter = options?.classification
@@ -1086,6 +1205,7 @@ export async function listAndSearchAuthorizedFiles(
         items: [],
         totalCount: (includeTotalCount ? 0 : null) as number,
         nextCursor: null,
+        accessEpoch: currentAuthzEpoch,
       };
     }
     if (candRes.rows.length <= TRGM_CANDIDATE_CAP) {
@@ -1192,6 +1312,8 @@ export async function listAndSearchAuthorizedFiles(
     mime_type: string;
     size_bytes: string;
     classification: ClassificationLabel;
+    updated_at: string;
+    current_version_id: string | null;
     direct_roles: string[] | string | null;
     inherited_roles: string[] | string | null;
   }>`
@@ -1203,6 +1325,8 @@ export async function listAndSearchAuthorizedFiles(
            fl.mime_type,
            fl.size_bytes::text AS size_bytes,
            fl.classification,
+           to_char(fl.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at,
+           fl.current_version_id,
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
                FROM permissions p
@@ -1278,6 +1402,8 @@ export async function listAndSearchAuthorizedFiles(
       mimeType: row.mime_type,
       sizeBytes: row.size_bytes,
       classification: row.classification,
+      updatedAt: row.updated_at,
+      currentVersionId: row.current_version_id ?? null,
       effectiveRole: access.effectiveRole,
       capabilities,
     });
@@ -1292,10 +1418,11 @@ export async function listAndSearchAuthorizedFiles(
           authzEpoch: currentAuthzEpoch,
           sortBy,
           sortDir,
+          principalHash: expectedPrincipalHash,
         })
       : null;
 
-  return { items, totalCount, nextCursor };
+  return { items, totalCount, nextCursor, accessEpoch: currentAuthzEpoch };
 }
 
 export async function countEffectiveOwners(

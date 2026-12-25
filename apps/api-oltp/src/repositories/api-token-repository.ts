@@ -21,6 +21,7 @@ import {
 import { can, isTenantAdmin } from '../domain/capabilities.js';
 import { sha256Hex } from '../domain/oidc.js';
 import {
+  assertAuditCapacityAvailable,
   enqueueOutboxEvent,
   recordAuditLog,
   type AuditScopeSnapshot,
@@ -321,6 +322,88 @@ export async function recordApiTokenAccessDenied(
       },
     });
   }).catch(() => undefined);
+}
+
+/**
+ * Strict fail-closed variant of {@link recordApiTokenAccessDenied} for mandatory
+ * security/MCP denial boundaries (`DAT-03` / `OBS-01` / `AC-22`). Enforces audit
+ * capacity, writes `audit_logs` and `outbox_events` (`sink: 'retraced'`) atomically,
+ * and propagates persistence failures to the caller instead of swallowing them.
+ */
+export async function recordApiTokenAccessDeniedStrict(
+  db: Kysely<OltpDatabase>,
+  input: {
+    user: OltpAuthUser;
+    routeTemplate: string;
+    requiredScope?: string | null;
+    reasonCode: string;
+    correlationId?: string;
+    actorIp?: string | null;
+    targetId?: string | null;
+    boss?: PgBoss;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  }
+): Promise<void> {
+  const token = input.user.apiToken;
+  await withTenantTransaction(db, input.user.tenantId, async (tx) => {
+    await assertAuditCapacityAvailable(
+      tx,
+      input.user.tenantId,
+      input.auditCapacityPolicy,
+      'retraced'
+    );
+    const targetId = input.targetId ?? token?.id ?? 'unknown';
+    const operationId = `apitok-deny-${crypto.randomUUID()}`;
+    const scopeSnapshot: AuditScopeSnapshot = {
+      tenantId: input.user.tenantId,
+      targetType: 'api_token',
+      targetId,
+      actorId: input.user.id,
+      classification: 'internal',
+      capturedAt: new Date().toISOString(),
+    };
+    await recordAuditLog(tx, {
+      tenantId: input.user.tenantId,
+      operationId,
+      actorId: input.user.id,
+      actorEmail: input.user.email,
+      actorIp: input.actorIp ?? null,
+      action: 'api_token.access.denied',
+      targetType: 'api_token',
+      targetId,
+      status: 'blocked',
+      correlationId: input.correlationId ?? null,
+      scopeSnapshot,
+      metadata: {
+        tokenId: token?.id ?? null,
+        tokenPrefix: token?.tokenPrefix ?? null,
+        routeTemplate: input.routeTemplate,
+        requiredScope: input.requiredScope ?? null,
+        reasonCode: input.reasonCode,
+      },
+    });
+    await enqueueOutboxEvent(
+      tx,
+      {
+        tenantId: input.user.tenantId,
+        operationId,
+        eventType: 'api_token.access.denied',
+        sink: 'retraced',
+        scopeSnapshot,
+        payload: {
+          actorId: input.user.id,
+          tokenId: token?.id ?? null,
+          tokenPrefix: token?.tokenPrefix ?? null,
+          routeTemplate: input.routeTemplate,
+          requiredScope: input.requiredScope ?? null,
+          reasonCode: input.reasonCode,
+          status: 'blocked',
+        },
+      },
+      input.boss,
+      { capacityPolicy: input.auditCapacityPolicy }
+    );
+  });
 }
 
 export type ApiTokenAuthResult =
@@ -883,6 +966,23 @@ export async function rotateApiToken(
   assertSessionManagementAllowed(user);
   return withTenantTransaction(db, user.tenantId, async (tx) => {
     const { user: liveUser, epoch } = await loadLivePrincipalInTx(tx, user.tenantId, user.id);
+    // Enforce global `users` -> `api_tokens` lock ordering (prevents Cycle A deadlock with MCP verifier).
+    const peek = await tx
+      .selectFrom('api_tokens')
+      .select(['user_id'])
+      .where('tenant_id', '=', liveUser.tenantId)
+      .where('id', '=', tokenId)
+      .executeTakeFirst();
+    if (!peek || peek.user_id !== liveUser.id) {
+      throw new OltpDomainError('API_TOKEN_NOT_FOUND', 404, 'API token not found');
+    }
+    await sql`
+      SELECT 1
+        FROM users
+       WHERE tenant_id = ${liveUser.tenantId}
+         AND id = ${peek.user_id}
+         FOR NO KEY UPDATE
+    `.execute(tx);
     const existing = await tx
       .selectFrom('api_tokens')
       .selectAll()
@@ -892,7 +992,7 @@ export async function rotateApiToken(
       .executeTakeFirst();
     // Rotation returns a live plaintext credential for `existing.user_id`, so it is
     // strictly limited to the token owner (admins may list/get/revoke, never rotate).
-    if (!existing || existing.user_id !== liveUser.id) {
+    if (!existing || existing.user_id !== liveUser.id || existing.user_id !== peek.user_id) {
       throw new OltpDomainError('API_TOKEN_NOT_FOUND', 404, 'API token not found');
     }
     if (existing.revoked_at !== null) {
@@ -1034,6 +1134,23 @@ export async function revokeApiToken(
   assertSessionManagementAllowed(user);
   return withTenantTransaction(db, user.tenantId, async (tx) => {
     const { user: liveUser, epoch } = await loadLivePrincipalInTx(tx, user.tenantId, user.id);
+    // Enforce global `users` -> `api_tokens` lock ordering (prevents Cycle A deadlock with MCP verifier).
+    const peek = await tx
+      .selectFrom('api_tokens')
+      .select(['user_id'])
+      .where('tenant_id', '=', liveUser.tenantId)
+      .where('id', '=', tokenId)
+      .executeTakeFirst();
+    if (!peek || (peek.user_id !== liveUser.id && !isTenantAdmin(liveUser))) {
+      throw new OltpDomainError('API_TOKEN_NOT_FOUND', 404, 'API token not found');
+    }
+    await sql`
+      SELECT 1
+        FROM users
+       WHERE tenant_id = ${liveUser.tenantId}
+         AND id = ${peek.user_id}
+         FOR NO KEY UPDATE
+    `.execute(tx);
     const existing = await tx
       .selectFrom('api_tokens')
       .selectAll()
@@ -1041,7 +1158,7 @@ export async function revokeApiToken(
       .where('id', '=', tokenId)
       .forUpdate()
       .executeTakeFirst();
-    if (!existing || (existing.user_id !== liveUser.id && !isTenantAdmin(liveUser))) {
+    if (!existing || existing.user_id !== peek.user_id || (existing.user_id !== liveUser.id && !isTenantAdmin(liveUser))) {
       throw new OltpDomainError('API_TOKEN_NOT_FOUND', 404, 'API token not found');
     }
 

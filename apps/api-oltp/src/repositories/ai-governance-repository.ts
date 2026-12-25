@@ -35,7 +35,7 @@ import {
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { carryForwardFileObjectMappingInTx } from './draflow-governance-repository.js';
-import { OltpDomainError } from './folder-repository.js';
+import { lockTenantFolderHierarchy, OltpDomainError } from './folder-repository.js';
 import {
   checkDetachedClassificationRetentionInTx,
   formatPurgeProtectionMessage,
@@ -861,6 +861,8 @@ export async function classifyFileWithAiGuard(
   let phase3: Phase3Result;
   try {
     phase3 = await withTenantTransaction(db, phase1.activeUser.tenantId, async (tx): Promise<Phase3Result> => {
+      // Hold exclusive hierarchy lock before locking `files` / updating `tenants.authz_epoch` (`R3-P1-02` Cycle B).
+      await lockTenantFolderHierarchy(tx, phase1.activeUser.tenantId);
       const activeNow = await ensureActiveUserInTx(tx, phase1.activeUser);
       const fileNow = await tx
         .selectFrom('files')
@@ -1240,6 +1242,8 @@ export async function decideAiClassificationSuggestion(
   appliedClassification: ClassificationLabel | null;
 }> {
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    // Hold exclusive hierarchy lock before locking `files` / updating `tenants.authz_epoch` (`R3-P1-02` Cycle B).
+    await lockTenantFolderHierarchy(tx, user.tenantId);
     const activeUser = await ensureActiveUserInTx(tx, user);
     const suggestion = await tx
       .selectFrom('ai_classification_suggestions')
@@ -1459,6 +1463,8 @@ export async function manualClassifyFile(
   version: string;
 }> {
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    // Hold exclusive hierarchy lock before locking `files` / updating `tenants.authz_epoch` (`R3-P1-02` Cycle B).
+    await lockTenantFolderHierarchy(tx, user.tenantId);
     const activeUser = await ensureActiveUserInTx(tx, user);
     const fileRow = await tx
       .selectFrom('files')

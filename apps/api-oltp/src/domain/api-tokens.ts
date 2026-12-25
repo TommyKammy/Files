@@ -114,6 +114,14 @@ export const API_TOKEN_ROUTE_SCOPE_MATRIX: readonly ApiTokenRouteRule[] = [
   { method: 'GET', routeTemplate: '/v1/oltp/files/search', pattern: /^\/v1\/oltp\/files\/search$/, anyOf: ['search:read'] },
   { method: 'GET', routeTemplate: '/api/search', pattern: /^\/api\/search$/, anyOf: ['search:read'] },
 
+  // Read-only MCP final freshness verification & durable pre-delivery audit
+  {
+    method: 'POST',
+    routeTemplate: '/v1/oltp/mcp/audit-and-verify',
+    pattern: /^\/v1\/oltp\/mcp\/audit-and-verify$/,
+    anyOf: ['files:versions:read', 'search:read'],
+  },
+
   // File metadata
   {
     method: 'GET',
@@ -140,11 +148,17 @@ export const API_TOKEN_ROUTE_SCOPE_MATRIX: readonly ApiTokenRouteRule[] = [
     anyOf: ['files:metadata:read'],
   },
 
-  // File versions listing
+  // File versions listing & single-version metadata lookup
   {
     method: 'GET',
     routeTemplate: '/v1/oltp/files/:fileId/versions',
     pattern: /^\/v1\/oltp\/files\/[^/]+\/versions$/,
+    anyOf: ['files:versions:read'],
+  },
+  {
+    method: 'GET',
+    routeTemplate: '/v1/oltp/files/:fileId/versions/:versionId',
+    pattern: /^\/v1\/oltp\/files\/[^/]+\/versions\/[^/]+$/,
     anyOf: ['files:versions:read'],
   },
   {

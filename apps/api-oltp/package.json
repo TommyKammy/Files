@@ -8,10 +8,11 @@
   "scripts": {
     "dev": "node --watch dist/server.js",
     "start": "node dist/server.js",
+    "mcp:stdio": "node dist/mcp/stdio-server.js",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "test": "vitest run tests/unit",
-    "test:pg": "vitest run --no-file-parallelism tests/pg",
+    "test": "tsc -p tsconfig.build.json && vitest run tests/unit",
+    "test:pg": "tsc -p tsconfig.build.json && vitest run --no-file-parallelism tests/pg",
     "test:pg:docker": "node scripts/run-pg-tests-docker.mjs",
     "bench:1m": "node scripts/bench-pg-1m.mjs",
     "bench:sync": "node scripts/bench-files-sync.mjs",

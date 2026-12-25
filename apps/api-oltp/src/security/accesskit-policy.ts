@@ -22,7 +22,7 @@ export const GOVERNANCE_MAX_OUTPUT_BYTES = 64 * 1024;
 export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
   catalogVersion: 1,
   id: 'files-governance-catalog',
-  revision: 1,
+  revision: 2,
   roles: [
     { id: 'sys_admin' },
     { id: 'sec_admin' },
@@ -394,6 +394,163 @@ export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
         },
       ],
     },
+    {
+      type: 'mcp_file_version_metadata',
+      attributes: [{ name: 'classification', type: 'string' }],
+      fields: [
+        { name: 'fileId', type: 'string' },
+        { name: 'versionId', type: 'string' },
+        { name: 'versionNum', type: 'integer' },
+        { name: 'sizeBytes', type: 'integer' },
+        { name: 'createdAt', type: 'string' },
+        { name: 'isCurrent', type: 'boolean' },
+        { name: 'mimeType', type: 'string' },
+        { name: 'classification', type: 'string' },
+        { name: 'sha256Status', type: 'string' },
+        { name: 'verifiedSha256', type: 'string' },
+        { name: 'retentionStatus', type: 'string' },
+        { name: 'retainUntil', type: 'string' },
+        { name: 'retentionPolicySource', type: 'string' },
+        { name: 'evaluatedAt', type: 'string' },
+        { name: 'displayName', type: 'string' },
+        { name: 'content', type: 'string' },
+        { name: 'body', type: 'string' },
+        { name: 'signedUrl', type: 'string' },
+        { name: 'downloadUrl', type: 'string' },
+        { name: 'objectKey', type: 'string' },
+        { name: 'storageBucket', type: 'string' },
+        { name: 'tokenHash', type: 'string' },
+        { name: 'authorization', type: 'string' },
+        { name: 'credentials', type: 'string' },
+        { name: 'secret', type: 'string' },
+        { name: 'apiKey', type: 'string' },
+        { name: 'internalKey', type: 'string' },
+      ],
+      hardProhibitedFields: [
+        'content',
+        'body',
+        'signedUrl',
+        'downloadUrl',
+        'objectKey',
+        'storageBucket',
+        'tokenHash',
+        'authorization',
+        'credentials',
+        'secret',
+        'apiKey',
+        'internalKey',
+      ],
+      actions: [
+        {
+          id: 'mcp_file_version_read',
+          direction: 'read',
+          fields: [
+            'fileId',
+            'versionId',
+            'versionNum',
+            'sizeBytes',
+            'createdAt',
+            'isCurrent',
+            'mimeType',
+            'classification',
+            'sha256Status',
+            'verifiedSha256',
+            'retentionStatus',
+            'retainUntil',
+            'retentionPolicySource',
+            'evaluatedAt',
+            'displayName',
+          ],
+        },
+      ],
+    },
+    {
+      type: 'mcp_file_list_item',
+      attributes: [],
+      fields: [
+        { name: 'fileId', type: 'string' },
+        { name: 'displayName', type: 'string' },
+        { name: 'updatedAt', type: 'string' },
+        { name: 'currentVersionId', type: 'string' },
+        { name: 'content', type: 'string' },
+        { name: 'body', type: 'string' },
+        { name: 'signedUrl', type: 'string' },
+        { name: 'downloadUrl', type: 'string' },
+        { name: 'objectKey', type: 'string' },
+        { name: 'storageBucket', type: 'string' },
+        { name: 'tokenHash', type: 'string' },
+        { name: 'authorization', type: 'string' },
+        { name: 'credentials', type: 'string' },
+        { name: 'secret', type: 'string' },
+        { name: 'apiKey', type: 'string' },
+        { name: 'internalKey', type: 'string' },
+      ],
+      hardProhibitedFields: [
+        'content',
+        'body',
+        'signedUrl',
+        'downloadUrl',
+        'objectKey',
+        'storageBucket',
+        'tokenHash',
+        'authorization',
+        'credentials',
+        'secret',
+        'apiKey',
+        'internalKey',
+      ],
+      actions: [
+        {
+          id: 'mcp_file_list_read',
+          direction: 'read',
+          fields: ['fileId', 'displayName', 'updatedAt', 'currentVersionId'],
+        },
+      ],
+    },
+    {
+      type: 'mcp_version_list_item',
+      attributes: [],
+      fields: [
+        { name: 'versionId', type: 'string' },
+        { name: 'versionNum', type: 'integer' },
+        { name: 'sizeBytes', type: 'integer' },
+        { name: 'createdAt', type: 'string' },
+        { name: 'isCurrent', type: 'boolean' },
+        { name: 'content', type: 'string' },
+        { name: 'body', type: 'string' },
+        { name: 'signedUrl', type: 'string' },
+        { name: 'downloadUrl', type: 'string' },
+        { name: 'objectKey', type: 'string' },
+        { name: 'storageBucket', type: 'string' },
+        { name: 'tokenHash', type: 'string' },
+        { name: 'authorization', type: 'string' },
+        { name: 'credentials', type: 'string' },
+        { name: 'secret', type: 'string' },
+        { name: 'apiKey', type: 'string' },
+        { name: 'internalKey', type: 'string' },
+      ],
+      hardProhibitedFields: [
+        'content',
+        'body',
+        'signedUrl',
+        'downloadUrl',
+        'objectKey',
+        'storageBucket',
+        'tokenHash',
+        'authorization',
+        'credentials',
+        'secret',
+        'apiKey',
+        'internalKey',
+      ],
+      actions: [
+        {
+          id: 'mcp_version_list_read',
+          direction: 'read',
+          fields: ['versionId', 'versionNum', 'sizeBytes', 'createdAt', 'isCurrent'],
+        },
+      ],
+    },
   ],
 };
 
@@ -421,6 +578,9 @@ export interface TenantAccessKitBundle {
   readonly uploadOperationReadProtection: CompiledProtection;
   readonly folderAiPolicyReadProtection: CompiledProtection;
   readonly versionRetentionReadProtection: CompiledProtection;
+  readonly mcpFileVersionReadProtection: CompiledProtection;
+  readonly mcpFileListReadProtection: CompiledProtection;
+  readonly mcpVersionListReadProtection: CompiledProtection;
 }
 
 const compiledBundleCache = new Map<string, TenantAccessKitBundle>();
@@ -435,7 +595,7 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
     semanticsVersion: SEMANTICS_VERSION,
     id: 'files-governance-policy',
     tenantId,
-    revision: 1,
+    revision: 2,
     mandatoryDenies: [
       {
         id: 'deny_guest_tenant_policy_read',
@@ -483,6 +643,14 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         roles: ['guest'],
         action: 'version_retention_read',
         subjectType: 'version_retention_record',
+        conditions: [{ field: 'classification', op: 'eq', value: 'confidential' }],
+      },
+      {
+        id: 'deny_guest_confidential_mcp_version',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'mcp_file_version_read',
+        subjectType: 'mcp_file_version_metadata',
         conditions: [{ field: 'classification', op: 'eq', value: 'confidential' }],
       },
       {
@@ -883,6 +1051,49 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
           'retainUntil',
         ],
       },
+      {
+        id: 'grant_human_mcp_file_version_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member', 'guest'],
+        action: 'mcp_file_version_read',
+        subjectType: 'mcp_file_version_metadata',
+        conditions: [],
+        fields: [
+          'fileId',
+          'versionId',
+          'versionNum',
+          'sizeBytes',
+          'createdAt',
+          'isCurrent',
+          'mimeType',
+          'classification',
+          'sha256Status',
+          'verifiedSha256',
+          'retentionStatus',
+          'retainUntil',
+          'retentionPolicySource',
+          'evaluatedAt',
+          'displayName',
+        ],
+      },
+      {
+        id: 'grant_human_mcp_file_list_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member', 'guest'],
+        action: 'mcp_file_list_read',
+        subjectType: 'mcp_file_list_item',
+        conditions: [],
+        fields: ['fileId', 'displayName', 'updatedAt', 'currentVersionId'],
+      },
+      {
+        id: 'grant_human_mcp_version_list_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin', 'sec_admin', 'member', 'guest'],
+        action: 'mcp_version_list_read',
+        subjectType: 'mcp_version_list_item',
+        conditions: [],
+        fields: ['versionId', 'versionNum', 'sizeBytes', 'createdAt', 'isCurrent'],
+      },
     ],
   };
 }
@@ -1037,6 +1248,57 @@ export function compileTenantAccessKitBundle(
     );
   }
 
+  const mcpFileVersionReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-mcp-file-version-read-v1',
+      revision: 1,
+      resourceType: 'mcp_file_version_metadata',
+      action: 'mcp_file_version_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (mcpFileVersionReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `mcp_file_version_metadata protection compile failed: ${mcpFileVersionReadProtectionRes.detail}`
+    );
+  }
+
+  const mcpFileListReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-mcp-file-list-read-v1',
+      revision: 1,
+      resourceType: 'mcp_file_list_item',
+      action: 'mcp_file_list_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (mcpFileListReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `mcp_file_list_item protection compile failed: ${mcpFileListReadProtectionRes.detail}`
+    );
+  }
+
+  const mcpVersionListReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-mcp-version-list-read-v1',
+      revision: 1,
+      resourceType: 'mcp_version_list_item',
+      action: 'mcp_version_list_read',
+      rules: [],
+    },
+    { maxOutputBytes: GOVERNANCE_MAX_OUTPUT_BYTES }
+  );
+  if (mcpVersionListReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `mcp_version_list_item protection compile failed: ${mcpVersionListReadProtectionRes.detail}`
+    );
+  }
+
   const bundle: TenantAccessKitBundle = Object.freeze({
     tenantId,
     policy,
@@ -1050,6 +1312,9 @@ export function compileTenantAccessKitBundle(
     uploadOperationReadProtection: uploadOperationReadProtectionRes.protection,
     folderAiPolicyReadProtection: folderAiPolicyReadProtectionRes.protection,
     versionRetentionReadProtection: versionRetentionReadProtectionRes.protection,
+    mcpFileVersionReadProtection: mcpFileVersionReadProtectionRes.protection,
+    mcpFileListReadProtection: mcpFileListReadProtectionRes.protection,
+    mcpVersionListReadProtection: mcpVersionListReadProtectionRes.protection,
   });
 
   if (!options?.bypassCache) {

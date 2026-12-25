@@ -32,6 +32,7 @@ import {
 import {
   extractApiTokenFromAuthHeader,
   isApiTokenBearerAttempt,
+  parseStoredApiTokenScopes,
   resolveApiTokenRouteRequirement,
   tokenHasAnyScope,
 } from './domain/api-tokens.js';
@@ -42,8 +43,10 @@ import {
   listApiTokens,
   listFileVersions,
   recordApiTokenAccessDenied,
+  recordApiTokenAccessDeniedStrict,
   revokeApiToken,
   rotateApiToken,
+  verifyApiTokenLiveInTx,
 } from './repositories/api-token-repository.js';
 import {
   issueDeliveryTicket,
@@ -74,10 +77,14 @@ import {
 } from './repositories/audit-repository.js';
 import {
   decodeKeysetCursor,
+  hasConfiguredCursorSigningSecret,
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
+  resolveAuthzEpoch,
   resolveTargetAccess,
   StaleCursorError,
+  type DirectorySortBy,
+  type DirectorySortDir,
   type OltpAuthUser,
 } from './repositories/authorization-repository.js';
 import {
@@ -107,6 +114,7 @@ import {
   publishGovernanceWorkflow,
   triggerGovernanceEvent,
 } from './repositories/draflow-governance-repository.js';
+import { parseStrictRfc3339 } from './mcp/protocol.js';
 import type { GovernanceApprovalStatus, LegalHoldStatus } from './db/types.js';
 import {
   drainStorageBlobDeletions,
@@ -229,6 +237,7 @@ import {
   backfillVersionRetentions,
   executeBulkOrFolderPurge,
   getPurgeJob,
+  getFileVersionMetadata,
   getRetentionGuarantees,
   listFileVersionsWithRetention,
   previewFileVersionRestore,
@@ -237,6 +246,8 @@ import {
   restoreFileVersion,
   restoreFromTrash,
   runScheduledTrashPurgeCycle,
+  resolveSyntheticAllowedTenantIds,
+  verifyAndAuditMcpDelivery,
 } from './repositories/version-retention-repository.js';
 import { normalizeRequestedClassification } from './domain/upload-operations.js';
 import {
@@ -321,6 +332,11 @@ export interface OltpAppOptions {
    */
   allowDevAuth?: boolean;
   devAuthTenantId?: string;
+  /**
+   * Host-owned allow-list of synthetic tenants permitted for read-only MCP delivery.
+   * Default empty (deny all) unless explicitly passed or configured via `OLTP_MCP_SYNTHETIC_TENANT_IDS`.
+   */
+  mcpSyntheticAllowedTenantIds?: readonly string[];
 }
 
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -1462,6 +1478,43 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (!apiAuth.ok) {
         return c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status);
       }
+      const expectedActorId = c.req.header('x-oltp-expected-actor-id')?.trim();
+      if (expectedActorId && (apiAuth.user.id !== expectedActorId || apiAuth.user.status !== 'active')) {
+        try {
+          await recordApiTokenAccessDeniedStrict(db, {
+            user: apiAuth.user,
+            routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
+            reasonCode: 'ACTOR_SCOPE_MISMATCH',
+            correlationId: c.get('correlationId'),
+            actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+            boss,
+            auditCapacityPolicy,
+          });
+        } catch {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'security.audit_persistence_failed',
+              reasonCode: 'ACTOR_SCOPE_MISMATCH',
+              correlationId: c.get('correlationId'),
+            })
+          );
+          return c.json(
+            {
+              error: 'Mandatory security audit persistence unavailable',
+              code: 'AUDIT_PERSISTENCE_UNAVAILABLE',
+            },
+            503
+          );
+        }
+        return c.json(
+          {
+            error: 'API token principal does not match expected acting user',
+            code: 'ACTOR_SCOPE_MISMATCH',
+          },
+          403
+        );
+      }
       user = apiAuth.user;
     } else if (options.authenticate) {
       user = await options.authenticate(c.req.raw.headers);
@@ -1522,29 +1575,70 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
 
     if (user.apiToken) {
-      const reqRule = resolveApiTokenRouteRequirement(c.req.method, c.req.path);
-      if (!reqRule) {
-        await recordApiTokenAccessDenied(db, {
+      const isMandatoryStrictAudit =
+        c.req.path === '/v1/oltp/mcp/audit-and-verify' ||
+        c.req.header('x-oltp-expected-actor-id') !== undefined ||
+        /^\/v1\/oltp\/(auth\/me|files\/search|files\/[^/]+\/versions(\/[^/]+)?)$/.test(c.req.path);
+      const persistMiddlewareDenial = async (reasonCode: string, requiredScope?: string | null) => {
+        const denyInput = {
           user,
           routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
-          reasonCode: 'TOKEN_OPERATION_NOT_ALLOWED',
+          requiredScope: requiredScope ?? null,
+          reasonCode,
           correlationId: c.get('correlationId'),
           actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
-        });
+        };
+        if (isMandatoryStrictAudit) {
+          await recordApiTokenAccessDeniedStrict(db, {
+            ...denyInput,
+            boss,
+            auditCapacityPolicy,
+          });
+        } else {
+          await recordApiTokenAccessDenied(db, denyInput);
+        }
+      };
+
+      const reqRule = resolveApiTokenRouteRequirement(c.req.method, c.req.path);
+      if (!reqRule) {
+        try {
+          await persistMiddlewareDenial('TOKEN_OPERATION_NOT_ALLOWED');
+        } catch {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'security.audit_persistence_failed',
+              reasonCode: 'TOKEN_OPERATION_NOT_ALLOWED',
+              correlationId: c.get('correlationId'),
+            })
+          );
+          return c.json(
+            { error: 'Mandatory security audit persistence unavailable', code: 'AUDIT_PERSISTENCE_UNAVAILABLE' },
+            503
+          );
+        }
         return c.json(
           { error: 'Operation is not permitted for API tokens', code: 'TOKEN_OPERATION_NOT_ALLOWED' },
           403
         );
       }
       if (!tokenHasAnyScope(user.apiToken.scopes, reqRule.anyOf)) {
-        await recordApiTokenAccessDenied(db, {
-          user,
-          routeTemplate: reqRule.routeTemplate,
-          requiredScope: reqRule.anyOf.join('|'),
-          reasonCode: 'TOKEN_SCOPE_INSUFFICIENT',
-          correlationId: c.get('correlationId'),
-          actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
-        });
+        try {
+          await persistMiddlewareDenial('TOKEN_SCOPE_INSUFFICIENT', reqRule.anyOf.join('|'));
+        } catch {
+          console.error(
+            JSON.stringify({
+              level: 'error',
+              event: 'security.audit_persistence_failed',
+              reasonCode: 'TOKEN_SCOPE_INSUFFICIENT',
+              correlationId: c.get('correlationId'),
+            })
+          );
+          return c.json(
+            { error: 'Mandatory security audit persistence unavailable', code: 'AUDIT_PERSISTENCE_UNAVAILABLE' },
+            503
+          );
+        }
         return c.json(
           {
             error: `API token lacks required scope (${reqRule.anyOf.join(' or ')})`,
@@ -1559,9 +1653,235 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     await next();
   });
 
-  app.get('/v1/oltp/auth/me', (c) => {
+  app.get('/v1/oltp/auth/me', async (c) => {
     c.header('Cache-Control', 'private, no-store');
-    return c.json({ user: c.get('authUser') }, 200);
+    const user = c.get('authUser');
+    const accessEpoch = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const row = await tx
+        .selectFrom('users as u')
+        .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+        .select(['t.authz_epoch', 'u.permission_epoch'])
+        .where('u.tenant_id', '=', user.tenantId)
+        .where('u.id', '=', user.id)
+        .executeTakeFirst();
+      if (!row) return '0:0';
+      return `${row.authz_epoch.toString()}:${row.permission_epoch.toString()}`;
+    });
+    const mcpSyntheticEligible = resolveSyntheticAllowedTenantIds(
+      options.mcpSyntheticAllowedTenantIds
+    ).has(user.tenantId);
+    return c.json({ user, accessEpoch, mcpSyntheticEligible }, 200);
+  });
+
+  app.post('/v1/oltp/mcp/audit-and-verify', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const b = parsedBody.body as Record<string, unknown>;
+    const toolName = b.toolName;
+    if (
+      toolName !== 'get_file_version' &&
+      toolName !== 'list_file_versions' &&
+      toolName !== 'find_files'
+    ) {
+      return c.json({ error: 'Invalid toolName', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (typeof b.expectedAccessEpoch !== 'string' || b.expectedAccessEpoch.trim().length === 0) {
+      return c.json({ error: 'expectedAccessEpoch is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (typeof b.syntheticOnly !== 'boolean') {
+      return c.json({ error: 'syntheticOnly boolean is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    if (
+      typeof b.resultCount !== 'number' ||
+      !Number.isSafeInteger(b.resultCount) ||
+      b.resultCount < 0 ||
+      b.resultCount > 50
+    ) {
+      return c.json({ error: 'resultCount must be integer 0..50', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const isCanonicalSafeId = (raw: unknown): raw is string => {
+      if (typeof raw !== 'string') return false;
+      const trimmed = raw.trim();
+      if (!/^[A-Za-z0-9._:-]{1,128}$/.test(trimmed)) return false;
+      if (trimmed === '.' || trimmed === '..') return false;
+      if (/fls_/i.test(trimmed)) return false;
+      if (/^(?:bearer|basic)\s/i.test(trimmed)) return false;
+      return true;
+    };
+    const assertExactKeys = (allowed: readonly string[]): boolean => {
+      const allowedSet = new Set(allowed);
+      return Object.keys(b).every((k) => allowedSet.has(k));
+    };
+    const isUniqueStringArray = (raw: unknown): raw is string[] => {
+      if (!Array.isArray(raw) || raw.length > 50) return false;
+      const seen = new Set<string>();
+      for (const item of raw) {
+        if (!isCanonicalSafeId(item)) return false;
+        const trimmed = item.trim();
+        if (seen.has(trimmed)) return false;
+        seen.add(trimmed);
+      }
+      return true;
+    };
+
+    let fileId: string | undefined;
+    let versionId: string | undefined;
+    let deliveredVersionIds: string[] | undefined;
+    let expectedCurrentVersionId: string | null | undefined;
+    let folderId: string | undefined;
+    let includeSubfolders: boolean | undefined;
+    let deliveredFileIds: string[] | undefined;
+    let deliveredFileCurrentVersionIds: Array<string | null> | undefined;
+
+    if (toolName === 'get_file_version') {
+      if (
+        !assertExactKeys([
+          'toolName',
+          'expectedAccessEpoch',
+          'syntheticOnly',
+          'fileId',
+          'versionId',
+          'expectedCurrentVersionId',
+          'resultCount',
+        ])
+      ) {
+        return c.json({ error: 'Unexpected field for get_file_version', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (b.resultCount !== 1) {
+        return c.json({ error: 'resultCount must be 1 for get_file_version', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!isCanonicalSafeId(b.fileId)) {
+        return c.json({ error: 'Invalid fileId', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!isCanonicalSafeId(b.versionId)) {
+        return c.json({ error: 'Invalid versionId', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (b.expectedCurrentVersionId !== null && !isCanonicalSafeId(b.expectedCurrentVersionId)) {
+        return c.json({ error: 'Invalid expectedCurrentVersionId', code: 'INVALID_REQUEST' }, 400);
+      }
+      fileId = b.fileId.trim();
+      versionId = b.versionId.trim();
+      expectedCurrentVersionId =
+        typeof b.expectedCurrentVersionId === 'string' ? b.expectedCurrentVersionId.trim() : null;
+    } else if (toolName === 'list_file_versions') {
+      if (
+        !assertExactKeys([
+          'toolName',
+          'expectedAccessEpoch',
+          'syntheticOnly',
+          'fileId',
+          'deliveredVersionIds',
+          'expectedCurrentVersionId',
+          'resultCount',
+        ])
+      ) {
+        return c.json({ error: 'Unexpected field for list_file_versions', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!isCanonicalSafeId(b.fileId)) {
+        return c.json({ error: 'Invalid fileId', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!isUniqueStringArray(b.deliveredVersionIds)) {
+        return c.json({ error: 'Invalid deliveredVersionIds', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (b.deliveredVersionIds.length !== b.resultCount) {
+        return c.json({ error: 'resultCount must equal deliveredVersionIds length', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (b.expectedCurrentVersionId !== null && !isCanonicalSafeId(b.expectedCurrentVersionId)) {
+        return c.json({ error: 'Invalid expectedCurrentVersionId', code: 'INVALID_REQUEST' }, 400);
+      }
+      fileId = b.fileId.trim();
+      deliveredVersionIds = b.deliveredVersionIds.map((id) => id.trim());
+      expectedCurrentVersionId =
+        typeof b.expectedCurrentVersionId === 'string' ? b.expectedCurrentVersionId.trim() : null;
+    } else {
+      if (
+        !assertExactKeys([
+          'toolName',
+          'expectedAccessEpoch',
+          'syntheticOnly',
+          'folderId',
+          'includeSubfolders',
+          'deliveredFileIds',
+          'deliveredFileCurrentVersionIds',
+          'resultCount',
+        ])
+      ) {
+        return c.json({ error: 'Unexpected field for find_files', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!isCanonicalSafeId(b.folderId)) {
+        return c.json({ error: 'Invalid folderId', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (typeof b.includeSubfolders !== 'boolean') {
+        return c.json({ error: 'includeSubfolders boolean is required', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (!isUniqueStringArray(b.deliveredFileIds)) {
+        return c.json({ error: 'Invalid deliveredFileIds', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (b.deliveredFileIds.length !== b.resultCount) {
+        return c.json({ error: 'resultCount must equal deliveredFileIds length', code: 'INVALID_REQUEST' }, 400);
+      }
+      if (
+        !Array.isArray(b.deliveredFileCurrentVersionIds) ||
+        b.deliveredFileCurrentVersionIds.length !== b.deliveredFileIds.length ||
+        !b.deliveredFileCurrentVersionIds.every((v) => v === null || isCanonicalSafeId(v))
+      ) {
+        return c.json({ error: 'Invalid deliveredFileCurrentVersionIds', code: 'INVALID_REQUEST' }, 400);
+      }
+      folderId = b.folderId.trim();
+      includeSubfolders = b.includeSubfolders;
+      deliveredFileIds = b.deliveredFileIds.map((id) => id.trim());
+      deliveredFileCurrentVersionIds = (b.deliveredFileCurrentVersionIds as Array<string | null>).map((v) =>
+        typeof v === 'string' ? v.trim() : null
+      );
+    }
+
+    try {
+      const res = await verifyAndAuditMcpDelivery(
+        db,
+        c.get('authUser'),
+        {
+          toolName,
+          expectedAccessEpoch: b.expectedAccessEpoch.trim(),
+          syntheticOnly: b.syntheticOnly,
+          fileId,
+          versionId,
+          deliveredVersionIds,
+          expectedCurrentVersionId,
+          folderId,
+          includeSubfolders,
+          deliveredFileIds,
+          deliveredFileCurrentVersionIds,
+          resultCount: b.resultCount,
+          correlationId: c.get('correlationId'),
+          actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+        },
+        {
+          boss,
+          auditCapacityPolicy,
+          mcpSyntheticAllowedTenantIds: options.mcpSyntheticAllowedTenantIds,
+        }
+      );
+      if (!res.ok) {
+        return c.json(
+          { error: res.message, code: res.code, accessEpoch: res.accessEpoch },
+          res.status
+        );
+      }
+      return c.json({ ok: true, accessEpoch: res.accessEpoch }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
   });
 
   app.get('/v1/oltp/api-tokens', async (c) => {
@@ -1665,16 +1985,48 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.get('/v1/oltp/files/:fileId/versions', async (c) => {
     c.header('Cache-Control', 'private, no-store');
+    const limitRaw = c.req.query('limit');
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      if (!/^[1-9][0-9]*$/.test(limitRaw.trim())) {
+        return c.json({ error: 'Invalid limit (1..50)', code: 'INVALID_LIMIT' }, 400);
+      }
+      limit = Number.parseInt(limitRaw.trim(), 10);
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+        return c.json({ error: 'Invalid limit (1..50)', code: 'INVALID_LIMIT' }, 400);
+      }
+    }
+    const cursor = c.req.query('cursor');
     try {
       const res = await listFileVersionsWithRetention(
         db,
         c.get('authUser'),
-        c.req.param('fileId')
+        c.req.param('fileId'),
+        limit !== undefined || cursor !== undefined ? { limit, cursor } : undefined
       );
       return c.json(res, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/files/:fileId/versions/:versionId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    try {
+      const res = await getFileVersionMetadata(db, c.get('authUser'), {
+        fileId: c.req.param('fileId'),
+        versionId: c.req.param('versionId'),
+      });
+      return c.json(res, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -2725,6 +3077,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   });
 
   app.get('/v1/oltp/files/search', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
     const rawFolderId = c.req.query('folderId');
     const folderId =
@@ -2733,6 +3086,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         : rawFolderId === '' || rawFolderId === 'null'
           ? null
           : rawFolderId;
+    const rawSubtreeAncestorId = c.req.query('subtreeAncestorId')?.trim();
+    const subtreeAncestorId = rawSubtreeAncestorId || undefined;
     const rawClass = c.req.query('classification');
     let classification: ClassificationLabel | undefined;
     if (rawClass) {
@@ -2741,6 +3096,46 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       classification = rawClass as ClassificationLabel;
     }
+
+    const updatedFromRaw = c.req.query('updatedFrom');
+    let updatedFrom: string | undefined;
+    if (updatedFromRaw !== undefined) {
+      const normalized = parseStrictRfc3339(updatedFromRaw.trim());
+      if (normalized === null) {
+        return c.json({ error: 'Invalid updatedFrom timestamp', code: 'INVALID_REQUEST' }, 400);
+      }
+      updatedFrom = normalized;
+    }
+
+    const updatedToRaw = c.req.query('updatedTo');
+    let updatedTo: string | undefined;
+    if (updatedToRaw !== undefined) {
+      const normalized = parseStrictRfc3339(updatedToRaw.trim());
+      if (normalized === null) {
+        return c.json({ error: 'Invalid updatedTo timestamp', code: 'INVALID_REQUEST' }, 400);
+      }
+      updatedTo = normalized;
+    }
+
+    const sortByRaw = c.req.query('sortBy');
+    let sortBy: DirectorySortBy | undefined;
+    if (sortByRaw !== undefined) {
+      if (sortByRaw !== 'name' && sortByRaw !== 'updated_at') {
+        return c.json({ error: 'Invalid sortBy (name|updated_at)', code: 'INVALID_REQUEST' }, 400);
+      }
+      sortBy = sortByRaw;
+    }
+    const sortDirRaw = c.req.query('sortDir');
+    let sortDir: DirectorySortDir | undefined;
+    if (sortDirRaw !== undefined) {
+      if (sortDirRaw !== 'asc' && sortDirRaw !== 'desc') {
+        return c.json({ error: 'Invalid sortDir (asc|desc)', code: 'INVALID_REQUEST' }, 400);
+      }
+      sortDir = sortDirRaw;
+    }
+
+    const includeTotalCountRaw = c.req.query('includeTotalCount');
+    const includeTotalCount = includeTotalCountRaw === 'false' ? false : true;
 
     const rawCursor = c.req.query('cursor');
     const cursor = decodeKeysetCursor(rawCursor);
@@ -2755,17 +3150,116 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
 
     try {
-      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
-        listAndSearchAuthorizedFiles(tx, user, {
-          folderId,
-          classification,
-          query: c.req.query('q'),
-          limit,
-          cursor,
-        })
-      );
+      const result = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        if (user.apiToken) {
+          // Always lock token FOR SHARE and check liveness/active/non-guest/search:read
+          // BEFORE any masked empty return (including folderId === null and out-of-scope folders).
+          await sql`
+            SELECT 1
+              FROM api_tokens
+             WHERE tenant_id = ${user.tenantId}
+               AND id = ${user.apiToken.id}
+               AND user_id = ${user.id}
+               FOR SHARE
+          `.execute(tx);
+          const liveRow = await tx
+            .selectFrom('api_tokens as t')
+            .innerJoin('users as u', (join) =>
+              join.onRef('u.tenant_id', '=', 't.tenant_id').onRef('u.id', '=', 't.user_id')
+            )
+            .select(['t.revoked_at', 't.expires_at', 't.scopes', 'u.status as user_status', 'u.user_type'])
+            .where('t.tenant_id', '=', user.tenantId)
+            .where('t.id', '=', user.apiToken.id)
+            .where('t.user_id', '=', user.id)
+            .executeTakeFirst();
+          if (!liveRow || liveRow.revoked_at !== null || liveRow.expires_at.getTime() <= Date.now()) {
+            throw new OltpDomainError(
+              'TOKEN_EXPIRED_OR_REVOKED',
+              401,
+              'API token has been revoked or expired'
+            );
+          }
+          if (liveRow.user_status !== 'active') {
+            throw new OltpDomainError('ACCOUNT_SUSPENDED', 403, 'Token owner account is suspended');
+          }
+          if (liveRow.user_type === 'guest') {
+            throw new OltpDomainError('GUEST_FORBIDDEN', 403, 'Guest accounts cannot use API tokens');
+          }
+          const storedScopes = parseStoredApiTokenScopes(liveRow.scopes);
+          if (!tokenHasAnyScope(storedScopes, ['search:read'])) {
+            throw new OltpDomainError(
+              'TOKEN_SCOPE_INSUFFICIENT',
+              403,
+              'API token lacks required scope (search:read)'
+            );
+          }
+          if (folderId === null) {
+            return {
+              items: [],
+              totalCount: includeTotalCount ? 0 : null,
+              nextCursor: null,
+              accessEpoch: await resolveAuthzEpoch(tx, user.tenantId, user.id),
+            };
+          }
+          const checkFolderId = subtreeAncestorId ?? (typeof folderId === 'string' ? folderId : undefined);
+          if (checkFolderId !== undefined) {
+            const liveToken = await verifyApiTokenLiveInTx(tx, {
+              tenantId: user.tenantId,
+              tokenId: user.apiToken.id,
+              userId: user.id,
+              requiredScope: 'search:read',
+              folderId: checkFolderId,
+              lockMode: 'none',
+            });
+            if (!liveToken.ok) {
+              if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') {
+                return {
+                  items: [],
+                  totalCount: includeTotalCount ? 0 : null,
+                  nextCursor: null,
+                  accessEpoch: await resolveAuthzEpoch(tx, user.tenantId, user.id),
+                };
+              }
+              throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
+            }
+          }
+        }
+        return includeTotalCount
+          ? listAndSearchAuthorizedFiles(tx, user, {
+              folderId,
+              subtreeAncestorId,
+              classification,
+              query: c.req.query('q'),
+              updatedFrom,
+              updatedTo,
+              sortBy,
+              sortDir,
+              limit,
+              cursor,
+              includeTotalCount: true,
+            })
+          : listAndSearchAuthorizedFiles(tx, user, {
+              folderId,
+              subtreeAncestorId,
+              classification,
+              query: c.req.query('q'),
+              updatedFrom,
+              updatedTo,
+              sortBy,
+              sortDir,
+              limit,
+              cursor,
+              includeTotalCount: false,
+            });
+      }, { isolationLevel: 'repeatable read' });
       return c.json(result);
     } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
+      }
       if (err instanceof StaleCursorError) {
         return c.json({ error: err.message, code: err.code }, 409);
       }
