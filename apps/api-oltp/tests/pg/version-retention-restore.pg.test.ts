@@ -2004,4 +2004,264 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       operation_id: tombBody.incidentId,
     });
   });
+
+  it('PR #57 Codex round-5 regressions: malformed JSON 400 on destructive routes, legal holds in version status/preview, and group membership expansion warning', async () => {
+    const tenantF = crypto.randomUUID();
+    const adminF = crypto.randomUUID();
+    const newMemberF = crypto.randomUUID();
+    const groupF = crypto.randomUUID();
+
+    const uploadF = async (
+      folderId: string,
+      name: string,
+      content: Buffer,
+      expected?: { fileId: string; version: string }
+    ) => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantF,
+          'X-Oltp-User-Id': adminF,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          ...(expected ? { expectedFileId: expected.fileId, expectedVersion: expected.version } : {}),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const chunkRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantF,
+          'X-Oltp-User-Id': adminF,
+          'content-type': 'application/octet-stream',
+          'x-chunk-sha256': sha256Hex(content),
+        },
+        body: new Uint8Array(content),
+      });
+      expect(chunkRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantF, 'X-Oltp-User-Id': adminF },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string };
+      const obj = await withTenantTransaction(dbHandle.db, tenantF, (tx) =>
+        tx
+          .selectFrom('file_objects')
+          .select(['version_id'])
+          .where('tenant_id', '=', tenantF)
+          .where('file_id', '=', json.fileId)
+          .where('file_version', '=', json.version)
+          .executeTakeFirstOrThrow()
+      );
+      return { fileId: json.fileId, version: json.version, versionId: obj.version_id };
+    };
+
+    await withTenantTransaction(dbHandle.db, tenantF, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantF, name: 'Tenant VR F', slug: `vr-f-${tenantF.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantF, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values([
+          { id: adminF, tenant_id: tenantF, email: 'admin@vrf.test', display_name: 'Admin F', role: 'sys_admin' },
+          { id: newMemberF, tenant_id: tenantF, email: 'new@vrf.test', display_name: 'New F', role: 'member' },
+        ])
+        .execute();
+      await tx
+        .insertInto('groups')
+        .values({
+          id: groupF,
+          tenant_id: tenantF,
+          name: 'EngF',
+        })
+        .execute();
+    });
+
+    const { rootFId, purgeFolderFId, groupFolderFId } = await withTenantTransaction(
+      dbHandle.db,
+      tenantF,
+      async (tx) => {
+        const mk = async (name: string, parentId: string | null) =>
+          (
+            await createFolder(tx, {
+              tenantId: tenantF,
+              actorId: adminF,
+              actorEmail: 'admin@vrf.test',
+              parentId,
+              name,
+              classification: 'unset',
+            })
+          ).folderId;
+        const rId = await mk('RootF', null);
+        const pfId = await mk('PurgeTargetF', rId);
+        const gfId = await mk('GroupFolderF', rId);
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantF,
+            target_type: 'folder',
+            target_id: gfId,
+            grantee_type: 'group',
+            grantee_id: groupF,
+            role: 'viewer',
+            granted_by: adminF,
+            created_at: new Date(Date.now() - 10 * 86_400_000),
+          })
+          .execute();
+        return { rootFId: rId, purgeFolderFId: pfId, groupFolderFId: gfId };
+      }
+    );
+
+    // 1. Codex 5051923203: Malformed JSON returns 400 and performs NO destructive prune/purge
+    const p1 = await uploadF(rootFId, 'prune-safe.txt', Buffer.from('v1'));
+    const p2 = await uploadF(rootFId, 'prune-safe.txt', Buffer.from('v2'), {
+      fileId: p1.fileId,
+      version: p1.version,
+    });
+    expect(Number(p2.version)).toBe(2);
+    const badPruneRes = await app.request(`/v1/oltp/files/${p1.fileId}/versions/prune`, {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantF,
+        'X-Oltp-User-Id': adminF,
+        'content-type': 'application/json',
+      },
+      body: '{ "dryRun": true, }',
+    });
+    expect(badPruneRes.status).toBe(400);
+    expect(((await badPruneRes.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    const objCountAfterBadPrune = await withTenantTransaction(dbHandle.db, tenantF, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select('version_id')
+        .where('tenant_id', '=', tenantF)
+        .where('file_id', '=', p1.fileId)
+        .execute()
+    );
+    expect(objCountAfterBadPrune).toHaveLength(2);
+
+    await withTenantTransaction(dbHandle.db, tenantF, (tx) =>
+      tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date(Date.now() - 40 * 86_400_000) })
+        .where('tenant_id', '=', tenantF)
+        .where('id', '=', purgeFolderFId)
+        .execute()
+    );
+    const badPurgeRes = await app.request(`/v1/oltp/folders/${purgeFolderFId}/purge`, {
+      method: 'DELETE',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantF,
+        'X-Oltp-User-Id': adminF,
+        'content-type': 'application/json',
+      },
+      body: '{ "dryRun": true, }',
+    });
+    expect(badPurgeRes.status).toBe(400);
+    expect(((await badPurgeRes.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    const folderStillExists = await withTenantTransaction(dbHandle.db, tenantF, (tx) =>
+      tx
+        .selectFrom('folders')
+        .select('id')
+        .where('tenant_id', '=', tenantF)
+        .where('id', '=', purgeFolderFId)
+        .executeTakeFirst()
+    );
+    expect(folderStillExists).toBeDefined();
+
+    // 2. Codex 5051923196: Legal hold marks version as 'protected' with retainUntil: null in GET /versions and restore-preview
+    const heldFile = await uploadF(rootFId, 'held-no-policy.txt', Buffer.from('holdme'));
+    await withTenantTransaction(dbHandle.db, tenantF, (tx) =>
+      tx
+        .insertInto('legal_holds')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantF,
+          name: 'IndefiniteHoldF',
+          target_type: 'file',
+          target_id: heldFile.fileId,
+          status: 'active',
+          created_by: adminF,
+        })
+        .execute()
+    );
+    const verRes = await app.request(`/v1/oltp/files/${heldFile.fileId}/versions`, {
+      headers: { 'X-Oltp-Tenant-Id': tenantF, 'X-Oltp-User-Id': adminF },
+    });
+    expect(verRes.status).toBe(200);
+    const verJson = (await verRes.json()) as {
+      versions: Array<{ versionId: string; retention: { status: string; retainUntil: string | null } }>;
+    };
+    const heldVer = verJson.versions.find((v) => v.versionId === heldFile.versionId);
+    expect(heldVer?.retention.status).toBe('protected');
+    expect(heldVer?.retention.retainUntil).toBeNull();
+
+    const prevRes = await app.request(
+      `/v1/oltp/files/${heldFile.fileId}/versions/${heldFile.versionId}/restore-preview`,
+      { headers: { 'X-Oltp-Tenant-Id': tenantF, 'X-Oltp-User-Id': adminF } }
+    );
+    expect(prevRes.status).toBe(200);
+    const prevJson = (await prevRes.json()) as {
+      sourceRetentionStatus: string;
+      sourceRetainUntil: string | null;
+    };
+    expect(prevJson.sourceRetentionStatus).toBe('protected');
+    expect(prevJson.sourceRetainUntil).toBeNull();
+
+    // 3. Codex 5051923206: Group membership addition after trash sets expandsSharingScope: true in preview & restore
+    const groupFile = await uploadF(groupFolderFId, 'grp-scope.txt', Buffer.from('team'));
+    const trashedAt = new Date(Date.now() - 2 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantF, async (tx) => {
+      await tx
+        .updateTable('files')
+        .set({ deleted_at: trashedAt })
+        .where('tenant_id', '=', tenantF)
+        .where('id', '=', groupFile.fileId)
+        .execute();
+      await tx
+        .insertInto('group_members')
+        .values({
+          tenant_id: tenantF,
+          group_id: groupF,
+          user_id: newMemberF,
+          created_at: new Date(),
+        })
+        .execute();
+    });
+    const trashPrevRes = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantF,
+        'X-Oltp-User-Id': adminF,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: groupFile.fileId }),
+    });
+    expect(trashPrevRes.status).toBe(200);
+    expect(((await trashPrevRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
+
+    const trashRestRes = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantF,
+        'X-Oltp-User-Id': adminF,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: groupFile.fileId }),
+    });
+    expect(trashRestRes.status).toBe(200);
+    expect(((await trashRestRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
+  });
 });

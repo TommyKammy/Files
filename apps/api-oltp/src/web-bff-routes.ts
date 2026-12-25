@@ -971,6 +971,24 @@ function hexEqualConstantTime(a: string, b: string): boolean {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
+async function parseOptionalJsonObject(
+  req: Request
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  const text = await req.text();
+  if (!text.trim()) {
+    return { ok: true, body: {} };
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false };
+  }
+}
+
 /**
  * Mounts same-origin `apps/web` BFF routes backed directly by PostgreSQL (`FORCE RLS`),
  * Closure Table authorization, server sessions, and atomic audit/outbox writes.
@@ -8419,7 +8437,11 @@ export function registerWebBffRoutes(
   app.post('/api/governance/version-retentions/backfill', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       fileIds?: unknown;
       folderId?: unknown;
     };
@@ -8469,7 +8491,11 @@ export function registerWebBffRoutes(
   app.post('/api/files/:fileId/versions/:versionId/restore', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       reason?: unknown;
       expectedVersion?: unknown;
       expectedCurrentVersionId?: unknown;
@@ -8520,7 +8546,11 @@ export function registerWebBffRoutes(
   app.post('/api/files/:fileId/versions/prune', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       versionIds?: unknown;
       keepLatest?: unknown;
       dryRun?: unknown;
@@ -8710,7 +8740,11 @@ export function registerWebBffRoutes(
   app.delete('/api/folders/:folderId/purge', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       operationId?: unknown;
       dryRun?: unknown;
       maxItemsPerPass?: unknown;

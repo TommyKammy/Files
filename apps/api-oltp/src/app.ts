@@ -258,6 +258,24 @@ import {
 } from './repositories/sync-repository.js';
 
 const TRASH_CAPABILITIES = new Set(['trash.restore', 'trash.purge']);
+
+async function parseOptionalJsonObject(
+  req: Request
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false }> {
+  const text = await req.text();
+  if (!text.trim()) {
+    return { ok: true, body: {} };
+  }
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false };
+    }
+    return { ok: true, body: parsed as Record<string, unknown> };
+  } catch {
+    return { ok: false };
+  }
+}
 const TIMELINE_COMMENT_KEYS = new Set([
   'itemType',
   'itemId',
@@ -1677,7 +1695,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.post('/v1/oltp/governance/version-retentions/backfill', async (c) => {
     c.header('Cache-Control', 'private, no-store');
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       fileIds?: unknown;
       folderId?: unknown;
     };
@@ -1725,7 +1747,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.post('/v1/oltp/files/:fileId/versions/:versionId/restore', async (c) => {
     c.header('Cache-Control', 'private, no-store');
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       reason?: unknown;
       expectedVersion?: unknown;
       expectedCurrentVersionId?: unknown;
@@ -1775,7 +1801,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.post('/v1/oltp/files/:fileId/versions/prune', async (c) => {
     c.header('Cache-Control', 'private, no-store');
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       versionIds?: unknown;
       keepLatest?: unknown;
       dryRun?: unknown;
@@ -1960,7 +1990,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.delete('/v1/oltp/folders/:folderId/purge', async (c) => {
     c.header('Cache-Control', 'private, no-store');
-    const body = (await c.req.json().catch(() => ({}))) as {
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as {
       operationId?: unknown;
       dryRun?: unknown;
       maxItemsPerPass?: unknown;
@@ -2008,7 +2042,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   app.post('/v1/oltp/governance/trash-purge/run', async (c) => {
     c.header('Cache-Control', 'private, no-store');
-    const body = (await c.req.json().catch(() => ({}))) as { maxItems?: unknown };
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = parsedBody.body as { maxItems?: unknown };
     try {
       const res = await runScheduledTrashPurgeCycle(db, c.get('authUser'), {
         boss,

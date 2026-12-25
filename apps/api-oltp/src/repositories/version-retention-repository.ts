@@ -899,6 +899,7 @@ export async function listFileVersionsWithRetention(
         'current_version_id',
         'deleted_at',
         'upload_state',
+        'created_by',
       ])
       .where('tenant_id', '=', effectiveUser.tenantId)
       .where('id', '=', fileId)
@@ -969,12 +970,19 @@ export async function listFileVersionsWithRetention(
       .orderBy('fo.file_version', 'desc')
       .execute();
 
-    // Load active dynamic retention policies once so un-snapshotted versions report consistent status.
+    // Load active dynamic retention policies and legal holds once so reported status matches
+    // `checkVersionPurgeProtectionInTx` without inventing a fake deadline for indefinite holds.
     const dynamicCandidates = await loadRetentionCandidatesInTx(
       tx,
       effectiveUser.tenantId,
       fileRow.folder_id,
       fileRow.classification
+    );
+    const legalHoldCoverage = await loadActiveVersionLegalHoldCoverageInTx(
+      tx,
+      effectiveUser.tenantId,
+      fileRow,
+      rows.map((r) => r.created_by)
     );
 
     const trashRetentionDays = await loadTrashRetentionDaysInTx(tx, effectiveUser.tenantId);
@@ -1003,7 +1011,11 @@ export async function listFileVersionsWithRetention(
         }
       }
 
-      const status = evaluateVersionRetentionStatus(retainUntilDate, now);
+      const baseStatus = evaluateVersionRetentionStatus(retainUntilDate, now);
+      const status =
+        legalHoldCoverage.hasFileLevelHold || legalHoldCoverage.heldCreatorIds.has(row.created_by)
+          ? 'protected'
+          : baseStatus;
       const retention = protectVersionRetentionRecord(liveUser, epoch, fileRow.classification, {
         fileId: fileRow.id,
         versionId: row.version_id,
@@ -1118,6 +1130,53 @@ async function loadFolderAccessScopeSummaryInTx(
   };
 }
 
+async function loadActiveVersionLegalHoldCoverageInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  file: { id: string; folder_id: string | null; created_by: string },
+  versionCreatorIds: readonly string[]
+): Promise<{ hasFileLevelHold: boolean; heldCreatorIds: Set<string> }> {
+  const fileHoldRes = await sql<{ found: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+        FROM legal_holds lh
+       WHERE lh.tenant_id = ${tenantId}
+         AND lh.status = 'active'
+         AND (
+           (lh.target_type = 'file' AND lh.target_id = ${file.id})
+           OR (
+             lh.target_type = 'folder'
+             AND ${file.folder_id}::text IS NOT NULL
+             AND lh.target_id IN (
+               SELECT ancestor_id
+                 FROM folder_closures
+                WHERE tenant_id = ${tenantId}
+                  AND descendant_id = ${file.folder_id ?? ''}
+             )
+           )
+           OR (lh.target_type = 'user' AND lh.target_id = ${file.created_by})
+         )
+    ) AS found
+  `.execute(tx);
+  const hasFileLevelHold = Boolean(fileHoldRes.rows[0]?.found);
+  const heldCreatorIds = new Set<string>();
+  const uniqueCreatorIds = [...new Set(versionCreatorIds.filter(Boolean))];
+  if (!hasFileLevelHold && uniqueCreatorIds.length > 0) {
+    const heldRows = await tx
+      .selectFrom('legal_holds')
+      .select('target_id')
+      .where('tenant_id', '=', tenantId)
+      .where('status', '=', 'active')
+      .where('target_type', '=', 'user')
+      .where('target_id', 'in', uniqueCreatorIds)
+      .execute();
+    for (const hr of heldRows) {
+      heldCreatorIds.add(hr.target_id);
+    }
+  }
+  return { hasFileLevelHold, heldCreatorIds };
+}
+
 async function computeExpandsSharingScopeInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
@@ -1125,31 +1184,44 @@ async function computeExpandsSharingScopeInTx(
   trashedAt: Date | null,
   fileId?: string
 ): Promise<boolean> {
-  if (!trashedAt) return false;
-  if (folderId) {
-    const newerPerms = await sql<{ found: boolean }>`
-      SELECT EXISTS (
-        SELECT 1
-          FROM permissions p
-         WHERE p.tenant_id = ${tenantId}
-           AND p.created_at > ${trashedAt}
-           AND (
-             (
-               p.target_type = 'folder'
-               AND p.target_id IN (
-                 SELECT ancestor_id
-                   FROM folder_closures
-                  WHERE tenant_id = ${tenantId}
-                    AND descendant_id = ${folderId}
-               )
+  if (!trashedAt || (!folderId && !fileId)) return false;
+  const newerAccess = await sql<{ found: boolean }>`
+    SELECT EXISTS (
+      SELECT 1
+        FROM permissions p
+       WHERE p.tenant_id = ${tenantId}
+         AND (
+           ${
+             folderId
+               ? sql`(
+                   p.target_type = 'folder'
+                   AND p.target_id IN (
+                     SELECT ancestor_id
+                       FROM folder_closures
+                      WHERE tenant_id = ${tenantId}
+                        AND descendant_id = ${folderId}
+                   )
+                 )`
+               : sql`false`
+           }
+           ${fileId ? sql`OR (p.target_type = 'file' AND p.target_id = ${fileId})` : sql``}
+         )
+         AND (
+           p.created_at > ${trashedAt}
+           OR (
+             p.grantee_type = 'group'
+             AND EXISTS (
+               SELECT 1
+                 FROM group_members gm
+                WHERE gm.tenant_id = p.tenant_id
+                  AND gm.group_id = p.grantee_id
+                  AND gm.created_at > ${trashedAt}
              )
-             ${fileId ? sql`OR (p.target_type = 'file' AND p.target_id = ${fileId})` : sql``}
            )
-      ) AS found
-    `.execute(tx);
-    if (newerPerms.rows[0]?.found) return true;
-  }
-  return false;
+         )
+    ) AS found
+  `.execute(tx);
+  return Boolean(newerAccess.rows[0]?.found);
 }
 
 export async function previewFileVersionRestore(
@@ -1173,6 +1245,7 @@ export async function previewFileVersionRestore(
         'current_version_id',
         'deleted_at',
         'upload_state',
+        'created_by',
       ])
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', input.fileId)
@@ -1213,6 +1286,7 @@ export async function previewFileVersionRestore(
         'fo.size_bytes',
         'fo.content_sha256',
         'fo.created_at',
+        'fo.created_by',
         'fvr.retain_until',
       ])
       .where('fo.tenant_id', '=', user.tenantId)
@@ -1224,7 +1298,8 @@ export async function previewFileVersionRestore(
     }
 
     // Match `listFileVersionsWithRetention` / `checkVersionPurgeProtectionInTx`: combine the
-    // immutable snapshot (if any) with active dynamic retention policies and report the stricter deadline.
+    // immutable snapshot (if any) with active dynamic retention policies and active legal holds,
+    // without inventing a fake deadline for indefinite holds.
     const dynamicCandidates = await loadRetentionCandidatesInTx(
       tx,
       user.tenantId,
@@ -1242,6 +1317,16 @@ export async function previewFileVersionRestore(
         effectiveRetainUntil = dyn.retainUntil;
       }
     }
+    const legalHoldCoverage = await loadActiveVersionLegalHoldCoverageInTx(
+      tx,
+      user.tenantId,
+      fileRow,
+      [sourceObj.created_by]
+    );
+    const sourceRetentionStatus =
+      legalHoldCoverage.hasFileLevelHold || legalHoldCoverage.heldCreatorIds.has(sourceObj.created_by)
+        ? 'protected'
+        : evaluateVersionRetentionStatus(effectiveRetainUntil, now);
 
     const accessScope = fileRow.folder_id
       ? await loadFolderAccessScopeSummaryInTx(tx, user.tenantId, fileRow.folder_id, {
@@ -1258,7 +1343,7 @@ export async function previewFileVersionRestore(
       sourceVersionNum: Number(sourceObj.file_version),
       sourceSha256: sourceObj.content_sha256,
       sourceSizeBytes: Number(sourceObj.size_bytes),
-      sourceRetentionStatus: evaluateVersionRetentionStatus(effectiveRetainUntil, now),
+      sourceRetentionStatus,
       sourceRetainUntil: effectiveRetainUntil ? effectiveRetainUntil.toISOString() : null,
       currentVersionId: fileRow.current_version_id,
       currentVersionNum: Number(fileRow.version),
@@ -1326,6 +1411,7 @@ export async function restoreFileVersion(
         'current_version_id',
         'deleted_at',
         'upload_state',
+        'created_by',
       ])
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', input.fileId)
@@ -2135,7 +2221,7 @@ export async function previewTrashRestore(
     const expandsSharingScope = await computeExpandsSharingScopeInTx(
       tx,
       user.tenantId,
-      destParentId,
+      folderRow.id,
       folderRow.deleted_at
     );
     return {
@@ -2525,7 +2611,7 @@ export async function restoreFromTrash(
     const expandsSharingScope = await computeExpandsSharingScopeInTx(
       tx,
       user.tenantId,
-      folderRow.parent_id,
+      folderRow.id,
       folderRow.deleted_at
     );
 
