@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `1743099`, `2026-12-25`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `ba4ac8e`, `2026-12-25`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#41 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#57 完了）
 
-### 完了済み（PR #24〜#41）
+### 完了済み（PR #24〜#57）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -210,9 +210,14 @@
   - `domain/folder-ai-policy.ts`（厳格単調合成 `composeEffectiveFolderAiPolicy`・転送前評価 `evaluateUploadClassificationPolicy`）、`domain/ai-egress-guard.ts`（`planForScope` および primary/fallback 各試行の `allowedRouteIds` 再検証）、`security/accesskit-policy.ts`（`folder_ai_policy`・`sys_admin`/`sec_admin` 限定・`hardProhibitedFields: ['providerApiKey', 'signedUrl', 'objectKey']`）、`AiClassificationWorker`（90 秒 lease・`max_attempts`・削除済み祖先 terminal `stale_discarded`・graceful shutdown 再投入・exponential backoff）、Sync（`init`/`commit`、ルート直下既存分類継承対応）・Web BFF（`upload-init`/`upload-complete` + 管理 BFF 6 ルート）・OLTP API 6 ルート・Retraced/OTel 監査計装・非管理者 `latestJob` 最小サマリー投影（`FileClassificationJobSummaryDto`）、および契約 Runbook [oltp-folder-ai-policies-contract.md](runbooks/oltp-folder-ai-policies-contract.md) を追加。
   - **非対象**: AC #5 のフロントエンド管理画面 UI（`apps/web`）は本 PR のスコープ外（API・AccessKit RBAC は実装済み）。
   - **検証（PR #56 / `52e77a6`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、Codex レビュー **`has_any_findings: false`**（リトライ 1 回で P2 × 3 指摘解消）、独立観点レビュー 3 視点全 23 件反映、`@files/api-oltp` 単体 **18 ファイル / 85 テスト**・PG 18 統合 **17 ファイル / 90 テスト**（`folder-ai-policies.pg.test.ts` 7 シナリオ含む、`FORCE RLS` 45 テーブル）。
+- [x] **GitHub Issue #4 — 版別保持スナップショット・検証済み版/ゴミ箱復元・統一完全削除制御（Migration `0019_version_retention_restore`, PR #57 / `ba4ac8e`）**
+  - `0019_version_retention_restore.ts`（`0001`〜`0019` 計 19 本・**`FORCE RLS` 45 → 47 テーブル**、`retention_policies.policy_version`、`file_objects.restored_from_version_id`、`file_version_retentions` [短縮・不変列改変禁止トリガ `trg_prevent_version_retention_shortening` / 直接削除禁止トリガ `trg_prevent_direct_version_retention_delete`]、`purge_jobs` [`UNIQUE (tenant_id, operation_id)`]、新規 npm/Cargo 依存ゼロ）を実装。
+  - `domain/version-retention.ts`、`repositories/version-retention-repository.ts`（新規確定/置換アップロード/復元 CoW での保持期限引き継ぎスナップショット、動的ポリシー可視化、0 バイト/非 0 バイト境界と定数時間 SHA-256 検証＋TOCTOU 防止の検証済み版復元、ゴミ箱復元 `expandsSharingScope` サブツリー警告、`dryRun` 非永続化・`payloadHash` 冪等・`requireTenantAdmin` 降格時 `FORBIDDEN` 伝播・予期しないエラー伝播を備えた統一完全削除/定期パージ）、`outbox/retention-purge-worker.ts`（`OLTP_RETENTION_PURGE_QUEUE`）、AccessKit `v0.1.0` `version_retention_record`（`deny_guest_confidential_version_retention`、`hardProhibitedFields: ['objectKey', 'signedUrl', 'storageBucket']`）、OLTP API/Web BFF ルート（厳密前提条件検証 `400 INVALID_REQUEST` / `409 VERSION_CONFLICT`）、および契約 Runbook [oltp-version-retention-and-restore-contract.md](runbooks/oltp-version-retention-and-restore-contract.md) を追加。
+  - **非対象**: `apps/api` / `apps/web` の変更および新規 npm/Cargo 依存追加はゼロ。
+  - **検証（PR #57 / `ba4ac8e`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）事前レビュー通過＆GitHub Codex レビュー承認（`Codex Review: Didn't find any major issues. Swish!`）、`@files/api-oltp` 単体 **19 ファイル / 91 テスト**・PG 18 統合 **18 ファイル / 102 テスト**（`version-retention-restore.pg.test.ts` 12 シナリオ含む、`FORCE RLS` 47 テーブル）。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **GitHub Issue #4〜#5**: 版ごとの保持/復元可視化・期限前消去制御（Issue #4）、認可済みフォルダ/版メタデータ向け読取専用 MCP（Issue #5）。
+- [ ] **GitHub Issue #5**: 認可済みフォルダ/版メタデータ向け読取専用 MCP。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI） ＆ 新規オープン Issue #44〜#55（12 件）の妥当性評価・優先度整理**: 既存実装・規約との突き合わせと着手順の決定。
-- [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI・フォルダ一括完全削除 API）。
+- [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
