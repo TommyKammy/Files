@@ -1931,5 +1931,77 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     expect(new Date(previewJson.sourceRetainUntil!).getTime()).toBeGreaterThan(
       Date.now() + 20 * 86_400_000
     );
+
+    // 3. Codex 5051876267: Commit-tx revalidation failure persists audit_logs + outbox_events with returned incidentId
+    const tombFile = await uploadE(rootEId, 'legacy-tomb.txt', Buffer.from('legacy'));
+    const tombObj = await withTenantTransaction(dbHandle.db, tenantE, async (tx) => {
+      const row = await tx
+        .selectFrom('file_objects')
+        .select(['object_key'])
+        .where('tenant_id', '=', tenantE)
+        .where('file_id', '=', tombFile.fileId)
+        .where('version_id', '=', tombFile.versionId)
+        .executeTakeFirstOrThrow();
+      await tx
+        .updateTable('file_objects')
+        .set({ blob_sha256: null })
+        .where('tenant_id', '=', tenantE)
+        .where('file_id', '=', tombFile.fileId)
+        .where('version_id', '=', tombFile.versionId)
+        .execute();
+      await tx
+        .insertInto('storage_blob_deletions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantE,
+          store_kind: 'sync',
+          sha256: sha256Hex(Buffer.from('legacy')),
+          object_key: row.object_key,
+          size_bytes: '6',
+          status: 'pending',
+          attempts: 0,
+        })
+        .execute();
+      return row;
+    });
+    expect(tombObj.object_key).toBeTruthy();
+
+    const tombRes = await app.request(
+      `/v1/oltp/files/${tombFile.fileId}/versions/${tombFile.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantE, 'X-Oltp-User-Id': adminE },
+      }
+    );
+    expect(tombRes.status).toBe(409);
+    const tombBody = (await tombRes.json()) as { code: string; incidentId: string };
+    expect(tombBody.code).toBe('VERSION_OBJECT_MISSING');
+    expect(tombBody.incidentId).toMatch(/^inc-/);
+
+    const [auditRow, outboxRow] = await withTenantTransaction(dbHandle.db, tenantE, (tx) =>
+      Promise.all([
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'operation_id'])
+          .where('tenant_id', '=', tenantE)
+          .where('operation_id', '=', tombBody.incidentId)
+          .executeTakeFirst(),
+        tx
+          .selectFrom('outbox_events')
+          .select(['event_type', 'operation_id'])
+          .where('tenant_id', '=', tenantE)
+          .where('operation_id', '=', tombBody.incidentId)
+          .executeTakeFirst(),
+      ])
+    );
+    expect(auditRow).toMatchObject({
+      action: 'file.version_restore_failed',
+      status: 'failed',
+      operation_id: tombBody.incidentId,
+    });
+    expect(outboxRow).toMatchObject({
+      event_type: 'file.version_restore_failed',
+      operation_id: tombBody.incidentId,
+    });
   });
 });

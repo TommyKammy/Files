@@ -1634,6 +1634,66 @@ export async function restoreFileVersion(
       );
     }
 
+    const recordCommitRevalidationFailure = async (message: string, failureCause: string) => {
+      const incidentId = `inc-${crypto.randomUUID()}`;
+      const scopeSnapshot = {
+        tenantId: user.tenantId,
+        targetType: 'file',
+        targetId: fileNow.id,
+        actorId: user.id,
+        classification: fileNow.classification,
+        capturedAt: now.toISOString(),
+      };
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: incidentId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'file.version_restore_failed',
+        targetType: 'file',
+        targetId: fileNow.id,
+        status: 'failed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          incidentId,
+          code: 'VERSION_OBJECT_MISSING',
+          failureCause,
+          sourceVersionId: pre.sourceObj.version_id,
+          expectedSizeBytes: expectedSize,
+          reason: input.reason ?? null,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: user.tenantId,
+          operationId: incidentId,
+          eventType: 'file.version_restore_failed',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: user.id,
+            fileId: fileNow.id,
+            sourceVersionId: pre.sourceObj.version_id,
+            incidentId,
+            code: 'VERSION_OBJECT_MISSING',
+            status: 'failed',
+          },
+        },
+        deps.boss,
+        { capacityPolicy: deps.auditCapacityPolicy }
+      );
+      return {
+        ok: false as const,
+        status: 409 as const,
+        code: 'VERSION_OBJECT_MISSING' as const,
+        message,
+        incidentId,
+      };
+    };
+
     // Re-lock source file_objects row and guard against concurrent prune / CAS GC / legacy tombstone (C-3).
     const sourceNow = await tx
       .selectFrom('file_objects')
@@ -1652,14 +1712,10 @@ export async function restoreFileVersion(
       .forUpdate()
       .executeTakeFirst();
     if (!sourceNow || sourceNow.object_key !== pre.sourceObj.object_key) {
-      const incidentId = `inc-${crypto.randomUUID()}`;
-      return {
-        ok: false as const,
-        status: 409 as const,
-        code: 'VERSION_OBJECT_MISSING' as const,
-        message: 'Source version was removed concurrently before restore commit',
-        incidentId,
-      };
+      return recordCommitRevalidationFailure(
+        'Source version was removed concurrently before restore commit',
+        'source_version_removed'
+      );
     }
 
     if (sourceNow.blob_sha256 !== null) {
@@ -1671,14 +1727,10 @@ export async function restoreFileVersion(
         .forUpdate()
         .executeTakeFirst();
       if (!blobRow) {
-        const incidentId = `inc-${crypto.randomUUID()}`;
-        return {
-          ok: false as const,
-          status: 409 as const,
-          code: 'VERSION_OBJECT_MISSING' as const,
-          message: 'Source CAS blob was reclaimed concurrently before restore commit',
-          incidentId,
-        };
+        return recordCommitRevalidationFailure(
+          'Source CAS blob was reclaimed concurrently before restore commit',
+          'cas_blob_missing'
+        );
       }
       await tx
         .updateTable('storage_blobs')
@@ -1695,14 +1747,10 @@ export async function restoreFileVersion(
         .forUpdate()
         .executeTakeFirst();
       if (tombstone) {
-        const incidentId = `inc-${crypto.randomUUID()}`;
-        return {
-          ok: false as const,
-          status: 409 as const,
-          code: 'VERSION_OBJECT_MISSING' as const,
-          message: 'Source legacy object is scheduled for deletion; restore aborted',
-          incidentId,
-        };
+        return recordCommitRevalidationFailure(
+          'Source legacy object is scheduled for deletion; restore aborted',
+          'legacy_tombstone_present'
+        );
       }
     }
 
