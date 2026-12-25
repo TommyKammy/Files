@@ -155,11 +155,29 @@ export async function checkDetachedFolderProtectionsInTx(
     toFolderId: string | null;
     includeSelf: boolean;
     movingItemCreatedAt?: Date;
+    movingFileId?: string;
     now?: Date;
   }
 ): Promise<PurgeProtectionResult> {
   const minDepth = input.includeSelf ? 0 : 1;
   const nowIso = (input.now ?? new Date()).toISOString();
+
+  let effectiveMovingAnchor = input.movingItemCreatedAt ?? null;
+  if (input.includeSelf && input.movingFileId) {
+    const maxObjRes = await sql<{ max_created_at: Date | null }>`
+      SELECT MAX(created_at) AS max_created_at
+        FROM file_objects
+       WHERE tenant_id = ${tenantId}
+         AND file_id = ${input.movingFileId}
+    `.execute(tx);
+    const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
+    if (
+      maxObjCreatedAt &&
+      (!effectiveMovingAnchor || maxObjCreatedAt.getTime() > effectiveMovingAnchor.getTime())
+    ) {
+      effectiveMovingAnchor = maxObjCreatedAt;
+    }
+  }
 
   const detachedHold = await sql<{ id: string; name: string }>`
     SELECT lh.id, lh.name
@@ -194,8 +212,8 @@ export async function checkDetachedFolderProtectionsInTx(
   }
 
   const unexpiredContentPredicate = input.includeSelf
-    ? input.movingItemCreatedAt && Number.isFinite(input.movingItemCreatedAt.getTime())
-      ? sql`AND ${nowIso}::timestamptz < (${input.movingItemCreatedAt.toISOString()}::timestamptz + (rp.retention_days * interval '24 hours'))`
+    ? effectiveMovingAnchor && Number.isFinite(effectiveMovingAnchor.getTime())
+      ? sql`AND ${nowIso}::timestamptz < (${effectiveMovingAnchor.toISOString()}::timestamptz + (rp.retention_days * interval '24 hours'))`
       : sql``
     : sql`AND (
             EXISTS (
@@ -281,13 +299,30 @@ export async function checkDetachedClassificationRetentionInTx(
     fromClassification: ClassificationLabel;
     toClassification: ClassificationLabel;
     createdAt: Date;
+    /** When provided for a file, anchors checks to `GREATEST(createdAt, MAX(file_objects.created_at))`. */
+    fileId?: string;
     now?: Date;
   }
 ): Promise<PurgeProtectionResult> {
   if (input.fromClassification === input.toClassification) {
     return { blocked: false, reason: null };
   }
-  const createdMs = input.createdAt.getTime();
+  let createdMs = input.createdAt.getTime();
+  if (input.fileId) {
+    const maxObjRes = await sql<{ max_created_at: Date | null }>`
+      SELECT MAX(created_at) AS max_created_at
+        FROM file_objects
+       WHERE tenant_id = ${tenantId}
+         AND file_id = ${input.fileId}
+    `.execute(tx);
+    const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
+    if (
+      maxObjCreatedAt &&
+      (!Number.isFinite(createdMs) || maxObjCreatedAt.getTime() > createdMs)
+    ) {
+      createdMs = maxObjCreatedAt.getTime();
+    }
+  }
   if (!Number.isFinite(createdMs)) {
     return { blocked: false, reason: null };
   }

@@ -1002,6 +1002,7 @@ export async function classifyFileWithAiGuard(
         fromClassification: fileNow.classification,
         toClassification: autoEval.effectiveSuggestedLabel,
         createdAt: fileNow.created_at,
+        fileId: fileNow.id,
       });
       if (detached.blocked) {
         canAutoApply = false;
@@ -1334,6 +1335,7 @@ export async function decideAiClassificationSuggestion(
           fromClassification: fileRow.classification,
           toClassification: suggestion.suggested_label,
           createdAt: fileRow.created_at,
+          fileId: fileRow.id,
         }
       );
       if (detachedRetention.blocked) {
@@ -1511,6 +1513,7 @@ export async function manualClassifyFile(
         fromClassification: fileRow.classification,
         toClassification: input.classification,
         createdAt: fileRow.created_at,
+        fileId: fileRow.id,
       }
     );
     if (detachedRetention.blocked) {

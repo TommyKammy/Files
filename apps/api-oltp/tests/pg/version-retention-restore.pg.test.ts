@@ -12,6 +12,7 @@ import {
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { createApiToken } from '../../src/repositories/api-token-repository.js';
+import { manualClassifyFile } from '../../src/repositories/ai-governance-repository.js';
 import { purgeTrashedFileInTx } from '../../src/repositories/cas-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
@@ -1783,5 +1784,152 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     );
     expect(pubStillTrashed.classification).toBe('public');
     expect(pubStillTrashed.deleted_at).not.toBeNull();
+  });
+
+  it('PR #57 Codex round-3 regressions: version-based anchor in detachment guards and dynamic retention in restore preview', async () => {
+    const tenantE = crypto.randomUUID();
+    const adminE = crypto.randomUUID();
+    const adminCallerE = {
+      id: adminE,
+      tenantId: tenantE,
+      email: 'admin@vre.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const uploadE = async (folderId: string, name: string, content: Buffer) => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantE,
+          'X-Oltp-User-Id': adminE,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const chunkRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantE,
+          'X-Oltp-User-Id': adminE,
+          'content-type': 'application/octet-stream',
+          'x-chunk-sha256': sha256Hex(content),
+        },
+        body: new Uint8Array(content),
+      });
+      expect(chunkRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantE, 'X-Oltp-User-Id': adminE },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string };
+      const obj = await withTenantTransaction(dbHandle.db, tenantE, (tx) =>
+        tx
+          .selectFrom('file_objects')
+          .select(['version_id'])
+          .where('tenant_id', '=', tenantE)
+          .where('file_id', '=', json.fileId)
+          .where('file_version', '=', json.version)
+          .executeTakeFirstOrThrow()
+      );
+      return { fileId: json.fileId, version: json.version, versionId: obj.version_id };
+    };
+
+    await withTenantTransaction(dbHandle.db, tenantE, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantE, name: 'Tenant VR E', slug: `vr-e-${tenantE.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantE, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values({ id: adminE, tenant_id: tenantE, email: 'admin@vre.test', display_name: 'Admin E', role: 'sys_admin' })
+        .execute();
+    });
+
+    const rootEId = await withTenantTransaction(
+      dbHandle.db,
+      tenantE,
+      async (tx) =>
+        (
+          await createFolder(tx, {
+            tenantId: tenantE,
+            actorId: adminE,
+            actorEmail: 'admin@vre.test',
+            parentId: null,
+            name: 'RootE',
+            classification: 'unset',
+          })
+        ).folderId
+    );
+
+    const f = await uploadE(rootEId, 'old-file-new-ver.txt', Buffer.from('v-recent'));
+    // Backdate files.created_at past the 30d window while keeping file_objects.created_at recent (no snapshot).
+    await withTenantTransaction(dbHandle.db, tenantE, async (tx) => {
+      await tx
+        .updateTable('files')
+        .set({
+          classification: 'public',
+          created_at: new Date(Date.now() - 120 * 86_400_000),
+        })
+        .where('tenant_id', '=', tenantE)
+        .where('id', '=', f.fileId)
+        .execute();
+      await tx
+        .insertInto('retention_policies')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantE,
+          name: 'PublicDynamic30d',
+          target_type: 'classification',
+          target_value: 'public',
+          retention_days: 30,
+          enabled: true,
+          created_by: adminE,
+        })
+        .execute();
+    });
+
+    // 1. Codex 5051832286: manualClassifyFile must consider file_objects.created_at and reject with 423
+    await expect(
+      manualClassifyFile(
+        dbHandle.db,
+        adminCallerE,
+        {
+          fileId: f.fileId,
+          classification: 'confidential',
+        },
+        {}
+      )
+    ).rejects.toMatchObject({ code: 'RETENTION_POLICY_ACTIVE', status: 423 });
+
+    // 2. Codex 5051832291: restore-preview reflects dynamic retention policy when no snapshot exists
+    const previewRes = await app.request(
+      `/v1/oltp/files/${f.fileId}/versions/${f.versionId}/restore-preview`,
+      {
+        headers: { 'X-Oltp-Tenant-Id': tenantE, 'X-Oltp-User-Id': adminE },
+      }
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      sourceRetentionStatus: string;
+      sourceRetainUntil: string | null;
+    };
+    expect(previewJson.sourceRetentionStatus).toBe('protected');
+    expect(previewJson.sourceRetainUntil).not.toBeNull();
+    expect(new Date(previewJson.sourceRetainUntil!).getTime()).toBeGreaterThan(
+      Date.now() + 20 * 86_400_000
+    );
   });
 });

@@ -1212,6 +1212,7 @@ export async function previewFileVersionRestore(
         'fo.file_version',
         'fo.size_bytes',
         'fo.content_sha256',
+        'fo.created_at',
         'fvr.retain_until',
       ])
       .where('fo.tenant_id', '=', user.tenantId)
@@ -1220,6 +1221,26 @@ export async function previewFileVersionRestore(
       .executeTakeFirst();
     if (!sourceObj) {
       throw new OltpDomainError('VERSION_NOT_FOUND', 404, 'Source version not found');
+    }
+
+    // Match `listFileVersionsWithRetention` / `checkVersionPurgeProtectionInTx`: combine the
+    // immutable snapshot (if any) with active dynamic retention policies and report the stricter deadline.
+    const dynamicCandidates = await loadRetentionCandidatesInTx(
+      tx,
+      user.tenantId,
+      fileRow.folder_id,
+      fileRow.classification
+    );
+    let effectiveRetainUntil = sourceObj.retain_until ?? null;
+    if (dynamicCandidates.length > 0) {
+      const dyn = selectStrictestRetentionSnapshot({
+        anchoredAt: sourceObj.created_at,
+        candidates: dynamicCandidates,
+        existingRetainUntil: effectiveRetainUntil,
+      });
+      if (dyn) {
+        effectiveRetainUntil = dyn.retainUntil;
+      }
     }
 
     const accessScope = fileRow.folder_id
@@ -1237,8 +1258,8 @@ export async function previewFileVersionRestore(
       sourceVersionNum: Number(sourceObj.file_version),
       sourceSha256: sourceObj.content_sha256,
       sourceSizeBytes: Number(sourceObj.size_bytes),
-      sourceRetentionStatus: evaluateVersionRetentionStatus(sourceObj.retain_until, now),
-      sourceRetainUntil: sourceObj.retain_until ? sourceObj.retain_until.toISOString() : null,
+      sourceRetentionStatus: evaluateVersionRetentionStatus(effectiveRetainUntil, now),
+      sourceRetainUntil: effectiveRetainUntil ? effectiveRetainUntil.toISOString() : null,
       currentVersionId: fileRow.current_version_id,
       currentVersionNum: Number(fileRow.version),
       nextVersionNum: Number(fileRow.version) + 1,
@@ -2195,24 +2216,14 @@ export async function restoreFromTrash(
       if (nextClassification !== fileRow.classification) {
         // Guard against detaching an active classification-scoped dynamic retention policy when
         // restoring into a folder whose classification floor escalated while the file was trashed.
-        const maxObjRes = await sql<{ max_created_at: Date | null }>`
-          SELECT MAX(created_at) AS max_created_at
-            FROM file_objects
-           WHERE tenant_id = ${user.tenantId}
-             AND file_id = ${fileRow.id}
-        `.execute(tx);
-        const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
-        const effectiveAnchor =
-          maxObjCreatedAt && maxObjCreatedAt.getTime() > fileRow.created_at.getTime()
-            ? maxObjCreatedAt
-            : fileRow.created_at;
         const detachedRetention = await checkDetachedClassificationRetentionInTx(
           tx,
           user.tenantId,
           {
             fromClassification: fileRow.classification,
             toClassification: nextClassification,
-            createdAt: effectiveAnchor,
+            createdAt: fileRow.created_at,
+            fileId: fileRow.id,
             now,
           }
         );

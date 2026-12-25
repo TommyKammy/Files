@@ -1232,6 +1232,7 @@ async function executeHostBusinessCommitInTx(
           toFolderId: targetFolderId,
           includeSelf: true,
           movingItemCreatedAt: fileRow.created_at,
+          movingFileId: fileRow.id,
           now: params.now,
         });
         if (detached.blocked) {
@@ -1261,6 +1262,7 @@ async function executeHostBusinessCommitInTx(
             fromClassification: fileRow.classification,
             toClassification: nextClassification,
             createdAt: fileRow.created_at,
+            fileId: fileRow.id,
             now: params.now,
           }
         );
@@ -1444,6 +1446,8 @@ async function executeHostBusinessCommitInTx(
             toFolderId: targetFolderId,
             includeSelf: true,
             movingItemCreatedAt: fileRow.created_at,
+            movingFileId: fileRow.id,
+            now: params.now,
           });
           if (detached.blocked) {
             return {
@@ -1464,6 +1468,7 @@ async function executeHostBusinessCommitInTx(
             fromClassification: fileRow.classification,
             toClassification: 'confidential',
             createdAt: fileRow.created_at,
+            fileId: fileRow.id,
             now: params.now,
           }
         );

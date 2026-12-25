@@ -2080,6 +2080,7 @@ export async function commitSyncUpload(
             fromClassification: currentFile.classification,
             toClassification: classification,
             createdAt: createdAtRow.created_at,
+            fileId,
           });
           if (detached.blocked) {
             throw new OltpDomainError(
