@@ -1173,4 +1173,350 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     );
     expect(remainingNested).toBeUndefined();
   });
+
+  it('PR #57 Codex regressions: 0-byte sentinel read, longer dynamic policy visibility, deleted folder-purge replay, complete scheduled-purge filtering, and in-tx trash expiry revalidation', async () => {
+    const tenantC = crypto.randomUUID();
+    const adminC = crypto.randomUUID();
+    const heldUserC = crypto.randomUUID();
+    const adminCallerC = {
+      id: adminC,
+      tenantId: tenantC,
+      email: 'admin@vrc.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const uploadC = async (userId: string, folderId: string, name: string, content: Buffer) => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantC,
+          'X-Oltp-User-Id': userId,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const chunkRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantC,
+          'X-Oltp-User-Id': userId,
+          'content-type': 'application/octet-stream',
+          'x-chunk-sha256': sha256Hex(content),
+        },
+        body: new Uint8Array(content),
+      });
+      expect(chunkRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantC, 'X-Oltp-User-Id': userId },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string; versionId?: string };
+      const obj = await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+        tx
+          .selectFrom('file_objects')
+          .select(['version_id', 'object_key'])
+          .where('tenant_id', '=', tenantC)
+          .where('file_id', '=', json.fileId)
+          .where('file_version', '=', json.version)
+          .executeTakeFirstOrThrow()
+      );
+      return { fileId: json.fileId, version: json.version, versionId: obj.version_id, objectKey: obj.object_key };
+    };
+
+    await withTenantTransaction(dbHandle.db, tenantC, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantC, name: 'Tenant VR C', slug: `vr-c-${tenantC.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantC, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values([
+          { id: adminC, tenant_id: tenantC, email: 'admin@vrc.test', display_name: 'Admin C', role: 'sys_admin' },
+          { id: heldUserC, tenant_id: tenantC, email: 'held@vrc.test', display_name: 'Held User C', role: 'member' },
+        ])
+        .execute();
+    });
+    const { rootCId, dynFolderCId, replayFolderCId, heldFolderCId, dynBlockFolderCId } =
+      await withTenantTransaction(dbHandle.db, tenantC, async (tx) => {
+        const mk = async (name: string, parentId: string | null) =>
+          (
+            await createFolder(tx, {
+              tenantId: tenantC,
+              actorId: adminC,
+              actorEmail: 'admin@vrc.test',
+              parentId,
+              name,
+              classification: 'internal',
+            })
+          ).folderId;
+        const rId = await mk('RootC', null);
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantC,
+            target_type: 'folder',
+            target_id: rId,
+            grantee_type: 'user',
+            grantee_id: heldUserC,
+            role: 'editor',
+            granted_by: adminC,
+          })
+          .execute();
+        return {
+          rootCId: rId,
+          dynFolderCId: await mk('DynExtC', rId),
+          replayFolderCId: await mk('ReplayPurgeC', rId),
+          heldFolderCId: await mk('HeldFolderC', rId),
+          dynBlockFolderCId: await mk('DynBlockC', rId),
+        };
+      });
+    const rootC = { id: rootCId };
+    const dynFolderC = { id: dynFolderCId };
+    const replayFolderC = { id: replayFolderCId };
+    const heldFolderC = { id: heldFolderCId };
+    const dynBlockFolderC = { id: dynBlockFolderCId };
+
+    // 1. Codex 5051691365: 0-byte version with unexpected appended bytes fails closed with 422
+    const emptyFile = await uploadC(adminC, rootC.id, 'empty.txt', Buffer.alloc(0));
+    await syncObjectStore.putObject(emptyFile.objectKey, Buffer.from('unexpected'));
+    const emptyRestore = await app.request(
+      `/v1/oltp/files/${emptyFile.fileId}/versions/${emptyFile.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantC, 'X-Oltp-User-Id': adminC },
+      }
+    );
+    expect(emptyRestore.status).toBe(422);
+    const emptyRestoreBody = (await emptyRestore.json()) as { code: string };
+    expect(emptyRestoreBody.code).toBe('VERSION_HASH_MISMATCH');
+
+    // 2. Codex 5051691380: GET /versions reflects longer active dynamic policy even when snapshot expires
+    const createPolRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantC,
+        'X-Oltp-User-Id': adminC,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'ExtPolicy',
+        targetType: 'folder',
+        targetValue: dynFolderC.id,
+        retentionDays: 7,
+        enabled: true,
+      }),
+    });
+    expect(createPolRes.status).toBe(201);
+    const { retentionPolicy } = (await createPolRes.json()) as { retentionPolicy: { id: string } };
+    const snapFile = await uploadC(adminC, dynFolderC.id, 'ext.txt', Buffer.from('hello'));
+    // Backdate creation so the original 7d snapshot is near expiry while the extended 90d policy dominates.
+    const twentyDaysAgo = new Date(Date.now() - 20 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantC, async (tx) => {
+      await tx
+        .updateTable('file_objects')
+        .set({ created_at: twentyDaysAgo })
+        .where('tenant_id', '=', tenantC)
+        .where('file_id', '=', snapFile.fileId)
+        .execute();
+      await tx
+        .updateTable('files')
+        .set({ created_at: twentyDaysAgo })
+        .where('tenant_id', '=', tenantC)
+        .where('id', '=', snapFile.fileId)
+        .execute();
+      // Drop/recreate snapshot is blocked by trigger; instead extend the policy to 90d while
+      // leaving the 7d snapshot row intact and assert GET /versions reports the 90d protection.
+      const row = await tx
+        .selectFrom('file_version_retentions')
+        .select('retain_until')
+        .where('tenant_id', '=', tenantC)
+        .where('file_id', '=', snapFile.fileId)
+        .where('version_id', '=', snapFile.versionId)
+        .executeTakeFirstOrThrow();
+      expect(row.retain_until.getTime()).toBeLessThan(Date.now() + 10 * 86_400_000);
+    });
+    const patchPolRes = await app.request(`/v1/oltp/governance/retention-policies/${retentionPolicy.id}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantC,
+        'X-Oltp-User-Id': adminC,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ retentionDays: 90 }),
+    });
+    expect(patchPolRes.status).toBe(200);
+    const origSnapBefore = await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+      tx
+        .selectFrom('file_version_retentions')
+        .select('retain_until')
+        .where('tenant_id', '=', tenantC)
+        .where('file_id', '=', snapFile.fileId)
+        .where('version_id', '=', snapFile.versionId)
+        .executeTakeFirstOrThrow()
+    );
+    const verListRes = await app.request(`/v1/oltp/files/${snapFile.fileId}/versions`, {
+      headers: { 'X-Oltp-Tenant-Id': tenantC, 'X-Oltp-User-Id': adminC },
+    });
+    expect(verListRes.status).toBe(200);
+    const verListJson = (await verListRes.json()) as {
+      versions: Array<{ versionId: string; retention: { status: string; retainUntil: string | null } }>;
+    };
+    const vEntry = verListJson.versions.find((v) => v.versionId === snapFile.versionId);
+    expect(vEntry?.retention.status).toBe('protected');
+    // 20d ago + 90d = ~70d from now (strictly longer than the original 7d snapshot).
+    expect(new Date(vEntry!.retention.retainUntil!).getTime()).toBeGreaterThan(
+      origSnapBefore.retain_until.getTime() + 5 * 86_400_000
+    );
+    // Verify immutable DB snapshot row was NOT modified.
+    const origSnapAfter = await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+      tx
+        .selectFrom('file_version_retentions')
+        .select('retain_until')
+        .where('tenant_id', '=', tenantC)
+        .where('file_id', '=', snapFile.fileId)
+        .where('version_id', '=', snapFile.versionId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(origSnapAfter.retain_until.getTime()).toBe(origSnapBefore.retain_until.getTime());
+
+    // 3. Codex 5051691375: Completed folder-purge replays persisted outcome after folder deletion
+    const replayOpId = `replay-del-folder-${crypto.randomUUID()}`;
+    await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+      tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date(Date.now() - 40 * 86_400_000) })
+        .where('tenant_id', '=', tenantC)
+        .where('id', '=', replayFolderC.id)
+        .execute()
+    );
+    const firstPurge = await executeBulkOrFolderPurge(dbHandle.db, adminCallerC, {
+      operationId: replayOpId,
+      jobKind: 'folder_purge',
+      targetFolderId: replayFolderC.id,
+      dryRun: false,
+    });
+    expect(firstPurge.status).toBe('completed');
+    expect(firstPurge.resultSummary.folderDeleted).toBe(true);
+    const secondPurge = await executeBulkOrFolderPurge(dbHandle.db, adminCallerC, {
+      operationId: replayOpId,
+      jobKind: 'folder_purge',
+      targetFolderId: replayFolderC.id,
+      dryRun: false,
+    });
+    expect(secondPurge.id).toBe(firstPurge.id);
+    expect(secondPurge.status).toBe('completed');
+    expect(secondPurge.resultSummary.folderDeleted).toBe(true);
+
+    // 4. Codex 5051691370: Ancestor-folder hold, user hold, and dynamic policy (no snapshot) do NOT starve eligible file
+    const fAncHeld = await uploadC(adminC, heldFolderC.id, 'anc-held.txt', Buffer.from('a'));
+    const fUserHeld = await uploadC(heldUserC, rootC.id, 'user-held.txt', Buffer.from('b'));
+    const fDynBlocked = await uploadC(adminC, dynBlockFolderC.id, 'dyn-blocked.txt', Buffer.from('c'));
+    const fEligible = await uploadC(adminC, rootC.id, 'eligible.txt', Buffer.from('d'));
+
+    await withTenantTransaction(dbHandle.db, tenantC, async (tx) => {
+      await tx
+        .insertInto('legal_holds')
+        .values([
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tenantC,
+            name: 'FolderHold',
+            target_type: 'folder',
+            target_id: heldFolderC.id,
+            status: 'active',
+            created_by: adminC,
+          },
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tenantC,
+            name: 'UserHold',
+            target_type: 'user',
+            target_id: heldUserC,
+            status: 'active',
+            created_by: adminC,
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('retention_policies')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantC,
+          name: 'DynamicNoSnapshot',
+          target_type: 'folder',
+          target_value: dynBlockFolderC.id,
+          retention_days: 365,
+          enabled: true,
+          created_by: adminC,
+        })
+        .execute();
+      // Make all three protected files OLDER in trash than fEligible.
+      const day60 = new Date(Date.now() - 60 * 86_400_000);
+      const day55 = new Date(Date.now() - 55 * 86_400_000);
+      const day50 = new Date(Date.now() - 50 * 86_400_000);
+      const day35 = new Date(Date.now() - 35 * 86_400_000);
+      await tx.updateTable('files').set({ deleted_at: day60 }).where('id', '=', fAncHeld.fileId).execute();
+      await tx.updateTable('files').set({ deleted_at: day55 }).where('id', '=', fUserHeld.fileId).execute();
+      await tx.updateTable('files').set({ deleted_at: day50 }).where('id', '=', fDynBlocked.fileId).execute();
+      await tx.updateTable('files').set({ deleted_at: day35 }).where('id', '=', fEligible.fileId).execute();
+    });
+
+    const schedJob = await runScheduledTrashPurgeCycle(dbHandle.db, adminCallerC, { maxItems: 1 });
+    expect(schedJob.purgedCount).toBe(1);
+    expect(Number(schedJob.resultSummary.protectedWaitingCount)).toBe(3);
+    const remainingFiles = await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+      tx
+        .selectFrom('files')
+        .select('id')
+        .where('tenant_id', '=', tenantC)
+        .where('id', 'in', [fAncHeld.fileId, fUserHeld.fileId, fDynBlocked.fileId, fEligible.fileId])
+        .execute()
+    );
+    const remainingIds = remainingFiles.map((r) => r.id).sort();
+    expect(remainingIds).toEqual(
+      [fAncHeld.fileId, fUserHeld.fileId, fDynBlocked.fileId].sort()
+    );
+
+    // 5. Codex 5051691384: Revalidate trash-expiry cutoff inside deletion tx
+    const reTrashedFile = await uploadC(adminC, rootC.id, 'retrashed.txt', Buffer.from('keep'));
+    await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ deleted_at: new Date(Date.now() - 2 * 86_400_000) }) // freshly re-trashed
+        .where('tenant_id', '=', tenantC)
+        .where('id', '=', reTrashedFile.fileId)
+        .execute()
+    );
+    const racePurge = await executeBulkOrFolderPurge(dbHandle.db, adminCallerC, {
+      operationId: `sched-race-${crypto.randomUUID()}`,
+      jobKind: 'scheduled_trash_purge',
+      fileIds: [reTrashedFile.fileId],
+      dryRun: false,
+    });
+    expect(racePurge.purgedCount).toBe(0);
+    expect(racePurge.skippedCount).toBe(1);
+    const stillExists = await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
+      tx
+        .selectFrom('files')
+        .select('id')
+        .where('tenant_id', '=', tenantC)
+        .where('id', '=', reTrashedFile.fileId)
+        .executeTakeFirst()
+    );
+    expect(stillExists).toBeDefined();
+  });
 });

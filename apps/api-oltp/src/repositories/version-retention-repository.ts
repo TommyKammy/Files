@@ -986,10 +986,11 @@ export async function listFileVersionsWithRetention(
       let anchoredAt = row.anchored_at ? row.anchored_at.toISOString() : null;
       let retainUntilDate = row.retain_until ?? null;
 
-      if (!retainUntilDate && dynamicCandidates.length > 0) {
+      if (dynamicCandidates.length > 0) {
         const dyn = selectStrictestRetentionSnapshot({
           anchoredAt: row.created_at,
           candidates: dynamicCandidates,
+          existingRetainUntil: retainUntilDate,
         });
         if (dyn) {
           policyId = dyn.policyId;
@@ -1367,10 +1368,10 @@ export async function restoreFileVersion(
   });
 
   // Read & verify the exact source object bytes BEFORE mutating the file.
-  // 0-byte objects pass `length = 0`; non-empty objects request `expectedSize + 1`
-  // so both truncation AND trailing-byte corruption are detected (Issue #4 AC #4).
+  // Always request `expectedSize + 1` (at least 1 sentinel byte for 0-byte objects)
+  // so both truncation AND trailing/appended-byte corruption fail closed (Issue #4 AC #4).
   const expectedSize = Number(pre.sourceObj.size_bytes);
-  const readLength = expectedSize === 0 ? 0 : expectedSize + 1;
+  const readLength = expectedSize + 1;
   const bytes = await store.getObjectSlice(pre.sourceObj.object_key, 0, readLength);
   if (!bytes || bytes.byteLength < expectedSize) {
     const incidentId = `inc-${crypto.randomUUID()}`;
@@ -2810,6 +2811,7 @@ export async function executeBulkOrFolderPurge(
     targetFolderId?: string;
     fileIds?: string[];
     dryRun?: boolean;
+    enforceTrashExpiry?: boolean;
     maxItemsPerPass?: number;
     actorIp?: string;
     correlationId?: string;
@@ -2842,49 +2844,13 @@ export async function executeBulkOrFolderPurge(
       fileIds: normalizedInputFileIds,
     });
 
-    // Authorize `folder_purge` BEFORE checking `deleted_at`, reading `subFiles`, or touching `purge_jobs` (C-1).
-    let folderRowForPurge: { id: string; classification: ClassificationLabel; deleted_at: Date | null } | undefined;
-    if (input.jobKind === 'folder_purge') {
-      if (!input.targetFolderId) {
-        throw new OltpDomainError('INVALID_REQUEST', 400, 'targetFolderId is required');
-      }
-      folderRowForPurge = await tx
-        .selectFrom('folders')
-        .select(['id', 'classification', 'deleted_at'])
-        .where('tenant_id', '=', user.tenantId)
-        .where('id', '=', input.targetFolderId)
-        .executeTakeFirst();
-      if (!folderRowForPurge) {
-        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
-      }
-      const access = await resolveTargetAccess(tx, user, 'folder', folderRowForPurge.id);
-      const isTrashed =
-        folderRowForPurge.deleted_at !== null || (access?.deletedAt ?? null) !== null;
-      const hasFolderTrashPurge =
-        isTrashed && !isAdmin
-          ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, folderRowForPurge.id)
-          : false;
-      const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
-      if (!hasVisibility) {
-        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
-      }
-      const canPurgeFolder =
-        isAdmin ||
-        (access?.accessMode === 'full' && can(access.capabilities, 'trash.purge')) ||
-        hasFolderTrashPurge;
-      if (!canPurgeFolder) {
-        throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: trash.purge capability required');
-      }
-      if (!isTrashed) {
-        throw new OltpDomainError(
-          'FOLDER_NOT_IN_TRASH',
-          409,
-          'Folder must be moved to trash before permanent purge'
-        );
-      }
+    if (input.jobKind === 'folder_purge' && !input.targetFolderId) {
+      throw new OltpDomainError('INVALID_REQUEST', 400, 'targetFolderId is required');
     }
 
     // `dryRun: true` NEVER persists to `purge_jobs` (prevents blocking subsequent real runs, C-5).
+    // Check persisted idempotency record BEFORE requiring a purged folder to still exist so
+    // completed `folder_purge` replays return the saved outcome instead of 404.
     const existingJob = !dryRun
       ? await tx
           .selectFrom('purge_jobs')
@@ -2923,6 +2889,85 @@ export async function executeBulkOrFolderPurge(
       }
       if (existingJob.status === 'completed') {
         return toPurgeJobDto(existingJob);
+      }
+    }
+
+    const shouldEnforceTrashExpiry =
+      input.jobKind === 'scheduled_trash_purge' || Boolean(input.enforceTrashExpiry);
+    const effectiveTrashCutoff = shouldEnforceTrashExpiry
+      ? new Date(
+          now.getTime() - (await loadTrashRetentionDaysInTx(tx, user.tenantId)) * 86_400_000
+        )
+      : null;
+
+    // Authorize `folder_purge` BEFORE checking `deleted_at` or reading `subFiles` (C-1).
+    let folderRowForPurge: { id: string; classification: ClassificationLabel; deleted_at: Date | null } | undefined;
+    if (input.jobKind === 'folder_purge') {
+      folderRowForPurge = await tx
+        .selectFrom('folders')
+        .select(['id', 'classification', 'deleted_at'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', input.targetFolderId!)
+        .executeTakeFirst();
+      if (!folderRowForPurge) {
+        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+      }
+      const access = await resolveTargetAccess(tx, user, 'folder', folderRowForPurge.id);
+      const isTrashed =
+        folderRowForPurge.deleted_at !== null || (access?.deletedAt ?? null) !== null;
+      const hasFolderTrashPurge =
+        isTrashed && !isAdmin
+          ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, folderRowForPurge.id)
+          : false;
+      const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
+      if (!hasVisibility) {
+        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+      }
+      const canPurgeFolder =
+        isAdmin ||
+        (access?.accessMode === 'full' && can(access.capabilities, 'trash.purge')) ||
+        hasFolderTrashPurge;
+      if (!canPurgeFolder) {
+        throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: trash.purge capability required');
+      }
+      if (!isTrashed) {
+        throw new OltpDomainError(
+          'FOLDER_NOT_IN_TRASH',
+          409,
+          'Folder must be moved to trash before permanent purge'
+        );
+      }
+      if (effectiveTrashCutoff !== null) {
+        const folderExpiredRes = await sql<{ id: string }>`
+          SELECT f.id
+            FROM folders f
+           WHERE f.tenant_id = ${user.tenantId}
+             AND f.id = ${folderRowForPurge.id}
+             AND (
+               (f.deleted_at IS NOT NULL AND f.deleted_at <= ${effectiveTrashCutoff})
+               OR (
+                 f.deleted_at IS NULL
+                 AND EXISTS (
+                   SELECT 1
+                     FROM folder_closures fc
+                     JOIN folders anc
+                       ON anc.tenant_id = fc.tenant_id
+                      AND anc.id = fc.ancestor_id
+                    WHERE fc.tenant_id = f.tenant_id
+                      AND fc.descendant_id = f.id
+                      AND anc.deleted_at IS NOT NULL
+                      AND anc.deleted_at <= ${effectiveTrashCutoff}
+                 )
+               )
+             )
+        `.execute(tx);
+        if (!folderExpiredRes.rows[0]) {
+          throw new OltpDomainError(
+            'FOLDER_NOT_EXPIRED',
+            409,
+            'Folder trash retention period has not elapsed'
+          );
+        }
       }
     }
 
@@ -3076,6 +3121,49 @@ export async function executeBulkOrFolderPurge(
         }
         processedSet.add(fileId);
         continue;
+      }
+
+      if (effectiveTrashCutoff !== null) {
+        // Revalidate trash-expiry cutoff under the deletion transaction lock so files restored
+        // and re-trashed (or covered by an updated tenant trash-retention policy) are never
+        // prematurely purged.
+        const fileCheck = await sql<{ id: string; is_expired: boolean }>`
+          SELECT fl.id,
+                 (
+                   (fl.deleted_at IS NOT NULL AND fl.deleted_at <= ${effectiveTrashCutoff})
+                   OR (
+                     fl.deleted_at IS NULL
+                     AND fl.folder_id IS NOT NULL
+                     AND EXISTS (
+                       SELECT 1
+                         FROM folder_closures fc
+                         JOIN folders anc
+                           ON anc.tenant_id = fc.tenant_id
+                          AND anc.id = fc.ancestor_id
+                        WHERE fc.tenant_id = fl.tenant_id
+                          AND fc.descendant_id = fl.folder_id
+                          AND anc.deleted_at IS NOT NULL
+                          AND anc.deleted_at <= ${effectiveTrashCutoff}
+                     )
+                   )
+                 ) AS is_expired
+            FROM files fl
+           WHERE fl.tenant_id = ${user.tenantId}
+             AND fl.id = ${fileId}
+           FOR UPDATE OF fl
+        `.execute(tx);
+        if (!fileCheck.rows[0]) {
+          skippedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'FILE_NOT_FOUND' });
+          processedSet.add(fileId);
+          continue;
+        }
+        if (!fileCheck.rows[0].is_expired) {
+          skippedCount += 1;
+          skippedReasons.push({ id: fileId, code: 'TRASH_RETENTION_NOT_EXPIRED' });
+          processedSet.add(fileId);
+          continue;
+        }
       }
 
       try {
@@ -3330,42 +3418,121 @@ export async function runScheduledTrashPurgeCycle(
       const cutoff = new Date(now.getTime() - trashDays * 86_400_000);
 
       // Include BOTH directly trashed files (`fl.deleted_at <= cutoff`) AND files inside
-      // trashed ancestor folders (`anc.deleted_at <= cutoff`, where `fl.deleted_at IS NULL`) (H-9).
-      // Filter out files with active direct legal holds or unexpired `file_version_retentions`
-      // so protected files cannot starve eligible files behind `limit` (M-6).
+      // trashed ancestor folders (`fl.deleted_at IS NULL` and `anc.deleted_at <= cutoff`) (H-9).
+      // Exclude ALL protection reasons checked by `checkPurgeProtectionInTx` (direct file holds,
+      // ancestor folder holds, creator/version-creator user holds, unexpired retention snapshots,
+      // and active dynamic retention policies) before applying `LIMIT` so protected files cannot
+      // starve eligible files behind them (M-6).
+      const isExpiredPredicate = sql`
+        (
+          (fl.deleted_at IS NOT NULL AND fl.deleted_at <= ${cutoff})
+          OR (
+            fl.deleted_at IS NULL
+            AND fl.folder_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+                FROM folder_closures fc
+                JOIN folders anc
+                  ON anc.tenant_id = fc.tenant_id
+                 AND anc.id = fc.ancestor_id
+               WHERE fc.tenant_id = fl.tenant_id
+                 AND fc.descendant_id = fl.folder_id
+                 AND anc.deleted_at IS NOT NULL
+                 AND anc.deleted_at <= ${cutoff}
+            )
+          )
+        )
+      `;
+      const isProtectedPredicate = sql`
+        (
+          EXISTS (
+            SELECT 1
+              FROM legal_holds lh
+             WHERE lh.tenant_id = fl.tenant_id
+               AND lh.status = 'active'
+               AND lh.target_type = 'file'
+               AND lh.target_id = fl.id
+          )
+          OR (
+            fl.folder_id IS NOT NULL
+            AND EXISTS (
+              SELECT 1
+                FROM folder_closures fc_lh
+                JOIN legal_holds lh
+                  ON lh.tenant_id = fc_lh.tenant_id
+                 AND lh.status = 'active'
+                 AND lh.target_type = 'folder'
+                 AND lh.target_id = fc_lh.ancestor_id
+               WHERE fc_lh.tenant_id = fl.tenant_id
+                 AND fc_lh.descendant_id = fl.folder_id
+            )
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM legal_holds lh
+             WHERE lh.tenant_id = fl.tenant_id
+               AND lh.status = 'active'
+               AND lh.target_type = 'user'
+               AND lh.target_id = fl.created_by
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM file_objects fo_lh
+              JOIN legal_holds lh
+                ON lh.tenant_id = fo_lh.tenant_id
+               AND lh.status = 'active'
+               AND lh.target_type = 'user'
+               AND lh.target_id = fo_lh.created_by
+             WHERE fo_lh.tenant_id = fl.tenant_id
+               AND fo_lh.file_id = fl.id
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM file_version_retentions fvr
+             WHERE fvr.tenant_id = fl.tenant_id
+               AND fvr.file_id = fl.id
+               AND fvr.retain_until > ${now}
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM retention_policies rp
+             WHERE rp.tenant_id = fl.tenant_id
+               AND rp.enabled = true
+               AND (
+                 (rp.target_type = 'classification' AND rp.target_value = fl.classification)
+                 OR (
+                   rp.target_type = 'folder'
+                   AND fl.folder_id IS NOT NULL
+                   AND rp.target_value IN (
+                     SELECT fc_rp.ancestor_id
+                       FROM folder_closures fc_rp
+                      WHERE fc_rp.tenant_id = fl.tenant_id
+                        AND fc_rp.descendant_id = fl.folder_id
+                   )
+                 )
+               )
+               AND (
+                 GREATEST(
+                   fl.created_at,
+                   COALESCE(
+                     (SELECT MAX(fo_rp.created_at)
+                        FROM file_objects fo_rp
+                       WHERE fo_rp.tenant_id = fl.tenant_id
+                         AND fo_rp.file_id = fl.id),
+                     fl.created_at
+                   )
+                 ) + (rp.retention_days * interval '24 hours')
+               ) > ${now}
+          )
+        )
+      `;
+
       const eligibleRows = await sql<{ id: string }>`
         SELECT fl.id
           FROM files fl
          WHERE fl.tenant_id = ${user.tenantId}
-           AND (
-             (fl.deleted_at IS NOT NULL AND fl.deleted_at <= ${cutoff})
-             OR EXISTS (
-               SELECT 1
-                 FROM folder_closures fc
-                 JOIN folders anc
-                   ON anc.tenant_id = fc.tenant_id
-                  AND anc.id = fc.ancestor_id
-                WHERE fc.tenant_id = fl.tenant_id
-                  AND fc.descendant_id = fl.folder_id
-                  AND anc.deleted_at IS NOT NULL
-                  AND anc.deleted_at <= ${cutoff}
-             )
-           )
-           AND NOT EXISTS (
-             SELECT 1
-               FROM legal_holds lh
-              WHERE lh.tenant_id = fl.tenant_id
-                AND lh.status = 'active'
-                AND lh.target_type = 'file'
-                AND lh.target_id = fl.id
-           )
-           AND NOT EXISTS (
-             SELECT 1
-               FROM file_version_retentions fvr
-              WHERE fvr.tenant_id = fl.tenant_id
-                AND fvr.file_id = fl.id
-                AND fvr.retain_until > ${now}
-           )
+           AND ${isExpiredPredicate}
+           AND NOT ${isProtectedPredicate}
          ORDER BY COALESCE(fl.deleted_at, fl.created_at) ASC, fl.id ASC
          LIMIT ${limit}
       `.execute(tx);
@@ -3374,37 +3541,8 @@ export async function runScheduledTrashPurgeCycle(
         SELECT COUNT(*)::text AS cnt
           FROM files fl
          WHERE fl.tenant_id = ${user.tenantId}
-           AND (
-             (fl.deleted_at IS NOT NULL AND fl.deleted_at <= ${cutoff})
-             OR EXISTS (
-               SELECT 1
-                 FROM folder_closures fc
-                 JOIN folders anc
-                   ON anc.tenant_id = fc.tenant_id
-                  AND anc.id = fc.ancestor_id
-                WHERE fc.tenant_id = fl.tenant_id
-                  AND fc.descendant_id = fl.folder_id
-                  AND anc.deleted_at IS NOT NULL
-                  AND anc.deleted_at <= ${cutoff}
-             )
-           )
-           AND (
-             EXISTS (
-               SELECT 1
-                 FROM legal_holds lh
-                WHERE lh.tenant_id = fl.tenant_id
-                  AND lh.status = 'active'
-                  AND lh.target_type = 'file'
-                  AND lh.target_id = fl.id
-             )
-             OR EXISTS (
-               SELECT 1
-                 FROM file_version_retentions fvr
-                WHERE fvr.tenant_id = fl.tenant_id
-                  AND fvr.file_id = fl.id
-                  AND fvr.retain_until > ${now}
-             )
-           )
+           AND ${isExpiredPredicate}
+           AND ${isProtectedPredicate}
       `.execute(tx);
 
       const expiredFolders = await sql<{ id: string }>`
@@ -3442,6 +3580,7 @@ export async function runScheduledTrashPurgeCycle(
       jobKind: 'scheduled_trash_purge',
       fileIds: candidateIds,
       dryRun: false,
+      enforceTrashExpiry: true,
       maxItemsPerPass: limit,
     },
     { ...deps, now }
@@ -3458,6 +3597,7 @@ export async function runScheduledTrashPurgeCycle(
           jobKind: 'folder_purge',
           targetFolderId: folderId,
           dryRun: false,
+          enforceTrashExpiry: true,
         },
         { ...deps, now }
       );
