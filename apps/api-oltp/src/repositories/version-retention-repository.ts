@@ -3090,6 +3090,7 @@ export async function executeBulkOrFolderPurge(
     fileIds?: string[];
     dryRun?: boolean;
     enforceTrashExpiry?: boolean;
+    requireTenantAdmin?: boolean;
     maxItemsPerPass?: number;
     actorIp?: string;
     correlationId?: string;
@@ -3115,6 +3116,9 @@ export async function executeBulkOrFolderPurge(
       lockUser: true,
     });
     const isAdmin = isTenantAdmin(user);
+    if ((input.jobKind === 'scheduled_trash_purge' || input.requireTenantAdmin) && !isAdmin) {
+      throw new OltpDomainError('FORBIDDEN', 403, 'Tenant administrator role required');
+    }
 
     const normalizedInputFileIds = [
       ...new Set((input.fileIds ?? []).map((id) => id.trim()).filter(Boolean)),
@@ -3951,11 +3955,21 @@ export async function runScheduledTrashPurgeCycle(
           targetFolderId: folderId,
           dryRun: false,
           enforceTrashExpiry: true,
+          requireTenantAdmin: true,
         },
         { ...deps, now }
       );
-    } catch {
-      // Ignore concurrent restore or parent already cascaded.
+    } catch (err) {
+      if (
+        err instanceof OltpDomainError &&
+        (err.code === 'FOLDER_NOT_FOUND' ||
+          err.code === 'FOLDER_NOT_IN_TRASH' ||
+          err.code === 'FOLDER_NOT_EXPIRED')
+      ) {
+        // Ignore concurrent restore, parent already cascaded, or retention window update.
+        continue;
+      }
+      throw err;
     }
   }
 

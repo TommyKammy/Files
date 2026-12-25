@@ -8526,15 +8526,40 @@ export function registerWebBffRoutes(
       expectedVersion?: unknown;
       expectedCurrentVersionId?: unknown;
     };
-    const reason = typeof body?.reason === 'string' ? body.reason.slice(0, 500) : undefined;
-    const expectedVersion =
-      typeof body?.expectedVersion === 'number' && Number.isSafeInteger(body.expectedVersion)
-        ? body.expectedVersion
-        : undefined;
-    const expectedCurrentVersionId =
-      typeof body?.expectedCurrentVersionId === 'string' && body.expectedCurrentVersionId.trim()
-        ? body.expectedCurrentVersionId.trim()
-        : undefined;
+    let reason: string | undefined;
+    if (body.reason !== undefined) {
+      if (typeof body.reason !== 'string') {
+        return c.json({ error: 'reason must be a string', code: 'INVALID_REQUEST' }, 400);
+      }
+      reason = body.reason.slice(0, 500);
+    }
+    let expectedVersion: number | undefined;
+    if (body.expectedVersion !== undefined) {
+      const rawExpectedVersion = body.expectedVersion;
+      const parsedExpectedVersion =
+        typeof rawExpectedVersion === 'number'
+          ? rawExpectedVersion
+          : typeof rawExpectedVersion === 'string' && /^[1-9][0-9]*$/.test(rawExpectedVersion.trim())
+            ? Number.parseInt(rawExpectedVersion.trim(), 10)
+            : Number.NaN;
+      if (!Number.isSafeInteger(parsedExpectedVersion) || parsedExpectedVersion < 1) {
+        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      }
+      expectedVersion = parsedExpectedVersion;
+    }
+    let expectedCurrentVersionId: string | undefined;
+    if (body.expectedCurrentVersionId !== undefined) {
+      if (
+        typeof body.expectedCurrentVersionId !== 'string' ||
+        body.expectedCurrentVersionId.trim().length === 0
+      ) {
+        return c.json(
+          { error: 'expectedCurrentVersionId must be a non-empty string', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      expectedCurrentVersionId = body.expectedCurrentVersionId.trim();
+    }
     try {
       const res = await restoreFileVersion(
         db,

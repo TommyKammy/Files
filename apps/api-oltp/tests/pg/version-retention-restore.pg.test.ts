@@ -2869,4 +2869,402 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     expect(rcSnap3).toBeDefined();
     expect(rcSnap3!.retain_until.getTime()).toBe(rcSnap2.retain_until.getTime());
   });
+
+  it('PR #57 Codex round-11 regressions: strictly validates restore body fields and propagates unexpected errors from scheduled empty-folder purge', async () => {
+    const tenantI = `tenant-vr-i-${crypto.randomUUID().slice(0, 8)}`;
+    const adminI = `u-vr-admin-i-${crypto.randomUUID().slice(0, 8)}`;
+    const adminCallerI = {
+      id: adminI,
+      tenantId: tenantI,
+      email: 'admin@vri.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const uploadI = async (
+      folderId: string,
+      name: string,
+      content: Buffer,
+      expected?: { fileId: string; version: string }
+    ): Promise<{ fileId: string; version: string; versionId: string }> => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantI,
+          'X-Oltp-User-Id': adminI,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          ...(expected ? { expectedFileId: expected.fileId, expectedVersion: expected.version } : {}),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const putRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantI,
+          'X-Oltp-User-Id': adminI,
+          'x-chunk-sha256': sha256Hex(content),
+          'content-type': 'application/octet-stream',
+        },
+        body: new Uint8Array(content),
+      });
+      expect(putRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantI,
+          'X-Oltp-User-Id': adminI,
+        },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string };
+      const obj = await withTenantTransaction(dbHandle.db, tenantI, (tx) =>
+        tx
+          .selectFrom('file_objects')
+          .select(['version_id'])
+          .where('tenant_id', '=', tenantI)
+          .where('file_id', '=', json.fileId)
+          .where('file_version', '=', json.version)
+          .executeTakeFirstOrThrow()
+      );
+      return { fileId: json.fileId, version: json.version, versionId: obj.version_id };
+    };
+
+    const rawSessionToken = crypto.randomBytes(32).toString('base64url');
+    const sessionTokenHash = sha256Hex(Buffer.from(rawSessionToken, 'utf8'));
+    let folderIId = '';
+    let emptyExpiredFolderId = '';
+
+    await withTenantTransaction(dbHandle.db, tenantI, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantI, name: 'Tenant VR I', slug: `vr-i-${tenantI.slice(-6)}` })
+        .execute();
+      await tx
+        .insertInto('tenant_policies')
+        .values({ tenant_id: tenantI, trash_retention_days: 30 })
+        .execute();
+      await tx
+        .insertInto('users')
+        .values({
+          id: adminI,
+          tenant_id: tenantI,
+          email: 'admin@vri.test',
+          display_name: 'Admin I',
+          role: 'sys_admin',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      await tx
+        .insertInto('sessions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantI,
+          user_id: adminI,
+          token_hash: sessionTokenHash,
+          expires_at: new Date(Date.now() + 3600_000),
+          revoked_at: null,
+        })
+        .execute();
+      folderIId = (
+        await createFolder(tx, {
+          tenantId: tenantI,
+          actorId: adminI,
+          actorEmail: 'admin@vri.test',
+          parentId: null,
+          name: 'StrictRestoreI',
+          classification: 'unset',
+        })
+      ).folderId;
+      emptyExpiredFolderId = (
+        await createFolder(tx, {
+          tenantId: tenantI,
+          actorId: adminI,
+          actorEmail: 'admin@vri.test',
+          parentId: null,
+          name: 'EmptyExpiredI',
+          classification: 'unset',
+        })
+      ).folderId;
+    });
+
+    // 1. Strict restore precondition validation (Codex 5052254963)
+    const v1 = await uploadI(folderIId, 'strict.txt', Buffer.from('version-1'));
+    const v2 = await uploadI(folderIId, 'strict.txt', Buffer.from('version-2'), {
+      fileId: v1.fileId,
+      version: v1.version,
+    });
+
+    // Numeric string precondition must be enforced (not silently dropped)
+    const conflictRes = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantI,
+          'X-Oltp-User-Id': adminI,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: '1' }),
+      }
+    );
+    expect(conflictRes.status).toBe(409);
+    expect(((await conflictRes.json()) as { code: string }).code).toBe('VERSION_CONFLICT');
+
+    // Stale expectedCurrentVersionId with matching expectedVersion must independently return 409
+    const staleVersionIdRes = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantI,
+          'X-Oltp-User-Id': adminI,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          expectedVersion: '2',
+          expectedCurrentVersionId: v1.versionId,
+        }),
+      }
+    );
+    expect(staleVersionIdRes.status).toBe(409);
+    expect(((await staleVersionIdRes.json()) as { code: string }).code).toBe('VERSION_CONFLICT');
+
+    // Invalid types/values must return 400 INVALID_REQUEST
+    const invalidPayloads: Array<Record<string, unknown>> = [
+      { expectedVersion: 'abc' },
+      { expectedVersion: 0 },
+      { expectedVersion: -1 },
+      { expectedVersion: null },
+      { expectedVersion: '' },
+      { expectedCurrentVersionId: 123 },
+      { expectedCurrentVersionId: '   ' },
+      { reason: 123 },
+    ];
+    for (const payload of invalidPayloads) {
+      const badRes = await app.request(
+        `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+        {
+          method: 'POST',
+          headers: {
+            'X-Oltp-Tenant-Id': tenantI,
+            'X-Oltp-User-Id': adminI,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      expect(badRes.status, `payload ${JSON.stringify(payload)}`).toBe(400);
+      expect(((await badRes.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    }
+
+    // Web BFF endpoint parity check with real session cookie + CSRF Origin
+    const webAppOrigin = 'http://localhost';
+    const webApp = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore,
+      oidc: {
+        appOrigin: webAppOrigin,
+        stateCookieKey: crypto.randomBytes(32).toString('base64'),
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+    const sessionCookie = `files_session_local=${encodeURIComponent(rawSessionToken)}`;
+
+    const bffConflict = await webApp.request(
+      `${webAppOrigin}/api/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          Origin: webAppOrigin,
+          Cookie: sessionCookie,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: '1' }),
+      }
+    );
+    expect(bffConflict.status).toBe(409);
+    expect(((await bffConflict.json()) as { code: string }).code).toBe('VERSION_CONFLICT');
+
+    const bffStaleVersionId = await webApp.request(
+      `${webAppOrigin}/api/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          Origin: webAppOrigin,
+          Cookie: sessionCookie,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          expectedVersion: '2',
+          expectedCurrentVersionId: v1.versionId,
+        }),
+      }
+    );
+    expect(bffStaleVersionId.status).toBe(409);
+    expect(((await bffStaleVersionId.json()) as { code: string }).code).toBe('VERSION_CONFLICT');
+
+    for (const payload of invalidPayloads) {
+      const bffInvalid = await webApp.request(
+        `${webAppOrigin}/api/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+        {
+          method: 'POST',
+          headers: {
+            Origin: webAppOrigin,
+            Cookie: sessionCookie,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      expect(bffInvalid.status, `BFF payload ${JSON.stringify(payload)}`).toBe(400);
+      expect(((await bffInvalid.json()) as { code: string }).code).toBe('INVALID_REQUEST');
+    }
+
+    // Valid numeric string + versionId + reason succeeds
+    const validRes = await app.request(
+      `/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`,
+      {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantI,
+          'X-Oltp-User-Id': adminI,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          expectedVersion: '2',
+          expectedCurrentVersionId: v2.versionId,
+          reason: 'valid numeric string precondition',
+        }),
+      }
+    );
+    expect(validRes.status).toBe(200);
+
+    // 2. Scheduled trash purge empty-folder loop propagates AuditCapacityExceededError (Codex 5052254966)
+    const sixtyDaysAgo = new Date(Date.now() - 60 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantI, (tx) =>
+      tx
+        .updateTable('folders')
+        .set({ deleted_at: sixtyDaysAgo })
+        .where('tenant_id', '=', tenantI)
+        .where('id', '=', emptyExpiredFolderId)
+        .execute()
+    );
+
+    await expect(
+      runScheduledTrashPurgeCycle(dbHandle.db, adminCallerI, {
+        syncObjectStore,
+        auditCapacityPolicy: {
+          maxPendingCount: 0,
+          enforceWriteHalt: true,
+        },
+      })
+    ).rejects.toMatchObject({ name: 'AuditCapacityExceededError' });
+
+    const [scheduledJobRow, folderStillExists] = await withTenantTransaction(
+      dbHandle.db,
+      tenantI,
+      (tx) =>
+        Promise.all([
+          tx
+            .selectFrom('purge_jobs')
+            .select(['job_kind', 'status'])
+            .where('tenant_id', '=', tenantI)
+            .where('job_kind', '=', 'scheduled_trash_purge')
+            .orderBy('created_at', 'desc')
+            .executeTakeFirst(),
+          tx
+            .selectFrom('folders')
+            .select(['id', 'deleted_at'])
+            .where('tenant_id', '=', tenantI)
+            .where('id', '=', emptyExpiredFolderId)
+            .executeTakeFirst(),
+        ])
+    );
+    // Confirms fileJob completed and the error originated inside the empty-folder purge loop
+    expect(scheduledJobRow).toEqual({ job_kind: 'scheduled_trash_purge', status: 'completed' });
+    expect(folderStillExists?.id).toBe(emptyExpiredFolderId);
+
+    // 3. P2 regression: scheduled purge rejects demoted/non-admin with FORBIDDEN (never masked as FOLDER_NOT_FOUND),
+    //    while manual folder_purge preserves C-1 visibility masking (FOLDER_NOT_FOUND).
+    const demotedUserI = `u-vr-demoted-i-${crypto.randomUUID().slice(0, 8)}`;
+    await withTenantTransaction(dbHandle.db, tenantI, (tx) =>
+      tx
+        .insertInto('users')
+        .values({
+          id: demotedUserI,
+          tenant_id: tenantI,
+          email: 'demoted@vri.test',
+          display_name: 'Demoted User I',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute()
+    );
+    const demotedCallerI = {
+      id: demotedUserI,
+      tenantId: tenantI,
+      email: 'demoted@vri.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    await expect(
+      executeBulkOrFolderPurge(
+        dbHandle.db,
+        demotedCallerI,
+        {
+          operationId: `sched-fld-demoted-${crypto.randomUUID().slice(0, 8)}`,
+          jobKind: 'folder_purge',
+          targetFolderId: emptyExpiredFolderId,
+          dryRun: false,
+          enforceTrashExpiry: true,
+          requireTenantAdmin: true,
+        },
+        { syncObjectStore }
+      )
+    ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 });
+
+    await expect(
+      executeBulkOrFolderPurge(
+        dbHandle.db,
+        demotedCallerI,
+        {
+          operationId: `sched-file-demoted-${crypto.randomUUID().slice(0, 8)}`,
+          jobKind: 'scheduled_trash_purge',
+          fileIds: [],
+          dryRun: false,
+          enforceTrashExpiry: true,
+        },
+        { syncObjectStore }
+      )
+    ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 });
+
+    await expect(
+      executeBulkOrFolderPurge(
+        dbHandle.db,
+        demotedCallerI,
+        {
+          operationId: `manual-fld-masked-${crypto.randomUUID().slice(0, 8)}`,
+          jobKind: 'folder_purge',
+          targetFolderId: emptyExpiredFolderId,
+          dryRun: false,
+        },
+        { syncObjectStore }
+      )
+    ).rejects.toMatchObject({ code: 'FOLDER_NOT_FOUND', status: 404 });
+  });
 });
