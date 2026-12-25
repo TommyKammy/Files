@@ -1519,4 +1519,269 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     );
     expect(stillExists).toBeDefined();
   });
+
+  it('PR #57 Codex round-2 regressions: version_restored delta metadata, file.restore action, empty-folder purge filtering, and classification retention preservation on trash restore', async () => {
+    const tenantD = crypto.randomUUID();
+    const adminD = crypto.randomUUID();
+    const adminCallerD = {
+      id: adminD,
+      tenantId: tenantD,
+      email: 'admin@vrd.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const uploadD = async (
+      folderId: string,
+      name: string,
+      content: Buffer,
+      expected?: { fileId: string; version: string }
+    ) => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantD,
+          'X-Oltp-User-Id': adminD,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          ...(expected ? { expectedFileId: expected.fileId, expectedVersion: expected.version } : {}),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const chunkRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantD,
+          'X-Oltp-User-Id': adminD,
+          'content-type': 'application/octet-stream',
+          'x-chunk-sha256': sha256Hex(content),
+        },
+        body: new Uint8Array(content),
+      });
+      expect(chunkRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantD, 'X-Oltp-User-Id': adminD },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string };
+      const obj = await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+        tx
+          .selectFrom('file_objects')
+          .select(['version_id'])
+          .where('tenant_id', '=', tenantD)
+          .where('file_id', '=', json.fileId)
+          .where('file_version', '=', json.version)
+          .executeTakeFirstOrThrow()
+      );
+      return { fileId: json.fileId, version: json.version, versionId: obj.version_id };
+    };
+
+    await withTenantTransaction(dbHandle.db, tenantD, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantD, name: 'Tenant VR D', slug: `vr-d-${tenantD.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantD, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values({ id: adminD, tenant_id: tenantD, email: 'admin@vrd.test', display_name: 'Admin D', role: 'sys_admin' })
+        .execute();
+    });
+
+    const { rootDId, heldEmptyId, eligibleEmptyId, classFolderId } = await withTenantTransaction(
+      dbHandle.db,
+      tenantD,
+      async (tx) => {
+        const mk = async (name: string, parentId: string | null, classification: 'unset' | 'public' = 'unset') =>
+          (
+            await createFolder(tx, {
+              tenantId: tenantD,
+              actorId: adminD,
+              actorEmail: 'admin@vrd.test',
+              parentId,
+              name,
+              classification,
+            })
+          ).folderId;
+        const rId = await mk('RootD', null);
+        return {
+          rootDId: rId,
+          heldEmptyId: await mk('HeldEmptyD', rId),
+          eligibleEmptyId: await mk('EligibleEmptyD', rId),
+          classFolderId: await mk('ClassEscalateD', rId, 'unset'),
+        };
+      }
+    );
+
+    // 1. Codex 5051774292: file.version_restored sync_changes includes sizeBytes, mimeType, currentVersionNum, metaVersion, folderId, updatedAt
+    const v1 = await uploadD(rootDId, 'delta.txt', Buffer.from('short'));
+    await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+      tx
+        .updateTable('file_objects')
+        .set({ mime_type: 'text/plain' })
+        .where('tenant_id', '=', tenantD)
+        .where('file_id', '=', v1.fileId)
+        .where('version_id', '=', v1.versionId)
+        .execute()
+    );
+    const v2 = await uploadD(rootDId, 'delta.txt', Buffer.from('much-longer-content'), {
+      fileId: v1.fileId,
+      version: v1.version,
+    });
+    expect(Number(v2.version)).toBe(2);
+    const restoreRes = await app.request(`/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`, {
+      method: 'POST',
+      headers: { 'X-Oltp-Tenant-Id': tenantD, 'X-Oltp-User-Id': adminD },
+    });
+    expect(restoreRes.status).toBe(200);
+    const restoredDelta = await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select(['payload_json', 'folder_id'])
+        .where('tenant_id', '=', tenantD)
+        .where('entity_id', '=', v1.fileId)
+        .where('action', '=', 'file.version_restored')
+        .orderBy('seq', 'desc')
+        .executeTakeFirstOrThrow()
+    );
+    const deltaPayload = restoredDelta.payload_json as Record<string, unknown>;
+    expect(deltaPayload.folderId).toBe(rootDId);
+    expect(deltaPayload.sizeBytes).toBe(5);
+    expect(deltaPayload.mimeType).toBe('text/plain');
+    expect(deltaPayload.currentVersionNum).toBe(3);
+    expect(deltaPayload.metaVersion).toBe(3);
+    expect(typeof deltaPayload.updatedAt).toBe('string');
+
+    // 2. Codex 5051774303: Trash restore emits `file.restore` recognized by apps/web delta.ts
+    const trashFile = await uploadD(rootDId, 'restore-delta.txt', Buffer.from('hi'));
+    await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ deleted_at: new Date() })
+        .where('tenant_id', '=', tenantD)
+        .where('id', '=', trashFile.fileId)
+        .execute()
+    );
+    const trashRestoreRes = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantD,
+        'X-Oltp-User-Id': adminD,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: trashFile.fileId }),
+    });
+    expect(trashRestoreRes.status).toBe(200);
+    const restoreDelta = await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+      tx
+        .selectFrom('sync_changes')
+        .select('action')
+        .where('tenant_id', '=', tenantD)
+        .where('entity_id', '=', trashFile.fileId)
+        .where('action', '=', 'file.restore')
+        .executeTakeFirst()
+    );
+    expect(restoreDelta).toBeDefined();
+
+    // 3. Codex 5051774311: Protected empty expired folder does NOT starve eligible empty expired folder
+    await withTenantTransaction(dbHandle.db, tenantD, async (tx) => {
+      await tx
+        .insertInto('legal_holds')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantD,
+          name: 'EmptyFolderHold',
+          target_type: 'folder',
+          target_id: heldEmptyId,
+          status: 'active',
+          created_by: adminD,
+        })
+        .execute();
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date(Date.now() - 60 * 86_400_000) })
+        .where('tenant_id', '=', tenantD)
+        .where('id', '=', heldEmptyId)
+        .execute();
+      await tx
+        .updateTable('folders')
+        .set({ deleted_at: new Date(Date.now() - 35 * 86_400_000) })
+        .where('tenant_id', '=', tenantD)
+        .where('id', '=', eligibleEmptyId)
+        .execute();
+    });
+    await runScheduledTrashPurgeCycle(dbHandle.db, adminCallerD, { maxItems: 1 });
+    const foldersLeft = await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+      tx
+        .selectFrom('folders')
+        .select('id')
+        .where('tenant_id', '=', tenantD)
+        .where('id', 'in', [heldEmptyId, eligibleEmptyId])
+        .execute()
+    );
+    expect(foldersLeft.map((f) => f.id)).toEqual([heldEmptyId]);
+
+    // 4. Codex 5051774321: Trash restore rejects classification upgrade that would detach active dynamic retention
+    const pubFile = await uploadD(classFolderId, 'public-retained.txt', Buffer.from('pub'));
+    await withTenantTransaction(dbHandle.db, tenantD, async (tx) => {
+      await tx
+        .updateTable('files')
+        .set({ classification: 'public', deleted_at: new Date() })
+        .where('tenant_id', '=', tenantD)
+        .where('id', '=', pubFile.fileId)
+        .execute();
+      await tx
+        .insertInto('retention_policies')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantD,
+          name: 'PublicRetain90d',
+          target_type: 'classification',
+          target_value: 'public',
+          retention_days: 90,
+          enabled: true,
+          created_by: adminD,
+        })
+        .execute();
+      // Folder classification escalated to confidential while the public file was in trash (no snapshot).
+      await tx
+        .updateTable('folders')
+        .set({ classification: 'confidential' })
+        .where('tenant_id', '=', tenantD)
+        .where('id', '=', classFolderId)
+        .execute();
+    });
+    const blockedRestoreRes = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantD,
+        'X-Oltp-User-Id': adminD,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: pubFile.fileId }),
+    });
+    expect(blockedRestoreRes.status).toBe(423);
+    const blockedBody = (await blockedRestoreRes.json()) as { code: string };
+    expect(blockedBody.code).toBe('RETENTION_POLICY_ACTIVE');
+    const pubStillTrashed = await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
+      tx
+        .selectFrom('files')
+        .select(['classification', 'deleted_at'])
+        .where('tenant_id', '=', tenantD)
+        .where('id', '=', pubFile.fileId)
+        .executeTakeFirstOrThrow()
+    );
+    expect(pubStillTrashed.classification).toBe('public');
+    expect(pubStillTrashed.deleted_at).not.toBeNull();
+  });
 });

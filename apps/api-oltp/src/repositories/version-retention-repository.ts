@@ -50,6 +50,7 @@ import {
   OltpDomainError,
 } from './folder-repository.js';
 import {
+  checkDetachedClassificationRetentionInTx,
   checkPurgeProtectionInTx,
   checkVersionPurgeProtectionInTx,
   formatPurgeProtectionMessage,
@@ -1567,6 +1568,7 @@ export async function restoreFileVersion(
         'id',
         'folder_id',
         'classification',
+        'mime_type',
         'version',
         'current_version_id',
         'deleted_at',
@@ -1744,6 +1746,12 @@ export async function restoreFileVersion(
         folder_id: fileNow.folder_id,
         action: 'file.version_restored',
         payload_json: {
+          folderId: fileNow.folder_id,
+          sizeBytes: Number(sourceNow.size_bytes),
+          mimeType: sourceNow.mime_type ?? fileNow.mime_type ?? null,
+          currentVersionNum: restoredVersionNum,
+          metaVersion: restoredVersionNum,
+          updatedAt: now.toISOString(),
           sourceVersionId: sourceNow.version_id,
           previousCurrentVersionId,
           restoredVersionId,
@@ -2113,6 +2121,7 @@ export async function restoreFromTrash(
           'upload_state',
           'version',
           'current_version_id',
+          'created_at',
         ])
         .where('tenant_id', '=', user.tenantId)
         .where('id', '=', input.targetId)
@@ -2183,6 +2192,38 @@ export async function restoreFromTrash(
         fileRow.folder_id
       );
       const nextClassification = pickStricterClassification(fileRow.classification, parentFloor);
+      if (nextClassification !== fileRow.classification) {
+        // Guard against detaching an active classification-scoped dynamic retention policy when
+        // restoring into a folder whose classification floor escalated while the file was trashed.
+        const maxObjRes = await sql<{ max_created_at: Date | null }>`
+          SELECT MAX(created_at) AS max_created_at
+            FROM file_objects
+           WHERE tenant_id = ${user.tenantId}
+             AND file_id = ${fileRow.id}
+        `.execute(tx);
+        const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
+        const effectiveAnchor =
+          maxObjCreatedAt && maxObjCreatedAt.getTime() > fileRow.created_at.getTime()
+            ? maxObjCreatedAt
+            : fileRow.created_at;
+        const detachedRetention = await checkDetachedClassificationRetentionInTx(
+          tx,
+          user.tenantId,
+          {
+            fromClassification: fileRow.classification,
+            toClassification: nextClassification,
+            createdAt: effectiveAnchor,
+            now,
+          }
+        );
+        if (detachedRetention.blocked) {
+          throw new OltpDomainError(
+            'RETENTION_POLICY_ACTIVE',
+            423,
+            formatPurgeProtectionMessage(detachedRetention)
+          );
+        }
+      }
       const dotIdx = restoredName.lastIndexOf('.');
       const nextExtension = dotIdx > 0 && dotIdx < restoredName.length - 1
         ? restoredName.slice(dotIdx + 1).toLowerCase()
@@ -2277,7 +2318,7 @@ export async function restoreFromTrash(
           entity_type: 'file',
           entity_id: fileRow.id,
           folder_id: fileRow.folder_id,
-          action: 'file.restored',
+          action: 'file.restore',
           payload_json: { restoredName, expandsSharingScope },
         })
         .execute();
@@ -2342,7 +2383,7 @@ export async function restoreFromTrash(
 
     const folderRow = await tx
       .selectFrom('folders')
-      .select(['id', 'name', 'parent_id', 'deleted_at', 'classification'])
+      .select(['id', 'name', 'parent_id', 'deleted_at', 'classification', 'created_at'])
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', input.targetId)
       .forUpdate()
@@ -2403,6 +2444,25 @@ export async function restoreFromTrash(
       folderRow.parent_id
     );
     const nextClassification = pickStricterClassification(folderRow.classification, parentFloor);
+    if (nextClassification !== folderRow.classification) {
+      const detachedFolderRetention = await checkDetachedClassificationRetentionInTx(
+        tx,
+        user.tenantId,
+        {
+          fromClassification: folderRow.classification,
+          toClassification: nextClassification,
+          createdAt: folderRow.created_at,
+          now,
+        }
+      );
+      if (detachedFolderRetention.blocked) {
+        throw new OltpDomainError(
+          'RETENTION_POLICY_ACTIVE',
+          423,
+          formatPurgeProtectionMessage(detachedFolderRetention)
+        );
+      }
+    }
     const expandsSharingScope = await computeExpandsSharingScopeInTx(
       tx,
       user.tenantId,
@@ -2448,7 +2508,7 @@ export async function restoreFromTrash(
         entity_type: 'folder',
         entity_id: folderRow.id,
         folder_id: folderRow.parent_id,
-        action: 'folder.restored',
+        action: 'folder.restore',
         payload_json: { restoredName, expandsSharingScope },
       })
       .execute();
@@ -3545,6 +3605,75 @@ export async function runScheduledTrashPurgeCycle(
            AND ${isProtectedPredicate}
       `.execute(tx);
 
+      // Exclude empty folders protected by holds (direct/ancestor/descendant folder holds,
+      // folder/descendant-folder creator user holds) or active dynamic retention policies
+      // covering the folder or any descendant empty folder before applying `LIMIT` so protected
+      // empty folders cannot starve eligible empty folders behind them.
+      const isFolderProtectedPredicate = sql`
+        (
+          EXISTS (
+            SELECT 1
+              FROM legal_holds lh
+             WHERE lh.tenant_id = f.tenant_id
+               AND lh.status = 'active'
+               AND lh.target_type = 'folder'
+               AND (
+                 lh.target_id IN (
+                   SELECT fc_anc.ancestor_id
+                     FROM folder_closures fc_anc
+                    WHERE fc_anc.tenant_id = f.tenant_id
+                      AND fc_anc.descendant_id = f.id
+                 )
+                 OR lh.target_id IN (
+                   SELECT fc_desc.descendant_id
+                     FROM folder_closures fc_desc
+                    WHERE fc_desc.tenant_id = f.tenant_id
+                      AND fc_desc.ancestor_id = f.id
+                 )
+               )
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM folder_closures fc_u
+              JOIN folders fsub
+                ON fsub.tenant_id = fc_u.tenant_id
+               AND fsub.id = fc_u.descendant_id
+              JOIN legal_holds lh
+                ON lh.tenant_id = fsub.tenant_id
+               AND lh.status = 'active'
+               AND lh.target_type = 'user'
+               AND lh.target_id = fsub.created_by
+             WHERE fc_u.tenant_id = f.tenant_id
+               AND fc_u.ancestor_id = f.id
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM folder_closures fc_sub
+              JOIN folders fsub
+                ON fsub.tenant_id = fc_sub.tenant_id
+               AND fsub.id = fc_sub.descendant_id
+              JOIN retention_policies rp
+                ON rp.tenant_id = fsub.tenant_id
+               AND rp.enabled = true
+               AND (
+                 (rp.target_type = 'classification' AND rp.target_value = fsub.classification)
+                 OR (
+                   rp.target_type = 'folder'
+                   AND rp.target_value IN (
+                     SELECT fc_rp.ancestor_id
+                       FROM folder_closures fc_rp
+                      WHERE fc_rp.tenant_id = fsub.tenant_id
+                        AND fc_rp.descendant_id = fsub.id
+                   )
+                 )
+               )
+               AND (fsub.created_at + (rp.retention_days * interval '24 hours')) > ${now}
+             WHERE fc_sub.tenant_id = f.tenant_id
+               AND fc_sub.ancestor_id = f.id
+          )
+        )
+      `;
+
       const expiredFolders = await sql<{ id: string }>`
         SELECT f.id
           FROM folders f
@@ -3560,6 +3689,7 @@ export async function runScheduledTrashPurgeCycle(
               WHERE fc.tenant_id = f.tenant_id
                 AND fc.ancestor_id = f.id
            )
+           AND NOT ${isFolderProtectedPredicate}
          ORDER BY f.depth DESC, f.deleted_at ASC
          LIMIT ${limit}
       `.execute(tx);
