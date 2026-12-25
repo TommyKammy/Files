@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
 import { sql } from 'kysely';
+import {
+  createCancellableOltpTestDb,
+  createCancellablePgBossDb,
+  registerBossCleanup,
+  sleep,
+} from '../helpers/outbox-test-cleanup.js';
 import { Pool } from 'pg';
 import { PgBoss } from 'pg-boss';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -52,9 +58,6 @@ function getPgErrorCode(err: unknown): string | undefined {
     : undefined;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 describe.skipIf(!ADMIN_URL)(
   'Phase 2 Issue 2.1: Enterprise OLTP PostgreSQL + Kysely + RLS + Outbox + Closure Authz',
@@ -774,7 +777,7 @@ describe.skipIf(!ADMIN_URL)(
       }
     });
 
-    it('AC-24: verifies pg-boss stop/restart durability, lease expiry recovery, stale worker fencing, DLQ redrive, and sink independence', async () => {
+    it('AC-24: verifies pg-boss stop/restart durability, lease expiry recovery, stale worker fencing, DLQ redrive, and sink independence', async (ctx) => {
       const tenantId = `tenant-worker-${crypto.randomUUID().slice(0, 8)}`;
 
       await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
@@ -782,41 +785,52 @@ describe.skipIf(!ADMIN_URL)(
       });
 
       // 1. Worker stop -> transactional enqueue -> restart -> delivery via real pg-boss.
+      const bossProducerDb = createCancellablePgBossDb(appUrl);
+      const appProducerDb = createCancellableOltpTestDb(appUrl);
       const bossProducer = new PgBoss({
-        connectionString: appUrl,
+        db: bossProducerDb,
         migrate: false,
         createSchema: false,
         supervise: false,
       });
-      await bossProducer.start();
+      const cleanupProducer = registerBossCleanup(ctx, bossProducer, {
+        bossDb: bossProducerDb,
+        appDb: appProducerDb,
+      });
       const firstOpId = crypto.randomUUID();
       let firstEventId = '';
-      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
-        const res = await enqueueOutboxEvent(
-          tx,
-          {
-            tenantId,
-            operationId: firstOpId,
-            eventType: 'folder.created',
-            sink: 'retraced',
-            payload: { test: 'restart-durability' },
-          },
-          bossProducer
-        );
-        firstEventId = res.outboxEventId;
-      });
-      await bossProducer.stop({ graceful: true, timeout: 5_000 });
+      try {
+        await bossProducer.start();
+        ctx.signal.throwIfAborted();
+        await withTenantTransaction(appProducerDb.db, tenantId, async (tx) => {
+          const res = await enqueueOutboxEvent(
+            tx,
+            {
+              tenantId,
+              operationId: firstOpId,
+              eventType: 'folder.created',
+              sink: 'retraced',
+              payload: { test: 'restart-durability' },
+            },
+            bossProducer
+          );
+          firstEventId = res.outboxEventId;
+        });
+      } finally {
+        await cleanupProducer();
+      }
 
       const deliveredIds: string[] = [];
+      const bossConsumerDb = createCancellablePgBossDb(appUrl);
+      const appConsumerDb = createCancellableOltpTestDb(appUrl);
       const bossConsumer = new PgBoss({
-        connectionString: appUrl,
+        db: bossConsumerDb,
         migrate: false,
         createSchema: false,
         supervise: false,
       });
-      await bossConsumer.start();
       const worker = new OutboxWorker({
-        db: appDbHandle.db,
+        db: appConsumerDb.db,
         boss: bossConsumer,
         pollingIntervalSeconds: 0.5,
         sinks: {
@@ -825,25 +839,49 @@ describe.skipIf(!ADMIN_URL)(
           },
         },
       });
-      await worker.start();
-
-      // Wait up to 8s for pg-boss worker to pick up the persisted job after restart.
-      for (let i = 0; i < 40 && !deliveredIds.includes(firstEventId); i += 1) {
-        await sleep(200);
-      }
-      expect(deliveredIds).toContain(firstEventId);
-
-      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
-        const row = await tx
-          .selectFrom('outbox_events')
-          .selectAll()
-          .where('id', '=', firstEventId)
-          .executeTakeFirst();
-        expect(row?.status).toBe('delivered');
+      const cleanupConsumer = registerBossCleanup(ctx, bossConsumer, {
+        worker,
+        bossDb: bossConsumerDb,
+        appDb: appConsumerDb,
       });
+      try {
+        await bossConsumer.start();
+        ctx.signal.throwIfAborted();
+        await worker.start();
 
-      await worker.stop();
-      await bossConsumer.stop({ graceful: true, timeout: 5_000 });
+        // Wait up to 8s for both sink invocation and DB commit (`status = 'delivered'`).
+        let finalStatus: string | undefined;
+        for (let i = 0; i <= 40; i += 1) {
+          if (ctx.signal.aborted) {
+            break;
+          }
+          if (i > 0) {
+            await sleep(200, ctx.signal);
+            if (ctx.signal.aborted) {
+              break;
+            }
+          }
+          if (!deliveredIds.includes(firstEventId)) {
+            continue;
+          }
+          const row = await withTenantTransaction(appConsumerDb.db, tenantId, async (tx) => {
+            await sql`SET LOCAL statement_timeout = '3000'`.execute(tx);
+            return tx
+              .selectFrom('outbox_events')
+              .select('status')
+              .where('id', '=', firstEventId)
+              .executeTakeFirst();
+          });
+          finalStatus = row?.status;
+          if (finalStatus === 'delivered') {
+            break;
+          }
+        }
+        expect(deliveredIds).toContain(firstEventId);
+        expect(finalStatus).toBe('delivered');
+      } finally {
+        await cleanupConsumer();
+      }
 
       // 2. Lease expiry + stale worker fencing (`lease_token`).
       const leaseOpId = crypto.randomUUID();
@@ -1241,7 +1279,7 @@ describe.skipIf(!ADMIN_URL)(
       }
     });
 
-    it('PR #12 Codex round-2 regressions: runs supervision under files_app, honors 5-attempt outbox budget, revalidates move authz under lock, and paginates Unicode DB keys cleanly', async () => {
+    it('PR #12 Codex round-2 regressions: runs supervision under files_app, honors 5-attempt outbox budget, revalidates move authz under lock, and paginates Unicode DB keys cleanly', async (ctx) => {
       const tenantId = `tenant-codex2-${crypto.randomUUID().slice(0, 8)}`;
       const adminId = 'u-c2-admin';
       const memberId = 'u-c2-member';
@@ -1260,33 +1298,46 @@ describe.skipIf(!ADMIN_URL)(
       // 1. Findings 4955032629 & 4955032636 & 4955032620:
       //    Start PgBoss with supervise=true as non-superuser files_app, confirm runOltpMigrations
       //    provisioned OLTP_OUTBOX_QUEUE, and drive a 5-attempt failing sink to dead_letter.
+      const supervisedBossDb = createCancellablePgBossDb(appUrl);
+      const supervisedAppDb = createCancellableOltpTestDb(appUrl);
       const supervisedBoss = new PgBoss({
-        connectionString: appUrl,
+        db: supervisedBossDb,
         migrate: false,
         createSchema: false,
         supervise: true,
       });
-      await supervisedBoss.start();
-      let handledAttempts = 0;
+      const handledAttemptsByEventId = new Map<string, number>();
+      const flakyFiveTenantEventIds: string[] = [];
       const supervisedWorker = new OutboxWorker({
-        db: appDbHandle.db,
+        db: supervisedAppDb.db,
         boss: supervisedBoss,
         retryBackoffMs: 0,
         pollingIntervalSeconds: 0.5,
         sinks: {
-          flaky_five: async () => {
-            handledAttempts += 1;
-            throw new Error(`boom attempt ${handledAttempts}`);
+          flaky_five: async (ev) => {
+            if (ev.tenant_id === tenantId) {
+              flakyFiveTenantEventIds.push(ev.id);
+            }
+            const attempt = (handledAttemptsByEventId.get(ev.id) ?? 0) + 1;
+            handledAttemptsByEventId.set(ev.id, attempt);
+            throw new Error(`boom attempt ${attempt}`);
           },
         },
       });
+      const cleanupSupervised = registerBossCleanup(ctx, supervisedBoss, {
+        worker: supervisedWorker,
+        bossDb: supervisedBossDb,
+        appDb: supervisedAppDb,
+      });
+      let fiveAttemptEventId = '';
       try {
+        await supervisedBoss.start();
+        ctx.signal.throwIfAborted();
         const queueMeta = await supervisedBoss.getQueue(OLTP_OUTBOX_QUEUE);
         expect(queueMeta?.name).toBe(OLTP_OUTBOX_QUEUE);
         await supervisedWorker.start();
 
-        let fiveAttemptEventId = '';
-        await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await withTenantTransaction(supervisedAppDb.db, tenantId, async (tx) => {
           const enq = await enqueueOutboxEvent(
             tx,
             {
@@ -1305,14 +1356,21 @@ describe.skipIf(!ADMIN_URL)(
         let finalStatus: string | undefined;
         let finalAttempts = 0;
         for (let i = 0; i < 60; i += 1) {
-          await sleep(150);
-          const row = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
-            tx
+          if (ctx.signal.aborted) {
+            break;
+          }
+          await sleep(150, ctx.signal);
+          if (ctx.signal.aborted) {
+            break;
+          }
+          const row = await withTenantTransaction(supervisedAppDb.db, tenantId, async (tx) => {
+            await sql`SET LOCAL statement_timeout = '3000'`.execute(tx);
+            return tx
               .selectFrom('outbox_events')
               .select(['status', 'attempts'])
               .where('id', '=', fiveAttemptEventId)
-              .executeTakeFirst()
-          );
+              .executeTakeFirst();
+          });
           if (row?.status === 'dead_letter') {
             finalStatus = row.status;
             finalAttempts = row.attempts;
@@ -1321,11 +1379,11 @@ describe.skipIf(!ADMIN_URL)(
         }
         expect(finalStatus).toBe('dead_letter');
         expect(finalAttempts).toBe(5);
-        expect(handledAttempts).toBe(5);
       } finally {
-        await supervisedWorker.stop();
-        await supervisedBoss.stop({ graceful: true, timeout: 5_000 });
+        await cleanupSupervised();
       }
+      expect(handledAttemptsByEventId.get(fiveAttemptEventId)).toBe(5);
+      expect(flakyFiveTenantEventIds).toEqual(Array(5).fill(fiveAttemptEventId));
 
       // 2. Finding 4955032610: Concurrent move losing inherited editor grant fails 403 after hierarchy lock wakeup.
       const setupFolders = await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
