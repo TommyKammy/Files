@@ -2264,4 +2264,181 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     expect(trashRestRes.status).toBe(200);
     expect(((await trashRestRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
   });
+
+  it('PR #57 Codex round-6 regressions: locks live principal across SCIM suspension race and reports root-level trash parentDeleted=false', async () => {
+    const tenantG = crypto.randomUUID();
+    const adminG = crypto.randomUUID();
+    const editorG = crypto.randomUUID();
+    const editorCallerG = {
+      id: editorG,
+      tenantId: tenantG,
+      email: 'editor@vrg.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const uploadG = async (
+      folderId: string,
+      name: string,
+      content: Buffer,
+      expected?: { fileId: string; version: string },
+      userId: string = editorG
+    ) => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantG,
+          'X-Oltp-User-Id': userId,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          ...(expected ? { expectedFileId: expected.fileId, expectedVersion: expected.version } : {}),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const chunkRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantG,
+          'X-Oltp-User-Id': userId,
+          'content-type': 'application/octet-stream',
+          'x-chunk-sha256': sha256Hex(content),
+        },
+        body: new Uint8Array(content),
+      });
+      expect(chunkRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantG, 'X-Oltp-User-Id': userId },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string };
+      return json;
+    };
+
+    await withTenantTransaction(dbHandle.db, tenantG, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantG, name: 'Tenant VR G', slug: `vr-g-${tenantG.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantG, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values([
+          { id: adminG, tenant_id: tenantG, email: 'admin@vrg.test', display_name: 'Admin G', role: 'sys_admin' },
+          { id: editorG, tenant_id: tenantG, email: 'editor@vrg.test', display_name: 'Editor G', role: 'member' },
+        ])
+        .execute();
+    });
+
+    const rootGId = await withTenantTransaction(dbHandle.db, tenantG, async (tx) => {
+      const rId = (
+        await createFolder(tx, {
+          tenantId: tenantG,
+          actorId: adminG,
+          actorEmail: 'admin@vrg.test',
+          parentId: null,
+          name: 'RootG',
+          classification: 'unset',
+        })
+      ).folderId;
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantG,
+          target_type: 'folder',
+          target_id: rId,
+          grantee_type: 'user',
+          grantee_id: editorG,
+          role: 'owner',
+          granted_by: adminG,
+        })
+        .execute();
+      return rId;
+    });
+
+    // 1. Codex 5051987410: Concurrent SCIM suspension (FOR NO KEY UPDATE on users) serializes with pruneOldFileVersions (FOR SHARE)
+    const v1 = await uploadG(rootGId, 'race-prune.txt', Buffer.from('one'));
+    await uploadG(rootGId, 'race-prune.txt', Buffer.from('two'), { fileId: v1.fileId, version: v1.version });
+
+    let releaseSuspension!: () => void;
+    let suspensionLocked!: () => void;
+    const lockedPromise = new Promise<void>((resolve) => {
+      suspensionLocked = resolve;
+    });
+    const releasePromise = new Promise<void>((resolve) => {
+      releaseSuspension = resolve;
+    });
+
+    const suspendTxPromise = withTenantTransaction(dbHandle.db, tenantG, async (tx) => {
+      await tx
+        .selectFrom('users')
+        .select(['id', 'status'])
+        .where('tenant_id', '=', tenantG)
+        .where('id', '=', editorG)
+        .forNoKeyUpdate()
+        .executeTakeFirstOrThrow();
+      suspensionLocked();
+      await releasePromise;
+      await tx
+        .updateTable('users')
+        .set({ status: 'suspended' })
+        .where('tenant_id', '=', tenantG)
+        .where('id', '=', editorG)
+        .execute();
+    });
+
+    await lockedPromise;
+    const prunePromise = pruneOldFileVersions(dbHandle.db, editorCallerG, {
+      fileId: v1.fileId,
+      keepLatest: 1,
+      dryRun: false,
+    });
+    releaseSuspension();
+    await suspendTxPromise;
+    await expect(prunePromise).rejects.toMatchObject({ code: 'UNAUTHORIZED', status: 401 });
+
+    const remainingObjs = await withTenantTransaction(dbHandle.db, tenantG, (tx) =>
+      tx
+        .selectFrom('file_objects')
+        .select('version_id')
+        .where('tenant_id', '=', tenantG)
+        .where('file_id', '=', v1.fileId)
+        .execute()
+    );
+    expect(remainingObjs).toHaveLength(2);
+
+    // 2. Codex 5051987412: Root-level trashed file (folder_id = NULL) reports parentDeleted: false in restore-preview
+    const rootFile = await uploadG(rootGId, 'root-level.txt', Buffer.from('root'), undefined, adminG);
+    await withTenantTransaction(dbHandle.db, tenantG, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ folder_id: null, deleted_at: new Date() })
+        .where('tenant_id', '=', tenantG)
+        .where('id', '=', rootFile.fileId)
+        .execute()
+    );
+    const rootPrevRes = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantG,
+        'X-Oltp-User-Id': adminG,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: rootFile.fileId }),
+    });
+    expect(rootPrevRes.status).toBe(200);
+    const rootPrevJson = (await rootPrevRes.json()) as { parentDeleted: boolean; destinationFolderId: string | null };
+    expect(rootPrevJson.destinationFolderId).toBeNull();
+    expect(rootPrevJson.parentDeleted).toBe(false);
+  });
 });

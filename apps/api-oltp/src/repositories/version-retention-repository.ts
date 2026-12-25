@@ -196,27 +196,34 @@ async function hasTrashedFolderPurgeGrantInTx(
 async function loadLiveUserAndEpochInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
-  userId: string
+  userId: string,
+  opts?: { lockUser?: boolean }
 ): Promise<{ user: OltpAuthUser; epoch: string }> {
-  const row = await tx
-    .selectFrom('users as u')
-    .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+  // Use single-table `FOR SHARE` when requested so concurrent `scimUpdateUser` / `scimDeleteUser`
+  // (`FOR NO KEY UPDATE` on `users`) serialize with destructive mutations without blocking
+  // unrelated tenant `authz_epoch` updates.
+  const userQuery = tx
+    .selectFrom('users')
     .select([
-      'u.id',
-      'u.tenant_id',
-      'u.email',
-      'u.role',
-      'u.user_type',
-      'u.status',
-      't.authz_epoch',
-      'u.permission_epoch',
+      'id',
+      'tenant_id',
+      'email',
+      'role',
+      'user_type',
+      'status',
+      'permission_epoch',
     ])
-    .where('u.tenant_id', '=', tenantId)
-    .where('u.id', '=', userId)
-    .executeTakeFirst();
+    .where('tenant_id', '=', tenantId)
+    .where('id', '=', userId);
+  const row = await (opts?.lockUser ? userQuery.forShare() : userQuery).executeTakeFirst();
   if (!row || row.status !== 'active') {
     throw new OltpDomainError('UNAUTHORIZED', 401, 'Active user required');
   }
+  const tenantRow = await tx
+    .selectFrom('tenants')
+    .select(['authz_epoch'])
+    .where('id', '=', tenantId)
+    .executeTakeFirstOrThrow();
   return {
     user: {
       id: row.id,
@@ -226,7 +233,7 @@ async function loadLiveUserAndEpochInTx(
       userType: row.user_type,
       status: row.status,
     },
-    epoch: formatAccessEpoch(row.authz_epoch, row.permission_epoch),
+    epoch: formatAccessEpoch(tenantRow.authz_epoch, row.permission_epoch),
   };
 }
 
@@ -1666,7 +1673,9 @@ export async function restoreFileVersion(
   }
 
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
-    const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
+      lockUser: true,
+    });
     await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const fileNow = await tx
@@ -2122,8 +2131,9 @@ export async function previewTrashRestore(
         throw new OltpDomainError('NOT_IN_TRASH', 409, 'File is not in trash');
       }
       const destFolderId = fileRow.folder_id;
-      const parentDeleted =
-        !destFolderId || (await hasDeletedStrictAncestorInTx(tx, user.tenantId, destFolderId, true));
+      const parentDeleted = destFolderId
+        ? await hasDeletedStrictAncestorInTx(tx, user.tenantId, destFolderId, true)
+        : false;
       const conflictRow =
         !parentDeleted && destFolderId
           ? await tx
@@ -2260,7 +2270,9 @@ export async function restoreFromTrash(
   assertNoApiToken(caller, 'trash restore');
   const now = deps?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
-    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
+      lockUser: true,
+    });
     const isAdmin = isTenantAdmin(user);
     await lockTenantFolderHierarchy(tx, user.tenantId);
 
@@ -2740,7 +2752,9 @@ export async function pruneOldFileVersions(
   assertNoApiToken(caller, 'version prune');
   const now = deps?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
-    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
+      lockUser: true,
+    });
     await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const fileRow = await tx
@@ -3036,7 +3050,9 @@ export async function executeBulkOrFolderPurge(
       : 500;
 
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
-    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+    const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
+      lockUser: true,
+    });
     const isAdmin = isTenantAdmin(user);
     await lockTenantFolderHierarchy(tx, user.tenantId);
 
@@ -3615,7 +3631,9 @@ export async function runScheduledTrashPurgeCycle(
 
   const { candidateIds, protectedWaitingCount, emptyExpiredFolderIds } =
     await withTenantTransaction(db, caller.tenantId, async (tx) => {
-      const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
+      const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
+        lockUser: true,
+      });
       if (!isTenantAdmin(user)) {
         throw new OltpDomainError('FORBIDDEN', 403, 'Tenant administrator role required');
       }
