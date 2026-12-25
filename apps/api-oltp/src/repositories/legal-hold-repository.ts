@@ -62,6 +62,7 @@ export interface RetentionPolicyDto {
   targetType: RetentionPolicyTargetType;
   targetValue: string;
   retentionDays: number;
+  policyVersion: string;
   enabled: boolean;
   createdBy: string;
   createdAt: string;
@@ -100,6 +101,7 @@ function toRetentionPolicyDto(row: {
   target_type: RetentionPolicyTargetType;
   target_value: string;
   retention_days: number;
+  policy_version?: string;
   enabled: boolean;
   created_by: string;
   created_at: Date;
@@ -111,6 +113,7 @@ function toRetentionPolicyDto(row: {
     targetType: row.target_type,
     targetValue: row.target_value,
     retentionDays: row.retention_days,
+    policyVersion: String(row.policy_version ?? '1'),
     enabled: row.enabled,
     createdBy: row.created_by,
     createdAt: row.created_at.toISOString(),
@@ -152,11 +155,29 @@ export async function checkDetachedFolderProtectionsInTx(
     toFolderId: string | null;
     includeSelf: boolean;
     movingItemCreatedAt?: Date;
+    movingFileId?: string;
     now?: Date;
   }
 ): Promise<PurgeProtectionResult> {
   const minDepth = input.includeSelf ? 0 : 1;
   const nowIso = (input.now ?? new Date()).toISOString();
+
+  let effectiveMovingAnchor = input.movingItemCreatedAt ?? null;
+  if (input.includeSelf && input.movingFileId) {
+    const maxObjRes = await sql<{ max_created_at: Date | null }>`
+      SELECT MAX(created_at) AS max_created_at
+        FROM file_objects
+       WHERE tenant_id = ${tenantId}
+         AND file_id = ${input.movingFileId}
+    `.execute(tx);
+    const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
+    if (
+      maxObjCreatedAt &&
+      (!effectiveMovingAnchor || maxObjCreatedAt.getTime() > effectiveMovingAnchor.getTime())
+    ) {
+      effectiveMovingAnchor = maxObjCreatedAt;
+    }
+  }
 
   const detachedHold = await sql<{ id: string; name: string }>`
     SELECT lh.id, lh.name
@@ -191,8 +212,8 @@ export async function checkDetachedFolderProtectionsInTx(
   }
 
   const unexpiredContentPredicate = input.includeSelf
-    ? input.movingItemCreatedAt && Number.isFinite(input.movingItemCreatedAt.getTime())
-      ? sql`AND ${nowIso}::timestamptz < (${input.movingItemCreatedAt.toISOString()}::timestamptz + (rp.retention_days * interval '24 hours'))`
+    ? effectiveMovingAnchor && Number.isFinite(effectiveMovingAnchor.getTime())
+      ? sql`AND ${nowIso}::timestamptz < (${effectiveMovingAnchor.toISOString()}::timestamptz + (rp.retention_days * interval '24 hours'))`
       : sql``
     : sql`AND (
             EXISTS (
@@ -217,7 +238,16 @@ export async function checkDetachedFolderProtectionsInTx(
                     WHERE sub.tenant_id = ${tenantId}
                       AND sub.ancestor_id = ${input.fromFolderId}
                  )
-                 AND ${nowIso}::timestamptz < (fl.created_at + (rp.retention_days * interval '24 hours'))
+                 AND (
+                   ${nowIso}::timestamptz < (fl.created_at + (rp.retention_days * interval '24 hours'))
+                   OR EXISTS (
+                     SELECT 1
+                       FROM file_objects fo
+                      WHERE fo.tenant_id = fl.tenant_id
+                        AND fo.file_id = fl.id
+                        AND ${nowIso}::timestamptz < (fo.created_at + (rp.retention_days * interval '24 hours'))
+                   )
+                 )
             )
           )`;
 
@@ -269,13 +299,30 @@ export async function checkDetachedClassificationRetentionInTx(
     fromClassification: ClassificationLabel;
     toClassification: ClassificationLabel;
     createdAt: Date;
+    /** When provided for a file, anchors checks to `GREATEST(createdAt, MAX(file_objects.created_at))`. */
+    fileId?: string;
     now?: Date;
   }
 ): Promise<PurgeProtectionResult> {
   if (input.fromClassification === input.toClassification) {
     return { blocked: false, reason: null };
   }
-  const createdMs = input.createdAt.getTime();
+  let createdMs = input.createdAt.getTime();
+  if (input.fileId) {
+    const maxObjRes = await sql<{ max_created_at: Date | null }>`
+      SELECT MAX(created_at) AS max_created_at
+        FROM file_objects
+       WHERE tenant_id = ${tenantId}
+         AND file_id = ${input.fileId}
+    `.execute(tx);
+    const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
+    if (
+      maxObjCreatedAt &&
+      (!Number.isFinite(createdMs) || maxObjCreatedAt.getTime() > createdMs)
+    ) {
+      createdMs = maxObjCreatedAt.getTime();
+    }
+  }
   if (!Number.isFinite(createdMs)) {
     return { blocked: false, reason: null };
   }
@@ -340,8 +387,10 @@ export async function checkDetachedSubtreeClassificationRetentionInTx(
     targetClassification: ClassificationLabel;
     excludeRootFolder?: boolean;
     onlyActive?: boolean;
+    now?: Date;
   }
 ): Promise<PurgeProtectionResult> {
+  const nowIso = (input.now ?? new Date()).toISOString();
   const targetRank = CLASSIFICATION_RANK[input.targetClassification];
   const activeFolderFilter = input.onlyActive ? sql`AND f.deleted_at IS NULL` : sql``;
   const activeFileFilter = input.onlyActive ? sql`AND fl.deleted_at IS NULL` : sql``;
@@ -377,7 +426,7 @@ export async function checkDetachedSubtreeClassificationRetentionInTx(
                   ELSE 0
                 END
               ) < ${targetRank}
-              AND now() < (f.created_at + (rp.retention_days * interval '24 hours'))
+              AND ${nowIso}::timestamptz < (f.created_at + (rp.retention_days * interval '24 hours'))
          )
          OR EXISTS (
            SELECT 1
@@ -399,7 +448,16 @@ export async function checkDetachedSubtreeClassificationRetentionInTx(
                   ELSE 0
                 END
               ) < ${targetRank}
-              AND now() < (fl.created_at + (rp.retention_days * interval '24 hours'))
+              AND (
+                ${nowIso}::timestamptz < (fl.created_at + (rp.retention_days * interval '24 hours'))
+                OR EXISTS (
+                  SELECT 1
+                    FROM file_objects fo
+                   WHERE fo.tenant_id = fl.tenant_id
+                     AND fo.file_id = fl.id
+                     AND ${nowIso}::timestamptz < (fo.created_at + (rp.retention_days * interval '24 hours'))
+                )
+              )
          )
        )
        AND NOT EXISTS (
@@ -571,7 +629,7 @@ export async function checkPurgeProtectionInTx(
     }
   }
 
-  // (c) Active legal hold on creator user (or creator of a descendant file when purging a folder)
+  // (c) Active legal hold on creator user (including version creators & descendant folder/version creators)
   if (createdBy) {
     const userHold = await tx
       .selectFrom('legal_holds')
@@ -588,6 +646,30 @@ export async function checkPurgeProtectionInTx(
         reason: 'legal_hold',
         holdId: userHold.id,
         holdName: userHold.name,
+      };
+    }
+  }
+
+  if (targetType === 'file') {
+    const versionUserHold = await sql<{ id: string; name: string }>`
+      SELECT lh.id, lh.name
+        FROM legal_holds lh
+        JOIN file_objects fo
+          ON fo.tenant_id = lh.tenant_id
+         AND lh.target_type = 'user'
+         AND lh.target_id = fo.created_by
+       WHERE lh.tenant_id = ${tenantId}
+         AND lh.status = 'active'
+         AND fo.file_id = ${targetId}
+       ORDER BY lh.created_at ASC
+       LIMIT 1
+    `.execute(tx);
+    if (versionUserHold.rows[0]) {
+      return {
+        blocked: true,
+        reason: 'legal_hold',
+        holdId: versionUserHold.rows[0].id,
+        holdName: versionUserHold.rows[0].name,
       };
     }
   }
@@ -691,17 +773,34 @@ export async function checkPurgeProtectionInTx(
     return null;
   };
 
+  let effectiveRetentionAnchor = createdAt;
+  if (targetType === 'file') {
+    const maxObjRes = await sql<{ max_created_at: Date | null }>`
+      SELECT MAX(created_at) AS max_created_at
+        FROM file_objects
+       WHERE tenant_id = ${tenantId}
+         AND file_id = ${targetId}
+    `.execute(tx);
+    const maxObjCreatedAt = maxObjRes.rows[0]?.max_created_at;
+    if (
+      maxObjCreatedAt &&
+      (!effectiveRetentionAnchor || maxObjCreatedAt.getTime() > effectiveRetentionAnchor.getTime())
+    ) {
+      effectiveRetentionAnchor = maxObjCreatedAt;
+    }
+  }
+
   const selfRetention = await evalRetention(
     targetType === 'folder' ? targetId : folderId,
     classification,
-    createdAt
+    effectiveRetentionAnchor
   );
   if (selfRetention) {
     return selfRetention;
   }
 
-  // When purging a folder, verify no descendant file has a stricter classification or newer
-  // created_at that keeps it inside an active retention window.
+  // When purging a folder, verify no descendant file, descendant version, or descendant
+  // folder has a stricter classification or newer created_at inside an active retention window.
   if (targetType === 'folder') {
     const childPolicyMatch = await sql<{
       id: string;
@@ -710,7 +809,12 @@ export async function checkPurgeProtectionInTx(
     }>`
       SELECT rp.id,
              rp.name,
-             (fl.created_at + (rp.retention_days * interval '24 hours')) AS retain_until
+             (GREATEST(fl.created_at, COALESCE((
+               SELECT MAX(fo.created_at)
+                 FROM file_objects fo
+                WHERE fo.tenant_id = fl.tenant_id
+                  AND fo.file_id = fl.id
+             ), fl.created_at)) + (rp.retention_days * interval '24 hours')) AS retain_until
         FROM folder_closures fc_sub
         JOIN files fl
           ON fl.tenant_id = fc_sub.tenant_id
@@ -732,7 +836,12 @@ export async function checkPurgeProtectionInTx(
          )
        WHERE fc_sub.tenant_id = ${tenantId}
          AND fc_sub.ancestor_id = ${targetId}
-         AND (fl.created_at + (rp.retention_days * interval '24 hours')) > ${new Date(nowMs)}
+         AND (GREATEST(fl.created_at, COALESCE((
+           SELECT MAX(fo.created_at)
+             FROM file_objects fo
+            WHERE fo.tenant_id = fl.tenant_id
+              AND fo.file_id = fl.id
+         ), fl.created_at)) + (rp.retention_days * interval '24 hours')) > ${new Date(nowMs)}
        ORDER BY retain_until DESC
        LIMIT 1
     `.execute(tx);
@@ -744,6 +853,302 @@ export async function checkPurgeProtectionInTx(
         policyName: childPolicyMatch.rows[0].name,
         retainUntil: childPolicyMatch.rows[0].retain_until.toISOString(),
       };
+    }
+
+    const childFolderPolicyMatch = await sql<{
+      id: string;
+      name: string;
+      retain_until: Date;
+    }>`
+      SELECT rp.id,
+             rp.name,
+             (fsub.created_at + (rp.retention_days * interval '24 hours')) AS retain_until
+        FROM folder_closures fc_sub
+        JOIN folders fsub
+          ON fsub.tenant_id = fc_sub.tenant_id
+         AND fsub.id = fc_sub.descendant_id
+        JOIN retention_policies rp
+          ON rp.tenant_id = fsub.tenant_id
+         AND rp.enabled = true
+         AND (
+           (rp.target_type = 'classification' AND rp.target_value = fsub.classification)
+           OR (
+             rp.target_type = 'folder'
+             AND rp.target_value IN (
+               SELECT fc_anc.ancestor_id
+                 FROM folder_closures fc_anc
+                WHERE fc_anc.tenant_id = fsub.tenant_id
+                  AND fc_anc.descendant_id = fsub.id
+             )
+           )
+         )
+       WHERE fc_sub.tenant_id = ${tenantId}
+         AND fc_sub.ancestor_id = ${targetId}
+         AND fc_sub.depth > 0
+         AND (fsub.created_at + (rp.retention_days * interval '24 hours')) > ${new Date(nowMs)}
+       ORDER BY retain_until DESC
+       LIMIT 1
+    `.execute(tx);
+    if (childFolderPolicyMatch.rows[0]) {
+      return {
+        blocked: true,
+        reason: 'retention_policy',
+        policyId: childFolderPolicyMatch.rows[0].id,
+        policyName: childFolderPolicyMatch.rows[0].name,
+        retainUntil: childFolderPolicyMatch.rows[0].retain_until.toISOString(),
+      };
+    }
+
+    const descendantVersionUserHold = await sql<{ id: string; name: string }>`
+      SELECT lh.id, lh.name
+        FROM legal_holds lh
+        JOIN file_objects fo
+          ON fo.tenant_id = lh.tenant_id
+         AND lh.target_type = 'user'
+         AND lh.target_id = fo.created_by
+        JOIN files fl
+          ON fl.tenant_id = fo.tenant_id
+         AND fl.id = fo.file_id
+        JOIN folder_closures fc
+          ON fc.tenant_id = fl.tenant_id
+         AND fc.descendant_id = fl.folder_id
+       WHERE lh.tenant_id = ${tenantId}
+         AND lh.status = 'active'
+         AND fc.ancestor_id = ${targetId}
+       ORDER BY lh.created_at ASC
+       LIMIT 1
+    `.execute(tx);
+    if (descendantVersionUserHold.rows[0]) {
+      return {
+        blocked: true,
+        reason: 'legal_hold',
+        holdId: descendantVersionUserHold.rows[0].id,
+        holdName: descendantVersionUserHold.rows[0].name,
+      };
+    }
+  }
+
+  // (e) Immutable per-version retention snapshots (`file_version_retentions`).
+  // Enforced even if the originating retention policy was later disabled, shortened, deleted,
+  // or detached by a folder move or classification change (Issue #4).
+  const nowDate = new Date(nowMs);
+  if (targetType === 'file') {
+    const versionSnapshot = await tx
+      .selectFrom('file_version_retentions')
+      .select(['policy_id', 'policy_name', 'retain_until'])
+      .where('tenant_id', '=', tenantId)
+      .where('file_id', '=', targetId)
+      .where('retain_until', '>', nowDate)
+      .orderBy('retain_until', 'desc')
+      .executeTakeFirst();
+    if (versionSnapshot) {
+      return {
+        blocked: true,
+        reason: 'retention_policy',
+        policyId: versionSnapshot.policy_id ?? undefined,
+        policyName: versionSnapshot.policy_name,
+        retainUntil: versionSnapshot.retain_until.toISOString(),
+      };
+    }
+  } else {
+    const childSnapshot = await sql<{
+      policy_id: string | null;
+      policy_name: string;
+      retain_until: Date;
+    }>`
+      SELECT fvr.policy_id, fvr.policy_name, fvr.retain_until
+        FROM folder_closures fc_sub
+        JOIN files fl
+          ON fl.tenant_id = fc_sub.tenant_id
+         AND fl.folder_id = fc_sub.descendant_id
+        JOIN file_version_retentions fvr
+          ON fvr.tenant_id = fl.tenant_id
+         AND fvr.file_id = fl.id
+       WHERE fc_sub.tenant_id = ${tenantId}
+         AND fc_sub.ancestor_id = ${targetId}
+         AND fvr.retain_until > ${nowDate}
+       ORDER BY fvr.retain_until DESC
+       LIMIT 1
+    `.execute(tx);
+    if (childSnapshot.rows[0]) {
+      return {
+        blocked: true,
+        reason: 'retention_policy',
+        policyId: childSnapshot.rows[0].policy_id ?? undefined,
+        policyName: childSnapshot.rows[0].policy_name,
+        retainUntil: childSnapshot.rows[0].retain_until.toISOString(),
+      };
+    }
+  }
+
+  return { blocked: false, reason: null };
+}
+
+/**
+ * Shared purge-protection evaluation for a single immutable file version (`fileId + versionId`).
+ * Checks:
+ *   1. Active legal holds on the file, ancestor folders, or creator user.
+ *   2. Immutable `file_version_retentions` snapshot for this exact `versionId` (strict `now < retain_until`).
+ *   3. Currently enabled dynamic `retention_policies` covering the file's classification or ancestor folders.
+ */
+export async function checkVersionPurgeProtectionInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  fileId: string,
+  versionId: string,
+  opts?: { now?: Date }
+): Promise<PurgeProtectionResult> {
+  const now = opts?.now ?? new Date();
+  const nowMs = now.getTime();
+
+  const fileRow = await tx
+    .selectFrom('files')
+    .select(['folder_id', 'created_by', 'classification', 'created_at'])
+    .where('tenant_id', '=', tenantId)
+    .where('id', '=', fileId)
+    .executeTakeFirst();
+  if (!fileRow) {
+    return { blocked: false, reason: null };
+  }
+
+  // Active legal holds (direct file, ancestor folder, creator user)
+  const directHold = await tx
+    .selectFrom('legal_holds')
+    .select(['id', 'name'])
+    .where('tenant_id', '=', tenantId)
+    .where('status', '=', 'active')
+    .where('target_type', '=', 'file')
+    .where('target_id', '=', fileId)
+    .orderBy('created_at', 'asc')
+    .executeTakeFirst();
+  if (directHold) {
+    return {
+      blocked: true,
+      reason: 'legal_hold',
+      holdId: directHold.id,
+      holdName: directHold.name,
+    };
+  }
+
+  const ancestorHold = await sql<{ id: string; name: string }>`
+    SELECT lh.id, lh.name
+      FROM folder_closures fc
+      JOIN legal_holds lh
+        ON lh.tenant_id = fc.tenant_id
+       AND lh.status = 'active'
+       AND lh.target_type = 'folder'
+       AND lh.target_id = fc.ancestor_id
+     WHERE fc.tenant_id = ${tenantId}
+       AND fc.descendant_id = ${fileRow.folder_id}
+     ORDER BY lh.created_at ASC
+     LIMIT 1
+  `.execute(tx);
+  if (ancestorHold.rows[0]) {
+    return {
+      blocked: true,
+      reason: 'legal_hold',
+      holdId: ancestorHold.rows[0].id,
+      holdName: ancestorHold.rows[0].name,
+    };
+  }
+
+  const userHold = await tx
+    .selectFrom('legal_holds')
+    .select(['id', 'name'])
+    .where('tenant_id', '=', tenantId)
+    .where('status', '=', 'active')
+    .where('target_type', '=', 'user')
+    .where('target_id', '=', fileRow.created_by)
+    .orderBy('created_at', 'asc')
+    .executeTakeFirst();
+  if (userHold) {
+    return {
+      blocked: true,
+      reason: 'legal_hold',
+      holdId: userHold.id,
+      holdName: userHold.name,
+    };
+  }
+
+  // Immutable snapshot for this specific version
+  const objRow = await tx
+    .selectFrom('file_objects')
+    .select(['created_at', 'created_by'])
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('version_id', '=', versionId)
+    .executeTakeFirst();
+
+  if (objRow?.created_by && objRow.created_by !== fileRow.created_by) {
+    const versionCreatorHold = await tx
+      .selectFrom('legal_holds')
+      .select(['id', 'name'])
+      .where('tenant_id', '=', tenantId)
+      .where('status', '=', 'active')
+      .where('target_type', '=', 'user')
+      .where('target_id', '=', objRow.created_by)
+      .orderBy('created_at', 'asc')
+      .executeTakeFirst();
+    if (versionCreatorHold) {
+      return {
+        blocked: true,
+        reason: 'legal_hold',
+        holdId: versionCreatorHold.id,
+        holdName: versionCreatorHold.name,
+      };
+    }
+  }
+
+  const snapshot = await tx
+    .selectFrom('file_version_retentions')
+    .select(['policy_id', 'policy_name', 'retain_until'])
+    .where('tenant_id', '=', tenantId)
+    .where('file_id', '=', fileId)
+    .where('version_id', '=', versionId)
+    .executeTakeFirst();
+  if (snapshot && nowMs < snapshot.retain_until.getTime()) {
+    return {
+      blocked: true,
+      reason: 'retention_policy',
+      policyId: snapshot.policy_id ?? undefined,
+      policyName: snapshot.policy_name,
+      retainUntil: snapshot.retain_until.toISOString(),
+    };
+  }
+
+  // Currently active dynamic retention policies anchored to the version's creation timestamp
+  const anchorMs = (objRow?.created_at ?? fileRow.created_at).getTime();
+  if (Number.isFinite(anchorMs)) {
+    const matching = await sql<{ id: string; name: string; retention_days: number }>`
+      SELECT id, name, retention_days
+        FROM retention_policies
+       WHERE tenant_id = ${tenantId}
+         AND enabled = true
+         AND (
+           (target_type = 'classification' AND target_value = ${fileRow.classification})
+           OR (
+             target_type = 'folder'
+             AND target_value IN (
+               SELECT ancestor_id
+                 FROM folder_closures
+                WHERE tenant_id = ${tenantId}
+                  AND descendant_id = ${fileRow.folder_id}
+             )
+           )
+         )
+       ORDER BY retention_days DESC, created_at ASC
+    `.execute(tx);
+    for (const policy of matching.rows) {
+      const retainUntilMs = anchorMs + policy.retention_days * MS_PER_DAY;
+      if (nowMs < retainUntilMs) {
+        return {
+          blocked: true,
+          reason: 'retention_policy',
+          policyId: policy.id,
+          policyName: policy.name,
+          retainUntil: new Date(retainUntilMs).toISOString(),
+        };
+      }
     }
   }
 
@@ -1231,6 +1636,7 @@ export async function updateRetentionPolicyInTx(
       name: nextName,
       retention_days: nextRetentionDays,
       enabled: nextEnabled,
+      policy_version: sql<string>`policy_version + 1`,
       updated_at: now,
     })
     .where('tenant_id', '=', user.tenantId)
@@ -1294,6 +1700,9 @@ export async function deleteRetentionPolicyInTx(
   boss?: PgBoss
 ): Promise<{ ok: true; id: string }> {
   assertTenantAdmin(user);
+
+  // Serialize retention policy deletion with concurrent upload/restore/backfill snapshot writes.
+  await lockTenantFolderHierarchy(tx, user.tenantId);
 
   const deleted = await tx
     .deleteFrom('retention_policies')

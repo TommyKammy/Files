@@ -760,4 +760,75 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
       expect(built.payload.fields.outcome).toBe('completed');
     }
   });
+
+  it('normalizes Issue #4 retention/restore/purge routes and classifies Retraced CRUD events', () => {
+    const routes: Array<[string, string, string]> = [
+      ['GET', '/api/governance/retention-guarantees', '/api/governance/retention-guarantees'],
+      ['POST', '/api/governance/version-retentions/backfill', '/api/governance/version-retentions/backfill'],
+      ['POST', '/api/files/f-1/versions/prune', '/api/files/:fileId/versions/prune'],
+      ['GET', '/api/files/f-1/versions/v-1/restore-preview', '/api/files/:fileId/versions/:versionId/restore-preview'],
+      ['POST', '/api/files/f-1/versions/v-1/restore', '/api/files/:fileId/versions/:versionId/restore'],
+      ['POST', '/api/trash/restore-preview', '/api/trash/restore-preview'],
+      ['POST', '/api/trash/restore', '/api/trash/restore'],
+      ['POST', '/api/trash/bulk-purge', '/api/trash/bulk-purge'],
+      ['GET', '/api/trash/purge-jobs/job-1', '/api/trash/purge-jobs/:jobId'],
+      ['DELETE', '/api/folders/fld-1/purge', '/api/folders/:folderId/purge'],
+      ['GET', '/v1/oltp/governance/retention-guarantees', '/v1/oltp/governance/retention-guarantees'],
+      ['POST', '/v1/oltp/governance/version-retentions/backfill', '/v1/oltp/governance/version-retentions/backfill'],
+      ['POST', '/v1/oltp/governance/trash-purge/run', '/v1/oltp/governance/trash-purge/run'],
+      ['POST', '/v1/oltp/files/f-1/versions/prune', '/v1/oltp/files/:fileId/versions/prune'],
+      ['GET', '/v1/oltp/files/f-1/versions/v-1/restore-preview', '/v1/oltp/files/:fileId/versions/:versionId/restore-preview'],
+      ['POST', '/v1/oltp/files/f-1/versions/v-1/restore', '/v1/oltp/files/:fileId/versions/:versionId/restore'],
+      ['POST', '/v1/oltp/trash/restore-preview', '/v1/oltp/trash/restore-preview'],
+      ['POST', '/v1/oltp/trash/restore', '/v1/oltp/trash/restore'],
+      ['POST', '/v1/oltp/trash/bulk-purge', '/v1/oltp/trash/bulk-purge'],
+      ['GET', '/v1/oltp/trash/purge-jobs/job-1', '/v1/oltp/trash/purge-jobs/:jobId'],
+      ['DELETE', '/v1/oltp/folders/fld-1/purge', '/v1/oltp/folders/:folderId/purge'],
+    ];
+    for (const [method, rawPath, expected] of routes) {
+      expect(normalizeHttpRoute(method, rawPath), rawPath).toBe(expected);
+    }
+
+    const cases: Array<[string, 'u' | 'd']> = [
+      ['file.version_restored', 'u'],
+      ['file.version_restore_failed', 'u'],
+      ['file.prune_blocked', 'u'],
+      ['version_retention.backfilled', 'u'],
+      ['trash.restored', 'u'],
+      ['file.versions_pruned', 'd'],
+      ['folder.purged', 'd'],
+    ];
+    for (const [eventType, crud] of cases) {
+      const built = buildRetracedEventPayload(
+        makeOutboxRow({
+          id: `evt-${eventType}`,
+          event_type: eventType,
+          payload_json: {
+            fileId: 'f-1',
+            actorId: 'u-admin',
+            incidentId: 'inc-123',
+            code: 'VERSION_HASH_MISMATCH',
+            sourceVersionId: 'ver-1',
+            previousCurrentVersionId: 'ver-2',
+            restoredVersionId: 'ver-3',
+            sha256Verified: true,
+            prunedCount: 1,
+            skippedCount: 2,
+          },
+        })
+      );
+      expect(built.ok, eventType).toBe(true);
+      if (built.ok) {
+        expect(built.payload.crud).toBe(crud);
+        expect(built.payload.fields.incidentId).toBe('inc-123');
+        expect(built.payload.fields.code).toBe('VERSION_HASH_MISMATCH');
+        expect(built.payload.fields.sourceVersionId).toBe('ver-1');
+        expect(built.payload.fields.previousCurrentVersionId).toBe('ver-2');
+        expect(built.payload.fields.restoredVersionId).toBe('ver-3');
+        expect(built.payload.fields.sha256Verified).toBe('true');
+        expect(built.payload.fields.prunedCount).toBe('1');
+        expect(built.payload.fields.skippedCount).toBe('2');
+      }
+    }
+  });
 });

@@ -44,6 +44,10 @@ import {
   type UploadClassificationStatus,
 } from '../domain/folder-ai-policy.js';
 import {
+  carryForwardOrSnapshotVersionRetentionInTx,
+  snapshotVersionRetentionInTx,
+} from './version-retention-repository.js';
+import {
   enqueueAiClassificationJobInTx,
   resolveEffectiveFolderAiPolicyInTx,
   type AiClassifyQueuePayload,
@@ -1973,6 +1977,7 @@ export async function commitSyncUpload(
     );
   }
 
+  let previousVersionId: string | null = null;
   if (currentFile) {
     if (await isFileQuarantinedInTx(tx, user.tenantId, currentFile.id)) {
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
@@ -1990,11 +1995,12 @@ export async function commitSyncUpload(
     }
     const currentObj = await tx
       .selectFrom('file_objects')
-      .select('content_sha256')
+      .select(['content_sha256', 'version_id'])
       .where('tenant_id', '=', user.tenantId)
       .where('file_id', '=', currentFile.id)
       .where('file_version', '=', String(currentFile.version))
       .executeTakeFirst();
+    previousVersionId = currentObj?.version_id ?? null;
 
     if (
       session.expected_version === null ||
@@ -2079,6 +2085,7 @@ export async function commitSyncUpload(
             fromClassification: currentFile.classification,
             toClassification: classification,
             createdAt: createdAtRow.created_at,
+            fileId,
           });
           if (detached.blocked) {
             throw new OltpDomainError(
@@ -2145,8 +2152,35 @@ export async function commitSyncUpload(
         blob_sha256: cas.blobSha256,
         size_bytes: String(totalSize),
         created_by: user.id,
+        created_at: now,
       })
       .execute();
+
+    // Anchor immutable UTC retention snapshot for this newly finalized version (Issue #4).
+    // For replacement uploads, carry forward the previous version's retention deadline so
+    // disabling/shortening a policy cannot drop existing protection on subsequent versions.
+    if (currentFile && previousVersionId) {
+      await carryForwardOrSnapshotVersionRetentionInTx(tx, {
+        tenantId: user.tenantId,
+        fileId,
+        sourceVersionId: previousVersionId,
+        targetVersionId: versionId,
+        targetFileVersion: nextVersion,
+        folderId: session.folder_id,
+        classification,
+        anchoredAt: now,
+      });
+    } else {
+      await snapshotVersionRetentionInTx(tx, {
+        tenantId: user.tenantId,
+        fileId,
+        versionId,
+        fileVersion: nextVersion,
+        folderId: session.folder_id,
+        classification,
+        anchoredAt: now,
+      });
+    }
 
     await lockTenantSyncFeed(tx, user.tenantId);
 

@@ -59,8 +59,18 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/files/upload-complete',
   '/api/files/:fileId',
   '/api/files/:fileId/versions',
+  '/api/files/:fileId/versions/prune',
+  '/api/files/:fileId/versions/:versionId/restore-preview',
+  '/api/files/:fileId/versions/:versionId/restore',
   '/api/files/:fileId/versions/:versionId/content-url',
   '/api/files/:fileId/versions/:versionId/content',
+  '/api/trash/restore-preview',
+  '/api/trash/restore',
+  '/api/trash/bulk-purge',
+  '/api/trash/purge-jobs/:jobId',
+  '/api/folders/:folderId/purge',
+  '/api/governance/retention-guarantees',
+  '/api/governance/version-retentions/backfill',
   '/api/upload-operations/:operationId',
   '/api/files/:fileId/content-url',
   '/api/files/:fileId/content',
@@ -120,8 +130,19 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/files/search',
   '/v1/oltp/files/:fileId/governance',
   '/v1/oltp/files/:fileId/versions',
+  '/v1/oltp/files/:fileId/versions/prune',
+  '/v1/oltp/files/:fileId/versions/:versionId/restore-preview',
+  '/v1/oltp/files/:fileId/versions/:versionId/restore',
   '/v1/oltp/upload-operations/:operationId',
   '/v1/oltp/files/:fileId/purge',
+  '/v1/oltp/folders/:folderId/purge',
+  '/v1/oltp/trash/restore-preview',
+  '/v1/oltp/trash/restore',
+  '/v1/oltp/trash/bulk-purge',
+  '/v1/oltp/trash/purge-jobs/:jobId',
+  '/v1/oltp/governance/retention-guarantees',
+  '/v1/oltp/governance/version-retentions/backfill',
+  '/v1/oltp/governance/trash-purge/run',
   '/v1/oltp/files/:fileId/delivery-ticket',
   '/v1/oltp/storage/stats',
   '/v1/oltp/storage/stats/reconcile',
@@ -417,11 +438,62 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   if (/^\/api\/files\/[^/]+\/content-url$/.test(pathOnly)) {
     return '/api/files/:fileId/content-url';
   }
+  if (/^\/api\/files\/[^/]+\/versions\/prune$/.test(pathOnly)) {
+    return '/api/files/:fileId/versions/prune';
+  }
+  if (/^\/api\/files\/[^/]+\/versions\/[^/]+\/restore-preview$/.test(pathOnly)) {
+    return '/api/files/:fileId/versions/:versionId/restore-preview';
+  }
+  if (/^\/api\/files\/[^/]+\/versions\/[^/]+\/restore$/.test(pathOnly)) {
+    return '/api/files/:fileId/versions/:versionId/restore';
+  }
   if (/^\/api\/files\/[^/]+\/versions\/[^/]+\/content-url$/.test(pathOnly)) {
     return '/api/files/:fileId/versions/:versionId/content-url';
   }
   if (/^\/api\/files\/[^/]+\/versions\/[^/]+\/content$/.test(pathOnly)) {
     return '/api/files/:fileId/versions/:versionId/content';
+  }
+  if (pathOnly === '/api/trash/restore-preview') return '/api/trash/restore-preview';
+  if (pathOnly === '/api/trash/restore') return '/api/trash/restore';
+  if (pathOnly === '/api/trash/bulk-purge') return '/api/trash/bulk-purge';
+  if (/^\/api\/trash\/purge-jobs\/[^/]+$/.test(pathOnly)) {
+    return '/api/trash/purge-jobs/:jobId';
+  }
+  if (/^\/api\/folders\/[^/]+\/purge$/.test(pathOnly)) {
+    return '/api/folders/:folderId/purge';
+  }
+  if (pathOnly === '/api/governance/retention-guarantees') {
+    return '/api/governance/retention-guarantees';
+  }
+  if (pathOnly === '/api/governance/version-retentions/backfill') {
+    return '/api/governance/version-retentions/backfill';
+  }
+  if (/^\/v1\/oltp\/files\/[^/]+\/versions\/prune$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/versions/prune';
+  }
+  if (/^\/v1\/oltp\/files\/[^/]+\/versions\/[^/]+\/restore-preview$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/versions/:versionId/restore-preview';
+  }
+  if (/^\/v1\/oltp\/files\/[^/]+\/versions\/[^/]+\/restore$/.test(pathOnly)) {
+    return '/v1/oltp/files/:fileId/versions/:versionId/restore';
+  }
+  if (/^\/v1\/oltp\/folders\/[^/]+\/purge$/.test(pathOnly)) {
+    return '/v1/oltp/folders/:folderId/purge';
+  }
+  if (pathOnly === '/v1/oltp/trash/restore-preview') return '/v1/oltp/trash/restore-preview';
+  if (pathOnly === '/v1/oltp/trash/restore') return '/v1/oltp/trash/restore';
+  if (pathOnly === '/v1/oltp/trash/bulk-purge') return '/v1/oltp/trash/bulk-purge';
+  if (/^\/v1\/oltp\/trash\/purge-jobs\/[^/]+$/.test(pathOnly)) {
+    return '/v1/oltp/trash/purge-jobs/:jobId';
+  }
+  if (pathOnly === '/v1/oltp/governance/retention-guarantees') {
+    return '/v1/oltp/governance/retention-guarantees';
+  }
+  if (pathOnly === '/v1/oltp/governance/version-retentions/backfill') {
+    return '/v1/oltp/governance/version-retentions/backfill';
+  }
+  if (pathOnly === '/v1/oltp/governance/trash-purge/run') {
+    return '/v1/oltp/governance/trash-purge/run';
   }
   if (/^\/api\/upload-operations\/[^/]+$/.test(pathOnly)) {
     return '/api/upload-operations/:operationId';

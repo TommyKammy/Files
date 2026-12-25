@@ -24,6 +24,7 @@ import {
   createGovernanceViewCoordinator,
   FILES_ACCESSKIT_CATALOG,
   FILES_CATALOG_REF,
+  toPrincipalSnapshot,
 } from '../../src/security/accesskit-policy.js';
 
 const require = createRequire(import.meta.url);
@@ -992,5 +993,98 @@ describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protec
         }
       ).status
     ).toBe('error');
+  });
+
+  it('protects version_retention_record and rejects hard-prohibited storage keys (Issue #4)', () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1');
+    const principal = toPrincipalSnapshot(
+      {
+        id: 'u-member',
+        tenantId: 'tenant-1',
+        role: 'member',
+        userType: 'member',
+        status: 'active',
+      },
+      '1:1'
+    );
+    const decision = authorize(bundle.compiled, {
+      principal,
+      resource: {
+        type: 'version_retention_record',
+        id: 'f-1:v-1',
+        tenantId: 'tenant-1',
+        version: '1',
+        attributes: {
+          fileId: 'f-1',
+          versionId: 'v-1',
+          status: 'protected',
+          classification: 'internal',
+        },
+      },
+      action: 'version_retention_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(decision.outcome).toBe('allow');
+
+    // Guest is denied version_retention_read on confidential files (H-6)
+    const guestPrincipal = toPrincipalSnapshot(
+      {
+        id: 'u-guest',
+        tenantId: 'tenant-1',
+        role: 'member',
+        userType: 'guest',
+        status: 'active',
+      },
+      '1:1'
+    );
+    const guestDenied = authorize(bundle.compiled, {
+      principal: guestPrincipal,
+      resource: {
+        type: 'version_retention_record',
+        id: 'f-2:v-1',
+        tenantId: 'tenant-1',
+        version: '1',
+        attributes: {
+          fileId: 'f-2',
+          versionId: 'v-1',
+          status: 'protected',
+          classification: 'confidential',
+        },
+      },
+      action: 'version_retention_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(guestDenied.outcome).toBe('deny');
+
+    const ok = protectRead(bundle.versionRetentionReadProtection, decision, {
+      type: 'version_retention_record',
+      id: 'f-1:v-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      values: {
+        fileId: 'f-1',
+        versionId: 'v-1',
+        versionNum: '1',
+        status: 'protected',
+        policyId: 'p-1',
+        policyName: '90d',
+        policyVersion: '1',
+        policySource: 'folder_policy',
+        anchoredAt: '2026-12-25T00:00:00.000Z',
+        retainUntil: '2027-03-25T00:00:00.000Z',
+        objectKey: 't/tenant-1/secret-key',
+      },
+    });
+    expect(ok.status).toBe('protected');
+    if (ok.status === 'protected') {
+      const json = JSON.parse(Buffer.from(ok.response.copyBytes()).toString('utf8')) as Record<
+        string,
+        unknown
+      >;
+      expect(json.retainUntil).toBe('2027-03-25T00:00:00.000Z');
+      expect(json.objectKey).toBeUndefined();
+      expect(json.signedUrl).toBeUndefined();
+      expect(json.storageBucket).toBeUndefined();
+    }
   });
 });

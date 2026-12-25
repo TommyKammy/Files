@@ -2117,6 +2117,7 @@ export async function processAiClassificationJob(
           fromClassification: fileNow.classification,
           toClassification: autoEval.effectiveSuggestedLabel,
           createdAt: fileNow.created_at,
+          fileId: fileNow.id,
         });
         if (detached.blocked) {
           canAutoApply = false;

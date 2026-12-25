@@ -8,6 +8,7 @@ import { Pool, type PoolClient } from 'pg';
 import { getConstructionPlans, PgBoss } from 'pg-boss';
 import { OLTP_CAS_GC_QUEUE } from '../domain/cas.js';
 import { OLTP_AI_CLASSIFY_QUEUE } from '../domain/folder-ai-policy.js';
+import { OLTP_RETENTION_PURGE_QUEUE } from '../domain/version-retention.js';
 import { OLTP_OUTBOX_QUEUE } from '../outbox/outbox-service.js';
 import * as migration0001 from './migrations/0001_oltp_core_and_rls.js';
 import * as migration0002 from './migrations/0002_timeline_projections.js';
@@ -27,6 +28,7 @@ import * as migration0015 from './migrations/0015_tenant_storage_stats.js';
 import * as migration0016 from './migrations/0016_api_tokens.js';
 import * as migration0017 from './migrations/0017_upload_operations.js';
 import * as migration0018 from './migrations/0018_folder_ai_policies.js';
+import * as migration0019 from './migrations/0019_version_retention_restore.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -51,6 +53,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0016_api_tokens': migration0016,
       '0017_upload_operations': migration0017,
       '0018_folder_ai_policies': migration0018,
+      '0019_version_retention_restore': migration0019,
     };
   }
 }
@@ -166,6 +169,12 @@ export async function runOltpMigrations(
           retryLimit: 3,
           retryDelay: 2,
           expireInSeconds: 120,
+        });
+        await bossAdmin.createQueue(OLTP_RETENTION_PURGE_QUEUE, {
+          policy: 'stately',
+          retryLimit: 3,
+          retryDelay: 5,
+          expireInSeconds: 180,
         });
       } finally {
         await bossAdmin.stop({ graceful: true, timeout: 5_000 });

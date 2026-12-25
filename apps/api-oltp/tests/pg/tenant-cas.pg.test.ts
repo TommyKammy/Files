@@ -1971,6 +1971,12 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
         .where('tenant_id', '=', tenantA)
         .where('id', '=', expiredFile.fileId)
         .execute();
+      await tx
+        .updateTable('file_objects')
+        .set({ created_at: sixtyDaysAgo })
+        .where('tenant_id', '=', tenantA)
+        .where('file_id', '=', expiredFile.fileId)
+        .execute();
     });
 
     const policyRes = await app.request('/v1/oltp/governance/retention-policies', {

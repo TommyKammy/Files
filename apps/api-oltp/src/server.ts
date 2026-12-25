@@ -16,9 +16,11 @@ import {
 } from './observability/retraced-publisher.js';
 import { OLTP_CAS_GC_QUEUE } from './domain/cas.js';
 import { OLTP_AI_CLASSIFY_QUEUE } from './domain/folder-ai-policy.js';
+import { OLTP_RETENTION_PURGE_QUEUE } from './domain/version-retention.js';
 import { OLTP_OUTBOX_QUEUE } from './outbox/outbox-service.js';
 import { AiClassificationWorker } from './outbox/ai-classification-worker.js';
 import { CasGcWorker } from './outbox/cas-gc-worker.js';
+import { RetentionPurgeWorker } from './outbox/retention-purge-worker.js';
 import { OutboxWorker, type OutboxSinkHandler } from './outbox/outbox-worker.js';
 import { assertValidDataPlaneSecret } from './domain/data-plane-ticket.js';
 import { createAiModelRuntimeFromEnv } from './domain/ai-egress-guard.js';
@@ -211,6 +213,7 @@ export async function startServer(): Promise<void> {
   const startOutboxWorker = process.env.OLTP_OUTBOX_WORKER_ENABLED !== 'false';
   const startCasGcWorker = process.env.OLTP_CAS_GC_WORKER_ENABLED !== 'false';
   const startAiClassifyWorker = process.env.OLTP_AI_CLASSIFY_WORKER_ENABLED !== 'false';
+  const startRetentionPurgeWorker = process.env.OLTP_RETENTION_PURGE_WORKER_ENABLED !== 'false';
   const supervise = process.env.OLTP_PG_BOSS_SUPERVISE !== 'false';
 
   const dataPlane = createDataPlaneConfigFromEnv();
@@ -233,6 +236,7 @@ export async function startServer(): Promise<void> {
   let worker: OutboxWorker | null = null;
   let casGcWorker: CasGcWorker | null = null;
   let aiClassifyWorker: AiClassificationWorker | null = null;
+  let retentionPurgeWorker: RetentionPurgeWorker | null = null;
   try {
     await boss.start();
 
@@ -288,7 +292,25 @@ export async function startServer(): Promise<void> {
       });
       await aiClassifyWorker.start();
     }
+
+    if (startRetentionPurgeWorker) {
+      const existingRetentionQueue = await boss.getQueue(OLTP_RETENTION_PURGE_QUEUE);
+      if (!existingRetentionQueue) {
+        throw new Error(
+          `Required pg-boss queue "${OLTP_RETENTION_PURGE_QUEUE}" is not provisioned; run OLTP migrations before starting server`
+        );
+      }
+      retentionPurgeWorker = new RetentionPurgeWorker({
+        db: dbHandle.db,
+        boss,
+        store: objectStores?.syncObjectStore,
+        telemetry,
+        auditCapacityPolicy,
+      });
+      await retentionPurgeWorker.start();
+    }
   } catch (err) {
+    if (retentionPurgeWorker) await retentionPurgeWorker.stop().catch(() => undefined);
     if (aiClassifyWorker) await aiClassifyWorker.stop().catch(() => undefined);
     if (casGcWorker) await casGcWorker.stop().catch(() => undefined);
     if (worker) await worker.stop().catch(() => undefined);
@@ -354,6 +376,9 @@ export async function startServer(): Promise<void> {
     await new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+    if (retentionPurgeWorker) {
+      await retentionPurgeWorker.stop();
+    }
     if (aiClassifyWorker) {
       await aiClassifyWorker.stop();
     }

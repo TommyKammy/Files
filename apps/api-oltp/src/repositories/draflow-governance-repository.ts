@@ -19,6 +19,7 @@ import {
   checkDetachedClassificationRetentionInTx,
   checkDetachedFolderProtectionsInTx,
 } from './legal-hold-repository.js';
+import { carryForwardOrSnapshotVersionRetentionInTx } from './version-retention-repository.js';
 import type {
   FileShareScope,
   GovernanceApprovalStatus,
@@ -1018,7 +1019,14 @@ export async function carryForwardFileObjectMappingInTx(
 ): Promise<void> {
   const prevObj = await tx
     .selectFrom('file_objects')
-    .select(['object_key', 'content_sha256', 'blob_sha256', 'size_bytes', 'mime_type'])
+    .select([
+      'version_id',
+      'object_key',
+      'content_sha256',
+      'blob_sha256',
+      'size_bytes',
+      'mime_type',
+    ])
     .where('tenant_id', '=', tenantId)
     .where('file_id', '=', fileId)
     .where('file_version', '=', previousVersion)
@@ -1026,6 +1034,7 @@ export async function carryForwardFileObjectMappingInTx(
   if (!prevObj) {
     return;
   }
+  const now = new Date();
   const nextVersionId = crypto.randomUUID();
   const inserted = await tx
     .insertInto('file_objects')
@@ -1040,6 +1049,7 @@ export async function carryForwardFileObjectMappingInTx(
       blob_sha256: prevObj.blob_sha256,
       size_bytes: prevObj.size_bytes,
       created_by: actorId,
+      created_at: now,
     })
     .onConflict((oc) => oc.columns(['tenant_id', 'file_id', 'file_version']).doNothing())
     .returning('version_id')
@@ -1063,6 +1073,24 @@ export async function carryForwardFileObjectMappingInTx(
       .where('id', '=', fileId)
       .where('version', '=', nextVersion)
       .execute();
+    const fileMeta = await tx
+      .selectFrom('files')
+      .select(['folder_id', 'classification'])
+      .where('tenant_id', '=', tenantId)
+      .where('id', '=', fileId)
+      .executeTakeFirst();
+    if (fileMeta) {
+      await carryForwardOrSnapshotVersionRetentionInTx(tx, {
+        tenantId,
+        fileId,
+        sourceVersionId: prevObj.version_id,
+        targetVersionId: resolvedVersionId,
+        targetFileVersion: nextVersion,
+        folderId: fileMeta.folder_id,
+        classification: fileMeta.classification,
+        anchoredAt: now,
+      });
+    }
   }
 }
 
@@ -1204,6 +1232,8 @@ async function executeHostBusinessCommitInTx(
           toFolderId: targetFolderId,
           includeSelf: true,
           movingItemCreatedAt: fileRow.created_at,
+          movingFileId: fileRow.id,
+          now: params.now,
         });
         if (detached.blocked) {
           return {
@@ -1232,6 +1262,8 @@ async function executeHostBusinessCommitInTx(
             fromClassification: fileRow.classification,
             toClassification: nextClassification,
             createdAt: fileRow.created_at,
+            fileId: fileRow.id,
+            now: params.now,
           }
         );
         if (detachedClassRetention.blocked) {
@@ -1414,6 +1446,8 @@ async function executeHostBusinessCommitInTx(
             toFolderId: targetFolderId,
             includeSelf: true,
             movingItemCreatedAt: fileRow.created_at,
+            movingFileId: fileRow.id,
+            now: params.now,
           });
           if (detached.blocked) {
             return {
@@ -1434,6 +1468,8 @@ async function executeHostBusinessCommitInTx(
             fromClassification: fileRow.classification,
             toClassification: 'confidential',
             createdAt: fileRow.created_at,
+            fileId: fileRow.id,
+            now: params.now,
           }
         );
         if (detachedClassRetention.blocked) {
