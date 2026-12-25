@@ -1240,7 +1240,40 @@ async function computeExpandsSharingScopeInTx(
          )
     ) AS found
   `.execute(tx);
-  return Boolean(newerAccess.rows[0]?.found);
+  if (Boolean(newerAccess.rows[0]?.found)) {
+    return true;
+  }
+  // Detect newly inherited audience when an ancestor folder (or the folder itself) was moved
+  // beneath a pre-existing shared ancestor after the item was trashed.
+  if (folderId) {
+    const movedUnderSharedAncestor = await sql<{ found: boolean }>`
+      SELECT EXISTS (
+        SELECT 1
+          FROM folder_closures fc_item
+          JOIN audit_logs al
+            ON al.tenant_id = fc_item.tenant_id
+           AND al.action = 'folder.move'
+           AND al.target_type = 'folder'
+           AND al.target_id = fc_item.ancestor_id
+           AND al.status = 'allowed'
+           AND al.created_at > ${trashedAt}
+          JOIN folder_closures fc_above
+            ON fc_above.tenant_id = al.tenant_id
+           AND fc_above.descendant_id = al.target_id
+           AND fc_above.depth > 0
+          JOIN permissions p
+            ON p.tenant_id = fc_above.tenant_id
+           AND p.target_type = 'folder'
+           AND p.target_id = fc_above.ancestor_id
+         WHERE fc_item.tenant_id = ${tenantId}
+           AND fc_item.descendant_id = ${folderId}
+      ) AS found
+    `.execute(tx);
+    if (movedUnderSharedAncestor.rows[0]?.found) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export async function previewFileVersionRestore(
@@ -1685,10 +1718,11 @@ export async function restoreFileVersion(
   }
 
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    // Acquire hierarchy lock BEFORE locking `users FOR SHARE` to match ACL update lock ordering.
+    await lockTenantFolderHierarchy(tx, caller.tenantId);
     const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
       lockUser: true,
     });
-    await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const fileNow = await tx
       .selectFrom('files')
@@ -2282,11 +2316,12 @@ export async function restoreFromTrash(
   assertNoApiToken(caller, 'trash restore');
   const now = deps?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    // Acquire hierarchy lock BEFORE locking `users FOR SHARE` to match ACL update lock ordering.
+    await lockTenantFolderHierarchy(tx, caller.tenantId);
     const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
       lockUser: true,
     });
     const isAdmin = isTenantAdmin(user);
-    await lockTenantFolderHierarchy(tx, user.tenantId);
 
     if (input.targetType === 'file') {
       const fileRow = await tx
@@ -2764,10 +2799,11 @@ export async function pruneOldFileVersions(
   assertNoApiToken(caller, 'version prune');
   const now = deps?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    // Acquire hierarchy lock BEFORE locking `users FOR SHARE` to match ACL update lock ordering.
+    await lockTenantFolderHierarchy(tx, caller.tenantId);
     const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
       lockUser: true,
     });
-    await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const fileRow = await tx
       .selectFrom('files')
@@ -3062,11 +3098,12 @@ export async function executeBulkOrFolderPurge(
       : 500;
 
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    // Acquire hierarchy lock BEFORE locking `users FOR SHARE` to match ACL update lock ordering.
+    await lockTenantFolderHierarchy(tx, caller.tenantId);
     const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
       lockUser: true,
     });
     const isAdmin = isTenantAdmin(user);
-    await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const normalizedInputFileIds = [
       ...new Set((input.fileIds ?? []).map((id) => id.trim()).filter(Boolean)),

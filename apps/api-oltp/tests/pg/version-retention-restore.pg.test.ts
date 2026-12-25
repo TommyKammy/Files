@@ -14,7 +14,7 @@ import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate
 import { createApiToken } from '../../src/repositories/api-token-repository.js';
 import { manualClassifyFile } from '../../src/repositories/ai-governance-repository.js';
 import { purgeTrashedFileInTx } from '../../src/repositories/cas-repository.js';
-import { createFolder } from '../../src/repositories/folder-repository.js';
+import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 import {
   executeBulkOrFolderPurge,
@@ -2563,5 +2563,237 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     });
     expect(emptyBfRes.status).toBe(200);
     expect(((await emptyBfRes.json()) as { evaluatedVersions: number }).evaluatedVersions).toBe(0);
+  });
+
+  it('PR #57 Codex round-9 regressions: replacement uploads carry forward unexpired retention snapshots and parent folder move warns expandsSharingScope', async () => {
+    const tenantH = crypto.randomUUID();
+    const adminH = crypto.randomUUID();
+    const viewerH = crypto.randomUUID();
+    const adminCallerH = {
+      id: adminH,
+      tenantId: tenantH,
+      email: 'admin@vrh.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    const uploadH = async (
+      folderId: string,
+      name: string,
+      content: Buffer,
+      expected?: { fileId: string; version: string }
+    ) => {
+      const initRes = await app.request('/v1/oltp/sync/uploads/init', {
+        method: 'POST',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantH,
+          'X-Oltp-User-Id': adminH,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          folderId,
+          relativePath: name,
+          expectedSha256: sha256Hex(content),
+          ...(expected ? { expectedFileId: expected.fileId, expectedVersion: expected.version } : {}),
+          totalSizeBytes: content.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        }),
+      });
+      expect(initRes.status).toBe(201);
+      const { sessionId } = (await initRes.json()) as { sessionId: string };
+      const chunkRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/chunks/0`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantH,
+          'X-Oltp-User-Id': adminH,
+          'content-type': 'application/octet-stream',
+          'x-chunk-sha256': sha256Hex(content),
+        },
+        body: new Uint8Array(content),
+      });
+      expect(chunkRes.status).toBe(200);
+      const commitRes = await app.request(`/v1/oltp/sync/uploads/${sessionId}/commit`, {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantH, 'X-Oltp-User-Id': adminH },
+      });
+      expect(commitRes.status).toBe(200);
+      const json = (await commitRes.json()) as { fileId: string; version: string };
+      const obj = await withTenantTransaction(dbHandle.db, tenantH, (tx) =>
+        tx
+          .selectFrom('file_objects')
+          .select(['version_id'])
+          .where('tenant_id', '=', tenantH)
+          .where('file_id', '=', json.fileId)
+          .where('file_version', '=', json.version)
+          .executeTakeFirstOrThrow()
+      );
+      return { fileId: json.fileId, version: json.version, versionId: obj.version_id };
+    };
+
+    await withTenantTransaction(dbHandle.db, tenantH, async (tx) => {
+      await tx
+        .insertInto('tenants')
+        .values({ id: tenantH, name: 'Tenant VR H', slug: `vr-h-${tenantH.slice(-6)}` })
+        .execute();
+      await tx.insertInto('tenant_policies').values({ tenant_id: tenantH, trash_retention_days: 30 }).execute();
+      await tx
+        .insertInto('users')
+        .values([
+          { id: adminH, tenant_id: tenantH, email: 'admin@vrh.test', display_name: 'Admin H', role: 'sys_admin' },
+          { id: viewerH, tenant_id: tenantH, email: 'viewer@vrh.test', display_name: 'Viewer H', role: 'member' },
+        ])
+        .execute();
+    });
+
+    const { retainedHId, sharedParentHId, workFolderHId } = await withTenantTransaction(
+      dbHandle.db,
+      tenantH,
+      async (tx) => {
+        const mk = async (name: string, parentId: string | null) =>
+          (
+            await createFolder(tx, {
+              tenantId: tenantH,
+              actorId: adminH,
+              actorEmail: 'admin@vrh.test',
+              parentId,
+              name,
+              classification: 'unset',
+            })
+          ).folderId;
+        const retId = await mk('RetainedH', null);
+        const spId = await mk('SharedParentH', null);
+        const wfId = await mk('WorkFolderH', null);
+        // Pre-existing permission on sharedParentH created well before the file is trashed.
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantH,
+            target_type: 'folder',
+            target_id: spId,
+            grantee_type: 'user',
+            grantee_id: viewerH,
+            role: 'viewer',
+            granted_by: adminH,
+            created_at: new Date(Date.now() - 10 * 86_400_000),
+          })
+          .execute();
+        return { retainedHId: retId, sharedParentHId: spId, workFolderHId: wfId };
+      }
+    );
+
+    // 1. Codex 5052165455: Replacement uploads carry forward unexpired retention snapshot after policy disabled
+    const polRes = await app.request('/v1/oltp/governance/retention-policies', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantH,
+        'X-Oltp-User-Id': adminH,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'CarryForward90d',
+        targetType: 'folder',
+        targetValue: retainedHId,
+        retentionDays: 90,
+        enabled: true,
+      }),
+    });
+    expect(polRes.status).toBe(201);
+    const { retentionPolicy } = (await polRes.json()) as { retentionPolicy: { id: string } };
+    const v1 = await uploadH(retainedHId, 'cf.txt', Buffer.from('v1'));
+
+    const disableRes = await app.request(`/v1/oltp/governance/retention-policies/${retentionPolicy.id}`, {
+      method: 'PATCH',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantH,
+        'X-Oltp-User-Id': adminH,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(disableRes.status).toBe(200);
+
+    const v2 = await uploadH(retainedHId, 'cf.txt', Buffer.from('v2'), {
+      fileId: v1.fileId,
+      version: v1.version,
+    });
+    await uploadH(retainedHId, 'cf.txt', Buffer.from('v3'), {
+      fileId: v2.fileId,
+      version: v2.version,
+    });
+
+    const [snap1, snap2] = await withTenantTransaction(dbHandle.db, tenantH, (tx) =>
+      Promise.all([
+        tx
+          .selectFrom('file_version_retentions')
+          .select('retain_until')
+          .where('tenant_id', '=', tenantH)
+          .where('file_id', '=', v1.fileId)
+          .where('version_id', '=', v1.versionId)
+          .executeTakeFirstOrThrow(),
+        tx
+          .selectFrom('file_version_retentions')
+          .select('retain_until')
+          .where('tenant_id', '=', tenantH)
+          .where('file_id', '=', v2.fileId)
+          .where('version_id', '=', v2.versionId)
+          .executeTakeFirst(),
+      ])
+    );
+    expect(snap2).toBeDefined();
+    expect(snap2!.retain_until.getTime()).toBe(snap1.retain_until.getTime());
+
+    const pruneV2 = await pruneOldFileVersions(dbHandle.db, adminCallerH, {
+      fileId: v1.fileId,
+      versionIds: [v2.versionId],
+    });
+    expect(pruneV2.prunedCount).toBe(0);
+    expect(pruneV2.skippedCount).toBe(1);
+
+    // 2. Codex 5052165450: Moving active parent under pre-existing shared ancestor warns expandsSharingScope=true
+    const movedFile = await uploadH(workFolderHId, 'moved-scope.txt', Buffer.from('secret'));
+    const trashedAt = new Date(Date.now() - 2 * 86_400_000);
+    await withTenantTransaction(dbHandle.db, tenantH, async (tx) => {
+      await tx
+        .updateTable('files')
+        .set({ deleted_at: trashedAt })
+        .where('tenant_id', '=', tenantH)
+        .where('id', '=', movedFile.fileId)
+        .execute();
+    });
+    await withTenantTransaction(dbHandle.db, tenantH, (tx) =>
+      moveFolderSubtree(tx, {
+        tenantId: tenantH,
+        actorId: adminH,
+        actorEmail: 'admin@vrh.test',
+        folderId: workFolderHId,
+        targetParentId: sharedParentHId,
+      })
+    );
+    const prevMoveRes = await app.request('/v1/oltp/trash/restore-preview', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantH,
+        'X-Oltp-User-Id': adminH,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: movedFile.fileId }),
+    });
+    expect(prevMoveRes.status).toBe(200);
+    expect(((await prevMoveRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
+
+    const restMoveRes = await app.request('/v1/oltp/trash/restore', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantH,
+        'X-Oltp-User-Id': adminH,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ targetType: 'file', targetId: movedFile.fileId }),
+    });
+    expect(restMoveRes.status).toBe(200);
+    expect(((await restMoveRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
   });
 });
