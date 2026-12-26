@@ -1,6 +1,6 @@
 # Enterprise OLTP Scoped API Tokens Contract & Migration Runbook (Issue #1)
 
-本ドキュメントは `apps/api-oltp`（PostgreSQL 18 + FORCE RLS 42 テーブル + AccessKit `v0.1.0`）における **フォルダー・操作別 API トークン（Migration `0016_api_tokens`）** の公開契約・実効権限合成規則・既存レガシートークン移行手順・失効保証範囲を定義する。
+本ドキュメントは `apps/api-oltp`（Migration `0016_api_tokens` 導入、確認版 `af9112b50a5acb052359059ff2947455008ede01` 時点 PostgreSQL 18 + FORCE RLS 47 テーブル + AccessKit `v0.1.0`）における **フォルダー・操作別 API トークン** の公開契約・実効権限合成規則・既存レガシートークン移行手順・失効保証範囲を定義する。
 
 ---
 
@@ -25,22 +25,25 @@ API トークン経由のあらゆるリクエストでは、次の **5 要素�
 
 ## 2. 正規スコープ（7 種）とルート・Capability 対応表
 
-ワイルドカードや暗黙の権限包含は持たない。下表に存在しないルートはすべて **`403 TOKEN_OPERATION_NOT_ALLOWED`** で拒否される。
+ワイルドカードや暗黙の権限包含は持たない。API トークン認証・許可リスト判定の対象において、下表および注記に存在しないルートはすべて **`403 TOKEN_OPERATION_NOT_ALLOWED`** で拒否される。
+
+確認版: `af9112b50a5acb052359059ff2947455008ede01`（`apps/api-oltp/src/domain/api-tokens.ts` の `API_TOKEN_ROUTE_SCOPE_MATRIX` 全 31 ルート = `/api/*` 16 ルート + `/v1/oltp/*` 15 ルートと一致）
 
 | スコープ | 発行時に必要なフォルダー capability | 実行時に許可される最小 capability | 許可ルート |
 |---|---|---|---|
 | `folders:read` | `folder.list` | `folder.list`, `folder.traverse` | `GET /v1/oltp/folders`, `GET /api/folders/roots`, `GET /api/folders/:folderId/children`, `GET /api/folders/:folderId/breadcrumbs` |
-| `files:metadata:read` | `item.preview` | `item.preview` | `GET /api/files/:fileId`, `GET /v1/oltp/files/:fileId/governance` |
-| `files:versions:read` | `item.preview` | `item.preview` | `GET /v1/oltp/files/:fileId/versions`, `GET /api/files/:fileId/versions` |
-| `files:content:read` | `item.download` | `item.download`, `item.preview` | `POST /v1/oltp/files/:fileId/delivery-ticket`, `GET /api/files/:fileId/content-url`, `GET /api/files/:fileId/content`, `GET /v1/oltp/sync/files/:fileId/chunks` |
-| `files:create` | `item.upload_new` | `item.upload_new` | `POST /api/files/upload-init`（新規作成/`rename`）, `PUT /api/files/upload-put/:sessionId`, `POST /api/files/upload-complete`, `POST /v1/oltp/sync/uploads/init`（新規）, `PUT /v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex`, `POST /v1/oltp/sync/uploads/:sessionId/commit`（新規） |
-| `files:version:create` | `item.upload_version` | `item.upload_version` | 上記アップロード経路のうち既存ファイルへの新版追加（`conflictPolicy: 'new_version'` / `expectedFileId`・`expectedVersion`） |
+| `files:metadata:read` | `item.preview` | `item.preview` | `GET /api/files/:fileId`, `GET /v1/oltp/files/:fileId/governance`, `GET /v1/oltp/files/:fileId/classification-status`, `GET /api/files/:fileId/classification-status` |
+| `files:versions:read` | `item.preview` | `item.preview` | `GET /v1/oltp/files/:fileId/versions`, `GET /v1/oltp/files/:fileId/versions/:versionId`, `GET /api/files/:fileId/versions` |
+| `files:content:read` | `item.download` | `item.download`, `item.preview` | `POST /v1/oltp/files/:fileId/delivery-ticket`, `GET /api/files/:fileId/content-url`, `GET /api/files/:fileId/content`, `GET /api/files/:fileId/versions/:versionId/content-url`, `GET /api/files/:fileId/versions/:versionId/content`, `GET /v1/oltp/sync/files/:fileId/chunks` |
+| `files:create` | `item.upload_new` | `item.upload_new` | `POST /api/files/upload-init`（新規作成/`rename`）, `PUT /api/files/upload-put/:sessionId`, `POST /api/files/upload-complete`, `GET /api/upload-operations/:operationId`, `GET /v1/oltp/upload-operations/:operationId`, `POST /v1/oltp/sync/uploads/init`（新規）, `PUT /v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex`, `POST /v1/oltp/sync/uploads/:sessionId/commit`（新規） |
+| `files:version:create` | `item.upload_version` | `item.upload_version` | 上記アップロード経路のうち既存ファイルへの新版追加（`conflictPolicy: 'new_version'` / `expectedFileId`・`expectedVersion`）および `GET /api/upload-operations/:operationId`, `GET /v1/oltp/upload-operations/:operationId` |
 | `search:read` | `folder.list` | `folder.list`, `item.preview` | `GET /v1/oltp/files/search`, `GET /api/search` |
 
 ※ 任意有効トークンで許可する自己照会・契約検証ルート: `GET /v1/oltp/auth/me`, `GET /api/auth/me`, `POST /v1/oltp/authz/check`。
+※ API トークン専用の MCP 最終再検証・監査ルート: `POST /v1/oltp/mcp/audit-and-verify`（Web セッション等の非トークン主体は `403`。入口判定では `files:versions:read` または `search:read` を要求し、最終検証ではツール別に `get_file_version`・`list_file_versions` は `files:versions:read`、`find_files` は `search:read` を必須とし、さらにホスト側合成テナント許可リストを強制。詳細: [oltp-readonly-mcp-contract.md](oltp-readonly-mcp-contract.md)）。
 
-### 初期非対象操作（API トークン経由では常時 `403`）
-- 共有リンク作成/管理（`/api/shared-items` 等）
+### 初期非対象操作（有効な API トークンの許可リスト判定では原則 `403`、未実装操作は利用不可）
+- 共有リンク作成/管理（`apps/api-oltp` 未実装のため利用不可）・共有一覧（`GET /api/shared-items` [固定空配列スタブ] 等）
 - 削除・完全削除・復元（`DELETE /api/files/:fileId`, `DELETE /v1/oltp/files/:fileId/purge`, `DELETE /api/folders/:folderId` 等）
 - ACL 権限変更（`/api/permissions*`）
 - フォルダー作成・移動・リネーム・ファイルリネーム・分類変更（`POST/PATCH /api/folders*`, `PATCH /api/files/:fileId`, `PATCH /v1/oltp/files/:fileId/classification`）
@@ -74,7 +77,7 @@ API トークン経由のあらゆるリクエストでは、次の **5 要素�
   - 進行中アップロードのチャンク PUT / コミット確定（ハンドラー内での拒否時はセッションを `aborted` 化し、ステージ済みチャンクを即時回収。ハンドラー前のミドルウェア `401 TOKEN_EXPIRED_OR_REVOKED` 応答時はセッション TTL 満了クリーンアップで回収）
   - ローテーション（`POST /api/api-tokens/:tokenId/rotate`）は **所有者本人のみ** 許可し、失効済み・期限切れトークンのローテーションを `409` で拒否する（管理者は一覧・詳細・失効のみ可能）
   - 新規 `content-url` / `delivery-ticket` 発行
-  - **Data Plane Gateway の `POST /v1/oltp/internal/delivery/reauthorize`**（チケットに `apiTokenId` を署名内包含しているため、失効後または対象ファイルの範囲外移動後は既発行チケットであっても `403 TOKEN_REVOKED_OR_OUT_OF_SCOPE` で拒否）
+  - **Data Plane Gateway の `POST /v1/oltp/internal/delivery/reauthorize`**（チケットに `apiTokenId` を署名内包含し、Gateway が Control Plane の内部再認可 API を呼び出す。認可世代不一致時は `409 AUTHZ_EPOCH_STALE`、ライブトークン検証失敗時は `403 TOKEN_REVOKED_OR_OUT_OF_SCOPE` で配送を拒否する）
 - **既発行 Delivery Ticket の TTL**: 既定 `60 秒` / 最大 `300 秒`（`DATA_PLANE_TICKET_SECRET` HMAC 署名）。ただし上記のとおり配信開始前にライブ再認可を通るため、失効後は新規・既存チケットともに配信されない。
 - **既にクライアントへ配信開始・完了済みのバイト列**: 技術上回収不可。機密区分・ダウンロード権限は最小限の `files:content:read` 付与で制限する。
 
