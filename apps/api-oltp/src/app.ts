@@ -73,6 +73,11 @@ import {
   type AuditScopeSnapshot,
 } from './outbox/outbox-service.js';
 import {
+  TIMELINE_COMMENT_CREATE_OLTP_KEYS,
+  TIMELINE_PLAIN_BODY_KEYS,
+  validateRequestAgainstContract,
+} from './security/request-contracts.js';
+import {
   authorizeAuditViewer,
   decodeAuditCursor,
   getAuthorizedAuditBacklog,
@@ -291,15 +296,6 @@ async function parseOptionalJsonObject(
     return { ok: false };
   }
 }
-const TIMELINE_COMMENT_KEYS = new Set([
-  'itemType',
-  'itemId',
-  'submissionId',
-  'audience',
-  'body',
-]);
-const TIMELINE_PLAIN_BODY_KEYS = new Set(['format', 'text']);
-
 export type RequestAuthenticator = (headers: Headers) => Promise<OltpAuthUser | null>;
 
 export interface OltpAppOptions {
@@ -677,6 +673,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!verifyInternalBearerToken(c.req.header('authorization'))) {
       return c.json({ error: 'Invalid internal bearer token', code: 'UNAUTHORIZED' }, 401);
     }
+    const invalidInternal = await validateRequestAgainstContract(c);
+    if (invalidInternal) return invalidInternal;
     const body = (await c.req.json().catch(() => null)) as {
       ticketJti?: unknown;
       tenantId?: unknown;
@@ -1061,6 +1059,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (!apiAuth.ok) {
         return c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status);
       }
+      const invalidReq = await validateRequestAgainstContract(c);
+      if (invalidReq) return invalidReq;
       return c.json(
         {
           user: {
@@ -1087,6 +1087,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!authRes.ok) {
       return c.json({ error: authRes.message, code: authRes.code }, authRes.status);
     }
+    const invalidReq = await validateRequestAgainstContract(c);
+    if (invalidReq) return invalidReq;
     const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1';
     return c.json(
       {
@@ -1667,6 +1669,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
 
     c.set('authUser', user);
+    const invalidContract = await validateRequestAgainstContract(c);
+    if (invalidContract) return invalidContract;
     await next();
   });
 
@@ -3329,7 +3333,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
     }
     for (const key of Object.keys(rawBody)) {
-      if (!TIMELINE_COMMENT_KEYS.has(key)) {
+      if (!TIMELINE_COMMENT_CREATE_OLTP_KEYS.has(key)) {
         return c.json(
           { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
           422

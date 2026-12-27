@@ -24,7 +24,12 @@ import {
   enqueueOutboxEvent,
   type OutboxCapacityPolicy,
   recordAuditLog,
+  recordFieldWriteDeniedAudit,
 } from '../outbox/outbox-service.js';
+import {
+  DLP_RULE_WRITABLE_KEYS,
+  TENANT_POLICY_WRITABLE_KEYS,
+} from '../security/request-contract-keys.js';
 import {
   compileTenantAccessKitBundle,
   formatAccessEpoch,
@@ -408,6 +413,55 @@ export async function enforceTenantPolicyRead(
   });
 }
 
+const AUDITED_GOVERNANCE_AUTHZ_REFUSAL_REASONS = new Set<string>([
+  'NO_GRANT',
+  'MANDATORY_DENY',
+  'DENY',
+  'NOT_ALLOWED',
+  'FORBIDDEN',
+  'TENANT_MISMATCH',
+  'FIELD_NOT_ALLOWED',
+  'FIELD_NOT_WRITABLE',
+  'PROHIBITED_FIELD',
+  'HARD_PROHIBITED_FIELD',
+  'UNKNOWN_FIELD',
+]);
+
+async function auditGovernanceFieldWriteRefusal(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    action: string;
+    targetType: string;
+    targetId: string;
+    input: unknown;
+    writableKeys: ReadonlySet<string>;
+    reasonCode: string;
+    correlationId?: string;
+  }
+): Promise<void> {
+  if (!AUDITED_GOVERNANCE_AUTHZ_REFUSAL_REASONS.has(params.reasonCode)) return;
+  const requestedFields =
+    params.input && typeof params.input === 'object' && !Array.isArray(params.input)
+      ? Object.keys(params.input as Record<string, unknown>)
+      : [];
+  const restricted = requestedFields.filter((k) => !params.writableKeys.has(k));
+  const deniedFields = restricted.length > 0 ? restricted : requestedFields;
+  if (deniedFields.length === 0) return;
+  await recordFieldWriteDeniedAudit(db, {
+    tenantId: params.user.tenantId,
+    actorId: params.user.id,
+    actorEmail: params.user.email,
+    action: params.action,
+    targetType: params.targetType,
+    targetId: params.targetId,
+    deniedFields,
+    requestedFields,
+    reason: params.reasonCode,
+    correlationId: params.correlationId ?? null,
+  });
+}
+
 export async function enforceTenantPolicyUpdate(
   db: Kysely<OltpDatabase>,
   params: {
@@ -431,6 +485,16 @@ export async function enforceTenantPolicyUpdate(
     callerExpectedEpoch: params.callerExpectedEpoch,
   });
   if (!preFlight.allowed) {
+    await auditGovernanceFieldWriteRefusal(db, {
+      user: params.user,
+      action: 'governance.tenant_policy.field_write_denied',
+      targetType: 'tenant_policy',
+      targetId: params.user.tenantId,
+      input: params.input,
+      writableKeys: TENANT_POLICY_WRITABLE_KEYS,
+      reasonCode: preFlight.reasonCode,
+      correlationId: params.correlationId,
+    });
     return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
   }
 
@@ -649,6 +713,18 @@ export async function enforceTenantPolicyUpdate(
   if (capacityError) {
     throw capacityError;
   }
+  if (result.status === 'refused') {
+    await auditGovernanceFieldWriteRefusal(db, {
+      user: params.user,
+      action: 'governance.tenant_policy.field_write_denied',
+      targetType: 'tenant_policy',
+      targetId: params.user.tenantId,
+      input: params.input,
+      writableKeys: TENANT_POLICY_WRITABLE_KEYS,
+      reasonCode: result.reasonCode,
+      correlationId: params.correlationId,
+    });
+  }
   return result;
 }
 
@@ -771,6 +847,16 @@ export async function enforceDlpRuleUpdate(
     callerExpectedEpoch: params.callerExpectedEpoch,
   });
   if (!preFlight.allowed) {
+    await auditGovernanceFieldWriteRefusal(db, {
+      user: params.user,
+      action: 'governance.dlp_rule.field_write_denied',
+      targetType: 'dlp_rule',
+      targetId: params.ruleId,
+      input: params.input,
+      writableKeys: DLP_RULE_WRITABLE_KEYS,
+      reasonCode: preFlight.reasonCode,
+      correlationId: params.correlationId,
+    });
     return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
   }
 
@@ -1020,6 +1106,18 @@ export async function enforceDlpRuleUpdate(
   });
   if (capacityError) {
     throw capacityError;
+  }
+  if (result.status === 'refused') {
+    await auditGovernanceFieldWriteRefusal(db, {
+      user: params.user,
+      action: 'governance.dlp_rule.field_write_denied',
+      targetType: 'dlp_rule',
+      targetId: params.ruleId,
+      input: params.input,
+      writableKeys: DLP_RULE_WRITABLE_KEYS,
+      reasonCode: result.reasonCode,
+      correlationId: params.correlationId,
+    });
   }
   return result;
 }

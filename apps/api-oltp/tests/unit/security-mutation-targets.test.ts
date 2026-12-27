@@ -312,7 +312,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
 
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 528 && t.line <= 540)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 424 && t.line <= 436)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 480 && t.line <= 495)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 435)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3196 && t.line <= 3207)).toBe(true);
   });
@@ -579,8 +579,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(hasGuard('outbox/outbox-worker.ts', 289, 295)).toBe(true);
     expect(hasGuard('outbox/outbox-worker.ts', 363, 368)).toBe(true);
     expect(hasGuard('outbox/outbox-worker.ts', 405, 410)).toBe(true);
-    expect(hasGuard('outbox/outbox-service.ts', 411, 416)).toBe(true);
-    expect(hasGuard('repositories/folder-ai-policy-repository.ts', 1445, 1450)).toBe(true);
+    expect(hasGuard('outbox/outbox-service.ts', 495, 502)).toBe(true);
+    expect(hasGuard('repositories/folder-ai-policy-repository.ts', 1459, 1465)).toBe(true);
     expect(hasGuard('mcp/server.ts', 666, 675)).toBe(true);
   });
 
@@ -621,8 +621,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
-    expect(hasAuthz('app.ts', 3019, 3025)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 2652, 2658)).toBe(true);
+    expect(hasAuthz('app.ts', 3025, 3035)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 2715, 2725)).toBe(true);
     for (const line of [633, 756, 2373, 3253, 3281, 3316]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
@@ -740,7 +740,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       );
 
     // R3-P1-02
-    expect(hasCatLine('worker_cli_guard', 'outbox/outbox-service.ts', 337, 340)).toBe(true);
+    expect(hasCatLine('worker_cli_guard', 'outbox/outbox-service.ts', 420, 426)).toBe(true);
     expect(hasCatLine('worker_cli_guard', 'outbox/cas-gc-worker.ts', 195, 199)).toBe(true);
     expect(hasCatLine('worker_cli_guard', 'outbox/outbox-worker.ts', 123, 127)).toBe(true);
     expect(hasCatLine('worker_cli_guard', 'mcp/server.ts', 291, 305)).toBe(true);
@@ -1254,9 +1254,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
     expect(hasAuthz('repositories/sync-repository.ts', 1494)).toBe(true);
     expect(hasAuthz('repositories/sync-repository.ts', 1693)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 3817)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 3906)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4125)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 3890)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 3979)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4198)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -2239,7 +2239,20 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     for (const t of discovered) {
       byCat[t.category] += 1;
     }
-    expect(byCat).toEqual({ audit: 129, authz: 379, worker_cli_guard: 172 });
+    // Issue #49 (C-05d): +1 audit (recordFieldWriteDeniedAudit); all 379 authz targets preserved
+    // including all 4 individual PATCH /api/folders/:folderId authorization checks.
+    expect(byCat).toEqual({ audit: 130, authz: 379, worker_cli_guard: 172 });
+    const folderPatchAuthz = discovered.filter(
+      (t) =>
+        t.category === 'authz' &&
+        t.relPath === 'web-bff-routes.ts' &&
+        t.line >= 2245 &&
+        t.line <= 2320
+    );
+    expect(folderPatchAuthz).toHaveLength(4);
+    expect(folderPatchAuthz.filter((t) => t.snippet.includes("'folder.rename'"))).toHaveLength(2);
+    expect(folderPatchAuthz.filter((t) => t.snippet.includes("'classification.edit'"))).toHaveLength(1);
+    expect(folderPatchAuthz.filter((t) => t.snippet.includes("accessMode !== 'full'"))).toHaveLength(1);
 
     // Verify both sync duplicate-defense pairs are verified as combined multi-edit targets while retaining individual compound-guard checks
     const activeAuthz = discovered.filter((t) => t.category === 'authz');

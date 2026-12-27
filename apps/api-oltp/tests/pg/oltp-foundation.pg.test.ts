@@ -2355,7 +2355,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/folders/${ownedSubFolderId}/move`, {
           method: 'POST',
           headers: headers(guestSecAdminId),
-          body: JSON.stringify({ newParentId: null }),
+          body: JSON.stringify({ targetParentId: null }),
         })
       );
       expect(guestPromoteRoot.status).toBe(403);
