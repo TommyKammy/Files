@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `1962318`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `fbfec6e`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#78 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#79 完了）
 
-### 完了済み（PR #24〜#78）
+### 完了済み（PR #24〜#79）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -241,6 +241,10 @@
   - PG 統合 15 スイート・単体 3 スイートへ境界・役割・テナント・トークン・版・削除済み祖先・公開/秘匿投影の負の認可回帰テストを大幅補強し、`security-mutation-targets.mjs` に 2 件の単一不変条件二重防御グループ（`sync-bootstrap-root-folder-list-guards` / `sync-delta-root-folder-list-guards`）と、9 件の前提不変条件 AST ピン留め付き監査済み除外（`--dry-run` 表示・`--id` 照会・`--json` 出力対応）を整備。
   - 本番コード（`apps/api-oltp/src/`）変更 **0 件**・新規依存 **0 件**・新規マイグレーション **0 本**（`FORCE RLS` 47 テーブル維持）。
   - **検証（PR #78 / `1962318`）**: CI **4/4 一発 `SUCCESS`**（リトライ 0 回：`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）10 ラウンド（**`LGTM`: 0 P0 / 0 P1 / 0 P2 / P3×1**）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **25 ファイル / 181 テスト**・PG 18 統合 **19 ファイル / 123 テスト**、隔離ミューテーション **AST 683 件・診断 0**・**`authz` 379/379 KILLED（単一 377＋二重防御結合 2）＋監査済み除外 9 件**（全 3 カテゴリ合計 **`674/674` KILLED＋除外 9 件・サバイバー 0**、Issue #51 クローズ）。
+- [x] **Issue #48 — `C-09d` 本番 fail-closed 起動ガード・推移的 PG ロール検査・統一秘密ポリシー・試験 IdP 限定化（PR #79 / `fbfec6e`、`Closes #48`）**
+  - 新規モジュール `apps/api-oltp/src/security/startup-guards.ts` を追加し、`NODE_ENV` 未設定／空文字／未知値の本番扱い（fail-closed）・`OLTP_ALLOW_NON_LOOPBACK=true` 時の本番厳格化・開発用設定単一台帳（`DEV_ONLY_SETTINGS_CATALOG`＋AST 漏れ検知 CI テスト）・全秘密の強度/見本/低エントロピー検証（`replace-`/`replace_`/`replace_with` 等拒否・マルチバイト長整合・秘密値非露出）・`hasExternalAiProviderConfig` / `hasValidCursorSigningSecretLength` の共通化を実装。
+  - `server.ts` の `assertNonPrivilegedDbRole` を `current_user` / `session_user` の直接権限・`pg_has_role(..., 'MEMBER')` による推移的ロール所属・非システム表所有権/所属の検査へ強化し、`oidc.ts`・`app.ts`・`mcp/config.ts` で試験用 IdP（`allowLoopbackHttp` / loopback URL）と `allowTestHeaderAuth` を `NODE_ENV=test` 限定化。`docs/Project_Profile.md`（`C-02a`）および `docs/runbooks/oltp-readonly-mcp-contract.md` を同期（新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` 47 テーブル維持）。
+  - **検証（PR #79 / `fbfec6e`）**: CI **4/4 一発 `SUCCESS`**（リトライ 0 回：`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）4 ラウンド（**`LGTM`: 0 P0 / 0 P1 / 0 P2 / 0 P3**）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **26 ファイル / 280 テスト**（`startup-guards.test.ts` +83）・PG 18 統合 **20 ファイル / 130 テスト**（`startup-db-role-guards.pg.test.ts` +7：2 ホップ推移所属拒否・`NODE_ENV=development` 開発ログイン E2E 含む）、隔離ミューテーション **`worker_cli_guard` 172/172 KILLED**（0 survived / 0 timeout / 0 errors / 0 diagnostics）。
 
 ### 未完了バックログ（残課題）
 
