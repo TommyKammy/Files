@@ -286,20 +286,34 @@ export function hasEntryLayerAstDeclarations(sourceText) {
   const localMiddlewareFns = new Set();
   const honoTypedNames = new Set();
   const honoHandlerTypeNames = new Set();
+  const honoFactoryHelperNames = new Set();
+  const honoCreateFactoryNames = new Set();
+  const honoFactoryInstanceNames = new Set();
   const pgBossTypedNames = new Set();
 
   for (const stmt of sf.statements) {
     if (
       ts.isImportDeclaration(stmt) &&
       ts.isStringLiteral(stmt.moduleSpecifier) &&
-      stmt.moduleSpecifier.text === 'hono' &&
       stmt.importClause?.namedBindings &&
       ts.isNamedImports(stmt.importClause.namedBindings)
     ) {
-      for (const el of stmt.importClause.namedBindings.elements) {
-        const orig = (el.propertyName ?? el.name).text;
-        if (orig === 'Handler' || orig === 'MiddlewareHandler') {
-          honoHandlerTypeNames.add(el.name.text);
+      if (stmt.moduleSpecifier.text === 'hono') {
+        for (const el of stmt.importClause.namedBindings.elements) {
+          const orig = (el.propertyName ?? el.name).text;
+          if (orig === 'Handler' || orig === 'MiddlewareHandler') {
+            honoHandlerTypeNames.add(el.name.text);
+          }
+        }
+      } else if (stmt.moduleSpecifier.text === 'hono/factory' && !stmt.importClause.isTypeOnly) {
+        for (const el of stmt.importClause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          const orig = (el.propertyName ?? el.name).text;
+          if (orig === 'createMiddleware' || orig === 'createHandlers') {
+            honoFactoryHelperNames.add(el.name.text);
+          } else if (orig === 'createFactory') {
+            honoCreateFactoryNames.add(el.name.text);
+          }
         }
       }
     }
@@ -355,6 +369,13 @@ export function hasEntryLayerAstDeclarations(sourceText) {
         const init = unwrapExprKeepAwait(node.initializer);
         if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === 'Hono') {
           honoTypedNames.add(node.name.text);
+        } else if (
+          honoCreateFactoryNames.size > 0 &&
+          ts.isCallExpression(init) &&
+          ts.isIdentifier(init.expression) &&
+          honoCreateFactoryNames.has(init.expression.text)
+        ) {
+          honoFactoryInstanceNames.add(node.name.text);
         } else if (ts.isStringLiteralLike(init) && init.text.startsWith('/')) {
           constPaths.set(node.name.text, init.text);
         } else if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
@@ -451,6 +472,35 @@ export function hasEntryLayerAstDeclarations(sourceText) {
     ) {
       found = true;
       return;
+    }
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapExprKeepAwait(node.expression);
+      if (
+        honoFactoryHelperNames.size > 0 &&
+        ts.isIdentifier(callee) &&
+        honoFactoryHelperNames.has(callee.text) &&
+        node.arguments.length >= 1
+      ) {
+        found = true;
+        return;
+      }
+      if (
+        (honoFactoryInstanceNames.size > 0 || honoCreateFactoryNames.size > 0) &&
+        ts.isPropertyAccessExpression(callee) &&
+        (callee.name.text === 'createMiddleware' || callee.name.text === 'createHandlers') &&
+        node.arguments.length >= 1
+      ) {
+        const base = unwrapExprKeepAwait(callee.expression);
+        if (
+          (ts.isIdentifier(base) && honoFactoryInstanceNames.has(base.text)) ||
+          (ts.isCallExpression(base) &&
+            ts.isIdentifier(base.expression) &&
+            honoCreateFactoryNames.has(base.expression.text))
+        ) {
+          found = true;
+          return;
+        }
+      }
     }
     if (
       ts.isCallExpression(node) &&
@@ -1192,6 +1242,7 @@ function createEmptyBinding() {
     boundQueryKinds: new Set(),
     writeBuilders: new Set(),
     arrayElemWriteBuilders: new Set(),
+    objectPropWriteBuilders: new Map(),
     isHonoCtx: false,
   };
 }
@@ -1203,6 +1254,20 @@ function addAllToSet(target, items) {
       target.add(v);
       changed = true;
     }
+  }
+  return changed;
+}
+
+function mergeObjectPropWriteBuilders(targetMap, sourceMap) {
+  let changed = false;
+  for (const [key, tables] of sourceMap.entries()) {
+    if (!tables || tables.size === 0) continue;
+    let dst = targetMap.get(key);
+    if (!dst) {
+      dst = new Set();
+      targetMap.set(key, dst);
+    }
+    changed = addAllToSet(dst, tables) || changed;
   }
   return changed;
 }
@@ -1230,6 +1295,7 @@ function mergeBindingProvenance(target, source) {
   changed = addAllToSet(target.boundQueryKinds, source.boundQueryKinds) || changed;
   changed = addAllToSet(target.writeBuilders, source.writeBuilders) || changed;
   changed = addAllToSet(target.arrayElemWriteBuilders, source.arrayElemWriteBuilders) || changed;
+  changed = mergeObjectPropWriteBuilders(target.objectPropWriteBuilders, source.objectPropWriteBuilders) || changed;
   // Intentionally do NOT copy `isHonoCtx` to aliases (fail closed).
   return changed;
 }
@@ -1450,23 +1516,76 @@ function buildScopeTree(sf, rootScope) {
   const constPaths = new Map();
   const honoTypedNames = new Set();
   const honoHandlerTypeNames = new Set();
+  const honoFactoryHelperNames = new Set();
+  const honoCreateFactoryNames = new Set();
+  const honoFactoryInstanceBindings = new Set();
 
   for (const stmt of sf.statements) {
     if (
       ts.isImportDeclaration(stmt) &&
       ts.isStringLiteral(stmt.moduleSpecifier) &&
-      stmt.moduleSpecifier.text === 'hono' &&
       stmt.importClause?.namedBindings &&
       ts.isNamedImports(stmt.importClause.namedBindings)
     ) {
-      for (const el of stmt.importClause.namedBindings.elements) {
-        const orig = (el.propertyName ?? el.name).text;
-        if (orig === 'Handler' || orig === 'MiddlewareHandler') {
-          honoHandlerTypeNames.add(el.name.text);
+      if (stmt.moduleSpecifier.text === 'hono') {
+        for (const el of stmt.importClause.namedBindings.elements) {
+          const orig = (el.propertyName ?? el.name).text;
+          if (orig === 'Handler' || orig === 'MiddlewareHandler') {
+            honoHandlerTypeNames.add(el.name.text);
+          }
+        }
+      } else if (stmt.moduleSpecifier.text === 'hono/factory' && !stmt.importClause.isTypeOnly) {
+        for (const el of stmt.importClause.namedBindings.elements) {
+          if (el.isTypeOnly) continue;
+          const orig = (el.propertyName ?? el.name).text;
+          if (orig === 'createMiddleware' || orig === 'createHandlers') {
+            honoFactoryHelperNames.add(el.name.text);
+          } else if (orig === 'createFactory') {
+            honoCreateFactoryNames.add(el.name.text);
+          }
         }
       }
     }
   }
+
+  const isUnshadowedRootName = (scope, name, allowedNames) => {
+    if (!allowedNames.has(name)) return false;
+    let cur = scope;
+    while (cur && cur.parent) {
+      if (cur.getOwn(name)) return false;
+      cur = cur.parent;
+    }
+    return true;
+  };
+
+  const isHonoFactoryCall = (callNode, scope) => {
+    if (!ts.isCallExpression(callNode)) return false;
+    const callee = unwrapExprKeepAwait(callNode.expression);
+    if (ts.isIdentifier(callee) && isUnshadowedRootName(scope, callee.text, honoFactoryHelperNames)) {
+      return true;
+    }
+    if (ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) {
+      const methodName = ts.isPropertyAccessExpression(callee)
+        ? callee.name.text
+        : (callee.argumentExpression && ts.isStringLiteralLike(unwrapExprKeepAwait(callee.argumentExpression))
+            ? unwrapExprKeepAwait(callee.argumentExpression).text
+            : null);
+      if (methodName !== 'createMiddleware' && methodName !== 'createHandlers') return false;
+      const base = unwrapExprKeepAwait(callee.expression);
+      if (ts.isIdentifier(base)) {
+        const b = scope.resolve(base.text);
+        return Boolean(b && honoFactoryInstanceBindings.has(b));
+      }
+      if (
+        ts.isCallExpression(base) &&
+        ts.isIdentifier(base.expression) &&
+        isUnshadowedRootName(scope, base.expression.text, honoCreateFactoryNames)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const typeHasAnyName = (typeNode, names) => {
     if (!typeNode || names.size === 0) return false;
@@ -1657,12 +1776,36 @@ function buildScopeTree(sf, rootScope) {
       return;
     }
 
+    if (
+      honoCreateFactoryNames.size > 0 &&
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer
+    ) {
+      const init = unwrapExprKeepAwait(node.initializer);
+      if (
+        ts.isCallExpression(init) &&
+        ts.isIdentifier(init.expression) &&
+        isUnshadowedRootName(nextScope, init.expression.text, honoCreateFactoryNames)
+      ) {
+        const targetScope = getDeclarationTargetScope(node, nextScope);
+        const b = targetScope.getOwn(node.name.text) ?? targetScope.declare(node.name.text);
+        honoFactoryInstanceBindings.add(b);
+      }
+    }
+
     if (ts.isCallExpression(node)) {
-      const handlerInfo = getHonoRouteHandlerInfo(node, constPaths, honoTypedNames);
+      const handlerInfo =
+        getHonoRouteHandlerInfo(node, constPaths, honoTypedNames) ??
+        (isHonoFactoryCall(node, nextScope) ? { args: node.arguments, ctxParamIndex: 0 } : null);
       if (handlerInfo) {
         for (const arg of handlerInfo.args) {
           const inner = unwrapExprKeepAwait(arg);
-          if (ts.isIdentifier(inner)) {
+          if (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner)) {
+            if (isHonoFactoryCall(node, nextScope)) {
+              typedHandlerFns.push(inner);
+            }
+          } else if (ts.isIdentifier(inner)) {
             const b = nextScope.resolve(inner.text);
             if (b) routeHandlerRefs.push({ binding: b, ctxParamIndex: handlerInfo.ctxParamIndex });
           } else if (
@@ -1905,9 +2048,33 @@ function collectWriteBuilders(expr, scope, sf, out = new Set()) {
     collectWriteBuilders(inner.right, scope, sf, out);
     return out;
   }
-  if (ts.isElementAccessExpression(inner)) {
-    for (const t of getIterableWriteBuilders(inner.expression, scope, sf)) out.add(t);
-    return out;
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
+    const baseInner = unwrapExprKeepAwait(inner.expression);
+    const propNames = getPropertyMethodNames(inner, scope);
+    if (propNames.length > 0) {
+      if (ts.isIdentifier(baseInner)) {
+        const b = scope.resolve(baseInner.text);
+        if (b && b.objectPropWriteBuilders.size > 0) {
+          for (const propName of propNames) {
+            const tables = b.objectPropWriteBuilders.get(propName);
+            if (tables) {
+              for (const t of tables) out.add(t);
+            }
+          }
+          if (out.size > 0) return out;
+        }
+      } else if (ts.isObjectLiteralExpression(baseInner)) {
+        for (const propName of propNames) {
+          const propExpr = getObjectLiteralPropExpr(baseInner, propName);
+          if (propExpr) collectWriteBuilders(propExpr, scope, sf, out);
+        }
+        if (out.size > 0) return out;
+      }
+    }
+    if (ts.isElementAccessExpression(inner)) {
+      for (const t of getIterableWriteBuilders(inner.expression, scope, sf)) out.add(t);
+      return out;
+    }
   }
   if (ts.isCallExpression(inner)) {
     const callee = unwrapExprKeepAwait(inner.expression);
@@ -1963,15 +2130,58 @@ function getRootWriteBuilderVar(expr, scope) {
     }
     return left ?? right;
   }
-  if (ts.isElementAccessExpression(inner)) {
+  if (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) {
     const baseInner = unwrapExprKeepAwait(inner.expression);
-    if (ts.isIdentifier(baseInner)) {
-      const b = scope.resolve(baseInner.text);
-      if (b && b.arrayElemWriteBuilders.size > 0) {
-        return { name: `${baseInner.text}[]`, table: [...b.arrayElemWriteBuilders].sort().join('|') };
+    const propNames = getPropertyMethodNames(inner, scope);
+    if (propNames.length > 0) {
+      if (ts.isIdentifier(baseInner)) {
+        const b = scope.resolve(baseInner.text);
+        if (b && b.objectPropWriteBuilders.size > 0) {
+          const tables = new Set();
+          const matchedProps = [];
+          for (const propName of propNames) {
+            const found = b.objectPropWriteBuilders.get(propName);
+            if (found && found.size > 0) {
+              matchedProps.push(propName);
+              for (const t of found) tables.add(t);
+            }
+          }
+          if (tables.size > 0) {
+            return {
+              name: `${baseInner.text}.${matchedProps.sort().join('|')}`,
+              table: [...tables].sort().join('|'),
+            };
+          }
+        }
+      } else if (ts.isObjectLiteralExpression(baseInner)) {
+        const tables = new Set();
+        const matchedProps = [];
+        for (const propName of propNames) {
+          const propExpr = getObjectLiteralPropExpr(baseInner, propName);
+          if (!propExpr) continue;
+          const info = getRootWriteBuilderVar(propExpr, scope);
+          if (info) {
+            matchedProps.push(propName);
+            for (const t of info.table.split('|')) tables.add(t);
+          }
+        }
+        if (tables.size > 0) {
+          return {
+            name: `{}.${matchedProps.sort().join('|')}`,
+            table: [...tables].sort().join('|'),
+          };
+        }
       }
     }
-    return null;
+    if (ts.isElementAccessExpression(inner)) {
+      if (ts.isIdentifier(baseInner)) {
+        const b = scope.resolve(baseInner.text);
+        if (b && b.arrayElemWriteBuilders.size > 0) {
+          return { name: `${baseInner.text}[]`, table: [...b.arrayElemWriteBuilders].sort().join('|') };
+        }
+      }
+      return null;
+    }
   }
   if (ts.isCallExpression(inner)) {
     const callee = unwrapExprKeepAwait(inner.expression);
@@ -2015,14 +2225,16 @@ function isOutermostWriteBuilderCall(callNode, scope) {
   return true;
 }
 
-function isReadOnlyOpenFlagExpr(flagArg) {
-  if (!flagArg) return false;
+function isReadOnlyOpenFlagExpr(flagArg, args) {
+  if (args && args.slice(0, 2).some((a) => ts.isSpreadElement(a))) return false;
+  if (!flagArg) return true;
   const inner = unwrapExprKeepAwait(flagArg);
   if (ts.isStringLiteralLike(inner)) {
     return READ_ONLY_OPEN_FLAGS.has(inner.text);
   }
-  if (ts.isIdentifier(inner) && inner.text === 'O_RDONLY') return true;
+  if (ts.isIdentifier(inner) && (inner.text === 'O_RDONLY' || inner.text === 'undefined')) return true;
   if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'O_RDONLY') return true;
+  if (ts.isArrowFunction(inner) || ts.isFunctionExpression(inner)) return true;
   return false;
 }
 
@@ -2136,6 +2348,33 @@ function computeExprBinding(exprNode, scope, sf) {
     mergeBindingProvenance(next, computeExprBinding(init.left, scope, sf));
     mergeBindingProvenance(next, computeExprBinding(init.right, scope, sf));
     addAllToSet(next.arrayElemWriteBuilders, getIterableWriteBuilders(init, scope, sf));
+    return next;
+  }
+
+  if (ts.isObjectLiteralExpression(init)) {
+    for (const prop of init.properties) {
+      if (ts.isSpreadAssignment(prop)) {
+        const spreadBinding = computeExprBinding(prop.expression, scope, sf);
+        mergeObjectPropWriteBuilders(next.objectPropWriteBuilders, spreadBinding.objectPropWriteBuilders);
+        continue;
+      }
+      const key = getObjectPropKeyName(prop);
+      const valExpr = ts.isPropertyAssignment(prop)
+        ? prop.initializer
+        : ts.isShorthandPropertyAssignment(prop)
+          ? prop.name
+          : null;
+      if (!key || !valExpr) continue;
+      const builders = collectWriteBuilders(valExpr, scope, sf);
+      if (builders.size > 0) {
+        let set = next.objectPropWriteBuilders.get(key);
+        if (!set) {
+          set = new Set();
+          next.objectPropWriteBuilders.set(key, set);
+        }
+        addAllToSet(set, builders);
+      }
+    }
     return next;
   }
 
@@ -2366,6 +2605,16 @@ function propagatePatternToBindings(lhsNode, rhsNode, srcInfo, targetScope, sf, 
         }
         if (rhsPropExpr) {
           changed = mergeBindingProvenance(b, computeExprBinding(rhsPropExpr, rhsScope, sf)) || changed;
+        } else if (orig && rhsInner) {
+          let rhsPropBuilders = null;
+          if (ts.isIdentifier(rhsInner)) {
+            rhsPropBuilders = rhsScope.resolve(rhsInner.text)?.objectPropWriteBuilders.get(orig) ?? null;
+          } else if (ts.isConditionalExpression(rhsInner) || ts.isBinaryExpression(rhsInner)) {
+            rhsPropBuilders = computeExprBinding(rhsInner, rhsScope, sf).objectPropWriteBuilders.get(orig) ?? null;
+          }
+          if (rhsPropBuilders && rhsPropBuilders.size > 0) {
+            changed = addAllToSet(b.writeBuilders, rhsPropBuilders) || changed;
+          }
         }
       } else if (targetNode) {
         const nestedSrc =
@@ -2800,7 +3049,7 @@ function scanSingleFile(file) {
             } else if (
               FS_OPEN_METHODS.has(boundMethod) &&
               isFsReceiver(recv, scope) &&
-              !isReadOnlyOpenFlagExpr(node.arguments[1])
+              !isReadOnlyOpenFlagExpr(node.arguments[1], node.arguments)
             ) {
               findings.push(makeFinding(relPath, sf, node, 'fs_write', `${recv.getText(sf)}.${boundMethod}`));
             }
@@ -2879,7 +3128,7 @@ function scanSingleFile(file) {
           } else if (
             FS_OPEN_METHODS.has(methodName) &&
             isFsReceiver(recv, scope) &&
-            !isReadOnlyOpenFlagExpr(node.arguments[1])
+            !isReadOnlyOpenFlagExpr(node.arguments[1], node.arguments)
           ) {
             findings.push(makeFinding(relPath, sf, node, 'fs_write', `${recv.getText(sf)}.${methodName}`));
           }
@@ -2890,7 +3139,7 @@ function scanSingleFile(file) {
           for (const m of b.fsNamedWrite) {
             findings.push(makeFinding(relPath, sf, node, 'fs_write', m));
           }
-          if (b.fsNamedOpen.size > 0 && !isReadOnlyOpenFlagExpr(node.arguments[1])) {
+          if (b.fsNamedOpen.size > 0 && !isReadOnlyOpenFlagExpr(node.arguments[1], node.arguments)) {
             for (const m of b.fsNamedOpen) {
               findings.push(makeFinding(relPath, sf, node, 'fs_write', m));
             }

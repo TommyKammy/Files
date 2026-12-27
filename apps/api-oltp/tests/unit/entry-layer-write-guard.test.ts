@@ -223,6 +223,22 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
         "const aborted = await abortQuery.returning('id').executeTakeFirst();",
         "await (user.apiToken ? abortQuery : user).execute();\n        const aborted = await abortQuery.returning('id').executeTakeFirst();"
       )],
+      ['object property write-builder execute (PR #80 Codex P2-3)', (s) => s.replace(
+        "const aborted = await abortQuery.returning('id').executeTakeFirst();",
+        "const pending = { query: abortQuery }; await pending.query.execute();\n        const aborted = await abortQuery.returning('id').executeTakeFirst();"
+      )],
+      ['object destructured write-builder execute (PR #80 Codex P2-3)', (s) => s.replace(
+        "const aborted = await abortQuery.returning('id').executeTakeFirst();",
+        "const pending = { query: abortQuery }; const { query } = pending; await query.execute();\n        const aborted = await abortQuery.returning('id').executeTakeFirst();"
+      )],
+      ['object spread write-builder execute (PR #80 Codex P2-3)', (s) => s.replace(
+        "const aborted = await abortQuery.returning('id').executeTakeFirst();",
+        "const base = { query: abortQuery }; const pending = { ...base }; await pending['query'].execute();\n        const aborted = await abortQuery.returning('id').executeTakeFirst();"
+      )],
+      ['object shorthand write-builder execute (PR #80 Codex P2-3)', (s) => s.replace(
+        "const aborted = await abortQuery.returning('id').executeTakeFirst();",
+        "const pending = { abortQuery }; const { abortQuery: q } = pending; await q.execute();\n        const aborted = await abortQuery.returning('id').executeTakeFirst();"
+      )],
       ['block-nested var hoisted execute (R5 P2-04)', (s) => s.replace(
         "const aborted = await abortQuery.returning('id').executeTakeFirst();",
         "if (user.apiToken) { var laterVar: any = abortQuery; }\n        await laterVar?.execute();\n        const aborted = await abortQuery.returning('id').executeTakeFirst();"
@@ -499,6 +515,39 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
     expect(
       scanEntryLayerWritesFromFiles([{ relPath: 'handlers/read-only.ts', sourceText: standaloneReadOnlyHandler }])
     ).toEqual([]);
+
+    // hono/factory createMiddleware/createHandlers/createFactory must mark context param 0 (PR #80 Codex P2-2).
+    const factoryReadOnlyMw = `
+      import { createMiddleware, createHandlers, createFactory } from 'hono/factory';
+      export const mw = createMiddleware(async (c, next) => {
+        const q = c.req.query();
+        await next();
+        return q;
+      });
+      export const handlers = createHandlers(async (c) => c.json(c.req.query()));
+      const factory = createFactory();
+      export const factoryMw = factory.createMiddleware(async (c, next) => {
+        const q = c.req.query();
+        await next();
+        return q;
+      });
+    `;
+    expect(hasEntryLayerAstDeclarations(factoryReadOnlyMw)).toBe(true);
+    expect(
+      scanEntryLayerWritesFromFiles([{ relPath: 'http/middleware.ts', sourceText: factoryReadOnlyMw }])
+    ).toEqual([]);
+
+    const factoryWriteMw = `
+      import { createMiddleware } from 'hono/factory';
+      export const mw = createMiddleware(async (c, next) => {
+        await c.var.db.deleteFrom('files').execute();
+        await next();
+      });
+    `;
+    expect(hasEntryLayerAstDeclarations(factoryWriteMw)).toBe(true);
+    expect(
+      scanEntryLayerWritesFromFiles([{ relPath: 'http/middleware.ts', sourceText: factoryWriteMw }])
+    ).toHaveLength(1);
   });
 
   it('tracks lexical scope, block reassignments, loop isolation, schema/sql destructuring, and bound query/executeQuery (P2-02)', () => {
@@ -755,7 +804,7 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
         relPath: 'routes/clean.ts',
         sourceText: `
           import { sql } from 'kysely';
-          import { promises as fsp } from 'node:fs';
+          import fs, { promises as fsp } from 'node:fs';
           import { withTenantTransaction } from '../db/connection.js';
           import { createFolder } from '../repositories/folder-repository.js';
           export function register(app: any, db: any, store: any) {
@@ -771,8 +820,11 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
               const great = sql\`GREATEST(a, \${limit})\`;
               const bytes = await store.getObject(k);
               const fh = await fsp.open('/tmp/r', 'r');
+              const fhOmitted = await fsp.open('/tmp/r');
+              const fhUndefined = await fsp.open('/tmp/r', undefined);
+              fs.open('/tmp/r', (_err: any, _fd: any) => {});
               await withTenantTransaction(db, 't1', (tx: any) => createFolder(tx, { name: 'a' }));
-              return { expr, great, bytes, fh, getQ };
+              return { expr, great, bytes, fh, fhOmitted, fhUndefined, getQ };
             });
             // Named handler, const path, and .on('GET', ...) must also recognize Hono c.req.query() (R6 P2-03).
             const list = (c: any) => c.json(c.req.query());
