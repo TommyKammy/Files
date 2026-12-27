@@ -101,6 +101,8 @@ const FS_WRITE_METHODS = new Set([
   'rmdirSync',
   'mkdir',
   'mkdirSync',
+  'mkdtemp',
+  'mkdtempSync',
   'rename',
   'renameSync',
   'copyFile',
@@ -122,10 +124,10 @@ const FS_OPEN_METHODS = new Set(['open', 'openSync']);
 const READ_ONLY_OPEN_FLAGS = new Set(['r', 'rs', 'sr']);
 
 const PG_CLIENT_CLASSES = new Set(['Pool', 'Client']);
-const HTTP_ROUTE_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'all', 'use']);
+const HTTP_ROUTE_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'all', 'use']);
 const ARRAY_CALLBACK_METHODS = new Set(['map', 'forEach', 'flatMap', 'filter', 'some', 'every', 'find', 'findIndex']);
 const ARRAY_MUTATE_METHODS = new Set(['push', 'unshift']);
-const ENTRY_DISCOVERY_HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'all', 'use', 'route']);
+const ENTRY_DISCOVERY_HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'all', 'use', 'route']);
 const EXPLICIT_HONO_EXTRA_METHODS = new Set(['on', 'onerror', 'notfound', 'mount']);
 const ENTRY_DISCOVERY_ON_HTTP_VERBS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'ALL', 'OPTIONS', 'HEAD']);
 const ROUTER_RECEIVER_RE = /\b(?:app|router|routes|api|bff|hono)\b/i;

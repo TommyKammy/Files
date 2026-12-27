@@ -441,6 +441,14 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
         });
       }
     `;
+    const headSrc = `
+      export function register(app: Hono, db: any) {
+        app.head('/items', async (c) => {
+          await db.deleteFrom('files').execute();
+          return c.text('', 200);
+        });
+      }
+    `;
     for (const src of [
       namedHandlerSrc,
       mwSrc,
@@ -461,6 +469,7 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
       onErrorSrc,
       notFoundSrc,
       optionsSrc,
+      headSrc,
     ]) {
       expect(hasEntryLayerAstDeclarations(src)).toBe(true);
       expect(scanEntryLayerWritesFromFiles([{ relPath: 'features/admin.ts', sourceText: src }])).toHaveLength(1);
@@ -722,6 +731,9 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
             await fallbackFs.writeFile('/tmp/fallback', 'data');
             const ternaryFs = fd > 0 ? fsp : (obj as any);
             await ternaryFs.unlink('/tmp/ternary');
+            // Temporary directory creation (PR #80 Codex P2-3).
+            await fsp.mkdtemp('/tmp/dir-');
+            fs.mkdtempSync('/tmp/dir-sync-');
             return { deleteSessionChunks, deleteObject, val, A };
           }
         `,
@@ -733,7 +745,7 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
     expect(findings.filter((f) => f.kind === 'store_putObject')).toHaveLength(2);
     expect(kinds.filter((k) => k === 'store_destructured_write')).toHaveLength(2);
     expect(findings.filter((f) => f.kind === 'fs_write_import')).toHaveLength(4);
-    expect(findings.filter((f) => f.kind === 'fs_write')).toHaveLength(22);
+    expect(findings.filter((f) => f.kind === 'fs_write')).toHaveLength(24);
     expect(findings.filter((f) => f.kind === 'db_deleteFrom')).toHaveLength(1);
   });
 
@@ -790,12 +802,14 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
           export function registerExplicit(app: Hono) {
             const list = async (c: any) => c.json(c.req.query());
             app.post(list);
+            app.head('/head-items', (c: any) => c.json(c.req.query()));
           }
           export function registerInferred() {
             // Inferred const app = new Hono() must also recognize pathless named handlers (R10 P3-01).
             const app = new Hono();
             const list = async (c: any) => c.json(c.req.query());
             app.post(list);
+            app.head('/head-items', (c: any) => c.json(c.req.query()));
           }
         `,
       },
