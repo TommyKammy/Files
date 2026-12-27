@@ -34,9 +34,11 @@ import {
   assertAuditCapacityAvailable,
   enqueueOutboxEvent,
   recordAuditLog,
+  recordFieldWriteDeniedAudit,
   type AuditScopeSnapshot,
   type OutboxCapacityPolicy,
 } from '../outbox/outbox-service.js';
+import { FOLDER_AI_POLICY_PUT_KEYS } from '../security/request-contract-keys.js';
 import {
   compileTenantAccessKitBundle,
   formatAccessEpoch,
@@ -813,7 +815,8 @@ export async function upsertFolderAiPolicy(
   deps: FolderAiPolicyDeps
 ): Promise<FolderAiPolicyViewDto> {
   assertNoApiTokenForPolicyManagement(caller);
-  return withTenantTransaction(db, caller.tenantId, async (tx) => {
+  try {
+    return await withTenantTransaction(db, caller.tenantId, async (tx) => {
     const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
       tx,
       caller.tenantId,
@@ -829,15 +832,8 @@ export async function upsertFolderAiPolicy(
       '0'
     );
 
-    const allowedInputKeys = new Set([
-      'classificationRequirement',
-      'unsetFallbackAction',
-      'aiMode',
-      'allowedRouteIds',
-      'autoEnqueueOnUpload',
-    ]);
     for (const key of Object.keys(input.rawBody)) {
-      if (!allowedInputKeys.has(key)) {
+      if (!FOLDER_AI_POLICY_PUT_KEYS.has(key)) {
         throw new OltpDomainError(
           'INVALID_REQUEST',
           400,
@@ -1089,6 +1085,25 @@ export async function upsertFolderAiPolicy(
       registeredRoutes: summarizeRegisteredRoutes(deps.aiRuntime),
     };
   });
+  } catch (err) {
+    if (err instanceof OltpDomainError && err.status === 403) {
+      const requestedFields = Object.keys(input.rawBody);
+      await recordFieldWriteDeniedAudit(db, {
+        tenantId: caller.tenantId,
+        actorId: caller.id,
+        actorEmail: caller.email,
+        actorIp: input.actorIp ?? null,
+        action: 'folder_ai_policy.field_write_denied',
+        targetType: 'folder_ai_policy',
+        targetId: input.folderId,
+        deniedFields: requestedFields,
+        requestedFields,
+        reason: err.code,
+        correlationId: input.correlationId ?? null,
+      });
+    }
+    throw err;
+  }
 }
 
 export async function deleteFolderAiPolicy(

@@ -50,10 +50,18 @@ import { normalizeHttpRoute } from './observability/telemetry-sanitizer.js';
 import {
   assertAuditCapacityAvailable,
   enqueueOutboxEvent,
+  FieldWriteDeniedError,
   recordAuditLog,
+  recordFieldWriteDeniedAudit,
   type AuditScopeSnapshot,
   type OutboxCapacityPolicy,
 } from './outbox/outbox-service.js';
+import {
+  TIMELINE_COMMENT_CREATE_WEB_KEYS,
+  TIMELINE_COMMENT_EDIT_KEYS,
+  TIMELINE_PLAIN_BODY_KEYS,
+  validateRequestAgainstContract,
+} from './security/request-contracts.js';
 import {
   authenticateSessionToken,
   createDevAuthSession,
@@ -210,9 +218,6 @@ const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
   'internal',
   'public',
 ]);
-const TIMELINE_COMMENT_KEYS = new Set(['submissionId', 'audience', 'body']);
-const TIMELINE_PLAIN_BODY_KEYS = new Set(['format', 'text']);
-const TIMELINE_COMMENT_EDIT_KEYS = new Set(['body']);
 const FILE_FORBIDDEN_ROLES = new Set<ResourceRole>([
   'uploader',
   'viewer_uploader',
@@ -1148,6 +1153,10 @@ export function registerWebBffRoutes(
           ),
         };
       }
+      const invalidContract = await validateRequestAgainstContract(c);
+      if (invalidContract) {
+        return { ok: false, response: invalidContract };
+      }
       return {
         ok: true,
         session: {
@@ -1192,6 +1201,10 @@ export function registerWebBffRoutes(
         ok: false,
         response: c.json({ error: authRes.message, code: authRes.code }, authRes.status),
       };
+    }
+    const invalidContract = await validateRequestAgainstContract(c);
+    if (invalidContract) {
+      return { ok: false, response: invalidContract };
     }
     return {
       ok: true,
@@ -2235,12 +2248,68 @@ export function registerWebBffRoutes(
         ) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
+        const requestedFields: string[] = [];
+        if (body.name !== undefined) requestedFields.push('name');
+        if (body.classification !== undefined) requestedFields.push('classification');
+        if (body.isPinned !== undefined) requestedFields.push('isPinned');
+
         if (access.accessMode !== 'full') {
-          throw new OltpDomainError(
-            'FORBIDDEN',
-            403,
-            'Forbidden: folder write access required'
-          );
+          throw new FieldWriteDeniedError({
+            action: 'folder.field_write_denied',
+            targetType: 'folder',
+            targetId: folderId,
+            deniedFields: requestedFields,
+            requestedFields,
+            requiredCapabilities: ['folder.write'],
+            reason: 'folder_write_access_required',
+            message: 'Forbidden: folder write access required',
+          });
+        }
+
+        const buildFolderFieldDenial = (message: string): FieldWriteDeniedError => {
+          const deniedFields: string[] = [];
+          const requiredCapabilities: string[] = [];
+          if (body.name !== undefined && !can(access.capabilities, 'folder.rename')) {
+            deniedFields.push('name');
+            requiredCapabilities.push('folder.rename');
+          }
+          if (body.classification !== undefined && !can(access.capabilities, 'classification.edit')) {
+            deniedFields.push('classification');
+            requiredCapabilities.push('classification.edit');
+          }
+          if (body.isPinned !== undefined && !can(access.capabilities, 'folder.rename')) {
+            deniedFields.push('isPinned');
+            requiredCapabilities.push('folder.rename');
+          }
+          return new FieldWriteDeniedError({
+            action: 'folder.field_write_denied',
+            targetType: 'folder',
+            targetId: folderId,
+            deniedFields,
+            requestedFields,
+            requiredCapabilities,
+            reason: 'missing_field_capability',
+            message,
+          });
+        };
+
+        // Evaluate each field capability with its own throw site BEFORE mutating
+        // `patchValues` so C-12d AST mutation discovery preserves all 3 field
+        // authorization targets while still refusing atomically with full audit.
+        if (body.name !== undefined) {
+          if (!can(access.capabilities, 'folder.rename')) {
+            throw buildFolderFieldDenial('Forbidden: folder.rename required');
+          }
+        }
+        if (body.classification !== undefined) {
+          if (!can(access.capabilities, 'classification.edit')) {
+            throw buildFolderFieldDenial('Forbidden: classification.edit required');
+          }
+        }
+        if (body.isPinned !== undefined) {
+          if (!can(access.capabilities, 'folder.rename')) {
+            throw buildFolderFieldDenial('Forbidden: folder.rename required');
+          }
         }
 
         const patchValues: Record<string, unknown> = {
@@ -2249,9 +2318,6 @@ export function registerWebBffRoutes(
         };
         let shouldBumpAuthzEpoch = false;
         if (body.name !== undefined) {
-          if (!can(access.capabilities, 'folder.rename')) {
-            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
-          }
           const nextName = validateSafeItemName(body.name);
           if (!nextName) {
             throw new OltpDomainError('INVALID_NAME', 400, 'Invalid folder name');
@@ -2263,13 +2329,6 @@ export function registerWebBffRoutes(
         }
         let nextClassification: ClassificationLabel | undefined;
         if (body.classification !== undefined) {
-          if (!can(access.capabilities, 'classification.edit')) {
-            throw new OltpDomainError(
-              'FORBIDDEN',
-              403,
-              'Forbidden: classification.edit required'
-            );
-          }
           if (
             typeof body.classification !== 'string' ||
             !VALID_CLASSIFICATIONS.has(body.classification as ClassificationLabel)
@@ -2279,9 +2338,6 @@ export function registerWebBffRoutes(
           nextClassification = body.classification as ClassificationLabel;
         }
         if (body.isPinned !== undefined) {
-          if (!can(access.capabilities, 'folder.rename')) {
-            throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.rename required');
-          }
           patchValues.is_pinned = body.isPinned;
         }
 
@@ -2527,6 +2583,23 @@ export function registerWebBffRoutes(
       });
       return c.json(updated, 200);
     } catch (err) {
+      if (err instanceof FieldWriteDeniedError) {
+        await recordFieldWriteDeniedAudit(db, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          action: err.action,
+          targetType: err.targetType,
+          targetId: err.targetId,
+          deniedFields: err.deniedFields,
+          requestedFields: err.requestedFields,
+          requiredCapabilities: err.requiredCapabilities,
+          reason: err.reason,
+          correlationId: c.get('correlationId'),
+        });
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
@@ -5498,7 +5571,16 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
         if (access.accessMode !== 'full' || !can(access.capabilities, 'item.rename')) {
-          throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.rename required');
+          throw new FieldWriteDeniedError({
+            action: 'file.field_write_denied',
+            targetType: 'file',
+            targetId: fileId,
+            deniedFields: ['name'],
+            requestedFields: Object.keys(body ?? {}),
+            requiredCapabilities: ['item.rename'],
+            reason: 'missing_field_capability',
+            message: 'Forbidden: item.rename required',
+          });
         }
         if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
           throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be renamed');
@@ -5640,6 +5722,23 @@ export function registerWebBffRoutes(
       });
       return c.json(res, 200);
     } catch (err) {
+      if (err instanceof FieldWriteDeniedError) {
+        await recordFieldWriteDeniedAudit(db, {
+          tenantId: user.tenantId,
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: ipAddress,
+          action: err.action,
+          targetType: err.targetType,
+          targetId: err.targetId,
+          deniedFields: err.deniedFields,
+          requestedFields: err.requestedFields,
+          requiredCapabilities: err.requiredCapabilities,
+          reason: err.reason,
+          correlationId: c.get('correlationId'),
+        });
+        return c.json({ error: err.message, code: err.code }, err.status);
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
@@ -5825,6 +5924,8 @@ export function registerWebBffRoutes(
     const queryTerms = parsedQuery.textTerms.length > 0 ? parsedQuery.textTerms : undefined;
     const extension =
       (c.req.query('extension') ?? '').trim().replace(/^\.+/, '').toLowerCase() || undefined;
+    const ownerId = c.req.query('ownerId')?.trim() || undefined;
+    const tag = c.req.query('tag')?.trim() || undefined;
     const updatedFrom = parseOptionalDateBound(c.req.query('updatedFrom'), 'from');
     const updatedTo = parseOptionalDateBound(c.req.query('updatedTo'), 'to');
     const minSize = parseOptionalNonNegativeInt(c.req.query('minSize'));
@@ -5864,6 +5965,8 @@ export function registerWebBffRoutes(
               classification: effectiveClassification,
               queryTerms,
               extension,
+              ownerId,
+              tag,
               updatedFrom,
               updatedTo,
               minSize,
@@ -5948,7 +6051,9 @@ export function registerWebBffRoutes(
         }
 
         let folders: Array<Record<string, unknown>> = [];
-        const hasFileOnlyFilter = Boolean(extension || minSize !== undefined || maxSize !== undefined);
+        const hasFileOnlyFilter = Boolean(
+          extension || ownerId || tag || minSize !== undefined || maxSize !== undefined
+        );
         if (type !== 'file' && !hasFileOnlyFilter) {
           const filtered: AuthorizedFolderItem[] = [];
           let folderSkipped = 0;
@@ -6128,7 +6233,7 @@ export function registerWebBffRoutes(
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
     }
     for (const key of Object.keys(rawBody)) {
-      if (!TIMELINE_COMMENT_KEYS.has(key)) {
+      if (!TIMELINE_COMMENT_CREATE_WEB_KEYS.has(key)) {
         return c.json(
           { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
           422

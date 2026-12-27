@@ -1055,6 +1055,8 @@ export interface ListAndSearchAuthorizedFilesOptions {
   query?: string;
   queryTerms?: string[];
   extension?: string;
+  ownerId?: string;
+  tag?: string;
   updatedFrom?: string;
   updatedTo?: string;
   minSize?: number;
@@ -1119,6 +1121,8 @@ export async function listAndSearchAuthorizedFiles(
   }
   const sortBy: DirectorySortBy = options?.sortBy ?? 'name';
   const sortDir: DirectorySortDir = options?.sortDir ?? 'asc';
+  const normalizedOwnerId = options?.ownerId?.trim() || undefined;
+  const normalizedTag = options?.tag?.trim().toLowerCase() || undefined;
   const normalizedScopeKey = JSON.stringify({
     sortBy,
     sortDir,
@@ -1132,6 +1136,8 @@ export async function listAndSearchAuthorizedFiles(
     updatedTo: options?.updatedTo ?? null,
     minSize: options?.minSize ?? null,
     maxSize: options?.maxSize ?? null,
+    ...(normalizedOwnerId ? { ownerId: normalizedOwnerId } : {}),
+    ...(normalizedTag ? { tag: normalizedTag } : {}),
   });
   const expectedPrincipalHash = computeKeysetPrincipalHash(
     user.tenantId,
@@ -1235,6 +1241,18 @@ export async function listAndSearchAuthorizedFiles(
   const extFilter = options?.extension
     ? sql`lower(fl.extension) = ${options.extension}`
     : sql`TRUE`;
+  const ownerFilter = normalizedOwnerId
+    ? sql`fl.created_by = ${normalizedOwnerId}`
+    : sql`TRUE`;
+  const tagFilter = normalizedTag
+    ? sql`EXISTS (
+        SELECT 1
+          FROM file_tags ft
+         WHERE ft.tenant_id = fl.tenant_id
+           AND ft.file_id = fl.id
+           AND lower(ft.tag) = ${normalizedTag}
+      )`
+    : sql`TRUE`;
   const updatedFromFilter = options?.updatedFrom
     ? sql`fl.updated_at >= ${options.updatedFrom}::timestamptz`
     : sql`TRUE`;
@@ -1270,6 +1288,8 @@ export async function listAndSearchAuthorizedFiles(
          AND ${fileCandidateFilter}
          AND ${queryFilter}
          AND ${extFilter}
+         AND ${ownerFilter}
+         AND ${tagFilter}
          AND ${updatedFromFilter}
          AND ${updatedToFilter}
          AND ${minSizeFilter}
@@ -1371,6 +1391,8 @@ export async function listAndSearchAuthorizedFiles(
        AND ${fileCandidateFilter}
        AND ${queryFilter}
        AND ${extFilter}
+       AND ${ownerFilter}
+       AND ${tagFilter}
        AND ${updatedFromFilter}
        AND ${updatedToFilter}
        AND ${minSizeFilter}

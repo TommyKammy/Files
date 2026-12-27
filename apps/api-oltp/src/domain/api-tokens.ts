@@ -2,6 +2,8 @@ import type { Capability } from './capabilities.js';
 import { DEFAULT_DELIVERY_TICKET_TTL_SECONDS, MAX_DELIVERY_TICKET_TTL_SECONDS } from './data-plane-ticket.js';
 import { generateRandomToken, sha256Hex } from './oidc.js';
 
+import { API_TOKEN_CREATE_KEYS } from '../security/request-contract-keys.js';
+
 export const API_TOKEN_PREFIX = 'fls_';
 export const MAX_API_TOKEN_NAME_LENGTH = 120;
 export const MAX_API_TOKEN_PURPOSE_LENGTH = 500;
@@ -345,15 +347,6 @@ export function parseStoredApiTokenScopes(raw: readonly string[] | string | null
   return [...unique];
 }
 
-const ALLOWED_CREATE_KEYS = new Set([
-  'name',
-  'purpose',
-  'scopes',
-  'folderIds',
-  'includeSubfolders',
-  'expiresInDays',
-]);
-
 export interface ValidatedCreateApiTokenInput {
   name: string;
   purpose: string;
@@ -373,7 +366,7 @@ export function validateCreateApiTokenInput(raw: unknown): CreateApiTokenValidat
   }
   const obj = raw as Record<string, unknown>;
   for (const key of Object.keys(obj)) {
-    if (!ALLOWED_CREATE_KEYS.has(key)) {
+    if (!API_TOKEN_CREATE_KEYS.has(key)) {
       return {
         ok: false,
         code: 'UNKNOWN_FIELD',

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
 import { sql, type Kysely, type Transaction } from 'kysely';
-import { kyselyTxAsBossDb } from '../db/connection.js';
+import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
 import type { AuditStatus, OltpDatabase, OutboxEventRow } from '../db/types.js';
 import {
   AuditCapacityExceededError,
@@ -81,6 +81,91 @@ export async function recordAuditLog(
     })
     .execute();
   return id;
+}
+
+export class FieldWriteDeniedError extends Error {
+  readonly code = 'FORBIDDEN';
+  readonly status = 403 as const;
+  readonly deniedFields: readonly string[];
+  readonly requestedFields: readonly string[];
+  readonly requiredCapabilities: readonly string[];
+  readonly targetType: string;
+  readonly targetId: string;
+  readonly action: string;
+  readonly reason: string;
+
+  constructor(params: {
+    action: string;
+    targetType: string;
+    targetId: string;
+    deniedFields: readonly string[];
+    requestedFields: readonly string[];
+    requiredCapabilities: readonly string[];
+    reason: string;
+    message: string;
+  }) {
+    super(params.message);
+    this.name = 'FieldWriteDeniedError';
+    this.action = params.action;
+    this.targetType = params.targetType;
+    this.targetId = params.targetId;
+    this.deniedFields = [...params.deniedFields];
+    this.requestedFields = [...params.requestedFields];
+    this.requiredCapabilities = [...params.requiredCapabilities];
+    this.reason = params.reason;
+  }
+}
+
+/**
+ * Records a persistent `blocked` audit entry for unauthorized/mixed field writes
+ * in an INDEPENDENT transaction so caller transaction rollback never erases the
+ * refusal record (`C-05d` / Issue #49). Never stores submitted field values.
+ */
+export async function recordFieldWriteDeniedAudit(
+  db: Kysely<OltpDatabase>,
+  params: {
+    tenantId: string;
+    actorId: string | null;
+    actorEmail?: string | null;
+    actorIp?: string | null;
+    action: string;
+    targetType: string;
+    targetId: string;
+    deniedFields: readonly string[];
+    requestedFields: readonly string[];
+    requiredCapabilities?: readonly string[];
+    reason: string;
+    correlationId?: string | null;
+  }
+): Promise<string> {
+  const sanitizeFieldName = (name: string) =>
+    name.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+  const deniedFields = [...new Set(params.deniedFields.map(sanitizeFieldName))].slice(0, 50);
+  const requestedFields = [...new Set(params.requestedFields.map(sanitizeFieldName))].slice(0, 50);
+  const requiredCapabilities = params.requiredCapabilities
+    ? [...new Set(params.requiredCapabilities.map(sanitizeFieldName))].slice(0, 20)
+    : undefined;
+  return withTenantTransaction(db, params.tenantId, (tx) =>
+    recordAuditLog(tx, {
+      tenantId: params.tenantId,
+      actorId: params.actorId,
+      actorEmail: params.actorEmail ?? null,
+      actorIp: params.actorIp ?? null,
+      action: params.action,
+      targetType: params.targetType,
+      targetId: params.targetId,
+      status: 'blocked',
+      correlationId: params.correlationId ?? null,
+      metadata: {
+        deniedFields,
+        requestedFields,
+        ...(requiredCapabilities && requiredCapabilities.length > 0
+          ? { requiredCapabilities }
+          : {}),
+        reason: params.reason,
+      },
+    })
+  );
 }
 
 export async function getOutboxBacklogStats(
