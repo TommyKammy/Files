@@ -1,3 +1,8 @@
+import {
+  assertStrongProductionSecret,
+  resolveRuntimeEnvironment,
+} from '../security/startup-guards.js';
+
 export interface McpFolderAliasConfig {
   readonly folderId: string;
   readonly includeSubfolders: boolean;
@@ -96,7 +101,10 @@ function parseFolderAliases(rawJson: string | undefined): Record<string, McpFold
   return result;
 }
 
-export function validateFilesMcpConfig(config: FilesMcpConfig): FilesMcpConfig {
+export function validateFilesMcpConfig(
+  config: FilesMcpConfig,
+  env: NodeJS.ProcessEnv = process.env
+): FilesMcpConfig {
   if (!config.enabled) {
     return { ...config, folderAliases: { ...config.folderAliases } };
   }
@@ -124,6 +132,16 @@ export function validateFilesMcpConfig(config: FilesMcpConfig): FilesMcpConfig {
   }
   if (!config.apiToken || !config.apiToken.startsWith('fls_') || config.apiToken.length < 20) {
     throw new Error('OLTP_MCP_API_TOKEN must be a valid fls_ API token');
+  }
+  if (resolveRuntimeEnvironment(env) === 'production') {
+    if (parsedUrl.protocol !== 'https:') {
+      throw new Error('OLTP_MCP_BASE_URL must use https in production');
+    }
+    assertStrongProductionSecret(config.apiToken.slice(4), {
+      settingName: 'OLTP_MCP_API_TOKEN',
+      minBytes: 16,
+      kind: 'credential',
+    });
   }
   for (const [alias, entry] of Object.entries(config.folderAliases)) {
     if (!ALIAS_NAME_RE.test(alias) || !entry.folderId.trim()) {
@@ -210,5 +228,5 @@ export function loadFilesMcpConfigFromEnv(env: NodeJS.ProcessEnv = process.env):
     ),
     maxPageLimit: parsePositiveInt(env.OLTP_MCP_MAX_LIMIT, DEFAULT_MCP_MAX_PAGE_LIMIT, 1, 50),
   };
-  return validateFilesMcpConfig(config);
+  return validateFilesMcpConfig(config, env);
 }

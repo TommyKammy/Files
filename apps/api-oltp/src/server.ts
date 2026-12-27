@@ -28,6 +28,11 @@ import { createOidcConfigFromEnv } from './domain/oidc.js';
 import { hasConfiguredCursorSigningSecret } from './repositories/authorization-repository.js';
 import { createSyncContentInspectorFromEnv } from './repositories/sync-content-inspector.js';
 import { createOltpObjectStoresFromEnv } from './repositories/s3-object-store.js';
+import {
+  StartupConfigurationError,
+  resolveEffectiveStartupEnvironment,
+  validateStartupEnvironment,
+} from './security/startup-guards.js';
 
 function parsePositiveIntEnv(name: string, fallback: number): number {
   const raw = process.env[name]?.trim();
@@ -126,41 +131,152 @@ function parseBindAddr(): { hostname: string; port: number } {
 }
 
 /**
- * Fails closed at startup if the PostgreSQL runtime role holds SUPERUSER or
- * BYPASSRLS privileges that would silently circumvent `FORCE ROW LEVEL SECURITY`
- * (`DAT-02` / `AC-21`). Set `allowPrivileged: true` only for explicit local overrides.
+ * Fails closed at startup if the PostgreSQL runtime role (`current_user` or
+ * `session_user`) holds SUPERUSER, BYPASSRLS, CREATEROLE, owns any application
+ * table, or is a direct or transitive member (`pg_has_role(..., 'MEMBER')`) of
+ * any such role (`DAT-02` / `AC-21` / `C-09d`).
+ * `allowPrivileged: true` is refused in production (including unset `NODE_ENV`).
  */
 export async function assertNonPrivilegedDbRole(
   db: Kysely<OltpDatabase>,
-  options?: { allowPrivileged?: boolean }
-): Promise<{ runtimeRole: string; isSuperuser: boolean; bypassRls: boolean }> {
+  options?: { allowPrivileged?: boolean; env?: NodeJS.ProcessEnv }
+): Promise<{
+  runtimeRole: string;
+  sessionRole: string;
+  isSuperuser: boolean;
+  bypassRls: boolean;
+  isCreateRole: boolean;
+  isMemberOfSuperuser: boolean;
+  isMemberOfBypassRls: boolean;
+  isMemberOfCreateRole: boolean;
+  ownsOrMemberOfTableOwner: boolean;
+}> {
+  const effectiveEnv = resolveEffectiveStartupEnvironment(options?.env ?? process.env);
+  if (options?.allowPrivileged && effectiveEnv === 'production') {
+    throw new StartupConfigurationError(
+      'Refusing startup: OLTP_ALLOW_PRIVILEGED_DB_ROLE is disallowed in production',
+      ['OLTP_ALLOW_PRIVILEGED_DB_ROLE']
+    );
+  }
+
   const roleRes = await sql<{
     current_user: string;
-    rolsuper: boolean;
-    rolbypassrls: boolean;
+    session_user: string;
+    direct_super: boolean;
+    direct_bypassrls: boolean;
+    direct_createrole: boolean;
+    member_of_super: boolean;
+    member_of_bypassrls: boolean;
+    member_of_createrole: boolean;
+    owns_or_member_of_table_owner: boolean;
   }>`
     SELECT current_user::text AS current_user,
-           r.rolsuper,
-           r.rolbypassrls
+           session_user::text AS session_user,
+           r.rolsuper AS direct_super,
+           r.rolbypassrls AS direct_bypassrls,
+           r.rolcreaterole AS direct_createrole,
+           EXISTS (
+             SELECT 1
+               FROM pg_roles pr
+              WHERE pr.rolsuper
+                AND (
+                  pg_has_role(current_user, pr.oid, 'MEMBER')
+                  OR pg_has_role(session_user, pr.oid, 'MEMBER')
+                )
+           ) AS member_of_super,
+           EXISTS (
+             SELECT 1
+               FROM pg_roles pr
+              WHERE pr.rolbypassrls
+                AND (
+                  pg_has_role(current_user, pr.oid, 'MEMBER')
+                  OR pg_has_role(session_user, pr.oid, 'MEMBER')
+                )
+           ) AS member_of_bypassrls,
+           EXISTS (
+             SELECT 1
+               FROM pg_roles pr
+              WHERE pr.rolcreaterole
+                AND (
+                  pg_has_role(current_user, pr.oid, 'MEMBER')
+                  OR pg_has_role(session_user, pr.oid, 'MEMBER')
+                )
+           ) AS member_of_createrole,
+           EXISTS (
+             SELECT 1
+               FROM pg_class c
+               JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relkind IN ('r', 'p')
+                AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                AND n.nspname NOT LIKE 'pg_toast%'
+                AND n.nspname NOT LIKE 'pg_temp%'
+                AND (
+                  pg_has_role(current_user, c.relowner, 'MEMBER')
+                  OR pg_has_role(session_user, c.relowner, 'MEMBER')
+                )
+           ) AS owns_or_member_of_table_owner
       FROM pg_roles r
      WHERE r.rolname = current_user
   `.execute(db);
 
   const row = roleRes.rows[0];
-  if (!row) {
+  if (
+    !row ||
+    typeof row.direct_super !== 'boolean' ||
+    typeof row.direct_bypassrls !== 'boolean' ||
+    typeof row.direct_createrole !== 'boolean' ||
+    typeof row.member_of_super !== 'boolean' ||
+    typeof row.member_of_bypassrls !== 'boolean' ||
+    typeof row.member_of_createrole !== 'boolean' ||
+    typeof row.owns_or_member_of_table_owner !== 'boolean'
+  ) {
     throw new Error('Failed to verify current PostgreSQL role in pg_roles');
   }
-  const runtimeRole = row.current_user;
-  const isSuperuser = Boolean(row.rolsuper);
-  const bypassRls = Boolean(row.rolbypassrls);
 
-  if ((isSuperuser || bypassRls) && !options?.allowPrivileged) {
+  const runtimeRole = row.current_user;
+  const sessionRole = row.session_user;
+  const isSuperuser = row.direct_super;
+  const bypassRls = row.direct_bypassrls;
+  const isCreateRole = row.direct_createrole;
+  const isMemberOfSuperuser = row.member_of_super;
+  const isMemberOfBypassRls = row.member_of_bypassrls;
+  const isMemberOfCreateRole = row.member_of_createrole;
+  const ownsOrMemberOfTableOwner = row.owns_or_member_of_table_owner;
+
+  const hasDisallowedPrivilege =
+    isSuperuser ||
+    bypassRls ||
+    isCreateRole ||
+    isMemberOfSuperuser ||
+    isMemberOfBypassRls ||
+    isMemberOfCreateRole ||
+    ownsOrMemberOfTableOwner;
+
+  if (hasDisallowedPrivilege && !options?.allowPrivileged) {
+    const reasons: string[] = [];
+    if (isSuperuser) reasons.push('rolsuper=true');
+    if (bypassRls) reasons.push('rolbypassrls=true');
+    if (isCreateRole) reasons.push('rolcreaterole=true');
+    if (isMemberOfSuperuser) reasons.push('member_of_super=true');
+    if (isMemberOfBypassRls) reasons.push('member_of_bypassrls=true');
+    if (isMemberOfCreateRole) reasons.push('member_of_createrole=true');
+    if (ownsOrMemberOfTableOwner) reasons.push('owns_or_member_of_table_owner=true');
     throw new Error(
-      `Refusing startup with privileged PostgreSQL role "${runtimeRole}" (rolsuper=${isSuperuser}, rolbypassrls=${bypassRls}); use a non-superuser role without BYPASSRLS or set OLTP_ALLOW_PRIVILEGED_DB_ROLE=true`
+      `Refusing startup with privileged PostgreSQL role "${runtimeRole}" (session_user="${sessionRole}", ${reasons.join(', ')}); configure OLTP_DATABASE_URL with a least-privilege role`
     );
   }
 
-  return { runtimeRole, isSuperuser, bypassRls };
+  return {
+    runtimeRole,
+    sessionRole,
+    isSuperuser,
+    bypassRls,
+    isCreateRole,
+    isMemberOfSuperuser,
+    isMemberOfBypassRls,
+    isMemberOfCreateRole,
+    ownsOrMemberOfTableOwner,
+  };
 }
 
 export async function startServer(): Promise<void> {
@@ -170,14 +286,8 @@ export async function startServer(): Promise<void> {
   }
 
   const { hostname, port } = parseBindAddr();
-  const isProdOrNonLoopback =
-    process.env.NODE_ENV === 'production' || process.env.OLTP_ALLOW_NON_LOOPBACK === 'true';
-  if (!hasConfiguredCursorSigningSecret(32)) {
-    if (isProdOrNonLoopback) {
-      throw new Error(
-        'OLTP_CURSOR_SIGNING_SECRET (>= 32 chars) is required in production or non-loopback deployments'
-      );
-    }
+  const { effectiveEnv } = validateStartupEnvironment(process.env);
+  if (effectiveEnv !== 'production' && !hasConfiguredCursorSigningSecret(32)) {
     console.warn(
       JSON.stringify({
         level: 'warn',
@@ -201,6 +311,7 @@ export async function startServer(): Promise<void> {
   try {
     await assertNonPrivilegedDbRole(dbHandle.db, {
       allowPrivileged: process.env.OLTP_ALLOW_PRIVILEGED_DB_ROLE === 'true',
+      env: process.env,
     });
   } catch (err) {
     await telemetry.shutdown(3_000).catch(() => undefined);
@@ -351,6 +462,7 @@ export async function startServer(): Promise<void> {
   const isLoopbackBind =
     hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1' || hostname === '[::1]';
   const allowDevAuth =
+    effectiveEnv !== 'production' &&
     process.env.ALLOW_DEV_AUTH === 'true' &&
     allowInsecureLocalCookies &&
     isLoopbackBind &&

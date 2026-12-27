@@ -27,6 +27,8 @@ import {
 
 const { Pool } = pg;
 
+process.env.NODE_ENV = 'test';
+
 function runDocker(args) {
   return spawnSync('docker', args, {
     encoding: 'utf8',

@@ -136,6 +136,7 @@ const AUTHZ_CALL_NAME_RE =
 
 const WORKER_CLI_FILE_PATTERNS = [
   /^server\.ts$/,
+  /^security\/startup-guards\.ts$/,
   /^mcp\/stdio-server\.ts$/,
   /^mcp\/config\.ts$/,
   /^mcp\/server\.ts$/,
@@ -145,6 +146,7 @@ const WORKER_CLI_FILE_PATTERNS = [
 ];
 
 const PURE_WORKER_CLI_SEED_PATTERNS = [
+  /^security\/startup-guards\.ts$/,
   /^outbox\/.*-worker\.ts$/,
   /^mcp\/.*\.ts$/,
   /^db\/migrate\.ts$/,

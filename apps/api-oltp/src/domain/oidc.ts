@@ -1,5 +1,9 @@
 import crypto, { type webcrypto } from 'node:crypto';
 import type { UserRole } from './capabilities.js';
+import {
+  isLoopbackHostname,
+  resolveRuntimeEnvironment,
+} from '../security/startup-guards.js';
 
 export const SESSION_COOKIE = '__Host-files_session';
 export const LOCAL_DEV_SESSION_COOKIE = 'files_session_local';
@@ -395,9 +399,16 @@ function validateEndpointUrl(
   );
 }
 
-export function validateOidcConfig(config: OidcConfig): OidcConfig {
+export function validateOidcConfig(
+  config: OidcConfig,
+  env: NodeJS.ProcessEnv = process.env
+): OidcConfig {
+  const runtimeEnv = resolveRuntimeEnvironment(env);
   if (!config.stateCookieKey || config.stateCookieKey.length < 32) {
     throw new OidcConfigurationError('OIDC stateCookieKey must be at least 32 characters');
+  }
+  if (config.allowInsecureLocalCookies && runtimeEnv === 'production') {
+    throw new OidcConfigurationError('OIDC_ALLOW_INSECURE_LOCAL_COOKIES is forbidden in production');
   }
   const appOriginParsed = new URL(
     validateEndpointUrl(config.appOrigin, 'appOrigin', config.allowInsecureLocalCookies)
@@ -413,35 +424,63 @@ export function validateOidcConfig(config: OidcConfig): OidcConfig {
     if (!p.audience || !p.audience.trim()) {
       throw new OidcConfigurationError(`OIDC provider ${id} requires non-empty audience/clientId`);
     }
+    if (p.allowLoopbackHttp && runtimeEnv !== 'test') {
+      throw new OidcConfigurationError(
+        `OIDC provider(${id}).allowLoopbackHttp is only permitted in integration test environment (NODE_ENV=test)`
+      );
+    }
+    const assertNotTestIdpOutsideTest = (normalizedUrl: string, field: string): string => {
+      if (runtimeEnv !== 'test') {
+        const parsed = new URL(normalizedUrl);
+        if (isLoopbackHostname(parsed.hostname)) {
+          throw new OidcConfigurationError(
+            `OIDC provider(${id}).${field} loopback test IdP URL is only permitted in integration test environment (NODE_ENV=test)`
+          );
+        }
+      }
+      return normalizedUrl;
+    };
     return {
       ...p,
       id,
-      issuer: validateEndpointUrl(p.issuer, `provider(${id}).issuer`, p.allowLoopbackHttp),
+      issuer: assertNotTestIdpOutsideTest(
+        validateEndpointUrl(p.issuer, `provider(${id}).issuer`, p.allowLoopbackHttp),
+        'issuer'
+      ),
       audience: p.audience.trim(),
       ...(p.jwksUri
         ? {
-            jwksUri: validateEndpointUrl(
-              p.jwksUri,
-              `provider(${id}).jwksUri`,
-              p.allowLoopbackHttp
+            jwksUri: assertNotTestIdpOutsideTest(
+              validateEndpointUrl(
+                p.jwksUri,
+                `provider(${id}).jwksUri`,
+                p.allowLoopbackHttp
+              ),
+              'jwksUri'
             ),
           }
         : {}),
       ...(p.authorizationEndpoint
         ? {
-            authorizationEndpoint: validateEndpointUrl(
-              p.authorizationEndpoint,
-              `provider(${id}).authorizationEndpoint`,
-              p.allowLoopbackHttp
+            authorizationEndpoint: assertNotTestIdpOutsideTest(
+              validateEndpointUrl(
+                p.authorizationEndpoint,
+                `provider(${id}).authorizationEndpoint`,
+                p.allowLoopbackHttp
+              ),
+              'authorizationEndpoint'
             ),
           }
         : {}),
       ...(p.tokenEndpoint
         ? {
-            tokenEndpoint: validateEndpointUrl(
-              p.tokenEndpoint,
-              `provider(${id}).tokenEndpoint`,
-              p.allowLoopbackHttp
+            tokenEndpoint: assertNotTestIdpOutsideTest(
+              validateEndpointUrl(
+                p.tokenEndpoint,
+                `provider(${id}).tokenEndpoint`,
+                p.allowLoopbackHttp
+              ),
+              'tokenEndpoint'
             ),
           }
         : {}),
@@ -475,11 +514,17 @@ export function createOidcConfigFromEnv(
     );
   }
 
+  const runtimeEnv = resolveRuntimeEnvironment(env);
   const allowInsecureLocalCookies = env.OIDC_ALLOW_INSECURE_LOCAL_COOKIES === 'true';
   const providers: OidcProviderConfig[] = [];
 
   if (env.OIDC_PROVIDERS_JSON?.trim()) {
-    const parsed = JSON.parse(env.OIDC_PROVIDERS_JSON) as unknown;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(env.OIDC_PROVIDERS_JSON) as unknown;
+    } catch {
+      throw new OidcConfigurationError('OIDC_PROVIDERS_JSON must be valid JSON');
+    }
     if (!Array.isArray(parsed)) {
       throw new OidcConfigurationError('OIDC_PROVIDERS_JSON must be a JSON array');
     }
@@ -502,7 +547,7 @@ export function createOidcConfigFromEnv(
       tenantId: env.OKTA_TENANT_ID?.trim() || defaultTenantId,
       sysAdminGroups: env.OKTA_SYS_ADMIN_GROUPS?.split(',').map((s) => s.trim()).filter(Boolean),
       secAdminGroups: env.OKTA_SEC_ADMIN_GROUPS?.split(',').map((s) => s.trim()).filter(Boolean),
-      allowLoopbackHttp: allowInsecureLocalCookies,
+      allowLoopbackHttp: runtimeEnv === 'test' && allowInsecureLocalCookies,
     });
   }
 
@@ -523,14 +568,17 @@ export function createOidcConfigFromEnv(
   }
 
   const ttlRaw = env.OIDC_SESSION_TTL_SECONDS ? Number(env.OIDC_SESSION_TTL_SECONDS) : undefined;
-  return validateOidcConfig({
-    providers,
-    stateCookieKey,
-    appOrigin,
-    sessionTtlSeconds: Number.isFinite(ttlRaw) ? ttlRaw : undefined,
-    defaultTenantId,
-    allowInsecureLocalCookies,
-  });
+  return validateOidcConfig(
+    {
+      providers,
+      stateCookieKey,
+      appOrigin,
+      sessionTtlSeconds: Number.isFinite(ttlRaw) ? ttlRaw : undefined,
+      defaultTenantId,
+      allowInsecureLocalCookies,
+    },
+    env
+  );
 }
 
 interface JwtHeader {

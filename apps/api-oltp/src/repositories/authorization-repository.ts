@@ -80,6 +80,11 @@ export class StaleCursorError extends Error {
   }
 }
 
+import {
+  MIN_CURSOR_SIGNING_SECRET_LENGTH,
+  hasValidCursorSigningSecretLength,
+} from '../security/startup-guards.js';
+
 export type DirectorySortBy = 'name' | 'updated_at' | 'size_bytes' | 'classification';
 export type DirectorySortDir = 'asc' | 'desc';
 
@@ -99,12 +104,15 @@ const EPHEMERAL_CURSOR_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getCursorSigningKey(): string {
   const configured = process.env.OLTP_CURSOR_SIGNING_SECRET?.trim();
-  return configured && configured.length >= 32 ? configured : EPHEMERAL_CURSOR_SECRET;
+  return hasValidCursorSigningSecretLength(configured, MIN_CURSOR_SIGNING_SECRET_LENGTH)
+    ? configured!
+    : EPHEMERAL_CURSOR_SECRET;
 }
 
-export function hasConfiguredCursorSigningSecret(minLength = 32): boolean {
-  const configured = process.env.OLTP_CURSOR_SIGNING_SECRET?.trim();
-  return Boolean(configured && configured.length >= minLength);
+export function hasConfiguredCursorSigningSecret(
+  minLength = MIN_CURSOR_SIGNING_SECRET_LENGTH
+): boolean {
+  return hasValidCursorSigningSecretLength(process.env.OLTP_CURSOR_SIGNING_SECRET, minLength);
 }
 
 export function signOpaqueCursorPayload(payloadB64: string): string {

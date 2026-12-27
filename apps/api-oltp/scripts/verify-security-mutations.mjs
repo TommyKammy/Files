@@ -224,9 +224,16 @@ function mapStage1Tests(relPath) {
   if (base.startsWith('mcp/')) {
     unit.push('tests/unit/readonly-mcp.test.ts');
     pgTests.push('tests/pg/readonly-mcp.pg.test.ts');
+  } else if (base === 'security/startup-guards.ts') {
+    unit.push('tests/unit/startup-guards.test.ts', 'tests/unit/server-startup-guards.test.ts');
+    pgTests.push('tests/pg/startup-db-role-guards.pg.test.ts');
   } else if (base === 'server.ts') {
-    unit.push('tests/unit/server-startup-guards.test.ts', 'tests/unit/observability-retraced-otel.test.ts');
-    pgTests.push('tests/pg/oltp-foundation.pg.test.ts');
+    unit.push(
+      'tests/unit/server-startup-guards.test.ts',
+      'tests/unit/startup-guards.test.ts',
+      'tests/unit/observability-retraced-otel.test.ts'
+    );
+    pgTests.push('tests/pg/startup-db-role-guards.pg.test.ts', 'tests/pg/oltp-foundation.pg.test.ts');
   } else if (base === 'db/migrate.ts') {
     unit.push('tests/unit/migrate-guards.test.ts');
     pgTests.push('tests/pg/oltp-foundation.pg.test.ts');
@@ -345,7 +352,7 @@ function prepareWorkerWorkspace(baseTemp, workerIdx) {
   const appDir = path.join(root, 'apps', 'api-oltp');
   fs.mkdirSync(appDir, { recursive: true });
 
-  for (const name of ['node_modules', 'vendor', 'services', 'package.json']) {
+  for (const name of ['node_modules', 'vendor', 'services', 'docs', 'package.json']) {
     const target = path.join(repoRoot, name);
     if (fs.existsSync(target)) {
       fs.symlinkSync(target, path.join(root, name));

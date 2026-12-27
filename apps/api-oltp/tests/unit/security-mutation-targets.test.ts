@@ -311,7 +311,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(authz.length).toBeGreaterThanOrEqual(4);
 
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 520 && t.line <= 532)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 528 && t.line <= 540)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 424 && t.line <= 436)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 435)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3196 && t.line <= 3207)).toBe(true);
@@ -2239,7 +2239,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     for (const t of discovered) {
       byCat[t.category] += 1;
     }
-    expect(byCat).toEqual({ audit: 129, authz: 379, worker_cli_guard: 166 });
+    expect(byCat).toEqual({ audit: 129, authz: 379, worker_cli_guard: 172 });
 
     // Verify both sync duplicate-defense pairs are verified as combined multi-edit targets while retaining individual compound-guard checks
     const activeAuthz = discovered.filter((t) => t.category === 'authz');

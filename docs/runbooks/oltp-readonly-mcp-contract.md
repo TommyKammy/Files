@@ -6,7 +6,7 @@
 
 - **DB / S3 直結禁止**: MCP アダプターは PostgreSQL やオブジェクトストレージへ一切直接接続せず、`apps/api-oltp` の認可済み HTTP API のみを `fls_` API トークン（`Authorization: Bearer`）で呼び出す。
 - **既定無効 & 障害分離**: 既定値は `OLTP_MCP_ENABLED=false`。MCP を起動しない／停止している場合でも、通常の Web 操作・HTTP アップロード・配信には一切影響しない。
-- **合成データ専用ゲート（`P1-05` / `R2-P1-04` / `R3-P1-03`）**: 本フェーズでは外部 AI 送信ポリシーの本格統合前のため、クライアント側（`OLTP_MCP_SYNTHETIC_ONLY=true`）と **ホスト側許可リスト（`OLTP_MCP_SYNTHETIC_TENANT_IDS`、カンマ区切り、既定空＝全テナント拒否 / default-deny）** の両方を満たさない限り配送を拒否（fail-closed）する。ホストは `GET /v1/oltp/auth/me` で `mcpSyntheticEligible` を返し、アダプターは**リソース照会前**に非承認テナントを同一 `FORBIDDEN` で拒否する（最終 `audit-and-verify` でも再強制）。
+- **合成データ専用ゲート（`P1-05` / `R2-P1-04` / `R3-P1-03` / `C-09d`）**: 本フェーズでは外部 AI 送信ポリシーの本格統合前のため、クライアント側（`OLTP_MCP_SYNTHETIC_ONLY=true`）と **ホスト側許可リスト（`OLTP_MCP_SYNTHETIC_TENANT_IDS`、カンマ区切り、既定空＝全テナント拒否 / default-deny）** の両方を満たさない限り配送を拒否（fail-closed）する。ホストは `GET /v1/oltp/auth/me` で `mcpSyntheticEligible` を返し、アダプターは**リソース照会前**に非承認テナントを同一 `FORBIDDEN` で拒否する（最終 `audit-and-verify` でも再強制）。なお、`C-09d` により **OLTP ホスト側は実効本番モード（`NODE_ENV` 未設定／空文字／`production`、または `OLTP_ALLOW_NON_LOOPBACK=true`）で非空の `OLTP_MCP_SYNTHETIC_TENANT_IDS` の起動を拒否する**ため、合成データ向け MCP 配送は現時点では `NODE_ENV=development` または `test`（かつ `OLTP_ALLOW_NON_LOOPBACK` 無効）の隔離ホストでのみ利用可能。
 - **通信保護（`P2-08`）**: `OLTP_MCP_BASE_URL` は非 loopback ホストでは `https://` 必須。`http://` は `127.0.0.1` / `::1` / `[::1]` / `localhost` の合成検証環境のみ許可し、URL 内の資格情報・クエリ・フラグメントを拒否する。
 - **最小構成スイッチ**:
   - `OLTP_MCP_ENABLED=true` + `OLTP_MCP_SYNTHETIC_ONLY=true`: **`get_file_version`**（指定版メタデータ照会）のみ公開。
@@ -66,6 +66,7 @@
       "command": "node",
       "args": ["apps/api-oltp/dist/mcp/stdio-server.js"],
       "env": {
+        "NODE_ENV": "test",
         "OLTP_MCP_ENABLED": "true",
         "OLTP_MCP_SYNTHETIC_ONLY": "true",
         "OLTP_MCP_DISCOVERY_ENABLED": "false",
@@ -82,6 +83,8 @@
   }
 }
 ```
+
+- 上記は結合試験・合成データ検証用の例であるため `NODE_ENV=test` を明示している。**クライアント側（`mcp:stdio`）**は `NODE_ENV` 未設定／空文字／`production` の場合に本番扱いとなり、`OLTP_MCP_BASE_URL` の `https://` および `OLTP_MCP_API_TOKEN` の強度・非見本検証が必須となる（`C-09d`）。**ホスト側（`api-oltp`）**は実効本番モードで `OLTP_MCP_SYNTHETIC_TENANT_IDS` の設定自体を拒否するため、合成 MCP 配送には非本番ホスト（`NODE_ENV=development` / `test` かつ `OLTP_ALLOW_NON_LOOPBACK` 無効）が必要。
 
 - トークンには最小スコープ（最小構成なら `files:versions:read` のみ、探索有効化時は `files:versions:read` + `search:read`）を付与する。
 - `stderr` 構造化ログおよび DB `audit_logs` には `{ toolName, principalSummary/apiTokenId, correlationId, outcome, resultCount, durationMs, errorCategory/reasonCode }` のみ記録し、検索語・ファイル名・署名 URL・API トークンは記録しない。

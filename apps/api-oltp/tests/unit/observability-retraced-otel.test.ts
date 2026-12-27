@@ -615,36 +615,66 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
   it('normalizes /v1/oltp/ops/health and enforces fail-closed DB role privilege check', async () => {
     expect(normalizeHttpRoute('GET', '/v1/oltp/ops/health')).toBe('/v1/oltp/ops/health');
 
-    const mockDb = (row: { current_user: string; rolsuper: boolean; rolbypassrls: boolean }) =>
+    const mockDb = (row: {
+      current_user: string;
+      session_user?: string;
+      direct_super: boolean;
+      direct_bypassrls: boolean;
+      direct_createrole?: boolean;
+      member_of_super?: boolean;
+      member_of_bypassrls?: boolean;
+      member_of_createrole?: boolean;
+      owns_or_member_of_table_owner?: boolean;
+    }) =>
       ({
         getExecutor: () => ({
           transformQuery: <T>(node: T) => node,
           compileQuery: () => ({ sql: '', parameters: [] }),
-          executeQuery: async () => ({ rows: [row] }),
+          executeQuery: async () => ({
+            rows: [
+              {
+                current_user: row.current_user,
+                session_user: row.session_user ?? row.current_user,
+                direct_super: row.direct_super,
+                direct_bypassrls: row.direct_bypassrls,
+                direct_createrole: row.direct_createrole ?? false,
+                member_of_super: row.member_of_super ?? false,
+                member_of_bypassrls: row.member_of_bypassrls ?? false,
+                member_of_createrole: row.member_of_createrole ?? false,
+                owns_or_member_of_table_owner: row.owns_or_member_of_table_owner ?? false,
+              },
+            ],
+          }),
           withConnectionProvider: () => ({}),
         }),
       }) as unknown as Kysely<OltpDatabase>;
 
     await expect(
       assertNonPrivilegedDbRole(
-        mockDb({ current_user: 'postgres', rolsuper: true, rolbypassrls: true })
+        mockDb({ current_user: 'postgres', direct_super: true, direct_bypassrls: true })
       )
     ).rejects.toThrow(/Refusing startup with privileged PostgreSQL role/);
 
     await expect(
       assertNonPrivilegedDbRole(
-        mockDb({ current_user: 'bypass_user', rolsuper: false, rolbypassrls: true })
+        mockDb({ current_user: 'bypass_user', direct_super: false, direct_bypassrls: true })
       )
     ).rejects.toThrow(/Refusing startup with privileged PostgreSQL role/);
 
     await expect(
       assertNonPrivilegedDbRole(
-        mockDb({ current_user: 'files_app_oltp', rolsuper: false, rolbypassrls: false })
+        mockDb({ current_user: 'files_app_oltp', direct_super: false, direct_bypassrls: false })
       )
     ).resolves.toEqual({
       runtimeRole: 'files_app_oltp',
+      sessionRole: 'files_app_oltp',
       isSuperuser: false,
       bypassRls: false,
+      isCreateRole: false,
+      isMemberOfSuperuser: false,
+      isMemberOfBypassRls: false,
+      isMemberOfCreateRole: false,
+      ownsOrMemberOfTableOwner: false,
     });
   });
 

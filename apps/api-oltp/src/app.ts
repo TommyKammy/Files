@@ -58,6 +58,10 @@ import {
   type OutboxCapacityPolicy,
 } from './observability/audit-types.js';
 import type { OltpTelemetry } from './observability/otel.js';
+import {
+  StartupConfigurationError,
+  resolveRuntimeEnvironment,
+} from './security/startup-guards.js';
 import type { RetracedPublisher } from './observability/retraced-publisher.js';
 import {
   normalizeHttpRoute,
@@ -477,6 +481,19 @@ function sendWriteEnforcementResult(result: WriteEnforcement): Response {
 export function createOltpApp(options: OltpAppOptions): Hono<{
   Variables: { authUser: OltpAuthUser; correlationId: string };
 }> {
+  const runtimeEnv = resolveRuntimeEnvironment(process.env);
+  if (options.allowTestHeaderAuth && runtimeEnv !== 'test') {
+    throw new StartupConfigurationError(
+      'Refusing createOltpApp with allowTestHeaderAuth outside integration test environment (NODE_ENV=test)',
+      ['allowTestHeaderAuth']
+    );
+  }
+  if (options.allowDevAuth && runtimeEnv === 'production') {
+    throw new StartupConfigurationError(
+      'Refusing createOltpApp with allowDevAuth in production (or unset NODE_ENV)',
+      ['ALLOW_DEV_AUTH']
+    );
+  }
   const app = new Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>();
   const {
     db,

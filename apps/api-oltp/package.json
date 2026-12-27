@@ -6,7 +6,7 @@
     "node": ">=22.15.0"
   },
   "scripts": {
-    "dev": "node --watch dist/server.js",
+    "dev": "NODE_ENV=development node --watch dist/server.js",
     "start": "node dist/server.js",
     "mcp:stdio": "node dist/mcp/stdio-server.js",
     "typecheck": "tsc --noEmit",
