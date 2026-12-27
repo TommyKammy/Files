@@ -1070,6 +1070,36 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(revokedGet.status).toBe(403);
+
+      // Issue #51 / C-12d: assert all Draflow audit_logs paths in Test 1
+      await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+        const dfAudits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'metadata_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('action', 'like', 'governance.%')
+          .execute();
+        const actions = new Set(dfAudits.map((r) => r.action));
+        expect(actions.has('governance.approval.expired')).toBe(true);
+        expect(actions.has('governance.approval.decided')).toBe(true);
+        expect(
+          dfAudits.some(
+            (r) =>
+              r.action === 'governance.operation.committed' &&
+              (r.metadata_json as { autoCommitted?: boolean } | null)?.autoCommitted === true
+          ),
+          'expected auto-committed governance.operation.committed audit_logs row'
+        ).toBe(true);
+        expect(
+          dfAudits.some(
+            (r) =>
+              (r.action === 'governance.operation.committed' ||
+                r.action === 'governance.operation.refused') &&
+              Boolean((r.metadata_json as { approvalId?: string } | null)?.approvalId)
+          ),
+          'expected post-approval governance.operation.committed|refused audit_logs row'
+        ).toBe(true);
+      });
     });
 
     it('enforces move authz_epoch bump & classification floor, rejects unsupported custom topologies, validates Retraced outbox events, and avoids trigger/approve deadlocks', async () => {
@@ -1872,6 +1902,22 @@ describe.skipIf(!ADMIN_URL)(
         expect(sawRulePublished).toBe(true);
         expect(sawWorkflowPublished).toBe(true);
         expect(sawCanceled).toBe(true);
+
+        const govAudits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'metadata_json'])
+          .where('tenant_id', '=', tenant)
+          .where('action', 'like', 'governance.%')
+          .execute();
+        const govActions = new Set(govAudits.map((r) => r.action));
+        for (const expectedAction of [
+          'governance.rule.published',
+          'governance.workflow.published',
+          'governance.operation.triggered',
+          'governance.operation.canceled',
+        ]) {
+          expect(govActions.has(expectedAction), `missing audit_logs action ${expectedAction}`).toBe(true);
+        }
       });
 
       // Phase 3 hardening H-3: non-admin cannot trigger dlp.scan_completed or supply dlpMatchCount facts
@@ -2101,6 +2147,260 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(hugeRuleRes.status).toBe(413);
       expect(((await hugeRuleRes.json()) as { code?: string }).code).toBe('PAYLOAD_TOO_LARGE');
+
+      // Issue #51 / C-12d: cover & assert remaining Draflow denial, noop, and workflow-error audits
+      const ruleDenyRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/rules', {
+          method: 'POST',
+          headers: headersFor(tenant, editor),
+          body: JSON.stringify({ rule: buildRule({ id: 'deny-rule', revision: 1 }) }),
+        })
+      );
+      expect(ruleDenyRes.status).toBe(403);
+
+      const wfDenyRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+          method: 'POST',
+          headers: headersFor(tenant, editor),
+          body: JSON.stringify({
+            definitionId: 'wf-deny',
+            revision: 1,
+            name: 'Deny Workflow',
+            triggerEvent: 'file.uploaded',
+            pinnedRuleId: 'r1-rule',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: 'pol-r1',
+            approvalPolicyRevision: 1,
+          }),
+        })
+      );
+      expect(wfDenyRes.status).toBe(403);
+
+      // Non-admin approval decision denial (requires_governance_admin)
+      const approveDenyRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/approvals/${pendingShareBundle.approval.id}/decide`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, editor),
+            body: JSON.stringify({ decision: 'approved' }),
+          }
+        )
+      );
+      expect(approveDenyRes.status).toBe(403);
+
+      // Non-requester non-admin cancel denial (not_requester_or_admin)
+      const outsiderCancelId = `u-out-${crypto.randomUUID().slice(0, 8)}`;
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values({
+            id: outsiderCancelId,
+            tenant_id: tenant,
+            email: 'outsider@df.test',
+            display_name: 'Outsider',
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          })
+          .execute();
+      });
+      const cancelDenyRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/governance/operations/${cancelBundle.operation.id}/cancel`,
+          {
+            method: 'POST',
+            headers: headersFor(tenant, outsiderCancelId),
+          }
+        )
+      );
+      expect(cancelDenyRes.status).toBe(403);
+
+      // Unauthorized trigger access check denial (L1785)
+      const unauthTriggerRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, outsiderCancelId, { 'Idempotency-Key': 'df-unauth-trig-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: pendingShareFileId,
+            purpose: 'tag',
+            actionPayload: { tags: ['nope'] },
+          }),
+        })
+      );
+      expect(unauthTriggerRes.status).toBe(403);
+
+      // Unmatched rule with autoCommitWhenUnmatched: false -> governance.operation.noop (L2330)
+      const noopRuleRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/rules', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin),
+          body: JSON.stringify({
+            rule: buildRule({ id: 'noop-never-match', revision: 1, classificationEq: 'public' }),
+          }),
+        })
+      );
+      expect([200, 201]).toContain(noopRuleRes.status);
+      const noopRuleBody = (await noopRuleRes.json()) as { contentDigest: string };
+      const noopWfRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/workflows', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin),
+          body: JSON.stringify({
+            definitionId: 'wf-noop-audit',
+            revision: 1,
+            name: 'Noop Audit Workflow',
+            triggerEvent: 'file.uploaded',
+            pinnedRuleId: 'noop-never-match',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: 'pol-noop',
+            approvalPolicyRevision: 1,
+            autoCommitWhenUnmatched: false,
+            workflow: buildGovernanceWorkflowDefinition({
+              definitionId: 'wf-noop-audit',
+              revision: 1,
+              name: 'Noop Audit Workflow',
+              pinnedRuleId: 'noop-never-match',
+              pinnedRuleRevision: 1,
+              pinnedRuleContentDigest: noopRuleBody.contentDigest,
+              approvalPolicyId: 'pol-noop',
+              approvalPolicyRevision: 1,
+              autoCommitWhenUnmatched: false,
+            }).workflow,
+          }),
+        })
+      );
+      expect([200, 201]).toContain(noopWfRes.status);
+      const noopTrigRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, secAdmin, { 'Idempotency-Key': 'df-noop-trig-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: pendingShareFileId,
+            purpose: 'tag',
+            definitionId: 'wf-noop-audit',
+            definitionRevision: 1,
+            eventFacts: { dlpMatchCount: 0 },
+            actionPayload: { tags: ['never-applied'] },
+          }),
+        })
+      );
+      expect([200, 201]).toContain(noopTrigRes.status);
+
+      // Broken workflow node (unresolved rule reference) -> governance.operation.failed (L1992)
+      const brokenWfId = 'wf-broken-audit';
+      const { workflow: brokenWf, contentDigest: brokenDigest } = buildGovernanceWorkflowDefinition({
+        definitionId: brokenWfId,
+        revision: 1,
+        name: 'Broken Audit Workflow',
+        pinnedRuleId: 'does-not-exist-rule',
+        pinnedRuleRevision: 99,
+        pinnedRuleContentDigest: '0'.repeat(64),
+        approvalPolicyId: 'pol-broken',
+        approvalPolicyRevision: 1,
+        autoCommitWhenUnmatched: false,
+      });
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx
+          .insertInto('governance_workflow_definitions')
+          .values({
+            tenant_id: tenant,
+            definition_id: brokenWfId,
+            revision: 1,
+            name: 'Broken Audit Workflow',
+            trigger_event: 'file.uploaded',
+            pinned_rule_id: 'r1-rule',
+            pinned_rule_revision: 1,
+            approval_policy_id: 'pol-broken',
+            approval_policy_revision: 1,
+            auto_commit_when_unmatched: false,
+            workflow_json: brokenWf as unknown as Record<string, unknown>,
+            content_digest: brokenDigest,
+            active: true,
+            created_by: secAdmin,
+          })
+          .execute();
+      });
+      const failTrigRes = await app.fetch(
+        new Request('http://127.0.0.1/v1/oltp/governance/events', {
+          method: 'POST',
+          headers: headersFor(tenant, editor, { 'Idempotency-Key': 'df-fail-trig-1' }),
+          body: JSON.stringify({
+            triggerEvent: 'file.uploaded',
+            targetFileId: pendingShareFileId,
+            purpose: 'tag',
+            definitionId: brokenWfId,
+            definitionRevision: 1,
+            actionPayload: { tags: ['will-fail'] },
+          }),
+        })
+      );
+      expect(failTrigRes.status).toBe(201);
+      const failTrigBody = (await failTrigRes.json()) as {
+        operation: { id: string; status: string; failureCode: string | null };
+      };
+      expect(failTrigBody.operation.status).toBe('failed');
+      expect(failTrigBody.operation.failureCode).toBe('WORKFLOW_ERROR');
+
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const dfAudits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'operation_id', 'status', 'metadata_json'])
+          .where('tenant_id', '=', tenant)
+          .where('action', 'like', 'governance.%')
+          .execute();
+        const actions = new Set(dfAudits.map((r) => r.action));
+        for (const a of [
+          'governance.rule.publish_denied',
+          'governance.workflow.publish_denied',
+          'governance.operation.denied',
+          'governance.operation.failed',
+          'governance.operation.noop',
+          'governance.approval.denied',
+          'governance.operation.cancel_denied',
+        ]) {
+          expect(actions.has(a), `missing ${a}`).toBe(true);
+        }
+        const failedAudit = dfAudits.filter(
+          (r) =>
+            r.action === 'governance.operation.failed' &&
+            r.operation_id === failTrigBody.operation.id
+        );
+        expect(failedAudit).toHaveLength(1);
+        expect(failedAudit[0]?.status).toBe('failed');
+        const deniedReasons = new Set(
+          dfAudits
+            .filter((r) => r.action === 'governance.operation.denied')
+            .map((r) => (r.metadata_json as { reason?: string } | null)?.reason)
+        );
+        expect(deniedReasons.has('privileged_trigger_event')).toBe(true);
+        expect(deniedReasons.has('untrusted_dlp_event_facts')).toBe(true);
+        expect(deniedReasons.has('file_quarantined')).toBe(true);
+        expect(
+          [...deniedReasons].some(
+            (r) =>
+              r &&
+              !['privileged_trigger_event', 'untrusted_dlp_event_facts', 'file_quarantined'].includes(r)
+          ),
+          'expected accessCheck governance.operation.denied reason'
+        ).toBe(true);
+        expect(
+          dfAudits.some(
+            (r) =>
+              r.action === 'governance.approval.denied' &&
+              (r.metadata_json as { reason?: string } | null)?.reason === 'requires_governance_admin'
+          )
+        ).toBe(true);
+        expect(
+          dfAudits.some(
+            (r) =>
+              r.action === 'governance.operation.cancel_denied' &&
+              (r.metadata_json as { reason?: string } | null)?.reason === 'not_requester_or_admin'
+          )
+        ).toBe(true);
+      });
     });
   }
 );

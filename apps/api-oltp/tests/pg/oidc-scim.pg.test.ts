@@ -279,6 +279,17 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
     expect((await blockedDomainRes.json()) as { code: string }).toMatchObject({
       code: 'SSO_DOMAIN_NOT_ALLOWED',
     });
+    const blockedDomainAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'auth.sso_domain_blocked')
+        .where('target_id', '=', tenantA)
+        .execute()
+    );
+    expect(blockedDomainAudit).toHaveLength(1);
+    expect(blockedDomainAudit[0]?.status).toBe('blocked');
 
     // 2. Guest email collision -> 409 ACCOUNT_LINK_CONFLICT (never promote guest!)
     const guestConflictRes = await performOidcLogin(app, tenantA, {
@@ -290,6 +301,91 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
     expect((await guestConflictRes.json()) as { code: string }).toMatchObject({
       code: 'ACCOUNT_LINK_CONFLICT',
     });
+    const linkConflictAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'auth.account_link_conflict')
+        .execute()
+    );
+    expect(linkConflictAudit).toHaveLength(1);
+    expect(linkConflictAudit[0]?.status).toBe('blocked');
+
+    // 2b. Unverified email JIT -> 403 EMAIL_NOT_VERIFIED + audit_logs
+    const unverifiedRes = await performOidcLogin(app, tenantA, {
+      sub: 'sub-unverified-1',
+      email: 'unverified@example.test',
+      email_verified: false,
+      name: 'Unverified User',
+    });
+    expect(unverifiedRes.status).toBe(403);
+    const unverifiedAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'auth.email_unverified_blocked')
+        .execute()
+    );
+    expect(unverifiedAudit).toHaveLength(1);
+    expect(unverifiedAudit[0]?.status).toBe('blocked');
+
+    // 2c. Suspended existing OIDC user -> 403 USER_SUSPENDED + audit_logs
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('users')
+        .values({
+          id: `u-susp-oidc-${crypto.randomUUID().slice(0, 8)}`,
+          tenant_id: tenantA,
+          email: 'susp-oidc@example.test',
+          display_name: 'Suspended OIDC',
+          role: 'member',
+          user_type: 'member',
+          status: 'suspended',
+          idp_issuer: IDP_ISSUER,
+          external_idp_id: 'sub-susp-oidc-1',
+        })
+        .execute()
+    );
+    const suspLoginRes = await performOidcLogin(app, tenantA, {
+      sub: 'sub-susp-oidc-1',
+      email: 'susp-oidc@example.test',
+      name: 'Suspended OIDC',
+    });
+    expect(suspLoginRes.status).toBe(403);
+    const suspLoginAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'auth.login_suspended_blocked')
+        .execute()
+    );
+    expect(suspLoginAudit).toHaveLength(1);
+    expect(suspLoginAudit[0]?.status).toBe('blocked');
+
+    // 2d. Invalid OIDC callback token verification -> audit_logs auth.oidc_verification_failed
+    const badCallbackRes = await performOidcLogin(app, tenantA, {
+      sub: 'sub-bad-nonce',
+      email: 'badnonce@example.test',
+      nonce: 'wrong-nonce-value',
+    });
+    expect(badCallbackRes.status).toBe(401);
+    const oidcFailAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'auth.oidc_verification_failed')
+        .where('target_id', '=', 'INVALID_NONCE')
+        .execute()
+    );
+    expect(oidcFailAudit).toHaveLength(1);
+    expect(oidcFailAudit[0]?.status).toBe('blocked');
+    expect((oidcFailAudit[0]?.metadata_json as { code?: string } | null)?.code).toBe(
+      'INVALID_NONCE'
+    );
 
     // 3. First-time verified-email link for pre-registered member + role sync (member -> sys_admin)
     const linkRes = await performOidcLogin(
@@ -371,6 +467,38 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
     );
     expect(BigInt(epochAfter.authz_epoch)).toBeGreaterThan(BigInt(epochBefore.authz_epoch));
 
+    const jitUser = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('users')
+        .select('id')
+        .where('tenant_id', '=', tenantA)
+        .where('email', '=', 'jit@example.test')
+        .executeTakeFirstOrThrow()
+    );
+    const oidcLifecycleAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'actor_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', 'in', ['user.jit_provision', 'user.role_sync', 'auth.oidc_login'])
+        .execute()
+    );
+    const jitProvisionAudits = oidcLifecycleAudits.filter(
+      (r) => r.action === 'user.jit_provision' && r.target_id === jitUser.id
+    );
+    expect(jitProvisionAudits).toHaveLength(1);
+    expect(jitProvisionAudits[0]?.status).toBe('allowed');
+    const jitRoleSyncAudits = oidcLifecycleAudits.filter(
+      (r) => r.action === 'user.role_sync' && r.target_id === jitUser.id
+    );
+    expect(jitRoleSyncAudits).toHaveLength(1);
+    expect(jitRoleSyncAudits[0]?.status).toBe('allowed');
+    const jitLoginAudits = oidcLifecycleAudits.filter(
+      (r) => r.action === 'auth.oidc_login' && r.actor_id === jitUser.id
+    );
+    expect(jitLoginAudits.length).toBeGreaterThanOrEqual(1);
+    expect(jitLoginAudits.every((r) => r.status === 'allowed')).toBe(true);
+
     // 6. Logout revokes session immediately
     const logoutRes = await app.request(`${APP_ORIGIN}/auth/logout`, {
       method: 'POST',
@@ -384,6 +512,18 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       headers: { Cookie: `__Host-files_session=${encodeURIComponent(jitSession)}` },
     });
     expect(afterLogout.status).toBe(401);
+
+    const logoutAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'actor_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'auth.logout')
+        .where('actor_id', '=', jitUser.id)
+        .execute()
+    );
+    expect(logoutAudit).toHaveLength(1);
+    expect(logoutAudit[0]?.status).toBe('allowed');
   });
 
   it('enforces SCIM token RBAC, Users/Groups provisioning, instant session revocation, FORCE RLS, and Retraced CRUD validity', async () => {
@@ -473,7 +613,7 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       }
     );
     expect(rotateRes.status).toBe(200);
-    const rotated = (await rotateRes.json()) as { token: string };
+    const rotated = (await rotateRes.json()) as { token: string; scimToken: { id: string } };
     const oldToken = createdTok.token;
     const scimToken = rotated.token;
 
@@ -821,6 +961,46 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       expect(built.ok, `failed Retraced payload mapping for ${row.event_type}`).toBe(true);
     }
 
+    // Assert SCIM audit_logs rows persisted for operations created in this test
+    const scimAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', 'in', [
+          'scim.token_created',
+          'scim.token_rotated',
+          'scim.user_created',
+          'scim.user_updated',
+          'scim.user_suspended',
+          'scim.group_created',
+          'scim.group_updated',
+          'scim.group_deleted',
+        ])
+        .execute()
+    );
+    const expectedScimExact: Array<[string, string]> = [
+      ['scim.token_created', createdTok.scimToken.id],
+      ['scim.token_rotated', rotated.scimToken.id],
+      ['scim.user_created', carol.id],
+      ['scim.user_suspended', carol.id],
+      ['scim.group_created', grp.id],
+      ['scim.group_updated', grp.id],
+      ['scim.group_deleted', grp.id],
+    ];
+    for (const [expectedAction, expectedTargetId] of expectedScimExact) {
+      const matched = scimAudits.filter(
+        (r) => r.action === expectedAction && r.target_id === expectedTargetId
+      );
+      expect(matched, `expected 1 ${expectedAction} for ${expectedTargetId}`).toHaveLength(1);
+      expect(matched[0]?.status).toBe('allowed');
+    }
+    const memberUpdatedAudits = scimAudits.filter(
+      (r) => r.action === 'scim.user_updated' && r.target_id === memberA
+    );
+    expect(memberUpdatedAudits.length).toBeGreaterThanOrEqual(1);
+    expect(memberUpdatedAudits.every((r) => r.status === 'allowed')).toBe(true);
+
     // 6. Phase 5 M-3 regressions: PUT omitting `active` preserves suspended status,
     //    and rotating a revoked SCIM token returns 409 SCIM_TOKEN_ALREADY_REVOKED.
     const carolPutRes = await app.request(`${APP_ORIGIN}/scim/v2/Users/${carol.id}`, {
@@ -851,6 +1031,42 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       }
     );
     expect(revokeTokRes.status).toBe(200);
+
+    // Revoke a fresh active SCIM token so scim.token_revoked audit_logs row is emitted
+    const activeTokRes = await app.request(`${APP_ORIGIN}/v1/oltp/admin/scim-tokens`, {
+      method: 'POST',
+      headers: {
+        Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'Revoke Audit Check', idpIssuer: IDP_ISSUER }),
+    });
+    expect(activeTokRes.status).toBe(201);
+    const activeTokJson = (await activeTokRes.json()) as { scimToken: { id: string } };
+    const activeRevokeRes = await app.request(
+      `${APP_ORIGIN}/v1/oltp/admin/scim-tokens/${activeTokJson.scimToken.id}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+          Origin: APP_ORIGIN,
+        },
+      }
+    );
+    expect(activeRevokeRes.status).toBe(200);
+
+    const revokeTokAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'scim.token_revoked')
+        .where('target_id', '=', activeTokJson.scimToken.id)
+        .execute()
+    );
+    expect(revokeTokAudit).toHaveLength(1);
+    expect(revokeTokAudit[0]?.status).toBe('allowed');
 
     const rotateRevokedRes = await app.request(
       `${APP_ORIGIN}/v1/oltp/admin/scim-tokens/${createdTok.scimToken.id}/rotate`,

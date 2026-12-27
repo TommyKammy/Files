@@ -5436,8 +5436,6 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
           }
         } else if (
-          err.code === 'CLASSIFICATION_REQUIRED' ||
-          err.code === 'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION' ||
           err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
           err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
           err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
@@ -5446,55 +5444,6 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           err.code === 'FORBIDDEN'
         ) {
           const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            if (err instanceof UploadClassificationRejectedError) {
-              const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
-              const clsScope: AuditScopeSnapshot = {
-                tenantId: user.tenantId,
-                targetType: 'folder',
-                targetId: err.folderId,
-                actorId: user.id,
-                capturedAt: new Date().toISOString(),
-              };
-              await recordAuditLog(tx, {
-                tenantId: user.tenantId,
-                operationId: rejectOpId,
-                actorId: user.id,
-                actorEmail: user.email,
-                actorIp: c.req.header('x-forwarded-for') ?? undefined,
-                action: 'upload.classification_rejected',
-                targetType: 'folder',
-                targetId: err.folderId,
-                status: 'blocked',
-                scopeSnapshot: clsScope,
-                correlationId: c.get('correlationId'),
-                metadata: {
-                  folderId: err.folderId,
-                  policyVersion: err.policyVersion,
-                  decisionReason: err.decisionReason,
-                  errorCode: err.code,
-                },
-              });
-              await enqueueOutboxEvent(
-                tx,
-                {
-                  tenantId: user.tenantId,
-                  operationId: rejectOpId,
-                  eventType: 'upload.classification_rejected',
-                  sink: 'retraced',
-                  scopeSnapshot: clsScope,
-                  payload: {
-                    actorId: user.id,
-                    folderId: err.folderId,
-                    policyVersion: err.policyVersion,
-                    decisionReason: err.decisionReason,
-                    errorCode: err.code,
-                    status: 'blocked',
-                  },
-                },
-                boss,
-                { capacityPolicy: auditCapacityPolicy }
-              );
-            }
             let abortQuery = tx
               .updateTable('sync_upload_sessions')
               .set({ status: 'aborted', updated_at: new Date() })
@@ -5511,17 +5460,6 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           if (abortedKey) {
             await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
           }
-        }
-        if (err instanceof UploadClassificationRejectedError) {
-          return c.json(
-            {
-              error: err.message,
-              code: err.code,
-              policyVersion: err.policyVersion,
-              decisionReason: err.decisionReason,
-            },
-            err.status as 400 | 422
-          );
         }
         return c.json(
           { error: err.message, code: err.code },

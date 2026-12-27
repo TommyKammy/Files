@@ -956,7 +956,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
         (t) =>
           t.category === 'worker_cli_guard' &&
           t.relPath === 'observability/retraced-publisher.ts' &&
-          t.line === 572
+          t.line === 573
       )
     ).toBe(true);
     expect(

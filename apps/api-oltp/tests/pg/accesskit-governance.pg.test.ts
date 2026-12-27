@@ -238,6 +238,21 @@ describe.skipIf(!ADMIN_URL)(
       expect(patchedPolicy.enforceCompanyOnlyLinks).toBe(true);
       expect(patchedPolicy.version).toBe(2);
 
+      const policyAuditRows = await withTenantTransaction(appDbHandle.db, tenantA, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantA)
+          .where('action', '=', 'governance.tenant_policy.update')
+          .where('target_id', '=', tenantA)
+          .execute()
+      );
+      expect(policyAuditRows).toHaveLength(1);
+      expect(policyAuditRows[0]).toMatchObject({
+        actor_id: sysAdminId,
+        status: 'allowed',
+      });
+
       // Unknown, non-writable, and hard-prohibited write fields rejected (422)
       for (const badBody of [
         { unknownField: 1 },
@@ -297,6 +312,21 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(secRulePatchOk.status).toBe(200);
       expect(((await secRulePatchOk.json()) as Record<string, unknown>).severity).toBe('medium');
+
+      const dlpAuditRows = await withTenantTransaction(appDbHandle.db, tenantA, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantA)
+          .where('action', '=', 'governance.dlp_rule.update')
+          .where('target_id', '=', customRuleId)
+          .execute()
+      );
+      expect(dlpAuditRows).toHaveLength(1);
+      expect(dlpAuditRows[0]).toMatchObject({
+        actor_id: secAdminId,
+        status: 'allowed',
+      });
 
       // Invalid enum values rejected by commit CAS (409); empty payload rejected by validateWrite (422)
       for (const invalidEnumBody of [
@@ -559,6 +589,19 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(sysAdminDenied.status).toBe(403);
       expect(((await sysAdminDenied.json()) as { code?: string }).code).toBe('FILES_ACL_DENIED');
+
+      const govReadDeniedAudits = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantId)
+          .where('action', '=', 'file.governance.read')
+          .where('target_id', '=', publicFileId)
+          .where('actor_id', '=', sysAdminNoGrantId)
+          .execute()
+      );
+      expect(govReadDeniedAudits).toHaveLength(1);
+      expect(govReadDeniedAudits[0]?.status).toBe('blocked');
 
       // 3. AccessKit mandatory deny blocks guest on confidential file even though Files Closure ACL allows viewer!
       const guestPublicOk = await app.fetch(

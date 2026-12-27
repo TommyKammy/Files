@@ -253,7 +253,10 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/api-tokens.pg.test.ts');
   } else if (base === 'repositories/audit-repository.ts') {
     pgTests.push('tests/pg/retraced-otel.pg.test.ts');
-  } else if (base === 'repositories/auth-session-repository.ts' || base === 'repositories/scim-repository.ts') {
+  } else if (base === 'repositories/auth-session-repository.ts') {
+    unit.push('tests/unit/oidc-scim.test.ts');
+    pgTests.push('tests/pg/oidc-scim.pg.test.ts', 'tests/pg/web-bff.pg.test.ts');
+  } else if (base === 'repositories/scim-repository.ts') {
     unit.push('tests/unit/oidc-scim.test.ts');
     pgTests.push('tests/pg/oidc-scim.pg.test.ts');
   } else if (base === 'repositories/delivery-repository.ts') {
@@ -274,14 +277,25 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/nobita-notes.pg.test.ts');
   } else if (base === 'repositories/sync-repository.ts') {
     unit.push('tests/unit/sync-engine.test.ts');
-    pgTests.push('tests/pg/files-sync.pg.test.ts', 'tests/pg/upload-operations.pg.test.ts', 'tests/pg/web-bff.pg.test.ts');
+    pgTests.push(
+      'tests/pg/files-sync.pg.test.ts',
+      'tests/pg/upload-operations.pg.test.ts',
+      'tests/pg/web-bff.pg.test.ts',
+      'tests/pg/folder-ai-policies.pg.test.ts'
+    );
   } else if (base === 'repositories/timeline-repository.ts') {
     pgTests.push('tests/pg/timeline-projection.pg.test.ts');
   } else if (base === 'repositories/upload-operation-repository.ts') {
     unit.push('tests/unit/upload-operations.test.ts');
     pgTests.push('tests/pg/upload-operations.pg.test.ts');
   } else if (base === 'web-bff-routes.ts') {
-    pgTests.push('tests/pg/web-bff.pg.test.ts', 'tests/pg/upload-operations.pg.test.ts', 'tests/pg/api-tokens.pg.test.ts');
+    pgTests.push(
+      'tests/pg/web-bff.pg.test.ts',
+      'tests/pg/upload-operations.pg.test.ts',
+      'tests/pg/api-tokens.pg.test.ts',
+      'tests/pg/folder-ai-policies.pg.test.ts',
+      'tests/pg/nobita-notes.pg.test.ts'
+    );
   } else if (base === 'app.ts') {
     pgTests.push(
       'tests/pg/oltp-foundation.pg.test.ts',
@@ -289,7 +303,10 @@ function mapStage1Tests(relPath) {
       'tests/pg/readonly-mcp.pg.test.ts',
       'tests/pg/oidc-scim.pg.test.ts',
       'tests/pg/version-retention-restore.pg.test.ts',
-      'tests/pg/files-sync.pg.test.ts'
+      'tests/pg/files-sync.pg.test.ts',
+      'tests/pg/accesskit-governance.pg.test.ts',
+      'tests/pg/nobita-notes.pg.test.ts',
+      'tests/pg/folder-ai-policies.pg.test.ts'
     );
   } else {
     pgTests.push('tests/pg/oltp-foundation.pg.test.ts');

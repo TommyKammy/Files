@@ -461,6 +461,18 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
     expect(patchOk.status).toBe(200);
 
+    const folderUpdateAudits = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'folder.updated')
+        .where('target_id', '=', subA.id)
+        .execute()
+    );
+    expect(folderUpdateAudits).toHaveLength(1);
+    expect(folderUpdateAudits[0]?.status).toBe('allowed');
+
     const patchStale = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(subA.id)}`, {
       method: 'PATCH',
       headers: {
@@ -2425,6 +2437,18 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(delAncRes.status).toBe(200);
 
+    const delFolderAudit = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'folder.deleted')
+        .where('target_id', '=', ancFolder.id)
+        .execute()
+    );
+    expect(delFolderAudit).toHaveLength(1);
+    expect(delFolderAudit[0]?.status).toBe('allowed');
+
     // After ancestor soft-delete, all three file endpoints and child DELETE must return 404
     const afterMeta = await app.request(
       `${API_ORIGIN}/api/files/${encodeURIComponent(secretFile.id)}`,
@@ -2476,6 +2500,38 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       { method: 'DELETE', headers: { Cookie: adminCookie, Origin: APP_ORIGIN } }
     );
     expect(delOtherRes.status).toBe(200);
+
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      const devLoginAudits = await tx
+        .selectFrom('audit_logs')
+        .select(['action', 'actor_id', 'status'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'auth.dev_login')
+        .where('actor_id', '=', adminId)
+        .execute();
+      expect(devLoginAudits.length).toBeGreaterThanOrEqual(1);
+      expect(devLoginAudits.every((r) => r.status === 'allowed')).toBe(true);
+
+      const fileUpdatedAudit = await tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'file.updated')
+        .where('target_id', '=', otherFile.id)
+        .execute();
+      expect(fileUpdatedAudit).toHaveLength(1);
+      expect(fileUpdatedAudit[0]?.status).toBe('allowed');
+
+      const fileDeletedAudit = await tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'file.deleted')
+        .where('target_id', '=', otherFile.id)
+        .execute();
+      expect(fileDeletedAudit).toHaveLength(1);
+      expect(fileDeletedAudit[0]?.status).toBe('allowed');
+    });
 
     const uploaderDeltaRes = await app.request(
       `${API_ORIGIN}/api/sync/delta?sinceSeq=${sinceSeq}&authzEpoch=${authzEpochParam}&limit=200`,
@@ -2661,6 +2717,18 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     );
     expect(dlRes.status).toBe(200);
     expect(await dlRes.text()).toBe('retryable-payload');
+
+    const dlAudit = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'file.downloaded')
+        .where('target_id', '=', committedFile.id)
+        .execute()
+    );
+    expect(dlAudit).toHaveLength(1);
+    expect(dlAudit[0]?.status).toBe('allowed');
   });
 
   it('[Follow-up P2] idempotency-before-hierarchy replay, native file.updated version->metaVersion projection, and shared createFolder sync_changes', async () => {
@@ -3831,6 +3899,24 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       headers: { Cookie: uploaderCookie },
     });
     expect([403, 404]).toContain(unauthAttGet.status);
+
+    // Member (viewer only) DELETE note -> 403 + recordWebNoteDenial audit_logs row
+    const memberDelNoteRes = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+      headers: { Cookie: memberCookie, Origin: APP_ORIGIN },
+    });
+    expect(memberDelNoteRes.status).toBe(403);
+    const noteDeniedAudits = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'target_id'])
+        .where('tenant_id', '=', tenantId)
+        .where('action', '=', 'note.delete.denied')
+        .where('target_id', '=', fileId)
+        .execute()
+    );
+    expect(noteDeniedAudits).toHaveLength(1);
+    expect(noteDeniedAudits[0]?.status).toBe('blocked');
 
     // Soft delete note + verify 404 afterwards + sync_changes file.deleted
     const delRes = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {

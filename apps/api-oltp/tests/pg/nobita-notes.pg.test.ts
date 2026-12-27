@@ -825,6 +825,15 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(viewerDeleteRes.status).toBe(403);
 
+      // Authorized editor soft-deletes note -> emits note.delete audit_logs row
+      const editorDeleteRes = await app.fetch(
+        new Request(`http://127.0.0.1/v1/oltp/notes/${fileId}`, {
+          method: 'DELETE',
+          headers: headersFor(tenantA, editorId),
+        })
+      );
+      expect(editorDeleteRes.status).toBe(200);
+
       // 18. Phase 3 hardening H-1 & M-4: every persisted note.* Retraced outbox event (including note.attachment_uploaded)
       // builds cleanly with acting principal, and denial audits carry scopeSnapshot.actorId
       await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
@@ -859,6 +868,19 @@ describe.skipIf(!ADMIN_URL)(
           const snap = row.scope_snapshot_json as { actorId?: string } | null;
           expect(snap?.actorId, row.action).toBe(row.actor_id);
         }
+
+        const allowedNoteAudits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status'])
+          .where('tenant_id', '=', tenantA)
+          .where('status', '=', 'allowed')
+          .where('action', 'in', ['note.create', 'note.update', 'note.delete', 'note.attachment_upload'])
+          .execute();
+        const allowedActions = new Set(allowedNoteAudits.map((r) => r.action));
+        expect(allowedActions.has('note.create')).toBe(true);
+        expect(allowedActions.has('note.update')).toBe(true);
+        expect(allowedActions.has('note.delete')).toBe(true);
+        expect(allowedActions.has('note.attachment_upload')).toBe(true);
       });
     });
   }

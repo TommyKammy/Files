@@ -519,6 +519,19 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       true
     );
 
+    const fileRestoreAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_type', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'trash.restore')
+        .where('target_type', '=', 'file')
+        .where('target_id', '=', v1.fileId)
+        .execute()
+    );
+    expect(fileRestoreAudits).toHaveLength(1);
+    expect(fileRestoreAudits[0]?.status).toBe('allowed');
+
     // Fixed clock: exact retain_until -> v1 becomes eligible for version prune (v2 current stays)
     const v2Snap = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
       tx
@@ -537,6 +550,17 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     );
     expect(pruneAtExact.prunedCount).toBe(1);
     expect(pruneAtExact.prunedVersionIds).toEqual([v1.versionId]);
+
+    const pruneAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', v1.fileId)
+        .where('action', 'in', ['file.versions_pruned', 'file.versions_prune_blocked'])
+        .execute()
+    );
+    expect(pruneAudits.some((r) => (r.metadata_json as { prunedCount?: number } | null)?.prunedCount === 1)).toBe(true);
 
     // Fixed clock: +1ms after v2 retain_until -> manual purge succeeds once trashed
     await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
@@ -582,8 +606,8 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       status: 'active' as const,
     };
 
-    // Corrupt bytes in place -> 422 VERSION_HASH_MISMATCH + incidentId
-    await syncObjectStore.putObject(v1Obj.object_key, Buffer.from('tamper!'));
+    // Corrupt bytes in place with different length -> 422 VERSION_HASH_MISMATCH (size check branch) + incidentId
+    await syncObjectStore.putObject(v1Obj.object_key, Buffer.from('tamper-different-length!'));
     const mismatchRes = await restoreFileVersion(
       dbHandle.db,
       adminUser,
@@ -595,6 +619,21 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       expect(mismatchRes.status).toBe(422);
       expect(mismatchRes.code).toBe('VERSION_HASH_MISMATCH');
       expect(mismatchRes.incidentId).toMatch(/^inc-/);
+    }
+
+    // Same-size tampered bytes -> 422 VERSION_HASH_MISMATCH (SHA-256 mismatch branch)
+    await syncObjectStore.putObject(v1Obj.object_key, Buffer.from('XXXX-v1'));
+    const shaMismatchRes = await restoreFileVersion(
+      dbHandle.db,
+      adminUser,
+      { fileId: v1.fileId, versionId: v1.versionId },
+      { syncObjectStore }
+    );
+    expect(shaMismatchRes.ok).toBe(false);
+    if (!shaMismatchRes.ok) {
+      expect(shaMismatchRes.status).toBe(422);
+      expect(shaMismatchRes.code).toBe('VERSION_HASH_MISMATCH');
+      expect(shaMismatchRes.incidentId).toMatch(/^inc-/);
     }
 
     // Delete object -> 409 VERSION_OBJECT_MISSING + incidentId
@@ -611,6 +650,34 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       expect(missingRes.code).toBe('VERSION_OBJECT_MISSING');
       expect(missingRes.incidentId).toMatch(/^inc-/);
     }
+
+    const restoreFailAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', v1.fileId)
+        .where('action', '=', 'file.version_restore_failed')
+        .execute()
+    );
+    expect(restoreFailAudits.length).toBeGreaterThanOrEqual(3);
+    expect(
+      restoreFailAudits.some(
+        (r) => (r.metadata_json as { code?: string } | null)?.code === 'VERSION_OBJECT_MISSING'
+      )
+    ).toBe(true);
+    expect(
+      restoreFailAudits.some(
+        (r) =>
+          (r.metadata_json as { actualSizeBytes?: number } | null)?.actualSizeBytes ===
+          Buffer.from('good-v1').byteLength + 1
+      )
+    ).toBe(true);
+    expect(
+      restoreFailAudits.some(
+        (r) => Boolean((r.metadata_json as { actualSha256?: string } | null)?.actualSha256)
+      )
+    ).toBe(true);
 
     // Current version remained v2 (no silent substitution)
     const fileAfter = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
@@ -2563,6 +2630,17 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     });
     expect(emptyBfRes.status).toBe(200);
     expect(((await emptyBfRes.json()) as { evaluatedVersions: number }).evaluatedVersions).toBe(0);
+
+    const bfAudits = await withTenantTransaction(dbHandle.db, tenantG, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantG)
+        .where('action', '=', 'version_retention.backfill')
+        .execute()
+    );
+    expect(bfAudits.length).toBeGreaterThanOrEqual(1);
+    expect(bfAudits[0]?.status).toBe('allowed');
   });
 
   it('PR #57 Codex round-9 regressions: replacement uploads carry forward unexpired retention snapshots and parent folder move warns expandsSharingScope', async () => {
@@ -3455,5 +3533,18 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     });
     expect(subRestRes.status).toBe(200);
     expect(((await subRestRes.json()) as { expandsSharingScope: boolean }).expandsSharingScope).toBe(true);
+
+    const folderRestoreAudits = await withTenantTransaction(dbHandle.db, tenantI, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_type', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantI)
+        .where('action', '=', 'trash.restore')
+        .where('target_type', '=', 'folder')
+        .where('target_id', '=', subtreeParentId)
+        .execute()
+    );
+    expect(folderRestoreAudits).toHaveLength(1);
+    expect(folderRestoreAudits[0]?.status).toBe('allowed');
   });
 });

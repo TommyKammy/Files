@@ -557,6 +557,20 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(adminDeleteOk.status).toBe(200);
 
+      // Verify comment.create / comment.update / comment.delete audit_logs rows persisted
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const commentAudits = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status'])
+          .where('tenant_id', '=', tenantId)
+          .where('action', 'in', ['comment.create', 'comment.update', 'comment.delete'])
+          .execute();
+        const actions = new Set(commentAudits.map((r) => r.action));
+        expect(actions.has('comment.create')).toBe(true);
+        expect(actions.has('comment.update')).toBe(true);
+        expect(actions.has('comment.delete')).toBe(true);
+      });
+
       // Soft-delete target file -> GET / PATCH return 404.
       await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
         await tx

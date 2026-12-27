@@ -1523,6 +1523,17 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     };
     expect(commitAfterRenameBody.status).toBe('conflict');
     expect(commitAfterRenameBody.fileId).toBe(replacementId);
+
+    const initAuditRows = await adminPool.query(
+      `SELECT status FROM audit_logs
+       WHERE tenant_id = $1
+         AND action = 'sync.upload.initiated'
+         AND target_id = $2
+         AND metadata_json->>'sessionId' = $3`,
+      [tenantA, replacementId, validInit.sessionId]
+    );
+    expect(initAuditRows.rows).toHaveLength(1);
+    expect(initAuditRows.rows[0]?.status).toBe('allowed');
   });
 
   it('enforces Phase 4 hardening: previewer isolation, upload authz/soft-delete, reserved tag/DLP epoch, and MIME/extract guards', async () => {

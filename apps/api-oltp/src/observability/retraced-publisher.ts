@@ -212,6 +212,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'sso_domain_blocked':
     case 'login_suspended_blocked':
     case 'account_link_conflict':
+    case 'email_unverified_blocked':
     case 'token_exchange_failed':
     case 'oidc_verification_failed':
     case 'token_rotated':

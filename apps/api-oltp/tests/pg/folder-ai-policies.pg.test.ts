@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sql } from 'kysely';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOltpApp } from '../../src/app.js';
@@ -414,6 +415,19 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     });
     expect(missingSync.status).toBe(422);
 
+    // Both BFF upload-init (L3513) and Sync init (L5290) MUST each record upload.classification_rejected
+    const initRejectAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'target_id'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload.classification_rejected')
+        .where('target_id', '=', explicitNoAiFolderId)
+        .execute()
+    );
+    expect(initRejectAudits).toHaveLength(2);
+    expect(initRejectAudits.every((r) => r.status === 'blocked')).toBe(true);
+
     const sessions = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
       tx
         .selectFrom('sync_upload_sessions')
@@ -641,6 +655,19 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     expect(upJson.classificationStatus).toBe('queued_for_ai');
     expect(upJson.classificationJobId).toBeTruthy();
 
+    const queuedAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'ai.classification_job_queued')
+        .where('target_id', '=', upJson.file.id)
+        .where(sql`metadata_json->>'jobId'`, '=', upJson.classificationJobId!)
+        .execute()
+    );
+    expect(queuedAudit).toHaveLength(1);
+    expect(queuedAudit[0]?.status).toBe('allowed');
+
     // Admin revokes AI permission BEFORE queued job executes
     const revokeRes = await app.request(
       `/v1/oltp/governance/folder-ai-policies/${aiScopedFolderId}`,
@@ -790,6 +817,18 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     expect(jobRes.status).toBe('failed');
     expect(calledRoutes).toEqual([`${ROUTE_EXT_APPROVED.baseUrl}/chat/completions`]);
     failApprovedWithTimeout = false;
+
+    const failAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', upJson.file.id)
+        .where('action', '=', 'ai.classification_job_failed')
+        .execute()
+    );
+    expect(failAudits).toHaveLength(1);
+    expect(failAudits[0]?.status).toBe('failed');
   });
 
   it('Scenario 6 & 7: manual classification wins over stale job, admin views/cancel work, member/token denied, legacy folders untouched, FORCE RLS isolated', async () => {
@@ -1302,6 +1341,19 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(driftOpRow).toEqual({ status: 'failed', failure_code: 'CLASSIFICATION_REQUIRED' });
 
+    // Tightened policy replay (web-bff-routes.ts L3189) records upload.classification_rejected
+    const driftRejectAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'target_id'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload.classification_rejected')
+        .where('target_id', '=', driftFolderId)
+        .execute()
+    );
+    expect(driftRejectAudits).toHaveLength(1);
+    expect(driftRejectAudits[0]?.status).toBe('blocked');
+
     // H-6: sync classifyFileWithAiGuard discards excerpt result when folder tightens content_excerpt -> metadata_only
     await expect(
       classifyFileWithAiGuard(
@@ -1429,6 +1481,18 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(midRes.status).toBe('stale_discarded');
     expect(midRes.decisionReason).toBe('ancestor_floor_escalated_during_inference');
+
+    const midAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'ai.suggestion_discarded_stale')
+        .where(sql<boolean>`metadata_json->>'jobId' = ${extJobId}`)
+        .execute()
+    );
+    expect(midAudit).toHaveLength(1);
+    expect(midAudit[0]?.status).toBe('blocked');
 
     // C-3 & H-1: expired running lease is reclaimed; max_attempts terminates; M-7 concurrency deletes ledger row
     const leaseJobId = crypto.randomUUID();
@@ -1562,6 +1626,17 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(conflictRes.status).toBe('stale_discarded');
     expect(conflictRes.decisionReason).toBe('suggestion_operation_conflict');
+    const conflictAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'ai.suggestion_discarded_stale')
+        .where(sql<boolean>`metadata_json->>'jobId' = ${conflictJobId}`)
+        .execute()
+    );
+    expect(conflictAudit).toHaveLength(1);
+    expect(conflictAudit[0]?.status).toBe('blocked');
     const conflictJobRow = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
       tx
         .selectFrom('ai_classification_jobs')
@@ -1572,12 +1647,41 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(conflictJobRow.suggestion_id).toBe('existing-sug-id');
 
+    // Trigger folder_ai.jobs_cancelled on an existing folder before deleting its policy
+    const cancelExistingRes = await app.request(
+      `/v1/oltp/governance/folder-ai-policies/${regFolderId}/cancel-queued-jobs`,
+      {
+        method: 'POST',
+        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
+      }
+    );
+    expect(cancelExistingRes.status).toBe(200);
+
     // DELETE policy works with AccessKit validateWrite
     const delRes = await app.request(`/v1/oltp/governance/folder-ai-policies/${regFolderId}`, {
       method: 'DELETE',
       headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
     });
     expect(delRes.status).toBe(200);
+
+    // Assert folder AI policy & async job audit_logs rows persisted
+    const faiAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .execute()
+    );
+    const faiActions = new Set(faiAudits.map((r) => r.action));
+    for (const expectedAction of [
+      'folder_ai.policy_upserted',
+      'folder_ai.policy_deleted',
+      'folder_ai.jobs_cancelled',
+      'ai.suggestion_discarded_stale',
+      'upload.classification_rejected',
+    ]) {
+      expect(faiActions.has(expectedAction), `missing audit_logs action ${expectedAction}`).toBe(true);
+    }
   });
 
   it('Scenario 9 (Codex PR #56 Regressions): root-level sync update inherits classification, trashed ancestor terminates job, non-admin job response omits policy fields', async () => {
@@ -2017,5 +2121,318 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(leaseLostRes.status).toBe('stale_discarded');
     expect(leaseLostRes.decisionReason).toBe('lease_lost');
+
+    // 11. Happy-path completion emits ai.classification_job_completed audit_logs row
+    const okJob = await insertQueuedJob({});
+    const okRes = await processAiClassificationJob(
+      dbHandle.db,
+      { aiRuntime },
+      { tenantId: tenantA, jobId: okJob.jId }
+    );
+    expect(okRes.status).toBe('completed');
+    const okAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', okJob.fId)
+        .where('action', '=', 'ai.classification_job_completed')
+        .execute()
+    );
+    expect(okAudit).toHaveLength(1);
+    expect(okAudit[0]?.status).toBe('allowed');
+  });
+
+  it('Scenario 11 (Issue #51 / C-12d): records upload.classification_rejected and upload_operation.failed across mid-upload tightening, token revocation, and sync commit conflict', async () => {
+    const mkStrictFolder = async (label: string) => {
+      const f = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        const created = await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: adminA,
+          actorEmail: 'admin@fai.test',
+          parentId: null,
+          name: `${label}-${crypto.randomUUID().slice(0, 6)}`,
+          classification: 'unset',
+        });
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: created.folderId,
+            grantee_type: 'user',
+            grantee_id: memberA,
+            role: 'editor',
+            granted_by: adminA,
+          })
+          .execute();
+        return created;
+      });
+      return f.folderId;
+    };
+    const tightenFolder = async (folderId: string) => {
+      const res = await app.request(`/v1/oltp/governance/folder-ai-policies/${folderId}`, {
+        method: 'PUT',
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': adminA,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          classificationRequirement: 'explicit_required',
+          unsetFallbackAction: 'reject',
+          aiMode: 'disabled',
+          allowedRouteIds: [],
+          autoEnqueueOnUpload: false,
+        }),
+      });
+      expect(res.status).toBe(200);
+    };
+
+    const bytes = Buffer.from('abcd');
+    const sha = sha256Hex(bytes);
+
+    // 1. Sync commit rejected after policy tightened (app.ts L5612)
+    const syncCommitFolder = await mkStrictFolder('SyncCommitReject');
+    const syncCommitInit = await app.request('/v1/oltp/sync/uploads/init', {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        folderId: syncCommitFolder,
+        relativePath: 'commit-reject.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      }),
+    });
+    expect(syncCommitInit.status).toBe(201);
+    const { sessionId: syncCommitSid } = (await syncCommitInit.json()) as { sessionId: string };
+    const syncCommitPut = await app.request(`/v1/oltp/sync/uploads/${syncCommitSid}/chunks/0`, {
+      method: 'PUT',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/octet-stream',
+        'x-chunk-sha256': sha,
+      },
+      body: bytes,
+    });
+    expect(syncCommitPut.status).toBe(200);
+    await tightenFolder(syncCommitFolder);
+    const syncCommitRes = await app.request(`/v1/oltp/sync/uploads/${syncCommitSid}/commit`, {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect(syncCommitRes.status).toBe(422);
+    const syncCommitAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload.classification_rejected')
+        .where('target_id', '=', syncCommitFolder)
+        .execute()
+    );
+    expect(syncCommitAudit).toHaveLength(1);
+    expect(syncCommitAudit[0]?.status).toBe('blocked');
+
+    // 3. BFF upload-complete rejected after policy tightened (web-bff-routes.ts L4839 + L4897)
+    const bffCompleteFolder = await mkStrictFolder('BffCompleteReject');
+    const bffOpId = crypto.randomUUID();
+    const bffInit = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { cookie: memberSessionCookie, 'content-type': 'application/json', origin: APP_ORIGIN },
+      body: JSON.stringify({
+        folderId: bffCompleteFolder,
+        fileName: 'bff-complete-reject.txt',
+        mimeType: 'text/plain',
+        sizeBytes: bytes.byteLength,
+        expectedSha256: sha,
+        operationId: bffOpId,
+      }),
+    });
+    expect(bffInit.status).toBe(200);
+    const { uploadUrl: bffPutUrl } = (await bffInit.json()) as { uploadUrl: string };
+    expect(
+      (
+        await app.request(`${API_ORIGIN}${bffPutUrl}`, {
+          method: 'PUT',
+          headers: { cookie: memberSessionCookie, 'content-type': 'text/plain', origin: APP_ORIGIN },
+          body: bytes,
+        })
+      ).status
+    ).toBe(200);
+    await tightenFolder(bffCompleteFolder);
+    const bffCompRes = await app.request(`${API_ORIGIN}/api/files/upload-complete`, {
+      method: 'POST',
+      headers: { cookie: memberSessionCookie, 'content-type': 'application/json', origin: APP_ORIGIN },
+      body: JSON.stringify({ operationId: bffOpId }),
+    });
+    expect(bffCompRes.status).toBe(422);
+    const bffCompClsAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload.classification_rejected')
+        .where('target_id', '=', bffCompleteFolder)
+        .execute()
+    );
+    expect(bffCompClsAudit).toHaveLength(1);
+    const bffCompOpAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload_operation.failed')
+        .where('target_id', '=', bffOpId)
+        .execute()
+    );
+    expect(bffCompOpAudit).toHaveLength(1);
+    expect(bffCompOpAudit[0]?.status).toBe('blocked');
+
+    // 4. BFF upload-put revoked scope / epoch stale fails linked op (web-bff-routes.ts L4280)
+    const putFailFolder = await mkStrictFolder('BffPutFail');
+    const tokCreated = await createApiToken(
+      dbHandle.db,
+      { id: memberA, tenantId: tenantA, email: 'member@fai.test', role: 'member', userType: 'member', status: 'active' },
+      {
+        name: 'PutFailToken',
+        scopes: ['files:create'],
+        folderIds: [putFailFolder],
+        includeSubfolders: false,
+        expiresInDays: 7,
+      },
+      {}
+    );
+    const putFailOpId = crypto.randomUUID();
+    const putFailInit = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokCreated.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        folderId: putFailFolder,
+        fileName: 'put-fail.txt',
+        mimeType: 'text/plain',
+        sizeBytes: bytes.byteLength,
+        expectedSha256: sha,
+        operationId: putFailOpId,
+      }),
+    });
+    expect(putFailInit.status).toBe(200);
+    const { uploadUrl: putFailUrl } = (await putFailInit.json()) as { uploadUrl: string };
+    // Bump tenant authz_epoch so PUT authenticates via middleware, then fails inside route with AUTHZ_EPOCH_STALE
+    const prevEpochRow = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.selectFrom('tenants').select('authz_epoch').where('id', '=', tenantA).executeTakeFirstOrThrow()
+    );
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .updateTable('tenants')
+        .set({ authz_epoch: String(BigInt(prevEpochRow.authz_epoch) + 1n) })
+        .where('id', '=', tenantA)
+        .execute();
+    });
+    const putFailRes = await app.request(`${API_ORIGIN}${putFailUrl}`, {
+      method: 'PUT',
+      headers: { authorization: `Bearer ${tokCreated.token}`, 'content-type': 'text/plain' },
+      body: bytes,
+    });
+    expect(putFailRes.status).toBe(409);
+    const putFailAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload_operation.failed')
+        .where('target_id', '=', putFailOpId)
+        .execute()
+    );
+    expect(putFailAudit).toHaveLength(1);
+    expect(putFailAudit[0]?.status).toBe('blocked');
+
+    // 5. Sync commit conflict with linked operationId (sync-repository.ts L1818)
+    const conflictFolder = await mkStrictFolder('SyncLinkedConflict');
+    const origBytes = Buffer.from('orig');
+    const origUp = await bffUploadFlow(
+      memberSessionCookie,
+      {
+        folderId: conflictFolder,
+        fileName: 'linked-orig.txt',
+        mimeType: 'text/plain',
+        sizeBytes: origBytes.byteLength,
+        expectedSha256: sha256Hex(origBytes),
+      },
+      origBytes
+    );
+    expect(origUp.completeRes?.status).toBe(201);
+    const origFile = ((await origUp.completeRes!.json()) as { file: { id: string; version: string } }).file;
+    const conflictOpId = crypto.randomUUID();
+    const conflictInit = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
+      method: 'POST',
+      headers: { cookie: memberSessionCookie, 'content-type': 'application/json', origin: APP_ORIGIN },
+      body: JSON.stringify({
+        folderId: conflictFolder,
+        targetFileId: origFile.id,
+        fileName: 'linked-orig.txt',
+        mimeType: 'text/plain',
+        sizeBytes: bytes.byteLength,
+        expectedSha256: sha,
+        conflictPolicy: 'new_version',
+        operationId: conflictOpId,
+      }),
+    });
+    expect(conflictInit.status).toBe(200);
+    const conflictInitJson = (await conflictInit.json()) as { sessionId?: string; uploadUrl: string };
+    const conflictSid =
+      conflictInitJson.sessionId ??
+      conflictInitJson.uploadUrl.split('/').pop()!.split('?')[0]!;
+    expect(
+      (
+        await app.request(`${API_ORIGIN}${conflictInitJson.uploadUrl}`, {
+          method: 'PUT',
+          headers: { cookie: memberSessionCookie, 'content-type': 'text/plain', origin: APP_ORIGIN },
+          body: bytes,
+        })
+      ).status
+    ).toBe(200);
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ name: 'linked-renamed.txt' })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', origFile.id)
+        .execute()
+    );
+    const syncConflictRes = await app.request(`/v1/oltp/sync/uploads/${conflictSid}/commit`, {
+      method: 'POST',
+      headers: {
+        'X-Oltp-Tenant-Id': tenantA,
+        'X-Oltp-User-Id': memberA,
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect(syncConflictRes.status).toBe(409);
+    const syncConflictAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'upload_operation.failed')
+        .where('target_id', '=', conflictOpId)
+        .execute()
+    );
+    expect(syncConflictAudit).toHaveLength(1);
+    expect(syncConflictAudit[0]?.status).toBe('blocked');
   });
 });
