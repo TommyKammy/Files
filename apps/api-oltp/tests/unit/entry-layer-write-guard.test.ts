@@ -479,6 +479,17 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
     expect(
       scanEntryLayerWritesFromFiles([{ relPath: 'handlers/files.ts', sourceText: splitHandlerSrc }])
     ).toHaveLength(1);
+
+    // Standalone exported read-only Hono Handler must recognize c.req.query() (PR #80 Codex P2-1).
+    const standaloneReadOnlyHandler = `
+      import type { Handler } from 'hono';
+      export const handler: Handler = (c) => c.json(c.req.query());
+      export const factory = (): Handler => (c) => c.json(c.req.query());
+    `;
+    expect(hasEntryLayerAstDeclarations(standaloneReadOnlyHandler)).toBe(true);
+    expect(
+      scanEntryLayerWritesFromFiles([{ relPath: 'handlers/read-only.ts', sourceText: standaloneReadOnlyHandler }])
+    ).toEqual([]);
   });
 
   it('tracks lexical scope, block reassignments, loop isolation, schema/sql destructuring, and bound query/executeQuery (P2-02)', () => {
@@ -706,6 +717,11 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
             await dynDefPropFs.readFile('/tmp/readonly');
             const boundFsSave = dynFs.writeFile.bind(dynFs);
             await boundFsSave('/tmp/bound', 'data');
+            // Fallback/conditional filesystem selection must preserve provenance (PR #80 Codex P2-2).
+            const fallbackFs = (obj as any) ?? fsp;
+            await fallbackFs.writeFile('/tmp/fallback', 'data');
+            const ternaryFs = fd > 0 ? fsp : (obj as any);
+            await ternaryFs.unlink('/tmp/ternary');
             return { deleteSessionChunks, deleteObject, val, A };
           }
         `,
@@ -717,7 +733,7 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
     expect(findings.filter((f) => f.kind === 'store_putObject')).toHaveLength(2);
     expect(kinds.filter((k) => k === 'store_destructured_write')).toHaveLength(2);
     expect(findings.filter((f) => f.kind === 'fs_write_import')).toHaveLength(4);
-    expect(findings.filter((f) => f.kind === 'fs_write')).toHaveLength(20);
+    expect(findings.filter((f) => f.kind === 'fs_write')).toHaveLength(22);
     expect(findings.filter((f) => f.kind === 'db_deleteFrom')).toHaveLength(1);
   });
 

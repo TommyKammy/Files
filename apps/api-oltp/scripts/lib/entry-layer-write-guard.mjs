@@ -1447,6 +1447,37 @@ function buildScopeTree(sf, rootScope) {
   const nodeToScope = new WeakMap();
   const constPaths = new Map();
   const honoTypedNames = new Set();
+  const honoHandlerTypeNames = new Set();
+
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteral(stmt.moduleSpecifier) &&
+      stmt.moduleSpecifier.text === 'hono' &&
+      stmt.importClause?.namedBindings &&
+      ts.isNamedImports(stmt.importClause.namedBindings)
+    ) {
+      for (const el of stmt.importClause.namedBindings.elements) {
+        const orig = (el.propertyName ?? el.name).text;
+        if (orig === 'Handler' || orig === 'MiddlewareHandler') {
+          honoHandlerTypeNames.add(el.name.text);
+        }
+      }
+    }
+  }
+
+  const typeHasAnyName = (typeNode, names) => {
+    if (!typeNode || names.size === 0) return false;
+    if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName) && names.has(typeNode.typeName.text)) {
+      return true;
+    }
+    let hit = false;
+    ts.forEachChild(typeNode, (child) => {
+      if (!hit && typeHasAnyName(child, names)) hit = true;
+    });
+    return hit;
+  };
+
   const typeHasHono = (typeNode) => {
     if (!typeNode) return false;
     if (ts.isTypeReferenceNode(typeNode) && ts.isIdentifier(typeNode.typeName) && typeNode.typeName.text === 'Hono') {
@@ -1482,6 +1513,8 @@ function buildScopeTree(sf, rootScope) {
   const routeHandlerRefs = []; // { binding, ctxParamIndex }
   const routeMemberRefs = []; // { binding, propName, ctxParamIndex }
   const routeFactoryRefs = []; // { binding, ctxParamIndex }
+  const typedHandlerFns = []; // fnNode whose param 0 is a Hono Context via Handler/MiddlewareHandler type
+  const typedHandlerFactoryFns = []; // factory fnNode returning Handler/MiddlewareHandler
 
   const recordPropFn = (objBinding, propName, fnNode) => {
     if (!objBinding || !propName) return;
@@ -1537,6 +1570,18 @@ function buildScopeTree(sf, rootScope) {
       if (ctxIdx >= 0) {
         const paramName = node.parameters[ctxIdx].name.text;
         nextScope.getOwn(paramName).isHonoCtx = true;
+      }
+      if (honoHandlerTypeNames.size > 0) {
+        if (
+          (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) &&
+          node.parent &&
+          ts.isVariableDeclaration(node.parent) &&
+          typeHasAnyName(node.parent.type, honoHandlerTypeNames)
+        ) {
+          typedHandlerFns.push(node);
+        } else if (typeHasAnyName(node.type, honoHandlerTypeNames)) {
+          typedHandlerFactoryFns.push(node);
+        }
       }
       if (node.body) {
         hoistVarDeclarations(node.body, nextScope, true);
@@ -1673,6 +1718,15 @@ function buildScopeTree(sf, rootScope) {
       for (const returnedHandler of getDirectlyReturnedFunctions(factoryFn)) {
         markFnCtxParam(returnedHandler, ref.ctxParamIndex);
       }
+    }
+  }
+
+  for (const fnNode of typedHandlerFns) {
+    markFnCtxParam(fnNode, 0);
+  }
+  for (const factoryFn of typedHandlerFactoryFns) {
+    for (const returnedHandler of getDirectlyReturnedFunctions(factoryFn)) {
+      markFnCtxParam(returnedHandler, 0);
     }
   }
 
@@ -2061,6 +2115,25 @@ function computeExprBinding(exprNode, scope, sf) {
   if (ts.isIdentifier(init)) {
     const src = scope.resolve(init.text);
     if (src) mergeBindingProvenance(next, src);
+    return next;
+  }
+
+  if (ts.isConditionalExpression(init)) {
+    mergeBindingProvenance(next, computeExprBinding(init.whenTrue, scope, sf));
+    mergeBindingProvenance(next, computeExprBinding(init.whenFalse, scope, sf));
+    addAllToSet(next.arrayElemWriteBuilders, getIterableWriteBuilders(init, scope, sf));
+    return next;
+  }
+
+  if (
+    ts.isBinaryExpression(init) &&
+    (init.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+      init.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+      init.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+  ) {
+    mergeBindingProvenance(next, computeExprBinding(init.left, scope, sf));
+    mergeBindingProvenance(next, computeExprBinding(init.right, scope, sf));
+    addAllToSet(next.arrayElemWriteBuilders, getIterableWriteBuilders(init, scope, sf));
     return next;
   }
 
