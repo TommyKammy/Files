@@ -563,6 +563,21 @@ describe.skipIf(!ADMIN_URL)(
               const built = buildRetracedEventPayload(row);
               expect(built.ok, row.event_type).toBe(true);
             }
+
+            const deliveryAudits = await tx
+              .selectFrom('audit_logs')
+              .select(['action', 'status', 'metadata_json'])
+              .where('tenant_id', '=', tenantA)
+              .where('action', 'in', [
+                'delivery.ticket.issued',
+                'delivery.reauthz.allowed',
+                'delivery.reauthz.denied',
+              ])
+              .execute();
+            const actions = new Set(deliveryAudits.map((r) => r.action));
+            expect(actions.has('delivery.ticket.issued')).toBe(true);
+            expect(actions.has('delivery.reauthz.allowed')).toBe(true);
+            expect(actions.has('delivery.reauthz.denied')).toBe(true);
           });
           return;
         }
@@ -668,6 +683,57 @@ describe.skipIf(!ADMIN_URL)(
         });
         expect(revokedGrantResp.status).toBe(403);
         expect(await revokedGrantResp.text()).toContain('SHARE_GRANT_REVOKED');
+
+        // Also verify ticket issuance with a revoked shareGrantId is denied & audited
+        const revokedTicketRes = await fetch(
+          `${cpBaseUrl}/v1/oltp/files/${internalTxtId}/delivery-ticket`,
+          {
+            method: 'POST',
+            headers: headersFor(tenantA, viewerA),
+            body: JSON.stringify({ intent: 'download', shareGrantId }),
+          }
+        );
+        expect(revokedTicketRes.status).toBe(403);
+        expect(await revokedTicketRes.text()).toContain('SHARE_GRANT_REVOKED');
+
+        // Also verify missing item.download capability (previewer role) is denied & audited
+        const previewOnlyId = crypto.randomUUID();
+        await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+          await tx
+            .insertInto('users')
+            .values({
+              id: previewOnlyId,
+              tenant_id: tenantA,
+              email: 'previewer@dpa.test',
+              display_name: 'Preview Only',
+              role: 'member',
+              user_type: 'member',
+            })
+            .execute();
+          await tx
+            .insertInto('permissions')
+            .values({
+              id: crypto.randomUUID(),
+              tenant_id: tenantA,
+              target_type: 'folder',
+              target_id: folderId,
+              grantee_type: 'user',
+              grantee_id: previewOnlyId,
+              role: 'previewer',
+              granted_by: ownerA,
+            })
+            .execute();
+        });
+        const missingCapTicketRes = await fetch(
+          `${cpBaseUrl}/v1/oltp/files/${internalTxtId}/delivery-ticket`,
+          {
+            method: 'POST',
+            headers: headersFor(tenantA, previewOnlyId),
+            body: JSON.stringify({ intent: 'download' }),
+          }
+        );
+        expect(missingCapTicketRes.status).toBe(403);
+        expect(await missingCapTicketRes.text()).toContain('FORBIDDEN');
 
         // 7. AC-12: Tenant authz_epoch changed AFTER ticket issuance -> 409 AUTHZ_EPOCH_STALE
         const tEpoch = await issueTicket(viewerA, internalTxtId, 'download');
@@ -860,6 +926,34 @@ describe.skipIf(!ADMIN_URL)(
           });
           expect(guestReauthzRes.status).toBe(403);
           expect(await guestReauthzRes.text()).toContain('FILE_QUARANTINED');
+
+          // Verify all delivery audit_logs rows persisted (ticket issued/denied x3, reauthz allowed/denied)
+          await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
+            const rows = await tx
+              .selectFrom('audit_logs')
+              .select(['action', 'status', 'metadata_json'])
+              .where('tenant_id', '=', tenantA)
+              .where('action', 'in', [
+                'delivery.ticket.issued',
+                'delivery.ticket.denied',
+                'delivery.reauthz.allowed',
+                'delivery.reauthz.denied',
+              ])
+              .execute();
+            const actions = new Set(rows.map((r) => r.action));
+            expect(actions.has('delivery.ticket.issued')).toBe(true);
+            expect(actions.has('delivery.ticket.denied')).toBe(true);
+            expect(actions.has('delivery.reauthz.allowed')).toBe(true);
+            expect(actions.has('delivery.reauthz.denied')).toBe(true);
+            const denyReasons = new Set(
+              rows
+                .filter((r) => r.action === 'delivery.ticket.denied')
+                .map((r) => (r.metadata_json as { reason?: string } | null)?.reason)
+            );
+            expect(denyReasons.has('missing_item.download')).toBe(true);
+            expect(denyReasons.has('file_quarantined')).toBe(true);
+            expect(denyReasons.has('share_grant_revoked')).toBe(true);
+          });
         } finally {
           await withTenantTransaction(appDbHandle.db, tenantA, async (tx) => {
             await tx

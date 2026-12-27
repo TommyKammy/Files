@@ -735,6 +735,50 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       method: 'DELETE',
       headers: authHeaders(adminA),
     });
+
+    // Verify legal_hold / retention_policy / file.purged audit_logs rows persisted for exact IDs
+    const govCasAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', 'in', [
+          'legal_hold.create',
+          'legal_hold.release',
+          'retention_policy.create',
+          'retention_policy.update',
+          'retention_policy.delete',
+          'file.purged',
+        ])
+        .execute()
+    );
+    for (const holdId of [fileHoldId, folderHoldId, userHoldId]) {
+      const created = govCasAudits.filter(
+        (r) => r.action === 'legal_hold.create' && r.target_id === holdId
+      );
+      expect(created, `legal_hold.create ${holdId}`).toHaveLength(1);
+      expect(created[0]?.status).toBe('allowed');
+
+      const released = govCasAudits.filter(
+        (r) => r.action === 'legal_hold.release' && r.target_id === holdId
+      );
+      expect(released, `legal_hold.release ${holdId}`).toHaveLength(1);
+      expect(released[0]?.status).toBe('allowed');
+    }
+    for (const action of [
+      'retention_policy.create',
+      'retention_policy.update',
+      'retention_policy.delete',
+    ]) {
+      const matched = govCasAudits.filter((r) => r.action === action && r.target_id === retId);
+      expect(matched, `${action} ${retId}`).toHaveLength(1);
+      expect(matched[0]?.status).toBe('allowed');
+    }
+    const purgedAudit = govCasAudits.filter(
+      (r) => r.action === 'file.purged' && r.target_id === up.fileId
+    );
+    expect(purgedAudit, `file.purged ${up.fileId}`).toHaveLength(1);
+    expect(purgedAudit[0]?.status).toBe('allowed');
   });
 
   it('handles grace period, resurrection, two-phase race-free GC, concurrent CAS-miss, and pg-boss worker', async () => {
@@ -891,6 +935,17 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       body: JSON.stringify({ ignoreGracePeriod: true, limit: 100 }),
     });
     expect(gcApiRes.status).toBe(200);
+
+    const gcAuditRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'storage.blob.gc_scheduled')
+        .execute()
+    );
+    expect(gcAuditRows.length).toBeGreaterThanOrEqual(1);
+    expect(gcAuditRows[0]?.status).toBe('allowed');
   });
 
   it('passes all independent review regressions (C-1..C-3, H-1..H-9, M-1..M-3)', async () => {

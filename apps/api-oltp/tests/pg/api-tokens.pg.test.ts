@@ -674,6 +674,18 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
     });
     expect(revokeRes.status).toBe(200);
 
+    const revokeAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'api_token.revoked')
+        .where('target_id', '=', uploadTokenId)
+        .execute()
+    );
+    expect(revokeAudit).toHaveLength(1);
+    expect(revokeAudit[0]?.status).toBe('allowed');
+
     const reauthzDecision = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
       reauthorizeDelivery(tx, {
         ticketJti: verified.payload.jti,
@@ -853,6 +865,31 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
     expect(JSON.stringify(listed)).not.toContain('token_hash');
     expect(JSON.stringify(listed)).not.toContain(oldToken);
     expect(JSON.stringify(listed)).not.toContain(rotateJson.token);
+
+    // Lifecycle audit_logs rows persisted for tokens created and rotated in this scenario
+    const createdAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'api_token.created')
+        .where('target_id', '=', oldTokenId)
+        .execute()
+    );
+    expect(createdAudit).toHaveLength(1);
+    expect(createdAudit[0]?.status).toBe('allowed');
+
+    const rotatedAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'api_token.rotated')
+        .where(sql`metadata_json->>'revokedTokenId'`, '=', oldTokenId)
+        .execute()
+    );
+    expect(rotatedAudit).toHaveLength(1);
+    expect(rotatedAudit[0]?.status).toBe('allowed');
   });
 
   it('Scenario 6 (Plan A regressions): owner-only rotate, expired rotate 409, folders:read children isolation, FK ON DELETE SET NULL, soft-deleted intermediate subfolder, sync upload scope/oracle, parentName leak, quarantine block, and non-fls Bearer 401', async () => {

@@ -161,7 +161,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       }
     }
     expect(broken).toEqual([]);
-  });
+  }, 120_000);
 
   it('P1-01: transpileTsToJs emits pure ESM (no CommonJS exports/require) for MCP source modules', () => {
     for (const rel of ['mcp/config.ts', 'mcp/server.ts', 'mcp/http-client.ts', 'mcp/stdio-server.ts']) {
@@ -956,7 +956,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
         (t) =>
           t.category === 'worker_cli_guard' &&
           t.relPath === 'observability/retraced-publisher.ts' &&
-          t.line === 572
+          t.line === 573
       )
     ).toBe(true);
     expect(

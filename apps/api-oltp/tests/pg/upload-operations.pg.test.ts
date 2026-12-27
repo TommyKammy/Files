@@ -317,6 +317,23 @@ describe.skipIf(!ADMIN_URL)(
       expect(conflictRes.status).toBe(409);
       expect(await conflictRes.json()).toMatchObject({ code: 'OPERATION_ID_CONFLICT' });
 
+      const conflictAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'metadata_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('action', '=', 'upload_operation.failed')
+          .where('target_id', '=', opId)
+          .execute()
+      );
+      expect(
+        conflictAudit.some(
+          (r) =>
+            r.status === 'blocked' &&
+            (r.metadata_json as { failureCode?: string } | null)?.failureCode === 'OPERATION_ID_CONFLICT'
+        )
+      ).toBe(true);
+
       // Token rotation: same actor replays upload-init with tokB -> succeeds & re-binds session
       const rotatedInit = await app.request('/api/files/upload-init', {
         method: 'POST',
@@ -1444,6 +1461,25 @@ describe.skipIf(!ADMIN_URL)(
         expect.arrayContaining(['upload_operation.created', 'upload_operation.failed'])
       );
       expect(outboxEvents.every((e) => e.sink === 'retraced')).toBe(true);
+
+      const opAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'metadata_json'])
+          .where('tenant_id', '=', tenantA)
+          .where(sql<boolean>`metadata_json->>'uploadOperationId' = ${opOutbox}`)
+          .execute()
+      );
+      const opActions = new Set(opAudits.map((r) => r.action));
+      expect(opActions.has('upload_operation.created')).toBe(true);
+      expect(opActions.has('upload_operation.failed')).toBe(true);
+      expect(
+        opAudits.some(
+          (r) =>
+            r.action === 'upload_operation.failed' &&
+            (r.metadata_json as { failureCode?: string } | null)?.failureCode === 'FILE_HASH_MISMATCH'
+        )
+      ).toBe(true);
 
       // 2. P2 5046635012: stale token PUT after upload-init replay rebind does NOT abort replacement token's session
       const tokOld = await mintToken(userEditorA, ['files:create'], [folderId]);

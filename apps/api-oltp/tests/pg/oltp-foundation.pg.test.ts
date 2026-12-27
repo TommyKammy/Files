@@ -1014,6 +1014,21 @@ describe.skipIf(!ADMIN_URL)(
           .where('id', '=', webhookSinkId)
           .executeTakeFirst();
         expect(afterRedrive).toEqual({ status: 'pending', attempts: 0 });
+
+        const redriveAudit = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantId)
+          .where('action', '=', 'outbox.redrive')
+          .where('target_id', '=', webhookSinkId)
+          .execute();
+        expect(redriveAudit).toHaveLength(1);
+        expect(redriveAudit[0]).toMatchObject({
+          action: 'outbox.redrive',
+          actor_id: 'sec-admin-1',
+          target_id: webhookSinkId,
+          status: 'allowed',
+        });
       });
     });
 
@@ -1152,6 +1167,36 @@ describe.skipIf(!ADMIN_URL)(
           { ancestor_id: movingBranch.folderId, depth: 1 },
           { ancestor_id: parentTwo.folderId, depth: 2 },
         ]);
+
+        const createAudit = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantId)
+          .where('action', '=', 'folder.create')
+          .where('target_id', '=', grandchild.folderId)
+          .execute();
+        expect(createAudit).toHaveLength(1);
+        expect(createAudit[0]).toMatchObject({
+          action: 'folder.create',
+          actor_id: adminA,
+          target_id: grandchild.folderId,
+          status: 'allowed',
+        });
+
+        const moveAudit = await tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantId)
+          .where('action', '=', 'folder.move')
+          .where('target_id', '=', movingBranch.folderId)
+          .execute();
+        expect(moveAudit).toHaveLength(1);
+        expect(moveAudit[0]).toMatchObject({
+          action: 'folder.move',
+          actor_id: adminA,
+          target_id: movingBranch.folderId,
+          status: 'allowed',
+        });
       });
 
       // 4. Finding 4954947759: Root promotion via POST /v1/oltp/folders/:id/move requires admin + owner.
@@ -1228,6 +1273,18 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(ownerAdminPromoteRes.status).toBe(200);
+
+      const moveRootDeniedAudits = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'actor_id', 'target_id', 'status'])
+          .where('tenant_id', '=', tenantId)
+          .where('action', '=', 'folder.move_root.denied')
+          .where('target_id', '=', nestedFolder.folderId)
+          .execute()
+      );
+      expect(moveRootDeniedAudits.length).toBeGreaterThanOrEqual(2);
+      expect(moveRootDeniedAudits.every((r) => r.status === 'blocked')).toBe(true);
       expect(((await ownerAdminPromoteRes.json()) as { parentId: string | null; depth: number })).toMatchObject({
         parentId: null,
         depth: 0,

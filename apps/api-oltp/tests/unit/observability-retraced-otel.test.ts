@@ -878,4 +878,22 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
       reason: 'aborted',
     });
   });
+
+  it('maps auth.email_unverified_blocked to Retraced CRUD u and builds a valid payload', () => {
+    expect(resolveRetracedCrud('auth.email_unverified_blocked')).toBe('u');
+    const built = buildRetracedEventPayload(
+      makeOutboxRow({
+        id: 'evt-unverified-email',
+        event_type: 'auth.email_unverified_blocked',
+        payload_json: {
+          tenantId: 'tenant-1',
+          actorId: null,
+          provider: 'okta',
+          issuer: 'https://idp.example.test',
+          status: 'blocked',
+        },
+      })
+    );
+    expect(built.ok).toBe(true);
+  });
 });

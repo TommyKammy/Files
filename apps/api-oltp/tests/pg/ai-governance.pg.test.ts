@@ -563,6 +563,18 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
       content_sha256: 'a'.repeat(64),
       size_bytes: '128',
     });
+
+    const manualClassifyAudit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'file.classification_updated')
+        .where('target_id', '=', unsetFileId)
+        .execute()
+    );
+    expect(manualClassifyAudit).toHaveLength(1);
+    expect(manualClassifyAudit[0]?.status).toBe('allowed');
   });
 
   it('PR #25 Codex regressions: carries forward file_objects on auto-apply & accept, rejects cross-file opId race, and blocks deleted-ancestor mutations', async () => {
@@ -1242,6 +1254,33 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
       expect(resolveRetracedCrud(action), `missing Retraced CRUD mapping for ${action}`).toBeDefined();
     }
 
+    // Verify ai.classification_disabled writes audit_logs + outbox_events cleanly
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('tenant_policies')
+        .set({ ai_classification_mode: 'disabled' })
+        .where('tenant_id', '=', tenantA)
+        .execute()
+    );
+    try {
+      await expect(
+        classifyFileWithAiGuard(
+          dbHandle.db,
+          ownerUser,
+          { fileId: acceptFileId, operationId: `op-ai-disabled-${crypto.randomUUID()}` },
+          { aiRuntime: makeLocalRuntime('internal', 0.6) }
+        )
+      ).rejects.toMatchObject({ code: 'AI_CLASSIFICATION_DISABLED', status: 403 });
+    } finally {
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .updateTable('tenant_policies')
+          .set({ ai_classification_mode: 'content_excerpt' })
+          .where('tenant_id', '=', tenantA)
+          .execute()
+      );
+    }
+
     const retracedRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
       tx
         .selectFrom('outbox_events')
@@ -1254,6 +1293,25 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     for (const row of retracedRows) {
       const built = buildRetracedEventPayload(row);
       expect(built.ok, `failed to build Retraced payload for ${row.event_type}`).toBe(true);
+    }
+
+    // Assert corresponding audit_logs rows persisted (not just outbox_events)
+    const aiAuditRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .execute()
+    );
+    const aiAuditActions = new Set(aiAuditRows.map((r) => r.action));
+    for (const expectedAction of [
+      'ai.classification_disabled',
+      'ai.budget_exceeded',
+      'ai.classification_failed',
+      'ai.classification_suggested',
+      'ai.classification_suggestion_accepted',
+    ]) {
+      expect(aiAuditActions.has(expectedAction), `missing audit_logs action ${expectedAction}`).toBe(true);
     }
 
     // 12. Audit capacity check fails fast BEFORE inference and recovers Phase 3 rollback reservations

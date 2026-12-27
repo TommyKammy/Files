@@ -850,6 +850,22 @@ describe.skipIf(!ADMIN_URL)('Migration 0015: O(1) tenant_storage_stats counters 
     for (const row of outboxRows) {
       expect(buildRetracedEventPayload(row).ok, `event ${row.id}`).toBe(true);
     }
+
+    const reconcileAuditRows = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select(['action', 'actor_id', 'target_id', 'status'])
+        .where('tenant_id', '=', tenantA)
+        .where('action', '=', 'storage.stats_reconciled')
+        .execute()
+    );
+    expect(reconcileAuditRows.length).toBeGreaterThanOrEqual(1);
+    expect(reconcileAuditRows[0]).toMatchObject({
+      action: 'storage.stats_reconciled',
+      actor_id: adminA.id,
+      target_id: tenantA,
+      status: 'allowed',
+    });
   });
 
   it('backfills active, trashed, and ancestor-trashed files accurately when migrating 0015 up', async () => {
