@@ -13,6 +13,7 @@ import {
   type OidcConfig,
 } from '../../src/domain/oidc.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
+import { authenticateSessionToken } from '../../src/repositories/auth-session-repository.js';
 import { createScimToken } from '../../src/repositories/scim-repository.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
@@ -1188,5 +1189,84 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
       givenName: 'Diana',
       familyName: 'Wayne',
     });
+  });
+
+  it('Issue #51 Batch A: returns 404 for unknown SCIM token rotate/revoke and 403 for suspended live session', async () => {
+    const app = createOltpApp({
+      db: dbHandle.db,
+      oidc: makeOidcConfig(),
+    });
+    const adminLogin = await performOidcLogin(app, tenantA, {
+      sub: 'sub-admin-a',
+      email: 'admin@example.test',
+      name: 'Admin A',
+      groups: ['files-sys-admins'],
+    });
+    const adminSession = extractCookie(adminLogin, '__Host-files_session')!;
+    const missingTokenId = crypto.randomUUID();
+
+    // scim-repository.ts:234 — rotate missing token -> 404
+    const rotateMissing = await app.request(
+      `${APP_ORIGIN}/v1/oltp/admin/scim-tokens/${missingTokenId}/rotate`,
+      {
+        method: 'POST',
+        headers: {
+          Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+          Origin: APP_ORIGIN,
+        },
+      }
+    );
+    expect(rotateMissing.status).toBe(404);
+    expect(((await rotateMissing.json()) as { code?: string }).code).toBe('SCIM_TOKEN_NOT_FOUND');
+
+    // scim-repository.ts:309 — revoke missing token -> 404
+    const revokeMissing = await app.request(
+      `${APP_ORIGIN}/v1/oltp/admin/scim-tokens/${missingTokenId}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
+          Origin: APP_ORIGIN,
+        },
+      }
+    );
+    expect(revokeMissing.status).toBe(404);
+    expect(((await revokeMissing.json()) as { code?: string }).code).toBe('SCIM_TOKEN_NOT_FOUND');
+
+    // auth-session-repository.ts:183 — live (unrevoked) session for suspended user -> 403 ACCOUNT_SUSPENDED
+    const suspUserId = `u-susp-sess-${crypto.randomUUID().slice(0, 8)}`;
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: suspUserId,
+          tenant_id: tenantA,
+          email: `susp-${crypto.randomUUID().slice(0, 6)}@example.test`,
+          display_name: 'Suspended Session User',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+    });
+    const suspUserEmail = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.selectFrom('users').select('email').where('id', '=', suspUserId).executeTakeFirstOrThrow()
+    );
+    const sessLogin = await performOidcLogin(app, tenantA, {
+      sub: `sub-${suspUserId}`,
+      email: suspUserEmail.email,
+      name: 'Suspended Session User',
+    });
+    const rawSession = extractCookie(sessLogin, '__Host-files_session')!;
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('users')
+        .set({ status: 'suspended' })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', suspUserId)
+        .execute()
+    );
+    const authRes = await authenticateSessionToken(dbHandle.db, rawSession);
+    expect(authRes).toMatchObject({ ok: false, status: 403, code: 'ACCOUNT_SUSPENDED' });
   });
 });

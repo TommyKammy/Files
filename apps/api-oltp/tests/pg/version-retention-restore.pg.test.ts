@@ -3,7 +3,46 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+let vrAuthorizeCallCount = 0;
+let forceVrAuthorizeDenyAfterCount: number | null = null;
+let forceVrProtectReadFail = false;
+vi.mock('@accesskit/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/core')>();
+  return {
+    ...actual,
+    authorize: (...args: Parameters<typeof actual.authorize>) => {
+      const req = args[1] as { action?: string } | undefined;
+      if (forceVrAuthorizeDenyAfterCount !== null && req?.action === 'version_retention_read') {
+        const idx = vrAuthorizeCallCount++;
+        if (idx >= forceVrAuthorizeDenyAfterCount) {
+          return {
+            outcome: 'deny',
+            reasonCode: 'SIMULATED_VR_AUTHZ_DENY',
+            allowedFields: [],
+          } as unknown as ReturnType<typeof actual.authorize>;
+        }
+      }
+      return actual.authorize(...args);
+    },
+  };
+});
+vi.mock('@accesskit/protector-json', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/protector-json')>();
+  return {
+    ...actual,
+    protectRead: (...args: Parameters<typeof actual.protectRead>) => {
+      if (forceVrProtectReadFail) {
+        forceVrProtectReadFail = false;
+        return {
+          status: 'rejected',
+          reasonCode: 'SIMULATED_VR_PROTECT_FAIL',
+        } as unknown as ReturnType<typeof actual.protectRead>;
+      }
+      return actual.protectRead(...args);
+    },
+  };
+});
 import { createOltpApp } from '../../src/app.js';
 import {
   createOltpDb,
@@ -13,13 +52,21 @@ import {
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { createApiToken } from '../../src/repositories/api-token-repository.js';
 import { manualClassifyFile } from '../../src/repositories/ai-governance-repository.js';
+import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 import { purgeTrashedFileInTx } from '../../src/repositories/cas-repository.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 import {
+  backfillVersionRetentions,
   executeBulkOrFolderPurge,
+  getFileVersionMetadata,
+  getPurgeJob,
+  listFileVersionsWithRetention,
+  previewFileVersionRestore,
+  previewTrashRestore,
   pruneOldFileVersions,
   restoreFileVersion,
+  restoreFromTrash,
   runScheduledTrashPurgeCycle,
 } from '../../src/repositories/version-retention-repository.js';
 
@@ -3546,5 +3593,298 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     );
     expect(folderRestoreAudits).toHaveLength(1);
     expect(folderRestoreAudits[0]?.status).toBe('allowed');
+  });
+
+  it('Batch B-3: authz negative tests for version-retention-repository', async () => {
+    const suf = crypto.randomUUID().slice(0, 6);
+    const ownerId = `u-vrb3-own-${suf}`;
+    const editorId = `u-vrb3-ed-${suf}`;
+    const viewerId = `u-vrb3-vw-${suf}`;
+    const uploaderId = `u-vrb3-up-${suf}`;
+    const outsiderId = `u-vrb3-out-${suf}`;
+    const mkUser = (id: string, role: OltpAuthUser['role'] = 'member'): OltpAuthUser => ({
+      id,
+      tenantId: tenantA,
+      email: `${id}@vrb3.test`,
+      role,
+      userType: 'member',
+      status: 'active',
+    });
+    const adminUser = mkUser(adminA, 'sys_admin');
+    const ownerU = mkUser(ownerId);
+    const editorU = mkUser(editorId);
+    const viewerU = mkUser(viewerId);
+    const uploaderU = mkUser(uploaderId);
+    const outsiderU = mkUser(outsiderId);
+
+    const { fId, otherFId, trashedFId } = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values([
+          { id: ownerId, tenant_id: tenantA, email: ownerU.email, display_name: 'VRB3 Owner', role: 'member', user_type: 'member', status: 'active' },
+          { id: editorId, tenant_id: tenantA, email: editorU.email, display_name: 'VRB3 Editor', role: 'member', user_type: 'member', status: 'active' },
+          { id: viewerId, tenant_id: tenantA, email: viewerU.email, display_name: 'VRB3 Viewer', role: 'member', user_type: 'member', status: 'active' },
+          { id: uploaderId, tenant_id: tenantA, email: uploaderU.email, display_name: 'VRB3 Uploader', role: 'member', user_type: 'member', status: 'active' },
+          { id: outsiderId, tenant_id: tenantA, email: outsiderU.email, display_name: 'VRB3 Outsider', role: 'member', user_type: 'member', status: 'active' },
+        ])
+        .execute();
+      const f = await createFolder(tx, { tenantId: tenantA, actorId: adminA, actorEmail: 'admin@vr.test', parentId: null, name: `VRB3Main-${suf}` });
+      const of = await createFolder(tx, { tenantId: tenantA, actorId: adminA, actorEmail: 'admin@vr.test', parentId: null, name: `VRB3Other-${suf}` });
+      const tf = await createFolder(tx, { tenantId: tenantA, actorId: adminA, actorEmail: 'admin@vr.test', parentId: null, name: `VRB3Trashed-${suf}` });
+      await tx
+        .insertInto('permissions')
+        .values([
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: ownerId, role: 'owner', granted_by: adminA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: editorId, role: 'editor', granted_by: adminA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: viewerId, role: 'viewer', granted_by: adminA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: uploaderId, role: 'uploader', granted_by: adminA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: tf.folderId, grantee_type: 'user', grantee_id: ownerId, role: 'owner', granted_by: adminA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: tf.folderId, grantee_type: 'user', grantee_id: editorId, role: 'editor', granted_by: adminA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: tf.folderId, grantee_type: 'user', grantee_id: viewerId, role: 'viewer', granted_by: adminA },
+        ])
+        .execute();
+      return { fId: f.folderId, otherFId: of.folderId, trashedFId: tf.folderId };
+    });
+
+    // Seed active file with 2 versions, a pending file, and a trashed file
+    const v1 = await uploadViaSync(adminA, fId, 'vrb3.txt', Buffer.from('vrb3-content-v1'));
+    const v2 = await uploadViaSync(adminA, fId, 'vrb3.txt', Buffer.from('vrb3-content-v2'), { fileId: v1.fileId, version: v1.version });
+    const pendingFileId = crypto.randomUUID();
+    const pendingVerId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('files')
+        .values({
+          id: pendingFileId,
+          tenant_id: tenantA,
+          folder_id: fId,
+          name: 'pending.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '5',
+          upload_state: 'pending',
+          classification: 'unset',
+          version: '1',
+          current_version_id: pendingVerId,
+          created_by: adminA,
+          updated_by: adminA,
+        })
+        .execute();
+      await tx
+        .insertInto('file_objects')
+        .values({
+          tenant_id: tenantA,
+          file_id: pendingFileId,
+          file_version: '1',
+          version_id: pendingVerId,
+          object_key: `${tenantA}/${pendingFileId}/v1.bin`,
+          content_sha256: sha256Hex(Buffer.from('hello')),
+          size_bytes: '5',
+          created_by: adminA,
+        })
+        .execute();
+    });
+
+    const trashedFile = await uploadViaSync(adminA, fId, 'trashed.txt', Buffer.from('trashed-content'));
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx.updateTable('files').set({ deleted_at: new Date() }).where('tenant_id', '=', tenantA).where('id', '=', trashedFile.fileId).execute();
+      await tx.updateTable('folders').set({ deleted_at: new Date() }).where('tenant_id', '=', tenantA).where('id', '=', trashedFId).execute();
+    });
+
+    // Tokens for list/get metadata checks
+    const verTok = await createApiToken(dbHandle.db, adminUser, {
+      name: `vrb3-ver-${suf}`,
+      scopes: ['files:versions:read'],
+      folderIds: [fId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const verOtherTok = await createApiToken(dbHandle.db, adminUser, {
+      name: `vrb3-ver-other-${suf}`,
+      scopes: ['files:versions:read'],
+      folderIds: [otherFId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const withTok = (u: OltpAuthUser, tok: Awaited<ReturnType<typeof createApiToken>>): OltpAuthUser => ({
+      ...u,
+      apiToken: {
+        id: tok.apiToken.id,
+        tokenPrefix: tok.token.slice(0, 12),
+        scopes: tok.apiToken.scopes,
+        folderIds: tok.apiToken.folderIds,
+        includeSubfolders: tok.apiToken.includeSubfolders,
+        expiresAt: tok.apiToken.expiresAt,
+      },
+    });
+
+    // L160 — assertNoApiToken rejects API tokens on admin/write ops
+    await expect(getPurgeJob(dbHandle.db, withTok(adminUser, verTok), crypto.randomUUID())).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L791, L4028, L4662 — non-admin denied backfillVersionRetentions, getPurgeJob, runScheduledTrashPurgeCycle
+    await expect(backfillVersionRetentions(dbHandle.db, ownerU, { folderId: fId })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(getPurgeJob(dbHandle.db, ownerU, crypto.randomUUID())).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    let purgeTxCount = 0;
+    const countingDb = new Proxy(dbHandle.db, {
+      get(target, prop, receiver) {
+        if (prop === 'transaction') {
+          return () => {
+            purgeTxCount += 1;
+            return target.transaction();
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await expect(runScheduledTrashPurgeCycle(countingDb, ownerU)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(purgeTxCount).toBe(1);
+
+    // L322, L368, L393 — AccessKit version_retention_read & protectRead failures
+    try {
+      vrAuthorizeCallCount = 0;
+      forceVrAuthorizeDenyAfterCount = 0;
+      await expect(listFileVersionsWithRetention(dbHandle.db, ownerU, v1.fileId)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+      expect(vrAuthorizeCallCount).toBe(1);
+
+      vrAuthorizeCallCount = 0;
+      forceVrAuthorizeDenyAfterCount = 1;
+      await expect(listFileVersionsWithRetention(dbHandle.db, ownerU, v1.fileId)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+      forceVrAuthorizeDenyAfterCount = null;
+      forceVrProtectReadFail = true;
+      await expect(listFileVersionsWithRetention(dbHandle.db, ownerU, v1.fileId)).rejects.toMatchObject({ status: 500, code: 'PROJECTION_FAILED' });
+    } finally {
+      forceVrAuthorizeDenyAfterCount = null;
+      forceVrProtectReadFail = false;
+      vrAuthorizeCallCount = 0;
+    }
+
+    // L1033 & L1299 — upload_state !== 'active' returns 404 FILE_NOT_FOUND
+    await expect(listFileVersionsWithRetention(dbHandle.db, ownerU, pendingFileId)).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    await expect(getFileVersionMetadata(dbHandle.db, ownerU, { fileId: pendingFileId, versionId: pendingVerId })).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+    // L1047 — out-of-scope active token masked as 404 FILE_NOT_FOUND
+    await expect(listFileVersionsWithRetention(dbHandle.db, withTok(adminUser, verOtherTok), v1.fileId)).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+    // L1037, L1046, L1303, L1312 — revoked DB token with stale in-memory apiToken -> 401
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.updateTable('api_tokens').set({ revoked_at: new Date() }).where('tenant_id', '=', tenantA).where('id', '=', verTok.apiToken.id).execute()
+    );
+    await expect(listFileVersionsWithRetention(dbHandle.db, withTok(adminUser, verTok), v1.fileId)).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+    await expect(getFileVersionMetadata(dbHandle.db, withTok(adminUser, verTok), { fileId: v1.fileId, versionId: v1.versionId })).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L1055, L1058, L1321, L1324 — outsider (404) & uploader without item.preview (403)
+    await expect(listFileVersionsWithRetention(dbHandle.db, outsiderU, v1.fileId)).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    await expect(listFileVersionsWithRetention(dbHandle.db, uploaderU, v1.fileId)).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(getFileVersionMetadata(dbHandle.db, outsiderU, { fileId: v1.fileId, versionId: v1.versionId })).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    await expect(getFileVersionMetadata(dbHandle.db, uploaderU, { fileId: v1.fileId, versionId: v1.versionId })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L2275, L2288 — previewFileVersionRestore outsider (404) & quarantined (403)
+    await expect(previewFileVersionRestore(dbHandle.db, outsiderU, { fileId: v1.fileId, versionId: v1.versionId })).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.insertInto('file_tags').values({ tenant_id: tenantA, file_id: v1.fileId, tag: 'quarantined', applied_by: adminA, operation_id: null }).execute()
+    );
+    await expect(previewFileVersionRestore(dbHandle.db, editorU, { fileId: v1.fileId, versionId: v1.versionId })).rejects.toMatchObject({ status: 403, code: 'FILE_QUARANTINED' });
+
+    // L2441, L2444, L2454 — restoreFileVersion pre-checks (must NOT call store.getObjectSlice)
+    let getSliceCalls = 0;
+    let onGetSlice: (() => Promise<void>) | null = null;
+    const spyStore: typeof syncObjectStore = {
+      ...syncObjectStore,
+      async getObjectSlice(objectKey, offset, length, options) {
+        getSliceCalls += 1;
+        if (onGetSlice) await onGetSlice();
+        return syncObjectStore.getObjectSlice(objectKey, offset, length, options);
+      },
+    };
+    await expect(restoreFileVersion(dbHandle.db, outsiderU, { fileId: v1.fileId, versionId: v1.versionId }, { syncObjectStore: spyStore })).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    expect(getSliceCalls).toBe(0);
+    await expect(restoreFileVersion(dbHandle.db, viewerU, { fileId: v1.fileId, versionId: v1.versionId }, { syncObjectStore: spyStore })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(getSliceCalls).toBe(0);
+    await expect(restoreFileVersion(dbHandle.db, editorU, { fileId: v1.fileId, versionId: v1.versionId }, { syncObjectStore: spyStore })).rejects.toMatchObject({ status: 403, code: 'FILE_QUARANTINED' });
+    expect(getSliceCalls).toBe(0);
+
+    // Clear quarantine for TOCTOU tests on L2713, L2716, L2726
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.deleteFrom('file_tags').where('tenant_id', '=', tenantA).where('file_id', '=', v1.fileId).where('tag', '=', 'quarantined').execute()
+    );
+
+    // L2726 — quarantined between tx1 and tx2
+    getSliceCalls = 0;
+    onGetSlice = async () => {
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx.insertInto('file_tags').values({ tenant_id: tenantA, file_id: v1.fileId, tag: 'quarantined', applied_by: adminA, operation_id: null }).execute()
+      );
+    };
+    await expect(restoreFileVersion(dbHandle.db, editorU, { fileId: v1.fileId, versionId: v1.versionId }, { syncObjectStore: spyStore })).rejects.toMatchObject({ status: 403, code: 'FILE_QUARANTINED' });
+    expect(getSliceCalls).toBe(1);
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.deleteFrom('file_tags').where('tenant_id', '=', tenantA).where('file_id', '=', v1.fileId).where('tag', '=', 'quarantined').execute()
+    );
+
+    // L2716 — downgraded to viewer between tx1 and tx2
+    getSliceCalls = 0;
+    onGetSlice = async () => {
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenantA).where('target_id', '=', fId).where('grantee_id', '=', editorId).execute()
+      );
+    };
+    await expect(restoreFileVersion(dbHandle.db, editorU, { fileId: v1.fileId, versionId: v1.versionId }, { syncObjectStore: spyStore })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    expect(getSliceCalls).toBe(1);
+
+    // L2713 — ACL deleted between tx1 and tx2
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.updateTable('permissions').set({ role: 'editor' }).where('tenant_id', '=', tenantA).where('target_id', '=', fId).where('grantee_id', '=', editorId).execute()
+    );
+    getSliceCalls = 0;
+    onGetSlice = async () => {
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx.deleteFrom('permissions').where('tenant_id', '=', tenantA).where('target_id', '=', fId).where('grantee_id', '=', editorId).execute()
+      );
+    };
+    await expect(restoreFileVersion(dbHandle.db, editorU, { fileId: v1.fileId, versionId: v1.versionId }, { syncObjectStore: spyStore })).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    expect(getSliceCalls).toBe(1);
+    onGetSlice = null;
+
+    // L3130, L3206, L3330, L3575 — trash restore preview & restore guards
+    await expect(previewTrashRestore(dbHandle.db, outsiderU, { targetType: 'file', targetId: trashedFile.fileId })).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+    await expect(previewTrashRestore(dbHandle.db, outsiderU, { targetType: 'folder', targetId: trashedFId })).rejects.toMatchObject({ status: 404, code: 'FOLDER_NOT_FOUND' });
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.insertInto('file_tags').values({ tenant_id: tenantA, file_id: trashedFile.fileId, tag: 'quarantined', applied_by: adminA, operation_id: null }).execute()
+    );
+    await expect(restoreFromTrash(dbHandle.db, ownerU, { targetType: 'file', targetId: trashedFile.fileId })).rejects.toMatchObject({ status: 403, code: 'FILE_QUARANTINED' });
+    await expect(restoreFromTrash(dbHandle.db, outsiderU, { targetType: 'folder', targetId: trashedFId })).rejects.toMatchObject({ status: 404, code: 'FOLDER_NOT_FOUND' });
+
+    // L3815 & L3819 — pruneOldFileVersions viewer (403 FORBIDDEN) & owner on quarantined file (403 FILE_QUARANTINED)
+    await expect(pruneOldFileVersions(dbHandle.db, viewerU, { fileId: v2.fileId, keepLatest: 1 })).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx.insertInto('file_tags').values({ tenant_id: tenantA, file_id: v1.fileId, tag: 'quarantined', applied_by: adminA, operation_id: null }).execute()
+    );
+    await expect(pruneOldFileVersions(dbHandle.db, ownerU, { fileId: v1.fileId, keepLatest: 1 })).rejects.toMatchObject({ status: 403, code: 'FILE_QUARANTINED' });
+
+    // L4176 — viewer (has visibility, lacks trash.purge) denied folder_purge
+    await expect(
+      executeBulkOrFolderPurge(dbHandle.db, viewerU, {
+        operationId: `b3-vp-${suf}`,
+        jobKind: 'folder_purge',
+        targetFolderId: trashedFId,
+      })
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L4111 — non-admin replaying another principal's completed operationId -> 409 IDEMPOTENCY_CONFLICT
+    const sharedOpId = `b3-shared-${suf}`;
+    const completedJob = await executeBulkOrFolderPurge(dbHandle.db, adminUser, {
+      operationId: sharedOpId,
+      jobKind: 'folder_purge',
+      targetFolderId: trashedFId,
+    });
+    expect(completedJob.status).toBe('completed');
+    await expect(
+      executeBulkOrFolderPurge(dbHandle.db, ownerU, {
+        operationId: sharedOpId,
+        jobKind: 'folder_purge',
+        targetFolderId: trashedFId,
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' });
   });
 });

@@ -1,3 +1,20 @@
+export function buildDiscoveryDiagnosticPayload(
+  diagnostics: unknown[],
+  excludedTargets?: unknown[]
+): {
+  summary: {
+    total: number;
+    killed: number;
+    survived: number;
+    timeout: number;
+    errors: number;
+    auditedExclusions: number;
+  };
+  diagnostics: unknown[];
+  results: unknown[];
+  auditedExclusions: unknown[];
+};
+
 export function createProcessManager(options?: {
   spawnImpl?: (...args: unknown[]) => unknown;
   killImpl?: (child: unknown) => void;

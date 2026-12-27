@@ -2,9 +2,76 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sql } from 'kysely';
+import { sql, type KyselyPlugin } from 'kysely';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+let denyNextAuthorizeAction: string | null = null;
+let rejectNextValidateWriteAction: string | null = null;
+let failNextProtectRead = false;
+let denyNextListPresent = false;
+vi.mock('@accesskit/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/core')>();
+  return {
+    ...actual,
+    authorize: (...args: Parameters<typeof actual.authorize>) => {
+      const req = args[1] as { action?: string } | undefined;
+      if (denyNextAuthorizeAction && req?.action === denyNextAuthorizeAction) {
+        denyNextAuthorizeAction = null;
+        return {
+          outcome: 'deny',
+          reasonCode: 'SIMULATED_AUTHZ_DENY',
+          allowedFields: [],
+        } as unknown as ReturnType<typeof actual.authorize>;
+      }
+      return actual.authorize(...args);
+    },
+  };
+});
+vi.mock('@accesskit/protector-json', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/protector-json')>();
+  return {
+    ...actual,
+    validateWrite: (...args: Parameters<typeof actual.validateWrite>) => {
+      const req = args[2] as { action?: string } | undefined;
+      if (rejectNextValidateWriteAction && req?.action === rejectNextValidateWriteAction) {
+        rejectNextValidateWriteAction = null;
+        return {
+          status: 'rejected',
+          reasonCode: 'SIMULATED_WRITE_REJECT',
+        } as unknown as ReturnType<typeof actual.validateWrite>;
+      }
+      return actual.validateWrite(...args);
+    },
+    protectRead: (...args: Parameters<typeof actual.protectRead>) => {
+      if (failNextProtectRead) {
+        failNextProtectRead = false;
+        return {
+          status: 'rejected',
+          reasonCode: 'SIMULATED_PROTECT_FAIL',
+        } as unknown as ReturnType<typeof actual.protectRead>;
+      }
+      return actual.protectRead(...args);
+    },
+  };
+});
+vi.mock('@accesskit/enforcement', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/enforcement')>();
+  return {
+    ...actual,
+    listPresenterOf: (...args: Parameters<typeof actual.listPresenterOf>) => {
+      if (denyNextListPresent) {
+        denyNextListPresent = false;
+        return {
+          present: async () => ({
+            status: 'deny',
+            reasonCode: 'SIMULATED_PRESENT_DENY',
+          }),
+        } as unknown as ReturnType<typeof actual.listPresenterOf>;
+      }
+      return actual.listPresenterOf(...args);
+    },
+  };
+});
 import { createOltpApp } from '../../src/app.js';
 import {
   createOltpDb,
@@ -14,9 +81,24 @@ import {
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { verifyDeliveryTicket } from '../../src/domain/data-plane-ticket.js';
 import { sha256Hex } from '../../src/domain/oidc.js';
-import { listApiTokens, revokeApiToken, verifyApiTokenLiveInTx } from '../../src/repositories/api-token-repository.js';
-import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
-import { reauthorizeDelivery } from '../../src/repositories/delivery-repository.js';
+import {
+  authenticateApiToken,
+  createApiToken,
+  getApiToken,
+  listApiTokens,
+  listFileVersions,
+  revokeApiToken,
+  rotateApiToken,
+  verifyApiTokenLiveInTx,
+} from '../../src/repositories/api-token-repository.js';
+import {
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from '../../src/repositories/authorization-repository.js';
+import {
+  issueDeliveryTicket,
+  reauthorizeDelivery,
+} from '../../src/repositories/delivery-repository.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { downloadSyncChunk } from '../../src/repositories/sync-repository.js';
 import {
@@ -1395,5 +1477,632 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
         downloadSyncChunk(tx, dlUser, syncStore, { fileId: fileAId, offset: 0, length: 64 })
       )
     ).rejects.toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+  });
+
+  it('Issue #51 Batch A: covers in-tx /v1/oltp/files/search API token checks, resolveTargetAccess out-of-scope, and issueDeliveryTicket guards', async () => {
+    // Issue a live search:read token scoped only to folderAId (for userAdminA who also has access to folderBId/fileBId)
+    const searchTokRes = await issueTokenViaApi(userAdminA, {
+      name: 'Search In-Tx Guard Token',
+      scopes: ['search:read'],
+      folderIds: [folderAId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    });
+    expect(searchTokRes.status).toBe(201);
+    const searchTokId = (searchTokRes.json.apiToken as { id: string }).id;
+    const searchTok = searchTokRes.json.token as string;
+
+    const searchTokenObj = {
+      id: searchTokId,
+      tokenPrefix: searchTok.slice(0, 12),
+      scopes: ['search:read'] as const,
+      folderIds: [folderAId],
+      includeSubfolders: false,
+      expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+    };
+    let currentAuthUser: OltpAuthUser = {
+      ...userAdminA,
+      apiToken: { ...searchTokenObj, scopes: [...searchTokenObj.scopes] },
+    };
+
+    const directAuthApp = createOltpApp({
+      db: dbHandle.db,
+      dataPlane: {
+        gatewayBaseUrl: 'http://127.0.0.1:18080',
+        ticketSecret: TICKET_SECRET,
+        internalToken: INTERNAL_TOKEN,
+      },
+      authenticate: async () => currentAuthUser,
+    });
+
+    // app.ts:3154 & 3214 — stale in-memory apiToken claiming folderBId while DB row only allows folderAId
+    // returns masked empty 200 (if app.ts:3214 is bypassed, fileBId leaks from listAndSearchAuthorizedFiles)
+    currentAuthUser = {
+      ...userAdminA,
+      apiToken: { ...searchTokenObj, scopes: [...searchTokenObj.scopes], folderIds: [folderBId] },
+    };
+    const maskedOutOfScope = await directAuthApp.request(
+      `/v1/oltp/files/search?folderId=${encodeURIComponent(folderBId)}`,
+      { headers: { Authorization: 'Bearer injected' } }
+    );
+    expect(maskedOutOfScope.status).toBe(200);
+    const maskedBody = (await maskedOutOfScope.json()) as { items: unknown[] };
+    expect(maskedBody.items).toEqual([]);
+    currentAuthUser = {
+      ...userAdminA,
+      apiToken: { ...searchTokenObj, scopes: [...searchTokenObj.scopes] },
+    };
+
+    // repositories/authorization-repository.ts:527 — applyTokenConstraint returns null for out-of-scope fileBId
+    const directAccess = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      resolveTargetAccess(tx, currentAuthUser, 'file', fileBId)
+    );
+    expect(directAccess).toBeNull();
+
+    // repositories/delivery-repository.ts:191,200,201 — issueDeliveryTicket masks out-of-scope token as 404
+    const contentTokRes = await issueTokenViaApi(userAdminA, {
+      name: 'Delivery Guard Token',
+      scopes: ['files:content:read'],
+      folderIds: [folderAId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    });
+    expect(contentTokRes.status).toBe(201);
+    const contentTokId = (contentTokRes.json.apiToken as { id: string }).id;
+    const contentTokUser: OltpAuthUser = {
+      ...userAdminA,
+      apiToken: {
+        id: contentTokId,
+        tokenPrefix: (contentTokRes.json.token as string).slice(0, 12),
+        scopes: ['files:content:read'],
+        folderIds: [folderAId],
+        includeSubfolders: false,
+        expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    };
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        issueDeliveryTicket(tx, contentTokUser, {
+          fileId: fileBId,
+          intent: 'download',
+          ticketSecret: TICKET_SECRET,
+          gatewayBaseUrl: 'http://127.0.0.1:18080',
+        })
+      )
+    ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+    // Non-out-of-scope token failure (missing files:content:read) returns { denied: true, status: 403 }
+    const deniedTicket = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      issueDeliveryTicket(tx, currentAuthUser, {
+        fileId: fileAId,
+        intent: 'download',
+        ticketSecret: TICKET_SECRET,
+        gatewayBaseUrl: 'http://127.0.0.1:18080',
+      })
+    );
+    expect('denied' in deniedTicket && deniedTicket.denied).toBe(true);
+    if ('denied' in deniedTicket) {
+      expect(deniedTicket.status).toBe(403);
+    }
+
+    // delivery-repository.ts:191 — revoked DB token with stale valid in-memory apiToken must still deny 403
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('api_tokens')
+        .set({ revoked_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', contentTokId)
+        .execute()
+    );
+    const revokedTicket = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      issueDeliveryTicket(tx, contentTokUser, {
+        fileId: fileAId,
+        intent: 'download',
+        ticketSecret: TICKET_SECRET,
+        gatewayBaseUrl: 'http://127.0.0.1:18080',
+      })
+    );
+    expect('denied' in revokedTicket && revokedTicket.denied).toBe(true);
+    if ('denied' in revokedTicket) {
+      expect(revokedTicket.status).toBe(403);
+      expect(revokedTicket.code).toBe('TOKEN_EXPIRED_OR_REVOKED');
+    }
+
+    // app.ts:3189 — DB token lacks search:read
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('api_tokens')
+        .set({ scopes: sql<string[]>`ARRAY['folders:read']::text[]` })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', searchTokId)
+        .execute()
+    );
+    const missingScopeRes = await directAuthApp.request('/v1/oltp/files/search', {
+      headers: { Authorization: 'Bearer injected' },
+    });
+    expect(missingScopeRes.status).toBe(403);
+    expect(((await missingScopeRes.json()) as { code?: string }).code).toBe('TOKEN_SCOPE_INSUFFICIENT');
+
+    // app.ts:3185 — guest owner rejected inside search tx
+    const tempGuestUser: OltpAuthUser = {
+      id: `tmp-guest-${crypto.randomUUID().slice(0, 6)}`,
+      tenantId: tenantA,
+      email: 'tmp-guest-srch@example.com',
+      role: 'member',
+      userType: 'member',
+      status: 'active',
+    };
+    await seedUser(tempGuestUser, 'Temp Guest Search');
+    const tempTokRes = await issueTokenViaApi(tempGuestUser, {
+      name: 'Temp Search Token',
+      scopes: ['search:read'],
+      folderIds: [folderAId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    });
+    // Grant viewer on folderA so mint succeeds
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('permissions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantA,
+          target_type: 'folder',
+          target_id: folderAId,
+          grantee_type: 'user',
+          grantee_id: tempGuestUser.id,
+          role: 'viewer',
+          granted_by: userAdminA.id,
+        })
+        .execute()
+    );
+    const tempTokRes2 =
+      tempTokRes.status === 201
+        ? tempTokRes
+        : await issueTokenViaApi(tempGuestUser, {
+            name: 'Temp Search Token',
+            scopes: ['search:read'],
+            folderIds: [folderAId],
+            includeSubfolders: false,
+            expiresInDays: 7,
+          });
+    expect(tempTokRes2.status).toBe(201);
+    const tempTokId = (tempTokRes2.json.apiToken as { id: string }).id;
+    currentAuthUser = {
+      ...tempGuestUser,
+      apiToken: {
+        id: tempTokId,
+        tokenPrefix: (tempTokRes2.json.token as string).slice(0, 12),
+        scopes: ['search:read'],
+        folderIds: [folderAId],
+        includeSubfolders: false,
+        expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    };
+
+    // Flip to guest -> app.ts:3185
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('users')
+        .set({ user_type: 'guest' })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', tempGuestUser.id)
+        .execute()
+    );
+    const guestRes = await directAuthApp.request('/v1/oltp/files/search', {
+      headers: { Authorization: 'Bearer injected' },
+    });
+    expect(guestRes.status).toBe(403);
+    expect(((await guestRes.json()) as { code?: string }).code).toBe('GUEST_FORBIDDEN');
+
+    // Flip to suspended -> app.ts:3182
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('users')
+        .set({ user_type: 'member', status: 'suspended' })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', tempGuestUser.id)
+        .execute()
+    );
+    const suspendedRes = await directAuthApp.request('/v1/oltp/files/search', {
+      headers: { Authorization: 'Bearer injected' },
+    });
+    expect(suspendedRes.status).toBe(403);
+    expect(((await suspendedRes.json()) as { code?: string }).code).toBe('ACCOUNT_SUSPENDED');
+
+    // Restore active & revoke token -> app.ts:3175
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .updateTable('users')
+        .set({ status: 'active' })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', tempGuestUser.id)
+        .execute();
+      await tx
+        .updateTable('api_tokens')
+        .set({ revoked_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', tempTokId)
+        .execute();
+    });
+    const revokedRes = await directAuthApp.request('/v1/oltp/files/search', {
+      headers: { Authorization: 'Bearer injected' },
+    });
+    expect(revokedRes.status).toBe(401);
+    expect(((await revokedRes.json()) as { code?: string }).code).toBe('TOKEN_EXPIRED_OR_REVOKED');
+  });
+
+  it('Issue #51 Batch B-2: covers api-token-repository authz, TOCTOU lock, AccessKit guards, and listFileVersions', async () => {
+    try {
+      // L202 / L205: loadLivePrincipalInTx suspended & guest
+      const suspId = `b2-susp-${crypto.randomUUID().slice(0, 6)}`;
+      const guestFlipId = `b2-gflip-${crypto.randomUUID().slice(0, 6)}`;
+      const uploaderOnlyId = `b2-upl-${crypto.randomUUID().slice(0, 6)}`;
+      const outsiderId = `b2-out-${crypto.randomUUID().slice(0, 6)}`;
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values([
+            { id: suspId, tenant_id: tenantA, email: `${suspId}@example.com`, display_name: 'Susp', role: 'member', user_type: 'member', status: 'suspended' },
+            { id: guestFlipId, tenant_id: tenantA, email: `${guestFlipId}@example.com`, display_name: 'GFlip', role: 'member', user_type: 'guest', status: 'active' },
+            { id: uploaderOnlyId, tenant_id: tenantA, email: `${uploaderOnlyId}@example.com`, display_name: 'Uploader', role: 'member', user_type: 'member', status: 'active' },
+            { id: outsiderId, tenant_id: tenantA, email: `${outsiderId}@example.com`, display_name: 'Outsider', role: 'member', user_type: 'member', status: 'active' },
+          ])
+          .execute();
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: folderASubId,
+            grantee_type: 'user',
+            grantee_id: uploaderOnlyId,
+            role: 'editor',
+            granted_by: userAdminA.id,
+          })
+          .execute();
+      });
+
+      const suspCaller: OltpAuthUser = {
+        id: suspId, tenantId: tenantA, email: `${suspId}@example.com`, role: 'member', userType: 'member', status: 'active',
+      };
+      const guestFlipCaller: OltpAuthUser = {
+        id: guestFlipId, tenantId: tenantA, email: `${guestFlipId}@example.com`, role: 'member', userType: 'member', status: 'active',
+      };
+      const uploaderCaller: OltpAuthUser = {
+        id: uploaderOnlyId, tenantId: tenantA, email: `${uploaderOnlyId}@example.com`, role: 'member', userType: 'member', status: 'active',
+      };
+      const outsiderCaller: OltpAuthUser = {
+        id: outsiderId, tenantId: tenantA, email: `${outsiderId}@example.com`, role: 'member', userType: 'member', status: 'active',
+      };
+
+      // L202 — suspended principal rejected
+      await expect(listApiTokens(dbHandle.db, suspCaller)).rejects.toMatchObject({ status: 401 });
+      // L205 — DB guest row with stale member snapshot rejected
+      await expect(listApiTokens(dbHandle.db, guestFlipCaller)).rejects.toMatchObject({ status: 403, code: 'GUEST_FORBIDDEN' });
+
+      // L480 / L488 / L621 / L677 — authenticateApiToken & verifyApiTokenLiveInTx
+      const ownerTmpId = `b2-own-${crypto.randomUUID().slice(0, 6)}`;
+      const ownerTmp: OltpAuthUser = {
+        id: ownerTmpId, tenantId: tenantA, email: `${ownerTmpId}@example.com`, role: 'member', userType: 'member', status: 'active',
+      };
+      await seedUser(ownerTmp, 'B2 Owner');
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: folderAId,
+            grantee_type: 'user',
+            grantee_id: ownerTmpId,
+            role: 'viewer',
+            granted_by: userAdminA.id,
+          })
+          .execute()
+      );
+      const mintedTmp = await createApiToken(
+        dbHandle.db,
+        ownerTmp,
+        { name: 'B2 Auth Tok', scopes: ['files:versions:read'], folderIds: [folderAId], includeSubfolders: false, expiresInDays: 7 },
+        {}
+      );
+      // L677 — wrong requiredScope
+      const wrongScope = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        verifyApiTokenLiveInTx(tx, {
+          tenantId: tenantA,
+          tokenId: mintedTmp.apiToken.id,
+          userId: ownerTmpId,
+          requiredScope: 'files:content:read',
+          folderId: folderAId,
+          lockMode: 'none',
+        })
+      );
+      expect(wrongScope).toMatchObject({ ok: false, code: 'TOKEN_SCOPE_INSUFFICIENT' });
+
+      // L480 — suspended owner
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx.updateTable('users').set({ status: 'suspended' }).where('tenant_id', '=', tenantA).where('id', '=', ownerTmpId).execute()
+      );
+      expect(await authenticateApiToken(dbHandle.db, mintedTmp.token)).toMatchObject({ ok: false, status: 403 });
+
+      // L488 & L621 — guest owner
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx.updateTable('users').set({ status: 'active', user_type: 'guest' }).where('tenant_id', '=', tenantA).where('id', '=', ownerTmpId).execute()
+      );
+      expect(await authenticateApiToken(dbHandle.db, mintedTmp.token)).toMatchObject({ ok: false, status: 403 });
+      const guestLive = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        verifyApiTokenLiveInTx(tx, {
+          tenantId: tenantA,
+          tokenId: mintedTmp.apiToken.id,
+          userId: ownerTmpId,
+          requiredScope: 'files:versions:read',
+          folderId: folderAId,
+          lockMode: 'none',
+        })
+      );
+      expect(guestLive).toMatchObject({ ok: false, code: 'GUEST_FORBIDDEN' });
+
+      // L713 — path-only ancestor access (accessMode === 'path', granted only on folderASubId) cannot mint token on folderAId
+      await expect(
+        createApiToken(
+          dbHandle.db,
+          uploaderCaller,
+          { name: 'Path Only Mint', scopes: ['files:create'], folderIds: [folderAId], includeSubfolders: false, expiresInDays: 7 },
+          {}
+        )
+      ).rejects.toMatchObject({ status: 403, message: expect.stringContaining('full access') });
+
+      // L734 — API token cannot manage tokens
+      const tokBearerUser: OltpAuthUser = {
+        ...userAdminA,
+        apiToken: {
+          id: mintedTmp.apiToken.id,
+          tokenPrefix: mintedTmp.token.slice(0, 12),
+          scopes: ['files:versions:read'],
+          folderIds: [folderAId],
+          includeSubfolders: false,
+          expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        },
+      };
+      await expect(listApiTokens(dbHandle.db, tokBearerUser)).rejects.toMatchObject({
+        status: 403,
+        code: 'TOKEN_OPERATION_NOT_ALLOWED',
+      });
+
+      // L741 — guest userType on nonexistent id hits assertSessionManagementAllowed directly
+      const ghostGuest: OltpAuthUser = {
+        id: `ghost-${crypto.randomUUID().slice(0, 6)}`,
+        tenantId: tenantA,
+        email: 'ghost@example.com',
+        role: 'member',
+        userType: 'guest',
+        status: 'active',
+      };
+      await expect(listApiTokens(dbHandle.db, ghostGuest)).rejects.toMatchObject({
+        status: 403,
+        code: 'GUEST_FORBIDDEN',
+      });
+
+      // Create a fresh valid token for AccessKit & lifecycle negative tests
+      const b2Tok = await createApiToken(
+        dbHandle.db,
+        userAdminA,
+        { name: 'B2 Main Tok', scopes: ['files:versions:read'], folderIds: [folderAId], includeSubfolders: false, expiresInDays: 7 },
+        {}
+      );
+
+      // L933 — getApiToken denies another non-admin member (returns null, not AccessKit throw or row)
+      await expect(getApiToken(dbHandle.db, outsiderCaller, b2Tok.apiToken.id)).resolves.toBeNull();
+      await expect(getApiToken(dbHandle.db, userAdminA, crypto.randomUUID())).resolves.toBeNull();
+
+      // L976 / L1144 — rotateApiToken / revokeApiToken missing token -> 404 API_TOKEN_NOT_FOUND
+      await expect(rotateApiToken(dbHandle.db, userAdminA, crypto.randomUUID(), {})).rejects.toMatchObject({
+        status: 404,
+        code: 'API_TOKEN_NOT_FOUND',
+      });
+      await expect(revokeApiToken(dbHandle.db, userAdminA, crypto.randomUUID(), {})).rejects.toMatchObject({
+        status: 404,
+        code: 'API_TOKEN_NOT_FOUND',
+      });
+
+      // L995 / L1161 — post-lock !existing TOCTOU delete inside users FOR NO KEY UPDATE lock (deterministic KyselyPlugin hook, zero timers)
+      for (const op of ['rotate', 'revoke'] as const) {
+        const raced = await createApiToken(
+          dbHandle.db,
+          userAdminA,
+          { name: `Race ${op}`, scopes: ['folders:read'], folderIds: [folderAId], includeSubfolders: false, expiresInDays: 7 },
+          {}
+        );
+        let deletedInHook = false;
+        const usersLockQueryIds = new Set<string>();
+        const deleteOnUsersLockPlugin: KyselyPlugin = {
+          transformQuery(args) {
+            if (!deletedInHook) {
+              const serialized = JSON.stringify(args.node);
+              if (serialized.includes('FOR NO KEY UPDATE') && serialized.includes('FROM users')) {
+                usersLockQueryIds.add(args.queryId.queryId);
+              }
+            }
+            return args.node;
+          },
+          async transformResult(args) {
+            if (usersLockQueryIds.delete(args.queryId.queryId) && !deletedInHook) {
+              deletedInHook = true;
+              await withTenantTransaction(dbHandle.db, tenantA, (stx) =>
+                stx
+                  .deleteFrom('api_tokens')
+                  .where('tenant_id', '=', tenantA)
+                  .where('id', '=', raced.apiToken.id)
+                  .execute()
+              );
+            }
+            return args.result;
+          },
+        };
+        const hookedDb = dbHandle.db.withPlugin(deleteOnUsersLockPlugin);
+        await expect(
+          op === 'rotate'
+            ? rotateApiToken(hookedDb, userAdminA, raced.apiToken.id, {})
+            : revokeApiToken(hookedDb, userAdminA, raced.apiToken.id, {})
+        ).rejects.toMatchObject({ status: 404, code: 'API_TOKEN_NOT_FOUND' });
+        expect(deletedInHook).toBe(true);
+      }
+
+      // AccessKit negative hooks: L781, L797, L850, L858, L903, L910, L944, L952, L1013, L1024, L1107, L1115, L1172, L1183
+      const createInput = {
+        name: 'AK Hook Tok',
+        scopes: ['folders:read'],
+        folderIds: [folderAId],
+        includeSubfolders: false,
+        expiresInDays: 7,
+      };
+      try {
+        denyNextAuthorizeAction = 'api_token_create';
+        await expect(createApiToken(dbHandle.db, userAdminA, createInput, {})).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        rejectNextValidateWriteAction = 'api_token_create';
+        await expect(createApiToken(dbHandle.db, userAdminA, createInput, {})).rejects.toMatchObject({ status: 422, code: 'INVALID_API_TOKEN_PAYLOAD' });
+        expect(rejectNextValidateWriteAction).toBeNull();
+
+        denyNextAuthorizeAction = 'api_token_read';
+        await expect(createApiToken(dbHandle.db, userAdminA, createInput, {})).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        failNextProtectRead = true;
+        await expect(createApiToken(dbHandle.db, userAdminA, createInput, {})).rejects.toMatchObject({ status: 500 });
+        expect(failNextProtectRead).toBe(false);
+
+        denyNextAuthorizeAction = 'api_token_read';
+        await expect(listApiTokens(dbHandle.db, userAdminA)).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        denyNextListPresent = true;
+        await expect(listApiTokens(dbHandle.db, userAdminA)).rejects.toMatchObject({ status: 500 });
+        expect(denyNextListPresent).toBe(false);
+
+        denyNextAuthorizeAction = 'api_token_read';
+        await expect(getApiToken(dbHandle.db, userAdminA, b2Tok.apiToken.id)).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        failNextProtectRead = true;
+        await expect(getApiToken(dbHandle.db, userAdminA, b2Tok.apiToken.id)).rejects.toMatchObject({ status: 500 });
+        expect(failNextProtectRead).toBe(false);
+
+        denyNextAuthorizeAction = 'api_token_rotate';
+        await expect(rotateApiToken(dbHandle.db, userAdminA, b2Tok.apiToken.id, {})).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        rejectNextValidateWriteAction = 'api_token_rotate';
+        await expect(rotateApiToken(dbHandle.db, userAdminA, b2Tok.apiToken.id, {})).rejects.toMatchObject({ status: 422, code: 'INVALID_API_TOKEN_PAYLOAD' });
+        expect(rejectNextValidateWriteAction).toBeNull();
+
+        denyNextAuthorizeAction = 'api_token_read';
+        await expect(rotateApiToken(dbHandle.db, userAdminA, b2Tok.apiToken.id, {})).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        failNextProtectRead = true;
+        await expect(rotateApiToken(dbHandle.db, userAdminA, b2Tok.apiToken.id, {})).rejects.toMatchObject({ status: 500 });
+        expect(failNextProtectRead).toBe(false);
+
+        const revTok = await createApiToken(dbHandle.db, userAdminA, createInput, {});
+        denyNextAuthorizeAction = 'api_token_revoke';
+        await expect(revokeApiToken(dbHandle.db, userAdminA, revTok.apiToken.id, {})).rejects.toMatchObject({ status: 403 });
+        expect(denyNextAuthorizeAction).toBeNull();
+
+        rejectNextValidateWriteAction = 'api_token_revoke';
+        await expect(revokeApiToken(dbHandle.db, userAdminA, revTok.apiToken.id, {})).rejects.toMatchObject({ status: 422, code: 'INVALID_API_TOKEN_PAYLOAD' });
+        expect(rejectNextValidateWriteAction).toBeNull();
+      } finally {
+        denyNextAuthorizeAction = null;
+        rejectNextValidateWriteAction = null;
+        failNextProtectRead = false;
+        denyNextListPresent = false;
+      }
+
+      // L1255, L1264, L1265, L1273 — listFileVersions direct guards
+      const verTok = await createApiToken(
+        dbHandle.db,
+        userAdminA,
+        { name: 'Ver List B2', scopes: ['files:versions:read'], folderIds: [folderAId], includeSubfolders: false, expiresInDays: 7 },
+        {}
+      );
+      const staleVerTokUser: OltpAuthUser = {
+        ...userAdminA,
+        apiToken: {
+          id: verTok.apiToken.id,
+          tokenPrefix: verTok.token.slice(0, 12),
+          scopes: ['files:versions:read'],
+          folderIds: [folderBId],
+          includeSubfolders: false,
+          expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        },
+      };
+      // L1264, L1265 — out-of-scope token masked as 404 FILE_NOT_FOUND
+      await expect(listFileVersions(dbHandle.db, staleVerTokUser, fileBId)).rejects.toMatchObject({
+        status: 404,
+        code: 'FILE_NOT_FOUND',
+      });
+      // L1255, L1264, L1265 — revoked DB token rejected 401
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx.updateTable('api_tokens').set({ revoked_at: new Date() }).where('tenant_id', '=', tenantA).where('id', '=', verTok.apiToken.id).execute()
+      );
+      await expect(listFileVersions(dbHandle.db, staleVerTokUser, fileAId)).rejects.toMatchObject({
+        status: 401,
+        code: 'TOKEN_EXPIRED_OR_REVOKED',
+      });
+      // L1273 — outsider without ACL gets 404 FILE_NOT_FOUND
+      await expect(listFileVersions(dbHandle.db, outsiderCaller, fileAId)).rejects.toMatchObject({
+        status: 404,
+        code: 'FILE_NOT_FOUND',
+      });
+      // L1276 — uploader inherits accessMode 'full' on file without item.preview -> 403 FORBIDDEN
+      const uploaderId = `u-tok-upl-${crypto.randomUUID().slice(0, 6)}`;
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values({
+            id: uploaderId,
+            tenant_id: tenantA,
+            email: `${uploaderId}@tok.test`,
+            display_name: 'Uploader Tok',
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          })
+          .execute();
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: folderAId,
+            grantee_type: 'user',
+            grantee_id: uploaderId,
+            role: 'uploader',
+            granted_by: userAdminA.id,
+          })
+          .execute();
+      });
+      await expect(
+        listFileVersions(dbHandle.db, {
+          id: uploaderId,
+          tenantId: tenantA,
+          email: `${uploaderId}@tok.test`,
+          role: 'member',
+          userType: 'member',
+          status: 'active',
+        }, fileAId)
+      ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    } finally {
+      denyNextAuthorizeAction = null;
+      rejectNextValidateWriteAction = null;
+      failNextProtectRead = false;
+      denyNextListPresent = false;
+    }
   });
 });

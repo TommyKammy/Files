@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { serve } from '@hono/node-server';
+import type { KyselyPlugin } from 'kysely';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOltpApp } from '../../src/app.js';
@@ -16,9 +17,19 @@ import {
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { validateGovernanceActionPayload } from '../../src/domain/draflow-governance.js';
+import { createApiToken } from '../../src/repositories/api-token-repository.js';
+import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { createSyncContentInspectorFromEnv } from '../../src/repositories/sync-content-inspector.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
+import {
+  commitSyncUpload,
+  downloadSyncChunk,
+  getSyncBootstrap,
+  getSyncDelta,
+  initSyncUpload,
+  uploadSyncChunk,
+} from '../../src/repositories/sync-repository.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1883,5 +1894,848 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     expect(badRustRegexVerdict).toEqual(
       expect.objectContaining({ allowed: false, code: 'DLP_UNSUPPORTED_RULE' })
     );
+  });
+
+  it('Batch B-3: authz negative tests for sync-repository', async () => {
+    const localStore = createFsSyncObjectStore(storeDir);
+    const suf = crypto.randomUUID().slice(0, 6);
+    const ownerId = `u-sb3-own-${suf}`;
+    const owner2Id = `u-sb3-own2-${suf}`;
+    const viewerId = `u-sb3-vw-${suf}`;
+    const previewerId = `u-sb3-pv-${suf}`;
+    const uploaderId = `u-sb3-up-${suf}`;
+    const outsiderId = `u-sb3-out-${suf}`;
+    const suspId = `u-sb3-su-${suf}`;
+
+    const mkUser = (id: string, role: OltpAuthUser['role'] = 'member'): OltpAuthUser => ({
+      id,
+      tenantId: tenantA,
+      email: `${id}@sb3.test`,
+      role,
+      userType: 'member',
+      status: 'active',
+    });
+    const adminUser = mkUser(userA, 'sys_admin');
+    const ownerU = mkUser(ownerId);
+    const owner2U = mkUser(owner2Id);
+    const viewerU = mkUser(viewerId);
+    const previewerU = mkUser(previewerId);
+    const uploaderU = mkUser(uploaderId);
+    const outsiderU = mkUser(outsiderId);
+    const suspU = mkUser(suspId);
+
+    const rootFolder = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values([
+          { id: ownerId, tenant_id: tenantA, email: ownerU.email, display_name: 'SB3 Owner', role: 'member', user_type: 'member', status: 'active' },
+          { id: owner2Id, tenant_id: tenantA, email: owner2U.email, display_name: 'SB3 Owner2', role: 'member', user_type: 'member', status: 'active' },
+          { id: viewerId, tenant_id: tenantA, email: viewerU.email, display_name: 'SB3 Viewer', role: 'member', user_type: 'member', status: 'active' },
+          { id: previewerId, tenant_id: tenantA, email: previewerU.email, display_name: 'SB3 Previewer', role: 'member', user_type: 'member', status: 'active' },
+          { id: uploaderId, tenant_id: tenantA, email: uploaderU.email, display_name: 'SB3 Uploader', role: 'member', user_type: 'member', status: 'active' },
+          { id: outsiderId, tenant_id: tenantA, email: outsiderU.email, display_name: 'SB3 Outsider', role: 'member', user_type: 'member', status: 'active' },
+          { id: suspId, tenant_id: tenantA, email: suspU.email, display_name: 'SB3 Suspended', role: 'member', user_type: 'member', status: 'suspended' },
+        ])
+        .execute();
+      const rf = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: userA,
+        actorEmail: 'sync-a@example.test',
+        parentId: null,
+        name: `SB3Root-${suf}`,
+      });
+      const of = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: userA,
+        actorEmail: 'sync-a@example.test',
+        parentId: null,
+        name: `SB3Other-${suf}`,
+      });
+      await tx
+        .insertInto('permissions')
+        .values([
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: rf.folderId, grantee_type: 'user', grantee_id: ownerId, role: 'editor', granted_by: userA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: rf.folderId, grantee_type: 'user', grantee_id: owner2Id, role: 'editor', granted_by: userA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: of.folderId, grantee_type: 'user', grantee_id: ownerId, role: 'viewer', granted_by: userA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: rf.folderId, grantee_type: 'user', grantee_id: viewerId, role: 'viewer', granted_by: userA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: rf.folderId, grantee_type: 'user', grantee_id: previewerId, role: 'previewer', granted_by: userA },
+          { id: crypto.randomUUID(), tenant_id: tenantA, target_type: 'folder', target_id: rf.folderId, grantee_type: 'user', grantee_id: uploaderId, role: 'uploader', granted_by: userA },
+        ])
+        .execute();
+      return { rootId: rf.folderId, otherId: of.folderId };
+    });
+
+    const bytes = Buffer.from('batch-b3-sync-payload-1234', 'utf8');
+    const sha = sha256Hex(bytes);
+
+    // Seed an active file in rootId
+    const initExisting = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, ownerU, {
+        folderId: rootFolder.rootId,
+        relativePath: 'existing.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    expect(initExisting.status).toBe('open');
+    if (initExisting.status !== 'open') throw new Error('expected open');
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      uploadSyncChunk(tx, ownerU, localStore, {
+        sessionId: initExisting.sessionId,
+        chunkIndex: 0,
+        bytes,
+        chunkSha256: sha,
+      })
+    );
+    const committedExisting = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      commitSyncUpload(tx, ownerU, localStore, undefined, { sessionId: initExisting.sessionId })
+    );
+    if (committedExisting.result.status !== 'committed') throw new Error('expected committed');
+    const existingFileId = committedExisting.result.fileId;
+
+    // Mint API tokens
+    const uploaderTok = await createApiToken(dbHandle.db, uploaderU, {
+      name: `sb3-up-${suf}`,
+      scopes: ['files:create'],
+      folderIds: [rootFolder.rootId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const viewerReadTok = await createApiToken(dbHandle.db, viewerU, {
+      name: `sb3-vw-${suf}`,
+      scopes: ['files:metadata:read'],
+      folderIds: [rootFolder.rootId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const ownerCreateTok = await createApiToken(dbHandle.db, ownerU, {
+      name: `sb3-own-cr-${suf}`,
+      scopes: ['files:create'],
+      folderIds: [rootFolder.rootId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const ownerCreateTok2 = await createApiToken(dbHandle.db, ownerU, {
+      name: `sb3-own-cr2-${suf}`,
+      scopes: ['files:create'],
+      folderIds: [rootFolder.rootId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const dlRootTok = await createApiToken(dbHandle.db, viewerU, {
+      name: `sb3-dl-root-${suf}`,
+      scopes: ['files:content:read'],
+      folderIds: [rootFolder.rootId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+    const dlOtherTok = await createApiToken(dbHandle.db, adminUser, {
+      name: `sb3-dl-other-${suf}`,
+      scopes: ['files:content:read'],
+      folderIds: [rootFolder.otherId],
+      includeSubfolders: false,
+      expiresInDays: 7,
+    }, {});
+
+    const withTok = (u: OltpAuthUser, tok: Awaited<ReturnType<typeof createApiToken>>): OltpAuthUser => ({
+      ...u,
+      apiToken: {
+        id: tok.apiToken.id,
+        tokenPrefix: tok.token.slice(0, 12),
+        scopes: tok.apiToken.scopes,
+        folderIds: tok.apiToken.folderIds,
+        includeSubfolders: tok.apiToken.includeSubfolders,
+        expiresAt: tok.apiToken.expiresAt,
+      },
+    });
+
+    // L243 — ensureActiveUser rejects suspended caller
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        getSyncBootstrap(tx, suspU, { folderId: rootFolder.rootId })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'USER_INACTIVE' });
+
+    // L985 — positive: uploader with apiToken (no item.download) can initSyncUpload
+    const upTokUser = withTok(uploaderU, uploaderTok);
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        initSyncUpload(tx, upTokUser, {
+          folderId: rootFolder.rootId,
+          relativePath: 'tok-new.txt',
+          expectedSha256: sha,
+          totalSizeBytes: bytes.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      )
+    ).resolves.toMatchObject({ status: 'open', sessionId: expect.any(String) });
+
+    // L986 — negative: viewer with apiToken (has folder.list+download, no upload cap) fails 403 BEFORE 400 sha check
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        initSyncUpload(tx, withTok(viewerU, viewerReadTok), {
+          folderId: rootFolder.rootId,
+          relativePath: 'tok-deny.txt',
+          expectedSha256: 'not-a-sha',
+          totalSizeBytes: bytes.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L1009 — includeSubfolders: false rejects nested relativePath BEFORE 400 sha check
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        initSyncUpload(tx, upTokUser, {
+          folderId: rootFolder.rootId,
+          relativePath: 'sub/nested.txt',
+          expectedSha256: 'not-a-sha',
+          totalSizeBytes: bytes.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'TOKEN_FOLDER_OUT_OF_SCOPE' });
+
+    // L1211 — non-token viewer passes root check, fails subfolder create (folder.create missing)
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        initSyncUpload(tx, viewerU, {
+          folderId: rootFolder.rootId,
+          relativePath: 'newsub/file.txt',
+          expectedSha256: sha,
+          totalSizeBytes: bytes.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN', message: expect.stringContaining('folder.create') });
+
+    // L1276 — non-token viewer passes root check, fails target folder upload cap
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        initSyncUpload(tx, viewerU, {
+          folderId: rootFolder.rootId,
+          relativePath: 'root-only.txt',
+          expectedSha256: sha,
+          totalSizeBytes: bytes.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // Open sessions for uploadSyncChunk & commitSyncUpload tests
+    const ownTokU = withTok(ownerU, ownerCreateTok);
+    const ownTokU2 = withTok(ownerU, ownerCreateTok2);
+    const tokSessChunk = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, ownTokU, {
+        folderId: rootFolder.rootId,
+        relativePath: 'tok-chunk.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    const tokSessCommit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, ownTokU, {
+        folderId: rootFolder.rootId,
+        relativePath: 'tok-commit.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    const nonTokSessChunk = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, ownerU, {
+        folderId: rootFolder.rootId,
+        relativePath: 'nontok-chunk.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    const nonTokSessCommit = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, ownerU, {
+        folderId: rootFolder.rootId,
+        relativePath: 'nontok-commit.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    const updSessChunk = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, ownerU, {
+        folderId: rootFolder.rootId,
+        relativePath: 'existing.txt',
+        expectedFileId: existingFileId,
+        expectedVersion: '1',
+        expectedSha256: sha256Hex(Buffer.from('v2-chunk-data', 'utf8')),
+        totalSizeBytes: 13,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    const upTokCollideSess = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      initSyncUpload(tx, upTokUser, {
+        folderId: rootFolder.rootId,
+        relativePath: 'collide-ver.txt',
+        expectedSha256: sha,
+        totalSizeBytes: bytes.byteLength,
+        chunkSizeBytes: 4096,
+        chunkCount: 1,
+      })
+    );
+    if (
+      tokSessChunk.status !== 'open' ||
+      tokSessCommit.status !== 'open' ||
+      nonTokSessChunk.status !== 'open' ||
+      nonTokSessCommit.status !== 'open' ||
+      updSessChunk.status !== 'open' ||
+      upTokCollideSess.status !== 'open'
+    ) {
+      throw new Error('expected all sessions open');
+    }
+
+    // Upload chunk 0 for commit sessions while credentials & ACLs are still valid
+    for (const [u, sid] of [
+      [ownTokU, tokSessCommit.sessionId],
+      [ownerU, nonTokSessCommit.sessionId],
+      [upTokUser, upTokCollideSess.sessionId],
+    ] as const) {
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        uploadSyncChunk(tx, u, localStore, {
+          sessionId: sid,
+          chunkIndex: 0,
+          bytes,
+          chunkSha256: sha,
+        })
+      );
+    }
+
+    // L1494 & L1693 — wrong user (another editor with valid folder ACL so bypassing L1494/L1693 succeeds)
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        uploadSyncChunk(tx, owner2U, localStore, { sessionId: nonTokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        commitSyncUpload(tx, owner2U, localStore, undefined, { sessionId: nonTokSessCommit.sessionId })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L1497 & L1696 — same user, different apiToken.id
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        uploadSyncChunk(tx, ownTokU2, localStore, { sessionId: tokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        commitSyncUpload(tx, ownTokU2, localStore, undefined, { sessionId: tokSessCommit.sessionId })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L1990 — collide-ver.txt created concurrently while session.file_id is null and uploader lacks item.upload_version on file
+    const collideFileId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('files')
+        .values({
+          id: collideFileId,
+          tenant_id: tenantA,
+          folder_id: rootFolder.rootId,
+          name: 'collide-ver.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: String(bytes.byteLength),
+          upload_state: 'active',
+          classification: 'unset',
+          version: '1',
+          created_by: userA,
+          updated_by: userA,
+        })
+        .execute();
+    });
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        commitSyncUpload(tx, upTokUser, localStore, undefined, { sessionId: upTokCollideSess.sessionId })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L1261, L1270, L1511, L1521, L1710, L1720 — directly revoke ownerCreateTok in DB without bumping authz_epoch
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('api_tokens')
+        .set({ revoked_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', ownerCreateTok.apiToken.id)
+        .execute()
+    );
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        initSyncUpload(tx, ownTokU, {
+          folderId: rootFolder.rootId,
+          relativePath: 'stale-init.txt',
+          expectedSha256: sha,
+          totalSizeBytes: bytes.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      )
+    ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        uploadSyncChunk(tx, ownTokU, localStore, { sessionId: tokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
+      )
+    ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        commitSyncUpload(tx, ownTokU, localStore, undefined, { sessionId: tokSessCommit.sessionId })
+      )
+    ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L1554 — move existingFileId to otherFolder (where ownerU only has viewer) without bumping authz_epoch
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ folder_id: rootFolder.otherId })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', existingFileId)
+        .execute()
+    );
+    const v2Buf = Buffer.from('v2-chunk-data', 'utf8');
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        uploadSyncChunk(tx, ownerU, localStore, {
+          sessionId: updSessChunk.sessionId,
+          chunkIndex: 0,
+          bytes: v2Buf,
+          chunkSha256: sha256Hex(v2Buf),
+        })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L1533 & L1744 — downgrade ownerU on rootFolder to viewer directly in DB without bumping authz_epoch
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('permissions')
+        .set({ role: 'viewer' })
+        .where('tenant_id', '=', tenantA)
+        .where('target_type', '=', 'folder')
+        .where('target_id', '=', rootFolder.rootId)
+        .where('grantee_id', '=', ownerId)
+        .execute()
+    );
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        uploadSyncChunk(tx, ownerU, localStore, { sessionId: nonTokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        commitSyncUpload(tx, ownerU, localStore, undefined, { sessionId: nonTokSessCommit.sessionId })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // Move existingFileId back to rootId for downloadSyncChunk checks
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('files')
+        .set({ folder_id: rootFolder.rootId })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', existingFileId)
+        .execute()
+    );
+
+    // L2413 — active apiToken scoped to otherId on file in rootId -> masked as 404 FILE_NOT_FOUND
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        downloadSyncChunk(tx, withTok(adminUser, dlOtherTok), localStore, { fileId: existingFileId, offset: 0, length: 4 })
+      )
+    ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+    // L2403 & L2412 — revoked DB token with stale in-memory apiToken -> 401
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('api_tokens')
+        .set({ revoked_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', dlRootTok.apiToken.id)
+        .execute()
+    );
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        downloadSyncChunk(tx, withTok(viewerU, dlRootTok), localStore, { fileId: existingFileId, offset: 0, length: 4 })
+      )
+    ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L2422 — outsider with no ACL -> 404 FILE_NOT_FOUND
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        downloadSyncChunk(tx, outsiderU, localStore, { fileId: existingFileId, offset: 0, length: 4 })
+      )
+    ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+    // L2431 — previewer has accessMode 'full' but no item.download -> 403 FORBIDDEN
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        downloadSyncChunk(tx, previewerU, localStore, { fileId: existingFileId, offset: 0, length: 4 })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L756 — getSyncDelta hasDirectFileDownloadGrant concurrent READ COMMITTED hard-delete + folder downgrade
+    {
+      const deltaRoot = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        const dr = await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: null,
+          name: `SB3Delta-${suf}`,
+        });
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantA,
+            target_type: 'folder',
+            target_id: dr.folderId,
+            grantee_type: 'user',
+            grantee_id: viewerId,
+            role: 'viewer',
+            granted_by: userA,
+          })
+          .execute();
+        return dr.folderId;
+      });
+      const boot = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        getSyncBootstrap(tx, viewerU, { folderId: deltaRoot })
+      );
+      const ghostFileId = crypto.randomUUID();
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('files')
+          .values({
+            id: ghostFileId,
+            tenant_id: tenantA,
+            folder_id: deltaRoot,
+            name: 'ghost-delta.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '4',
+            upload_state: 'active',
+            classification: 'unset',
+            version: '1',
+            deleted_at: new Date(),
+            created_by: userA,
+            updated_by: userA,
+          })
+          .execute();
+        await tx
+          .insertInto('sync_changes')
+          .values({
+            tenant_id: tenantA,
+            entity_type: 'file',
+            entity_id: ghostFileId,
+            folder_id: deltaRoot,
+            action: 'file.deleted',
+            payload_json: {},
+          })
+          .execute();
+      });
+      let deltaHookFired = false;
+      const filesSelectIds = new Set<string>();
+      const deltaRacePlugin: KyselyPlugin = {
+        transformQuery(args) {
+          if (
+            !deltaHookFired &&
+            args.node.kind === 'SelectQueryNode' &&
+            JSON.stringify(args.node).includes('"files"') &&
+            JSON.stringify(args.node).includes('"file_objects"')
+          ) {
+            filesSelectIds.add(args.queryId.queryId);
+          }
+          return args.node;
+        },
+        async transformResult(args) {
+          if (filesSelectIds.delete(args.queryId.queryId) && !deltaHookFired) {
+            deltaHookFired = true;
+            await withTenantTransaction(dbHandle.db, tenantA, async (stx) => {
+              await stx
+                .updateTable('permissions')
+                .set({ role: 'previewer' })
+                .where('tenant_id', '=', tenantA)
+                .where('target_type', '=', 'folder')
+                .where('target_id', '=', deltaRoot)
+                .where('grantee_id', '=', viewerId)
+                .execute();
+              await stx
+                .deleteFrom('files')
+                .where('tenant_id', '=', tenantA)
+                .where('id', '=', ghostFileId)
+                .execute();
+            });
+          }
+          return args.result;
+        },
+      };
+      const deltaRes = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        getSyncDelta(tx.withPlugin(deltaRacePlugin), viewerU, {
+          folderId: deltaRoot,
+          sinceSeq: boot.currentSeq,
+          clientAuthzEpoch: boot.authzEpoch,
+        })
+      );
+      expect(deltaHookFired).toBe(true);
+      expect(deltaRes.resetRequired).toBe(false);
+      expect(deltaRes.changes).toHaveLength(0);
+    }
+
+    // L1166 & L1173 — initSyncUpload existingSub moved outside API token folderIds under READ COMMITTED before lockTenantFolderHierarchy
+    {
+      const { outerId, subRootId } = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        const outer = await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: null,
+          name: `SB3Outer-${suf}`,
+        });
+        const subRoot = await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: outer.folderId,
+          name: `SB3SubRoot-${suf}`,
+        });
+        await createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userA,
+          actorEmail: 'sync-a@example.test',
+          parentId: subRoot.folderId,
+          name: 'SubDir',
+        });
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantA,
+              target_type: 'folder',
+              target_id: outer.folderId,
+              grantee_type: 'user',
+              grantee_id: owner2Id,
+              role: 'editor',
+              granted_by: userA,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantA,
+              target_type: 'folder',
+              target_id: subRoot.folderId,
+              grantee_type: 'user',
+              grantee_id: owner2Id,
+              role: 'editor',
+              granted_by: userA,
+            },
+          ])
+          .execute();
+        return { outerId: outer.folderId, subRootId: subRoot.folderId };
+      });
+      const outerTok = await createApiToken(
+        dbHandle.db,
+        owner2U,
+        {
+          name: `sb3-outer-${suf}`,
+          scopes: ['files:create'],
+          folderIds: [outerId],
+          includeSubfolders: true,
+          expiresInDays: 7,
+        },
+        {}
+      );
+      let movedSubtreeInHook = false;
+      const rootPermQueryIds = new Set<string>();
+      const moveBeforeLockPlugin: KyselyPlugin = {
+        transformQuery(args) {
+          if (!movedSubtreeInHook && JSON.stringify(args.node).includes('fc_tok')) {
+            rootPermQueryIds.add(args.queryId.queryId);
+          }
+          return args.node;
+        },
+        async transformResult(args) {
+          if (rootPermQueryIds.delete(args.queryId.queryId) && !movedSubtreeInHook) {
+            movedSubtreeInHook = true;
+            await withTenantTransaction(dbHandle.db, tenantA, (stx) =>
+              moveFolderSubtree(stx, {
+                tenantId: tenantA,
+                actorId: userA,
+                actorEmail: 'sync-a@example.test',
+                folderId: subRootId,
+                targetParentId: null,
+              })
+            );
+          }
+          return args.result;
+        },
+      };
+      await expect(
+        withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+          initSyncUpload(tx.withPlugin(moveBeforeLockPlugin), withTok(owner2U, outerTok), {
+            folderId: subRootId,
+            relativePath: 'subdir/case-conflict.txt',
+            expectedSha256: sha,
+            totalSizeBytes: bytes.byteLength,
+            chunkSizeBytes: 4096,
+            chunkCount: 1,
+          })
+        )
+      ).rejects.toMatchObject({ status: 403, code: 'TOKEN_FOLDER_OUT_OF_SCOPE' });
+      expect(movedSubtreeInHook).toBe(true);
+    }
+
+    // L1299 — initSyncUpload fileAccess revoked under READ COMMITTED between targetAccess (L1274) and fileAccess (L1298)
+    {
+      let downgradedBeforeFileAccess = false;
+      const fileTagsQueryIds = new Set<string>();
+      const downgradeBeforeFileAccessPlugin: KyselyPlugin = {
+        transformQuery(args) {
+          if (!downgradedBeforeFileAccess && JSON.stringify(args.node).includes('"file_tags"')) {
+            fileTagsQueryIds.add(args.queryId.queryId);
+          }
+          return args.node;
+        },
+        async transformResult(args) {
+          if (fileTagsQueryIds.delete(args.queryId.queryId) && !downgradedBeforeFileAccess) {
+            downgradedBeforeFileAccess = true;
+            await withTenantTransaction(dbHandle.db, tenantA, (stx) =>
+              stx
+                .updateTable('permissions')
+                .set({ role: 'viewer' })
+                .where('tenant_id', '=', tenantA)
+                .where('target_type', '=', 'folder')
+                .where('target_id', '=', rootFolder.rootId)
+                .where('grantee_id', '=', owner2Id)
+                .execute()
+            );
+          }
+          return args.result;
+        },
+      };
+      try {
+        await expect(
+          withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+            initSyncUpload(tx.withPlugin(downgradeBeforeFileAccessPlugin), owner2U, {
+              folderId: rootFolder.rootId,
+              relativePath: 'existing.txt',
+              expectedFileId: existingFileId,
+              expectedVersion: '1',
+              expectedSha256: sha256Hex(Buffer.from('v2-r2-race', 'utf8')),
+              totalSizeBytes: 10,
+              chunkSizeBytes: 4096,
+              chunkCount: 1,
+            })
+          )
+        ).rejects.toMatchObject({
+          status: 403,
+          code: 'FORBIDDEN',
+          message: expect.stringContaining('item.upload_version capability required on file'),
+        });
+        expect(downgradedBeforeFileAccess).toBe(true);
+      } finally {
+        await withTenantTransaction(dbHandle.db, tenantA, (stx) =>
+          stx
+            .updateTable('permissions')
+            .set({ role: 'editor' })
+            .where('tenant_id', '=', tenantA)
+            .where('target_type', '=', 'folder')
+            .where('target_id', '=', rootFolder.rootId)
+            .where('grantee_id', '=', owner2Id)
+            .execute()
+        );
+      }
+    }
+  });
+
+  it('C-12d double-defense: rejects path-only caller lacking folder.list on sync root in getSyncBootstrap and getSyncDelta', async () => {
+    const suf = crypto.randomUUID().slice(0, 6);
+    const pathUserId = `u-dd-path-${suf}`;
+    const pathUser: OltpAuthUser = {
+      id: pathUserId,
+      tenantId: tenantA,
+      email: `${pathUserId}@sb3.test`,
+      role: 'member',
+      userType: 'member',
+      status: 'active',
+    };
+    const { ddRootId } = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: pathUserId,
+          tenant_id: tenantA,
+          email: pathUser.email,
+          display_name: 'DD PathOnly',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      const root = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: userA,
+        actorEmail: 'sync-a@example.test',
+        parentId: null,
+        name: `DDRoot-${suf}`,
+      });
+      const child = await createFolder(tx, {
+        tenantId: tenantA,
+        actorId: userA,
+        actorEmail: 'sync-a@example.test',
+        parentId: root.folderId,
+        name: `DDChild-${suf}`,
+      });
+      // Grant viewer ONLY on descendant child so caller has accessMode='path' (no folder.list / item.download) on ddRootId
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantA,
+          target_type: 'folder',
+          target_id: child.folderId,
+          grantee_type: 'user',
+          grantee_id: pathUserId,
+          role: 'viewer',
+          granted_by: userA,
+        })
+        .execute();
+      return { ddRootId: root.folderId };
+    });
+
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        getSyncBootstrap(tx, pathUser, { folderId: ddRootId })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        getSyncDelta(tx, pathUser, {
+          folderId: ddRootId,
+          sinceSeq: 0,
+          clientAuthzEpoch: '1:1',
+        })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
   });
 });

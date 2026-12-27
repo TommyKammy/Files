@@ -16,6 +16,12 @@ export interface MutationTarget {
   branchTag?: string;
   description: string;
   snippet: string;
+  fullCondition?: string;
+  statementText?: string;
+  precedingStatementText?: string;
+  followingStatementText?: string;
+  enclosingIfHeader?: string;
+  ancestorPrecedingStatements?: string[];
   edits: MutationEdit[];
   memberIds?: string[];
   requiredKilledBy?: RegExp;
@@ -25,6 +31,7 @@ export interface DoubleDefenseGroup {
   id: string;
   reason: string;
   match: (target: MutationTarget) => boolean;
+  keepIndividual?: (target: MutationTarget) => boolean;
   requiredKilledBy?: RegExp;
 }
 
@@ -33,8 +40,57 @@ export interface SourceFileEntry {
   sourceText: string;
 }
 
+export type AuditedExclusionClassification =
+  | 'duplicate_guard'
+  | 'mathematically_equivalent'
+  | 'unreachable_defense_in_depth';
+
+export type AuditedInvariantScope =
+  | 'ancestor_statement'
+  | 'following_statement'
+  | 'function'
+  | 'file';
+
+export interface AuditedSourceInvariant {
+  scope: AuditedInvariantScope;
+  relPath: string;
+  functionName?: string;
+  snippets: string[];
+}
+
+export interface AuditedMutationExclusion {
+  id: string;
+  category: MutationCategory;
+  relPath: string;
+  enclosingFn: string;
+  fullCondition: string;
+  statementText: string;
+  enclosingIfHeader?: string;
+  precedingStatementText?: string;
+  requiredSourceInvariants?: AuditedSourceInvariant[];
+  classification: AuditedExclusionClassification;
+  reason: string;
+}
+
+export interface ExcludedMutationTarget {
+  exclusionId: string;
+  targetId: string;
+  category: MutationCategory;
+  relPath: string;
+  line: number;
+  enclosingFn: string;
+  description: string;
+  classification: AuditedExclusionClassification;
+  reason: string;
+}
+
 export interface MutationDiagnostic {
-  kind: 'unresolved_audit_call';
+  kind:
+    | 'unresolved_audit_call'
+    | 'malformed_audited_exclusion'
+    | 'stale_audited_exclusion'
+    | 'ambiguous_audited_exclusion'
+    | 'duplicate_audited_exclusion';
   relPath: string;
   line: number;
   callee: string;
@@ -43,11 +99,14 @@ export interface MutationDiagnostic {
 
 export type MutationTargetList = MutationTarget[] & {
   diagnostics?: MutationDiagnostic[];
+  excludedTargets?: ExcludedMutationTarget[];
 };
 
 export const MODULE_LOAD_ERROR_RE: RegExp;
 
 export const DOUBLE_DEFENSE_GROUPS: DoubleDefenseGroup[];
+
+export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS: AuditedMutationExclusion[];
 
 export function inspectSecurityMutationTargetsFromFiles(
   fileEntries: SourceFileEntry[]
@@ -62,9 +121,19 @@ export function groupDoubleDefenseTargets(
   groups?: DoubleDefenseGroup[]
 ): MutationTarget[];
 
+export function applyAuditedEquivalentExclusions(
+  targets: MutationTarget[],
+  fileEntries: SourceFileEntry[],
+  exclusions?: AuditedMutationExclusion[]
+): {
+  targets: MutationTarget[];
+  excludedTargets: ExcludedMutationTarget[];
+  diagnostics: MutationDiagnostic[];
+};
+
 export function discoverSecurityMutationTargets(
   srcRoot: string,
-  options?: { groups?: DoubleDefenseGroup[] }
+  options?: { groups?: DoubleDefenseGroup[]; exclusions?: AuditedMutationExclusion[] }
 ): MutationTargetList;
 
 export function applyEditsToSource(sourceText: string, edits: MutationEdit[]): string;

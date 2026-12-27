@@ -2,9 +2,26 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { sql } from 'kysely';
+import { sql, type KyselyPlugin } from 'kysely';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+let forceFolderAiValidateWriteReject = false;
+vi.mock('@accesskit/protector-json', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/protector-json')>();
+  return {
+    ...actual,
+    validateWrite: (...args: Parameters<typeof actual.validateWrite>) => {
+      if (forceFolderAiValidateWriteReject) {
+        forceFolderAiValidateWriteReject = false;
+        return {
+          status: 'rejected',
+          reasonCode: 'SIMULATED_WRITE_REJECT',
+        } as unknown as ReturnType<typeof actual.validateWrite>;
+      }
+      return actual.validateWrite(...args);
+    },
+  };
+});
 import { createOltpApp } from '../../src/app.js';
 import {
   createOltpDb,
@@ -17,7 +34,13 @@ import {
   type AiModelRoute,
 } from '../../src/domain/ai-egress-guard.js';
 import { createApiToken } from '../../src/repositories/api-token-repository.js';
-import { processAiClassificationJob } from '../../src/repositories/folder-ai-policy-repository.js';
+import {
+  deleteFolderAiPolicy,
+  getFileClassificationStatus,
+  getFolderAiPolicyView,
+  processAiClassificationJob,
+  upsertFolderAiPolicy,
+} from '../../src/repositories/folder-ai-policy-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 
@@ -2434,5 +2457,288 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(syncConflictAudit).toHaveLength(1);
     expect(syncConflictAudit[0]?.status).toBe('blocked');
+  });
+
+  it('Issue #51 Batch B-1: rejects API token management, inactive user, non-admin, validateWrite failure, and stale/out-of-scope status tokens', async () => {
+    const fRes = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA,
+        actorEmail: 'admin@fai.test',
+        parentId: null,
+        name: `FaiB1-${crypto.randomUUID().slice(0, 6)}`,
+      })
+    );
+    const otherF = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA,
+        actorEmail: 'admin@fai.test',
+        parentId: null,
+        name: `FaiB1Other-${crypto.randomUUID().slice(0, 6)}`,
+      })
+    );
+    const fId = crypto.randomUUID();
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('files')
+        .values({
+          id: fId,
+          tenant_id: tenantA,
+          folder_id: fRes.folderId,
+          name: 'fai-b1.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '10',
+          classification: 'internal',
+          upload_state: 'active',
+          version: '1',
+          created_by: adminA,
+          updated_by: adminA,
+        })
+        .execute()
+    );
+    const adminUser = {
+      id: adminA,
+      tenantId: tenantA,
+      email: 'admin@fai.test',
+      role: 'sys_admin' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const memberUser = {
+      id: memberA,
+      tenantId: tenantA,
+      email: 'member@fai.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const tok = await createApiToken(
+      dbHandle.db,
+      adminUser,
+      {
+        name: 'Fai B1 Token',
+        scopes: ['files:metadata:read'],
+        folderIds: [otherF.folderId],
+        includeSubfolders: false,
+        expiresInDays: 7,
+      },
+      {}
+    );
+    const staleTokAdmin = {
+      ...adminUser,
+      apiToken: {
+        id: tok.apiToken.id,
+        tokenPrefix: tok.token.slice(0, 12),
+        scopes: ['files:metadata:read' as const],
+        folderIds: [fRes.folderId],
+        includeSubfolders: false,
+        expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    };
+    const deps = { aiRuntime };
+
+    // folder-ai-policy-repository.ts:162 — API token denied policy management
+    await expect(
+      getFolderAiPolicyView(dbHandle.db, staleTokAdmin, fRes.folderId, deps)
+    ).rejects.toMatchObject({ status: 403, code: 'TOKEN_OPERATION_NOT_ALLOWED' });
+
+    // folder-ai-policy-repository.ts:192 — suspended user denied
+    const suspId = `u-fai-s-${crypto.randomUUID().slice(0, 6)}`;
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('users')
+        .values({
+          id: suspId,
+          tenant_id: tenantA,
+          email: `${suspId}@fai.test`,
+          display_name: 'Susp Fai',
+          role: 'sys_admin',
+          user_type: 'member',
+          status: 'suspended',
+        })
+        .execute()
+    );
+    await expect(
+      getFolderAiPolicyView(
+        dbHandle.db,
+        { id: suspId, tenantId: tenantA, email: `${suspId}@fai.test`, role: 'sys_admin', userType: 'member', status: 'active' },
+        fRes.folderId,
+        deps
+      )
+    ).rejects.toMatchObject({ status: 401, code: 'UNAUTHORIZED' });
+
+    // folder-ai-policy-repository.ts:234 — non-admin denied upsertFolderAiPolicy BEFORE unknown-key 400 validation
+    await expect(
+      upsertFolderAiPolicy(dbHandle.db, memberUser, { folderId: fRes.folderId, rawBody: { bogusKey: 1 } }, deps)
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // folder-ai-policy-repository.ts:1001 — validateWrite reject on upsertFolderAiPolicy
+    forceFolderAiValidateWriteReject = true;
+    try {
+      await expect(
+        upsertFolderAiPolicy(dbHandle.db, adminUser, { folderId: fRes.folderId, rawBody: { aiMode: 'disabled' } }, deps)
+      ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+      expect(forceFolderAiValidateWriteReject).toBe(false);
+    } finally {
+      forceFolderAiValidateWriteReject = false;
+    }
+
+    // Seed a real policy so delete reaches validateWrite
+    await upsertFolderAiPolicy(dbHandle.db, adminUser, { folderId: fRes.folderId, rawBody: { aiMode: 'disabled' } }, deps);
+
+    // folder-ai-policy-repository.ts:1152 — validateWrite reject on deleteFolderAiPolicy
+    forceFolderAiValidateWriteReject = true;
+    try {
+      await expect(
+        deleteFolderAiPolicy(dbHandle.db, adminUser, { folderId: fRes.folderId }, deps)
+      ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+      expect(forceFolderAiValidateWriteReject).toBe(false);
+    } finally {
+      forceFolderAiValidateWriteReject = false;
+    }
+
+    // folder-ai-policy-repository.ts:2390 — nonexistent fileId with token caller -> 404 NOT_FOUND
+    // (if L2390 is bypassed, dereferencing fileRow.folder_id fails instead of throwing NOT_FOUND)
+    await expect(
+      getFileClassificationStatus(dbHandle.db, staleTokAdmin, crypto.randomUUID())
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+
+    // folder-ai-policy-repository.ts:2403,2404 — out-of-scope token masked as 404 NOT_FOUND
+    await expect(
+      getFileClassificationStatus(dbHandle.db, staleTokAdmin, fId)
+    ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+
+    // folder-ai-policy-repository.ts:2394,2403,2404 — revoked token rejected 401 TOKEN_EXPIRED_OR_REVOKED
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .updateTable('api_tokens')
+        .set({ revoked_at: new Date() })
+        .where('tenant_id', '=', tenantA)
+        .where('id', '=', tok.apiToken.id)
+        .execute()
+    );
+    await expect(
+      getFileClassificationStatus(dbHandle.db, staleTokAdmin, fId)
+    ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // folder-ai-policy-repository.ts:2421 — uploader inherits accessMode 'full' on file without item.preview
+    const uploaderId = `u-fai-upl-${crypto.randomUUID().slice(0, 6)}`;
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: uploaderId,
+          tenant_id: tenantA,
+          email: `${uploaderId}@fai.test`,
+          display_name: 'Uploader Fai',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantA,
+          target_type: 'folder',
+          target_id: fRes.folderId,
+          grantee_type: 'user',
+          grantee_id: uploaderId,
+          role: 'uploader',
+          granted_by: adminUser.id,
+        })
+        .execute();
+    });
+    const uploaderUser = {
+      id: uploaderId,
+      tenantId: tenantA,
+      email: `${uploaderId}@fai.test`,
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    await expect(
+      getFileClassificationStatus(dbHandle.db, uploaderUser, fId)
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // folder-ai-policy-repository.ts:2455 — folder soft-deleted concurrently under READ COMMITTED between resolveTargetAccess and resolveEffectiveFolderAiPolicyInTx
+    const viewerFaiId = `u-fai-vw-${crypto.randomUUID().slice(0, 6)}`;
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values({
+          id: viewerFaiId,
+          tenant_id: tenantA,
+          email: `${viewerFaiId}@fai.test`,
+          display_name: 'Viewer Fai',
+          role: 'member',
+          user_type: 'member',
+          status: 'active',
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantA,
+          target_type: 'folder',
+          target_id: fRes.folderId,
+          grantee_type: 'user',
+          grantee_id: viewerFaiId,
+          role: 'viewer',
+          granted_by: adminUser.id,
+        })
+        .execute();
+    });
+    const viewerFaiUser = {
+      id: viewerFaiId,
+      tenantId: tenantA,
+      email: `${viewerFaiId}@fai.test`,
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    let softDeletedFolderInHook = false;
+    const permQueryIds = new Set<string>();
+    const softDeleteBeforePolicyPlugin: KyselyPlugin = {
+      transformQuery(args) {
+        if (!softDeletedFolderInHook && JSON.stringify(args.node).includes('permissions')) {
+          permQueryIds.add(args.queryId.queryId);
+        }
+        return args.node;
+      },
+      async transformResult(args) {
+        if (permQueryIds.delete(args.queryId.queryId) && !softDeletedFolderInHook) {
+          softDeletedFolderInHook = true;
+          await withTenantTransaction(dbHandle.db, tenantA, (stx) =>
+            stx
+              .updateTable('folders')
+              .set({ deleted_at: new Date() })
+              .where('tenant_id', '=', tenantA)
+              .where('id', '=', fRes.folderId)
+              .execute()
+          );
+        }
+        return args.result;
+      },
+    };
+    try {
+      await expect(
+        getFileClassificationStatus(dbHandle.db.withPlugin(softDeleteBeforePolicyPlugin), viewerFaiUser, fId)
+      ).rejects.toMatchObject({ status: 404, code: 'NOT_FOUND' });
+      expect(softDeletedFolderInHook).toBe(true);
+    } finally {
+      await withTenantTransaction(dbHandle.db, tenantA, (stx) =>
+        stx
+          .updateTable('folders')
+          .set({ deleted_at: null })
+          .where('tenant_id', '=', tenantA)
+          .where('id', '=', fRes.folderId)
+          .execute()
+      );
+    }
   });
 });

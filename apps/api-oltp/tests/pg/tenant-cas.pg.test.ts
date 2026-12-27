@@ -20,6 +20,7 @@ import { buildRetracedEventPayload } from '../../src/observability/retraced-publ
 import {
   drainStorageBlobDeletions,
   isCasBlobCommittedInDb,
+  purgeTrashedFileInTx,
   reclaimEligibleCasBlobsInTx,
   registerOrReuseCasBlobInTx,
   runTenantCasGcCycle,
@@ -2143,5 +2144,43 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
         body: JSON.stringify({ enabled: false }),
       });
     }
+  });
+
+  it('Issue #51 Batch A: rejects purgeTrashedFileInTx for inactive user and missing file', async () => {
+    const inactiveUser: OltpAuthUser = {
+      id: `inactive-${crypto.randomUUID().slice(0, 8)}`,
+      tenantId: tenantA,
+      email: 'inactive@cas.test',
+      role: 'member',
+      userType: 'member',
+      status: 'active',
+    };
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('users')
+        .values({
+          id: inactiveUser.id,
+          tenant_id: tenantA,
+          email: inactiveUser.email,
+          display_name: 'Inactive User',
+          role: 'member',
+          user_type: 'member',
+          status: 'suspended',
+        })
+        .execute()
+    );
+    // cas-repository.ts:274 — suspended user rejected with USER_INACTIVE
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        purgeTrashedFileInTx(tx, inactiveUser, { fileId: crypto.randomUUID() })
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'USER_INACTIVE' });
+
+    // cas-repository.ts:296 — nonexistent file rejected with FILE_NOT_FOUND
+    await expect(
+      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        purgeTrashedFileInTx(tx, adminA, { fileId: crypto.randomUUID() })
+      )
+    ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
   });
 });

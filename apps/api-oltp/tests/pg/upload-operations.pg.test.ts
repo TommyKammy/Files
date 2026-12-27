@@ -18,7 +18,10 @@ import {
   createFsSyncObjectStore,
   type SyncObjectStore,
 } from '../../src/repositories/sync-object-store.js';
-import { cleanupExpiredUploadOperations } from '../../src/repositories/upload-operation-repository.js';
+import {
+  cleanupExpiredUploadOperations,
+  getUploadOperation,
+} from '../../src/repositories/upload-operation-repository.js';
 
 function sha256Hex(data: Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -1719,6 +1722,96 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(insRes.status).toBe(200);
       expect(seenMimeTypes).toEqual(['application/pdf']);
+    });
+
+    it('Issue #51 Batch B-1: rejects inactive user and stale/out-of-scope/revoked API tokens in getUploadOperation', async () => {
+      const otherFolder = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        createFolder(tx, {
+          tenantId: tenantA,
+          actorId: userEditorA.id,
+          actorEmail: userEditorA.email,
+          parentId: null,
+          name: `OtherOp-${crypto.randomUUID().slice(0, 6)}`,
+        })
+      );
+      const opId = crypto.randomUUID();
+      const bodyBytes = Buffer.from('op-guard-bytes');
+      const initRes = await app.request('/api/files/upload-init', {
+        method: 'POST',
+        headers: sessionHeaders(userEditorA),
+        body: JSON.stringify({
+          folderId,
+          fileName: 'op-guard.txt',
+          mimeType: 'text/plain',
+          sizeBytes: bodyBytes.byteLength,
+          expectedSha256: sha256Hex(bodyBytes),
+          operationId: opId,
+        }),
+      });
+      expect(initRes.status).toBe(200);
+
+      // upload-operation-repository.ts:121 — suspended user rejected with 401 UNAUTHORIZED
+      const suspId = `u-susp-op-${crypto.randomUUID().slice(0, 6)}`;
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .insertInto('users')
+          .values({
+            id: suspId,
+            tenant_id: tenantA,
+            email: `${suspId}@example.test`,
+            display_name: 'Susp Op',
+            role: 'member',
+            user_type: 'member',
+            status: 'suspended',
+          })
+          .execute()
+      );
+      await expect(
+        getUploadOperation(
+          dbHandle.db,
+          {
+            id: suspId,
+            tenantId: tenantA,
+            email: `${suspId}@example.test`,
+            role: 'member',
+            userType: 'member',
+            status: 'active',
+          },
+          opId
+        )
+      ).rejects.toMatchObject({ status: 401, code: 'UNAUTHORIZED' });
+
+      // Mint a files:create token scoped ONLY to otherFolder.folderId
+      const otherTok = await mintToken(userEditorA, ['files:create'], [otherFolder.folderId]);
+      const staleInMemTokenUser: OltpAuthUser = {
+        ...userEditorA,
+        apiToken: {
+          id: otherTok.id,
+          tokenPrefix: otherTok.token.slice(0, 12),
+          scopes: ['files:create'],
+          folderIds: [folderId],
+          includeSubfolders: false,
+          expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        },
+      };
+
+      // upload-operation-repository.ts:451,452 — out-of-scope token masked as 404 UPLOAD_OPERATION_NOT_FOUND
+      await expect(
+        getUploadOperation(dbHandle.db, staleInMemTokenUser, opId)
+      ).rejects.toMatchObject({ status: 404, code: 'UPLOAD_OPERATION_NOT_FOUND' });
+
+      // upload-operation-repository.ts:442,451,452 — revoked DB token with stale in-memory token rejected 401
+      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+        tx
+          .updateTable('api_tokens')
+          .set({ revoked_at: new Date() })
+          .where('tenant_id', '=', tenantA)
+          .where('id', '=', otherTok.id)
+          .execute()
+      );
+      await expect(
+        getUploadOperation(dbHandle.db, staleInMemTokenUser, opId)
+      ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
     });
   }
 );

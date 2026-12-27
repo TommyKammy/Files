@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
+  AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS,
+  applyAuditedEquivalentExclusions,
   applyEditsToSource,
   classifyMutationFailure,
   discoverSecurityMutationTargets,
@@ -14,7 +16,10 @@ import {
   transpileTsToJs,
   transpileValidCheck,
 } from '../../scripts/lib/security-mutation-targets.mjs';
-import { createProcessManager } from '../../scripts/verify-security-mutations.mjs';
+import {
+  buildDiscoveryDiagnosticPayload,
+  createProcessManager,
+} from '../../scripts/verify-security-mutations.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_ROOT = path.resolve(__dirname, '../../src');
@@ -132,7 +137,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
   });
 
   it('discovers upload commit, share grant/update/revoke, authz gates, and worker/CLI guards in live api-oltp src and produces syntactically valid mutated TS', () => {
-    const targets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const targets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(targets.some((t) => t.category === 'audit' && t.description.includes('sync.upload.committed'))).toBe(true);
     expect(targets.some((t) => t.category === 'audit' && t.relPath === 'web-bff-routes.ts' && t.description.includes('permission.updated'))).toBe(true);
     expect(targets.some((t) => t.category === 'audit' && t.relPath === 'web-bff-routes.ts' && t.description.includes('permission.revoked'))).toBe(true);
@@ -270,7 +275,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(workerGuards.some((t) => t.relPath === 'outbox/batch-worker.ts' && t.snippet.includes('badSnapshot'))).toBe(true);
     expect(workerGuards.some((t) => t.relPath === 'repositories/worker-only-repo.ts' && t.enclosingFn === 'runWorkerOnlyHelper')).toBe(true);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(
       liveTargets.some(
         (t) => t.category === 'worker_cli_guard' && t.relPath === 'outbox/outbox-worker.ts' && t.line >= 348 && t.line <= 362
@@ -305,7 +310,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const authz = discoverSecurityMutationTargetsFromFiles(syntheticFiles).filter((t) => t.category === 'authz');
     expect(authz.length).toBeGreaterThanOrEqual(4);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 520 && t.line <= 532)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 424 && t.line <= 436)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 435)).toBe(true);
@@ -313,7 +318,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
   });
 
   it('P2-01: produces audit-only mutations for multi-effect audit+outbox helpers without removing Outbox writes', () => {
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const webBffSrc = fs.readFileSync(path.join(SRC_ROOT, 'web-bff-routes.ts'), 'utf8');
     const shareTargets = liveTargets.filter(
       (t) =>
@@ -518,7 +523,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       'repositories/helper.ts',
     ]);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const scimAudits = liveTargets.filter(
       (t) =>
         t.category === 'audit' &&
@@ -566,7 +571,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     );
     expect(synGuards.some((t) => t.relPath === 'repositories/step-b.ts' && t.enclosingFn === 'stepB')).toBe(true);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasGuard = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some(
         (t) => t.category === 'worker_cli_guard' && t.relPath === rel && t.line >= minLine && t.line <= maxLine
@@ -613,7 +618,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(synAuthz.some((t) => t.enclosingFn === 'fnA')).toBe(true);
     expect(synAuthz.some((t) => t.enclosingFn === 'fnB')).toBe(false);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
     expect(hasAuthz('app.ts', 3019, 3025)).toBe(true);
@@ -728,7 +733,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
   });
 
   it('R3-P1-02..05: discovers missed worker stops, MCP requiredKilledBy groups, governance authz/shadowing, and aliased/namespace/multi-audit helpers', () => {
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasCatLine = (cat: string, rel: string, minLine: number, maxLine: number) =>
       liveTargets.some(
         (t) => t.category === cat && t.relPath === rel && t.line >= minLine && t.line <= maxLine
@@ -950,7 +955,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(synTargets.some((t) => t.relPath === 'repositories/runner.ts' && t.enclosingFn === 'execute')).toBe(true);
     expect(synTargets.some((t) => t.relPath === 'repositories/checks.ts' && t.enclosingFn === 'validate')).toBe(true);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(
       liveTargets.some(
         (t) =>
@@ -1004,7 +1009,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(synAuthz).toHaveLength(1);
     expect(synAuthz[0]!.line).toBe(9);
 
-    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
+    const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(
       liveTargets.some(
         (t) => t.category === 'authz' && t.relPath === 'repositories/api-token-repository.ts' && t.line === 976
@@ -1503,5 +1508,792 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     } finally {
       fs.rmSync(tmpAlsDir, { recursive: true, force: true });
     }
+  });
+
+  it('Issue #51 PR 3/3: applyAuditedEquivalentExclusions pins exact normalized AST statements (no truncation, no nested/else-if/preceding drift) and fails closed on stale, ambiguous, duplicate, and malformed entries', () => {
+    // Deliberately adjacent guards with ZERO padding between them (tests overlapping-window defense)
+    const adjacentFiles = [
+      {
+        relPath: 'repositories/sample.ts',
+        sourceText: `
+          export async function checkTwice(user: any) {
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_ALPHA');
+            }
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_BETA');
+            }
+          }
+        `,
+      },
+    ];
+    const discovered = discoverSecurityMutationTargetsFromFiles(adjacentFiles);
+    const authzDiscovered = discovered.filter((t) => t.category === 'authz');
+    expect(authzDiscovered).toHaveLength(2);
+    const alphaTarget = authzDiscovered[0]!;
+    const betaTarget = authzDiscovered[1]!;
+
+    const betaExactStmt = "if (user.apiToken) { throw new Error('FORBIDDEN_BETA'); }";
+
+    // 1. Stale exclusion (0 matches) -> fail-closed diagnostic
+    const stale = applyAuditedEquivalentExclusions(discovered, adjacentFiles, [
+      {
+        id: 'stale-entry',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: "if (user.apiToken) { throw new Error('FORBIDDEN_NONEXISTENT'); }",
+        classification: 'unreachable_defense_in_depth',
+        reason: 'stale test',
+      },
+    ]);
+    expect(stale.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(stale.targets.map((t) => t.id)).toEqual([alphaTarget.id, betaTarget.id]);
+
+    // 2. Ambiguous exclusion (>=2 identical statements) -> fail-closed diagnostic
+    const identicalFiles = [
+      {
+        relPath: 'repositories/dup-stmt.ts',
+        sourceText: `
+          export async function checkIdentical(user: any) {
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_SAME');
+            }
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_SAME');
+            }
+          }
+        `,
+      },
+    ];
+    const identicalDiscovered = discoverSecurityMutationTargetsFromFiles(identicalFiles);
+    const ambiguous = applyAuditedEquivalentExclusions(identicalDiscovered, identicalFiles, [
+      {
+        id: 'ambig-entry',
+        category: 'authz',
+        relPath: 'repositories/dup-stmt.ts',
+        enclosingFn: 'checkIdentical',
+        fullCondition: 'user.apiToken',
+        statementText: "if (user.apiToken) { throw new Error('FORBIDDEN_SAME'); }",
+        classification: 'unreachable_defense_in_depth',
+        reason: 'ambiguous without enclosing/preceding pin',
+      },
+    ]);
+    expect(ambiguous.diagnostics.map((d) => d.kind)).toEqual(['ambiguous_audited_exclusion']);
+    expect(ambiguous.targets).toHaveLength(2);
+
+    // 3. Duplicate exclusion targeting same site -> fail-closed diagnostic
+    const dup = applyAuditedEquivalentExclusions(discovered, adjacentFiles, [
+      {
+        id: 'dup-1',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: betaExactStmt,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'beta only',
+      },
+      {
+        id: 'dup-2',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: betaExactStmt,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'duplicate target',
+      },
+    ]);
+    expect(dup.diagnostics.map((d) => d.kind)).toEqual(['duplicate_audited_exclusion']);
+
+    // 4. Malformed exclusion -> fail-closed diagnostic
+    const malformed = applyAuditedEquivalentExclusions(discovered, adjacentFiles, [
+      {
+        id: 'bad-entry',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: '',
+        classification: 'unreachable_defense_in_depth',
+        reason: '',
+      },
+    ]);
+    expect(malformed.diagnostics.map((d) => d.kind)).toEqual(['malformed_audited_exclusion']);
+
+    // 5. Uniquely pinned adjacent guard removes ONLY betaTarget and retains alphaTarget (exact IDs)
+    const unique = applyAuditedEquivalentExclusions(discovered, adjacentFiles, [
+      {
+        id: 'beta-only',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: betaExactStmt,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'beta is defense-in-depth',
+      },
+    ]);
+    expect(unique.diagnostics).toEqual([]);
+    expect(unique.excludedTargets.map((e) => e.targetId)).toEqual([betaTarget.id]);
+    expect(unique.targets.map((t) => t.id)).toEqual([alphaTarget.id]);
+
+    // 6. Adjacent-sibling drift: if beta's condition drifts while alpha keeps `user.apiToken` right above it,
+    //    beta's exclusion MUST fail closed as stale and NEVER swallow alpha.
+    const driftedAdjacent = [
+      {
+        relPath: 'repositories/sample.ts',
+        sourceText: `
+          export async function checkTwice(user: any) {
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_ALPHA');
+            }
+            if (user.apiToken && user.extraCheck) {
+              throw new Error('FORBIDDEN_BETA');
+            }
+          }
+        `,
+      },
+    ];
+    const driftedDiscovered = discoverSecurityMutationTargetsFromFiles(driftedAdjacent);
+    const driftedRes = applyAuditedEquivalentExclusions(driftedDiscovered, driftedAdjacent, [
+      {
+        id: 'beta-only',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: betaExactStmt,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'beta is defense-in-depth',
+      },
+    ]);
+    expect(driftedRes.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(driftedRes.excludedTargets).toEqual([]);
+    expect(driftedRes.targets).toHaveLength(2);
+
+    // 6b. R2 P2-01 regression: nested `if` inside alpha's statement MUST NOT let beta's exclusion swallow alpha.
+    const nestedDrift = [
+      {
+        relPath: 'repositories/sample.ts',
+        sourceText: `
+          export async function checkTwice(user: any) {
+            if (user.apiToken) {
+              if (user.apiToken && user.extraCheck) {
+                throw new Error('FORBIDDEN_BETA');
+              }
+              throw new Error('FORBIDDEN_ALPHA');
+            }
+          }
+        `,
+      },
+    ];
+    const nestedDiscovered = discoverSecurityMutationTargetsFromFiles(nestedDrift);
+    const nestedRes = applyAuditedEquivalentExclusions(nestedDiscovered, nestedDrift, [
+      {
+        id: 'beta-only',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: betaExactStmt,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'beta is defense-in-depth',
+      },
+    ]);
+    expect(nestedRes.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(nestedRes.excludedTargets).toEqual([]);
+    expect(nestedRes.targets).toHaveLength(2);
+
+    // 6c. R2 P2-01 regression: `else if` branch MUST NOT let beta's exclusion swallow alpha.
+    const elseIfDrift = [
+      {
+        relPath: 'repositories/sample.ts',
+        sourceText: `
+          export async function checkTwice(user: any) {
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_ALPHA');
+            } else if (user.apiToken && user.extraCheck) {
+              throw new Error('FORBIDDEN_BETA');
+            }
+          }
+        `,
+      },
+    ];
+    const elseIfDiscovered = discoverSecurityMutationTargetsFromFiles(elseIfDrift);
+    const elseIfRes = applyAuditedEquivalentExclusions(elseIfDiscovered, elseIfDrift, [
+      {
+        id: 'beta-only',
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        enclosingFn: 'checkTwice',
+        fullCondition: 'user.apiToken',
+        statementText: betaExactStmt,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'beta is defense-in-depth',
+      },
+    ]);
+    expect(elseIfRes.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(elseIfRes.excludedTargets).toEqual([]);
+    expect(elseIfRes.targets).toHaveLength(2);
+
+    // 7. P1-01 regression: changing ONLY the tail beyond 110 chars of a long condition MUST fail closed as stale.
+    const longCondBase =
+      "!fileAccess || !fileAccess.exists || fileAccess.deletedAt !== null || fileAccess.accessMode !== 'full' || !can(fileAccess.capabilities, 'item.upload_version')";
+    const longFilesOriginal = [
+      {
+        relPath: 'repositories/long-cond.ts',
+        sourceText: `
+          export function checkLong(fileAccess: any, can: any, reviewFixtureFlag: boolean) {
+            if (${longCondBase}) {
+              throw new Error('FORBIDDEN');
+            }
+          }
+        `,
+      },
+    ];
+    const longFilesMutatedTail = [
+      {
+        relPath: 'repositories/long-cond.ts',
+        sourceText: `
+          export function checkLong(fileAccess: any, can: any, reviewFixtureFlag: boolean) {
+            if (${longCondBase} || reviewFixtureFlag) {
+              throw new Error('FORBIDDEN');
+            }
+          }
+        `,
+      },
+    ];
+    const longEx = [
+      {
+        id: 'long-cond-entry',
+        category: 'authz' as const,
+        relPath: 'repositories/long-cond.ts',
+        enclosingFn: 'checkLong',
+        fullCondition: longCondBase,
+        statementText: `if (${longCondBase}) { throw new Error('FORBIDDEN'); }`,
+        classification: 'unreachable_defense_in_depth' as const,
+        reason: 'long condition test',
+      },
+    ];
+    const longOk = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(longFilesOriginal),
+      longFilesOriginal,
+      longEx
+    );
+    expect(longOk.diagnostics).toEqual([]);
+    expect(longOk.excludedTargets).toHaveLength(1);
+    const longDrift = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(longFilesMutatedTail),
+      longFilesMutatedTail,
+      longEx
+    );
+    expect(longDrift.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(longDrift.excludedTargets).toEqual([]);
+
+    // 8. R3 P2-01 regression: changing a non-adjacent prerequisite lock contract (`lockUser: true` -> `lockUser: false`)
+    //    in version-retention-repository.ts MUST invalidate `liveTokenRow_user_status` with a blocking stale diagnostic.
+    const vrSource = fs.readFileSync(
+      path.join(SRC_ROOT, 'repositories/version-retention-repository.ts'),
+      'utf8'
+    );
+    const unlockedVrSource = vrSource.replace(
+      '{ lockUser: true, lockTenant: true }',
+      '{ lockUser: false, lockTenant: true }'
+    );
+    expect(unlockedVrSource).not.toBe(vrSource);
+    const vrEntries = [
+      { relPath: 'repositories/version-retention-repository.ts', sourceText: unlockedVrSource },
+    ];
+    const vrExclusions = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) => e.id === 'version-retention:verifyAndAuditMcpDelivery:liveTokenRow_user_status'
+    );
+    expect(vrExclusions).toHaveLength(1);
+    const vrDrift = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(vrEntries),
+      vrEntries,
+      vrExclusions
+    );
+    expect(vrDrift.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(vrDrift.excludedTargets).toEqual([]);
+
+    // 8b. R3 P2-01 regression: changing cross-file capability definitions in domain/capabilities.ts
+    //     MUST invalidate capability-dependent web-bff exclusions with blocking stale diagnostics.
+    const capSource = fs.readFileSync(path.join(SRC_ROOT, 'domain/capabilities.ts'), 'utf8');
+    const webBffSource = fs.readFileSync(path.join(SRC_ROOT, 'web-bff-routes.ts'), 'utf8');
+    const mutatedCapSource = capSource.replace(
+      "  'item.upload_new',\n  'item.upload_version',",
+      "  'item.upload_version',"
+    );
+    expect(mutatedCapSource).not.toBe(capSource);
+    const capEntries = [
+      { relPath: 'domain/capabilities.ts', sourceText: mutatedCapSource },
+      { relPath: 'web-bff-routes.ts', sourceText: webBffSource },
+    ];
+    const capExclusions = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) =>
+        e.id === 'web-bff:uploadInit:newFileBranch_itemUploadNew' ||
+        e.id === 'web-bff:computeGrantableRolesForCaller:owner_role_guard'
+    );
+    expect(capExclusions).toHaveLength(2);
+    const capDrift = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(capEntries),
+      capEntries,
+      capExclusions
+    );
+    expect(capDrift.diagnostics.map((d) => d.kind)).toEqual([
+      'stale_audited_exclusion',
+      'stale_audited_exclusion',
+    ]);
+    expect(capDrift.excludedTargets).toEqual([]);
+
+    // 8c. R3 P3-02 regression: token-aware normalization preserves whitespace INSIDE string literals.
+    const literalSpaceDrifted = [
+      {
+        relPath: 'repositories/sample.ts',
+        sourceText: `
+          export async function checkTwice(user: any) {
+            if (user.apiToken) {
+              throw new Error('FORBIDDEN_BETA  extra');
+            }
+          }
+        `,
+      },
+    ];
+    const literalSpaceRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(literalSpaceDrifted),
+      literalSpaceDrifted,
+      [
+        {
+          id: 'literal-space-check',
+          category: 'authz',
+          relPath: 'repositories/sample.ts',
+          enclosingFn: 'checkTwice',
+          fullCondition: 'user.apiToken',
+          statementText: "if (user.apiToken) { throw new Error('FORBIDDEN_BETA extra'); }",
+          classification: 'unreachable_defense_in_depth',
+          reason: 'string literal whitespace must not collapse',
+        },
+      ]
+    );
+    expect(literalSpaceRes.diagnostics.map((d) => d.kind)).toEqual(['stale_audited_exclusion']);
+    expect(literalSpaceRes.excludedTargets).toEqual([]);
+
+    // 8d. R4 P2-01 regression: omitting EITHER upload-init hierarchy lock (L3027 replay OR L3288 fresh)
+    //     individually MUST emit stale_audited_exclusion for that specific exclusion even while the other
+    //     two lockTenantFolderHierarchy occurrences in web-bff-routes.ts remain intact.
+    const lockLine = 'await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);';
+    const firstLockIdx = webBffSource.indexOf(lockLine);
+    const secondLockIdx = webBffSource.indexOf(lockLine, firstLockIdx + lockLine.length);
+    const thirdLockIdx = webBffSource.indexOf(lockLine, secondLockIdx + lockLine.length);
+    expect(firstLockIdx).toBeGreaterThan(0);
+    expect(secondLockIdx).toBeGreaterThan(firstLockIdx);
+    expect(thirdLockIdx).toBeGreaterThan(secondLockIdx);
+
+    const replayLockEx = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) => e.id === 'web-bff:uploadInitReplay:replayPolicyRes_ok'
+    );
+    const freshLockEx = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) => e.id === 'web-bff:uploadInit:folderPolicyRes_ok'
+    );
+    const bothLockEx = [...replayLockEx, ...freshLockEx];
+
+    const omitReplayLockSrc =
+      webBffSource.slice(0, firstLockIdx) + webBffSource.slice(firstLockIdx + lockLine.length);
+    const omitReplayEntries = [{ relPath: 'web-bff-routes.ts', sourceText: omitReplayLockSrc }];
+    const omitReplayRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(omitReplayEntries),
+      omitReplayEntries,
+      bothLockEx
+    );
+    expect(omitReplayRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInitReplay:replayPolicyRes_ok' },
+    ]);
+    expect(omitReplayRes.excludedTargets.map((e) => e.exclusionId)).toEqual([
+      'web-bff:uploadInit:folderPolicyRes_ok',
+    ]);
+
+    const omitFreshLockSrc =
+      webBffSource.slice(0, secondLockIdx) + webBffSource.slice(secondLockIdx + lockLine.length);
+    const omitFreshEntries = [{ relPath: 'web-bff-routes.ts', sourceText: omitFreshLockSrc }];
+    const omitFreshRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(omitFreshEntries),
+      omitFreshEntries,
+      bothLockEx
+    );
+    expect(omitFreshRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:folderPolicyRes_ok' },
+    ]);
+    expect(omitFreshRes.excludedTargets.map((e) => e.exclusionId)).toEqual([
+      'web-bff:uploadInitReplay:replayPolicyRes_ok',
+    ]);
+
+    // 8e. R5 P2-01 counterexample 1: weakening ONLY the `else` branch L3371 capability check to `folder.list`
+    //     while leaving the sibling `else if` L3358 `item.upload_version` check intact MUST fail closed.
+    const uploadVerLine = "if (!can(folderAccess.capabilities, 'item.upload_version')) {";
+    const firstUploadVerIdx = webBffSource.indexOf(uploadVerLine);
+    const secondUploadVerIdx = webBffSource.indexOf(
+      uploadVerLine,
+      firstUploadVerIdx + uploadVerLine.length
+    );
+    expect(firstUploadVerIdx).toBeGreaterThan(0);
+    expect(secondUploadVerIdx).toBeGreaterThan(firstUploadVerIdx);
+    const weakenedElseBranchSrc =
+      webBffSource.slice(0, secondUploadVerIdx) +
+      "if (!can(folderAccess.capabilities, 'folder.list')) {" +
+      webBffSource.slice(secondUploadVerIdx + uploadVerLine.length);
+    const weakenedElseEntries = [
+      { relPath: 'domain/capabilities.ts', sourceText: capSource },
+      { relPath: 'web-bff-routes.ts', sourceText: weakenedElseBranchSrc },
+    ];
+    const newFileCapEx = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) => e.id === 'web-bff:uploadInit:newFileBranch_itemUploadNew'
+    );
+    const weakenedElseRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(weakenedElseEntries),
+      weakenedElseEntries,
+      newFileCapEx
+    );
+    expect(weakenedElseRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:newFileBranch_itemUploadNew' },
+    ]);
+    expect(weakenedElseRes.excludedTargets).toEqual([]);
+
+    // 8f. R5 P2-01 counterexample 2: narrowing L3291 `if (effectiveUser.apiToken)` to `conflictPolicy === 'new_version'`
+    //     while keeping inner initialScope/verifyApiTokenLiveInTx snippets intact MUST invalidate BOTH scope exclusions.
+    const liveTokGuardAnchor =
+      "if (effectiveUser.apiToken) {\n          const initialScope =";
+    expect(webBffSource.includes(liveTokGuardAnchor)).toBe(true);
+    const narrowedTokGuardSrc = webBffSource.replace(
+      liveTokGuardAnchor,
+      "if (effectiveUser.apiToken && conflictPolicy === 'new_version') {\n          const initialScope ="
+    );
+    const narrowedTokEntries = [{ relPath: 'web-bff-routes.ts', sourceText: narrowedTokGuardSrc }];
+    const scopeExclusions = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) =>
+        e.id === 'web-bff:uploadInit:failRename_filesCreateScope' ||
+        e.id === 'web-bff:uploadInit:targetFile_filesVersionCreateScope'
+    );
+    const narrowedTokRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(narrowedTokEntries),
+      narrowedTokEntries,
+      scopeExclusions
+    );
+    expect(narrowedTokRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:failRename_filesCreateScope' },
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:targetFile_filesVersionCreateScope' },
+    ]);
+    expect(narrowedTokRes.excludedTargets).toEqual([]);
+
+    // 8g. R6 P2-01 regression: removing EITHER outer upload-init conflictPolicy validation
+    //     (L2937 targetFileId OR L2943 expectedBaseVersionId) MUST invalidate failRename_filesCreateScope.
+    const failRenameEx = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) => e.id === 'web-bff:uploadInit:failRename_filesCreateScope'
+    );
+    const l2937Block = `    if (targetFileId && conflictPolicy !== 'new_version') {
+      return c.json(
+        { error: 'targetFileId is only allowed when conflictPolicy is new_version', code: 'INVALID_REQUEST' },
+        400
+      );
+    }`;
+    const l2943Block = `    if (expectedBaseVersionId !== null && conflictPolicy !== 'new_version') {
+      return c.json(
+        { error: 'expectedBaseVersionId is only allowed when conflictPolicy is new_version', code: 'INVALID_REQUEST' },
+        400
+      );
+    }`;
+    expect(webBffSource.includes(l2937Block)).toBe(true);
+    expect(webBffSource.includes(l2943Block)).toBe(true);
+    for (const block of [l2937Block, l2943Block]) {
+      const strippedSrc = webBffSource.replace(block, '');
+      const strippedEntries = [{ relPath: 'web-bff-routes.ts', sourceText: strippedSrc }];
+      const strippedRes = applyAuditedEquivalentExclusions(
+        discoverSecurityMutationTargetsFromFiles(strippedEntries),
+        strippedEntries,
+        failRenameEx
+      );
+      expect(strippedRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+        { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:failRename_filesCreateScope' },
+      ]);
+      expect(strippedRes.excludedTargets).toEqual([]);
+    }
+
+    // 8h. R7 P2-01 regression: weakening targetFileId non-empty normalization (`> 0` -> `>= 0`)
+    //     MUST invalidate failRename_filesCreateScope (otherwise '' bypasses L2937 truthiness check).
+    const targetFileIdNormLine =
+      "typeof body?.targetFileId === 'string' && body.targetFileId.trim().length > 0";
+    expect(webBffSource.includes(targetFileIdNormLine)).toBe(true);
+    const weakenedNormSrc = webBffSource.replace(
+      targetFileIdNormLine,
+      "typeof body?.targetFileId === 'string' && body.targetFileId.trim().length >= 0"
+    );
+    const weakenedNormEntries = [{ relPath: 'web-bff-routes.ts', sourceText: weakenedNormSrc }];
+    const weakenedNormRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(weakenedNormEntries),
+      weakenedNormEntries,
+      failRenameEx
+    );
+    expect(weakenedNormRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:failRename_filesCreateScope' },
+    ]);
+    expect(weakenedNormRes.excludedTargets).toEqual([]);
+
+    // 8i. R7/R8 P3-01 regression: inline withTenantTransaction traversal MUST NOT cross an intervening concise arrow function.
+    const conciseArrowFiles = [
+      {
+        relPath: 'repositories/concise-arrow.ts',
+        sourceText: `
+          export function registerConcise(app: any, db: any, withTenantTransaction: any, user: any) {
+            const outerPrecondition = true;
+            app.post('/x', () =>
+              withTenantTransaction(db, 't', async (tx: any) => {
+                if (user.apiToken) {
+                  throw new Error('FORBIDDEN');
+                }
+              })
+            );
+          }
+        `,
+      },
+    ];
+    const conciseDiscovered = discoverSecurityMutationTargetsFromFiles(conciseArrowFiles);
+    expect(conciseDiscovered.filter((t) => t.category === 'authz')).toHaveLength(1);
+    const conciseExclusion = [
+      {
+        id: 'concise-boundary',
+        category: 'authz' as const,
+        relPath: 'repositories/concise-arrow.ts',
+        enclosingFn: 'registerConcise',
+        fullCondition: 'user.apiToken',
+        statementText: "if (user.apiToken) { throw new Error('FORBIDDEN'); }",
+        requiredSourceInvariants: [
+          {
+            scope: 'ancestor_statement' as const,
+            relPath: 'repositories/concise-arrow.ts',
+            snippets: ['const outerPrecondition = true;'],
+          },
+        ],
+        classification: 'unreachable_defense_in_depth' as const,
+        reason: 'must not inherit statements outside concise arrow handler',
+      },
+    ];
+    const conciseRes = applyAuditedEquivalentExclusions(
+      conciseDiscovered,
+      conciseArrowFiles,
+      conciseExclusion
+    );
+    expect(conciseRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'concise-boundary' },
+    ]);
+    expect(conciseRes.diagnostics[0]?.reason).toContain('prerequisite invariant drifted');
+    expect(conciseRes.excludedTargets).toEqual([]);
+
+    const blockArrowFiles = [
+      {
+        relPath: 'repositories/concise-arrow.ts',
+        sourceText: `
+          export function registerConcise(app: any, db: any, withTenantTransaction: any, user: any) {
+            app.post('/x', () => {
+              const outerPrecondition = true;
+              return withTenantTransaction(db, 't', async (tx: any) => {
+                if (user.apiToken) {
+                  throw new Error('FORBIDDEN');
+                }
+              });
+            });
+          }
+        `,
+      },
+    ];
+    const blockArrowDiscovered = discoverSecurityMutationTargetsFromFiles(blockArrowFiles);
+    expect(blockArrowDiscovered.filter((t) => t.category === 'authz')).toHaveLength(1);
+    const blockArrowRes = applyAuditedEquivalentExclusions(
+      blockArrowDiscovered,
+      blockArrowFiles,
+      conciseExclusion
+    );
+    expect(blockArrowRes.diagnostics).toEqual([]);
+    expect(blockArrowRes.excludedTargets).toHaveLength(1);
+
+    // 8j. R8 P2-01 regression: moving EITHER resolveTargetAccess folder lookup BEFORE its
+    //     lockTenantFolderHierarchy call MUST fail closed with prerequisite invariant drifted.
+    const opFolderLookupBlock = `            const opFolderAccess = await resolveTargetAccess(
+              tx,
+              effectiveUser,
+              'folder',
+              existingOp.folder_id
+            );`;
+    expect(webBffSource.includes(opFolderLookupBlock)).toBe(true);
+    const reorderedReplaySrc = webBffSource
+      .replace(opFolderLookupBlock, '')
+      .replace(
+        `            ${lockLine}`,
+        `${opFolderLookupBlock}\n            ${lockLine}`
+      );
+    const reorderedReplayEntries = [{ relPath: 'web-bff-routes.ts', sourceText: reorderedReplaySrc }];
+    const reorderedReplayRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(reorderedReplayEntries),
+      reorderedReplayEntries,
+      bothLockEx
+    );
+    expect(reorderedReplayRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInitReplay:replayPolicyRes_ok' },
+    ]);
+    expect(reorderedReplayRes.diagnostics[0]?.reason).toContain('prerequisite invariant drifted');
+    expect(reorderedReplayRes.excludedTargets.map((e) => e.exclusionId)).toEqual([
+      'web-bff:uploadInit:folderPolicyRes_ok',
+    ]);
+
+    const freshFolderLookupLine = `        const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId);`;
+    const anchoredFreshLockLine = `\n        ${lockLine}`;
+    expect(webBffSource.includes(freshFolderLookupLine)).toBe(true);
+    expect(webBffSource.includes(anchoredFreshLockLine)).toBe(true);
+    const reorderedFreshSrc = webBffSource
+      .replace(freshFolderLookupLine, '')
+      .replace(
+        anchoredFreshLockLine,
+        `\n${freshFolderLookupLine}${anchoredFreshLockLine}`
+      );
+    // Verify the lookup was moved inside the fresh branch right before L3288 (not into the replay branch at L3027).
+    const movedLookupPos = reorderedFreshSrc.indexOf(freshFolderLookupLine);
+    const freshLockPos = reorderedFreshSrc.indexOf(anchoredFreshLockLine);
+    expect(movedLookupPos).toBeGreaterThan(firstLockIdx);
+    expect(movedLookupPos).toBeLessThan(freshLockPos);
+    const reorderedFreshEntries = [{ relPath: 'web-bff-routes.ts', sourceText: reorderedFreshSrc }];
+    const reorderedFreshRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(reorderedFreshEntries),
+      reorderedFreshEntries,
+      bothLockEx
+    );
+    expect(reorderedFreshRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      { kind: 'stale_audited_exclusion', callee: 'web-bff:uploadInit:folderPolicyRes_ok' },
+    ]);
+    expect(reorderedFreshRes.diagnostics[0]?.reason).toContain('prerequisite invariant drifted');
+    expect(reorderedFreshRes.excludedTargets.map((e) => e.exclusionId)).toEqual([
+      'web-bff:uploadInitReplay:replayPolicyRes_ok',
+    ]);
+
+    // 8k. R9 P2-01 regression: changing sync_upload_sessions insert `id: sessionId,` to `id: '',`
+    //     while leaving later `session_id: sessionId,` intact MUST fail closed (no partial token suffix match).
+    const syncSource = fs.readFileSync(
+      path.join(SRC_ROOT, 'repositories/sync-repository.ts'),
+      'utf8'
+    );
+    const sessionInsertIdAnchor =
+      "          .insertInto('sync_upload_sessions')\n          .values({\n            id: sessionId,";
+    expect(webBffSource.includes(sessionInsertIdAnchor)).toBe(true);
+    const emptySessionIdSrc = webBffSource.replace(
+      sessionInsertIdAnchor,
+      "          .insertInto('sync_upload_sessions')\n          .values({\n            id: '',"
+    );
+    const sessionIdEx = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) => e.id === 'web-bff:uploadCompleteCatch:resolvedSessionId_guard'
+    );
+    const emptySessionEntries = [
+      { relPath: 'web-bff-routes.ts', sourceText: emptySessionIdSrc },
+      { relPath: 'repositories/sync-repository.ts', sourceText: syncSource },
+    ];
+    const emptySessionRes = applyAuditedEquivalentExclusions(
+      discoverSecurityMutationTargetsFromFiles(emptySessionEntries),
+      emptySessionEntries,
+      sessionIdEx
+    );
+    expect(emptySessionRes.diagnostics.map((d) => ({ kind: d.kind, callee: d.callee }))).toEqual([
+      {
+        kind: 'stale_audited_exclusion',
+        callee: 'web-bff:uploadCompleteCatch:resolvedSessionId_guard',
+      },
+    ]);
+    expect(emptySessionRes.diagnostics[0]?.reason).toContain('prerequisite invariant drifted');
+    expect(emptySessionRes.excludedTargets).toEqual([]);
+
+    // 9. R2 P3-01 regression: partial diagnostic JSON summary.auditedExclusions MUST equal auditedExclusions.length.
+    const partialExcluded = [
+      {
+        exclusionId: 'sample-ok',
+        targetId: betaTarget.id,
+        category: 'authz',
+        relPath: 'repositories/sample.ts',
+        line: betaTarget.line,
+        enclosingFn: 'checkTwice',
+        description: betaTarget.description,
+        classification: 'unreachable_defense_in_depth',
+        reason: 'ok',
+      },
+    ];
+    const diagPayload = buildDiscoveryDiagnosticPayload(vrDrift.diagnostics, partialExcluded);
+    expect(diagPayload.summary.errors).toBe(1);
+    expect(diagPayload.summary.auditedExclusions).toBe(diagPayload.auditedExclusions.length);
+    expect(diagPayload.summary.auditedExclusions).toBe(1);
+  });
+
+  it('Issue #51 PR 3/3: live AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS and sync DOUBLE_DEFENSE_GROUPS uniquely pin all certified sites without swallowing killed siblings', () => {
+    const discovered = discoverSecurityMutationTargets(SRC_ROOT);
+    expect(discovered.diagnostics ?? []).toEqual([]);
+    expect(AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS).toHaveLength(9);
+    expect(discovered.excludedTargets ?? []).toHaveLength(9);
+
+    const byCat = { audit: 0, authz: 0, worker_cli_guard: 0 };
+    for (const t of discovered) {
+      byCat[t.category] += 1;
+    }
+    expect(byCat).toEqual({ audit: 129, authz: 379, worker_cli_guard: 166 });
+
+    // Verify both sync duplicate-defense pairs are verified as combined multi-edit targets while retaining individual compound-guard checks
+    const activeAuthz = discovered.filter((t) => t.category === 'authz');
+    const bootstrapGroup = activeAuthz.find(
+      (t) => t.id === 'group:sync-bootstrap-root-folder-list-guards'
+    );
+    const deltaGroup = activeAuthz.find((t) => t.id === 'group:sync-delta-root-folder-list-guards');
+    expect(bootstrapGroup?.edits).toHaveLength(2);
+    expect(deltaGroup?.edits).toHaveLength(2);
+    expect(
+      activeAuthz.filter(
+        (t) =>
+          t.relPath === 'repositories/sync-repository.ts' &&
+          (t.enclosingFn === 'getSyncBootstrap' || t.enclosingFn === 'getSyncDelta') &&
+          t.edits.length === 1 &&
+          typeof t.fullCondition === 'string' &&
+          t.fullCondition.includes("'item.download'")
+      )
+    ).toHaveLength(2);
+
+    // Verify killed sibling guards with identical conditions remain active (NOT excluded)
+    expect(
+      activeAuthz.filter(
+        (t) =>
+          t.relPath === 'repositories/sync-repository.ts' &&
+          t.enclosingFn === 'initSyncUpload' &&
+          t.fullCondition === 'user . apiToken'
+      )
+    ).toHaveLength(3);
+    expect(
+      activeAuthz.filter(
+        (t) =>
+          t.relPath === 'web-bff-routes.ts' &&
+          t.enclosingFn === 'registerWebBffRoutes' &&
+          t.fullCondition === "! can ( folderAccess . capabilities , 'item.upload_new' )"
+      )
+    ).toHaveLength(1);
+    expect(
+      activeAuthz.filter(
+        (t) =>
+          t.relPath === 'web-bff-routes.ts' &&
+          t.enclosingFn === 'registerWebBffRoutes' &&
+          t.fullCondition ===
+            "effectiveUser . apiToken && ! tokenHasScope ( effectiveUser . apiToken . scopes , 'files:create' )"
+      )
+    ).toHaveLength(1);
+    expect(
+      activeAuthz.filter(
+        (t) =>
+          t.relPath === 'web-bff-routes.ts' &&
+          t.enclosingFn === 'registerWebBffRoutes' &&
+          t.fullCondition ===
+            "effectiveUser . apiToken && ! tokenHasScope ( effectiveUser . apiToken . scopes , 'files:version:create' )"
+      )
+    ).toHaveLength(1);
   });
 });

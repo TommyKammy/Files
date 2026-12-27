@@ -12,10 +12,12 @@ import { createFolder } from '../../src/repositories/folder-repository.js';
 import {
   bumpUserPermissionEpoch,
   enforceDlpRuleRead,
+  enforceDlpRuleUpdate,
   enforceFileGovernanceRead,
   enforceTenantPolicyRead,
   enforceTenantPolicyUpdate,
 } from '../../src/repositories/governance-repository.js';
+import { createApiToken } from '../../src/repositories/api-token-repository.js';
 import type { OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
@@ -913,6 +915,310 @@ describe.skipIf(!ADMIN_URL)(
         fileId,
       });
       expect(deletedFileGov.status).toBe('acl_denied');
+    });
+
+    it('Issue #51 Batch B-1: finalCheck refuses suspended user, revoked file ACL, and revoked API token without epoch bump', async () => {
+      const tenantId = `t-gov-b1-${crypto.randomUUID().slice(0, 8)}`;
+      const adminId = `u-gov-adm-${crypto.randomUUID().slice(0, 6)}`;
+      const secAdminId = `u-gov-sec-${crypto.randomUUID().slice(0, 6)}`;
+      const viewerId = `u-gov-vw-${crypto.randomUUID().slice(0, 6)}`;
+      const fileId = crypto.randomUUID();
+      const ruleId = crypto.randomUUID();
+      let folderId = '';
+      let permId = '';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Gov B1', slug: tenantId }).execute();
+        await tx
+          .insertInto('tenant_policies')
+          .values({
+            tenant_id: tenantId,
+            advanced_roles_enabled: true,
+            enforce_company_only_links: false,
+            require_watermark_confidential: true,
+            max_link_expiration_days: 30,
+            trash_retention_days: 30,
+            version: '1',
+          })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            { id: adminId, tenant_id: tenantId, email: 'adm@govb1.test', display_name: 'Admin', role: 'sys_admin', status: 'active' },
+            { id: secAdminId, tenant_id: tenantId, email: 'sec@govb1.test', display_name: 'SecAdmin', role: 'sec_admin', status: 'active' },
+            { id: viewerId, tenant_id: tenantId, email: 'vw@govb1.test', display_name: 'Viewer', role: 'member', status: 'active' },
+          ])
+          .execute();
+        const folder = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          actorEmail: 'adm@govb1.test',
+          parentId: null,
+          name: 'GovB1',
+        });
+        folderId = folder.folderId;
+        permId = crypto.randomUUID();
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: permId,
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: folderId,
+            grantee_type: 'user',
+            grantee_id: viewerId,
+            role: 'viewer',
+            granted_by: adminId,
+          })
+          .execute();
+        await tx
+          .insertInto('files')
+          .values({
+            id: fileId,
+            tenant_id: tenantId,
+            folder_id: folderId,
+            name: 'gov.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '10',
+            classification: 'internal',
+            upload_state: 'active',
+            version: '1',
+            created_by: adminId,
+            updated_by: adminId,
+          })
+          .execute();
+        await tx
+          .insertInto('dlp_rules')
+          .values({
+            id: ruleId,
+            tenant_id: tenantId,
+            name: 'b1-rule',
+            pattern: 'SECRET',
+            action: 'alert',
+            severity: 'low',
+            owner_id: adminId,
+            enabled: true,
+          })
+          .execute();
+      });
+
+      const adminUser: OltpAuthUser = {
+        id: adminId,
+        tenantId,
+        email: 'adm@govb1.test',
+        role: 'sys_admin',
+        userType: 'member',
+        status: 'active',
+      };
+      const secAdminUser: OltpAuthUser = {
+        id: secAdminId,
+        tenantId,
+        email: 'sec@govb1.test',
+        role: 'sec_admin',
+        userType: 'member',
+        status: 'active',
+      };
+      const viewerUser: OltpAuthUser = {
+        id: viewerId,
+        tenantId,
+        email: 'vw@govb1.test',
+        role: 'member',
+        userType: 'member',
+        status: 'active',
+      };
+
+      const setStatus = async (userId: string, status: 'active' | 'suspended') => {
+        await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          tx
+            .updateTable('users')
+            .set({ status })
+            .where('tenant_id', '=', tenantId)
+            .where('id', '=', userId)
+            .execute()
+        );
+      };
+
+      const wrapDbSuspendOnRespond = (targetUserId: string) => {
+        let sawCommitHook = false;
+        let txAfterHookCount = 0;
+        let suspendedOnce = false;
+        const dbProxy = new Proxy(appDbHandle.db, {
+          get(target, prop) {
+            if (prop === 'transaction') {
+              return () => {
+                const builder = target.transaction();
+                return new Proxy(builder, {
+                  get(bTarget, bProp) {
+                    if (bProp === 'execute') {
+                      return async (fn: Parameters<typeof builder.execute>[0]) => {
+                        if (sawCommitHook && !suspendedOnce) {
+                          txAfterHookCount += 1;
+                          // 1st tx after commit hook is commit itself; 2nd tx is respond.finalCheck
+                          if (txAfterHookCount === 2) {
+                            suspendedOnce = true;
+                            await setStatus(targetUserId, 'suspended');
+                          }
+                        }
+                        return bTarget.execute(fn);
+                      };
+                    }
+                    const val = Reflect.get(bTarget, bProp, bTarget);
+                    return typeof val === 'function' ? val.bind(bTarget) : val;
+                  },
+                });
+              };
+            }
+            const val = Reflect.get(target, prop, target);
+            return typeof val === 'function' ? val.bind(target) : val;
+          },
+        });
+        return {
+          dbProxy,
+          markCommitHook: () => {
+            sawCommitHook = true;
+          },
+          wasSuspended: () => suspendedOnce,
+        };
+      };
+
+      // governance-repository.ts:401, 726, 1188 — suspended in onBeforeFinalCheck (no epoch bump)
+      try {
+        const tpRead = await enforceTenantPolicyRead(appDbHandle.db, {
+          user: adminUser,
+          hooks: { onBeforeFinalCheck: () => setStatus(adminId, 'suspended') },
+        });
+        expect(tpRead.status).toBe('refused');
+      } finally {
+        await setStatus(adminId, 'active');
+      }
+      // governance-repository.ts:637 — suspended right before respond.finalCheck (after commit)
+      try {
+        const { dbProxy, markCommitHook, wasSuspended } = wrapDbSuspendOnRespond(adminId);
+        const tpUpd = await enforceTenantPolicyUpdate(dbProxy, {
+          user: adminUser,
+          input: { maxLinkExpirationDays: 14 },
+          hooks: { onBeforeFinalCheck: markCommitHook },
+        });
+        expect(wasSuspended()).toBe(true);
+        expect(tpUpd.status).toBe('committed');
+        if (tpUpd.status === 'committed') {
+          expect(tpUpd.response).toBeUndefined();
+          expect(tpUpd.responseRefused).toBeDefined();
+        }
+      } finally {
+        await setStatus(adminId, 'active');
+      }
+      try {
+        const dlpRead = await enforceDlpRuleRead(appDbHandle.db, {
+          user: adminUser,
+          ruleId,
+          hooks: { onBeforeFinalCheck: () => setStatus(adminId, 'suspended') },
+        });
+        expect(dlpRead.status).toBe('refused');
+      } finally {
+        await setStatus(adminId, 'active');
+      }
+      // governance-repository.ts:1000 — sec_admin suspended right before respond.finalCheck (after commit)
+      try {
+        const { dbProxy, markCommitHook, wasSuspended } = wrapDbSuspendOnRespond(secAdminId);
+        const dlpUpd = await enforceDlpRuleUpdate(dbProxy, {
+          user: secAdminUser,
+          ruleId,
+          input: { enabled: false },
+          hooks: { onBeforeFinalCheck: markCommitHook },
+        });
+        expect(wasSuspended()).toBe(true);
+        expect(dlpUpd.status).toBe('committed');
+        if (dlpUpd.status === 'committed') {
+          expect(dlpUpd.response).toBeUndefined();
+          expect(dlpUpd.responseRefused).toBeDefined();
+        }
+      } finally {
+        await setStatus(secAdminId, 'active');
+      }
+      try {
+        const fgRead = await enforceFileGovernanceRead(appDbHandle.db, {
+          user: viewerUser,
+          fileId,
+          hooks: { onBeforeFinalCheck: () => setStatus(viewerId, 'suspended') },
+        });
+        expect(fgRead.status).toBe('accesskit');
+        if (fgRead.status === 'accesskit') expect(fgRead.enforcement.status).toBe('refused');
+      } finally {
+        await setStatus(viewerId, 'active');
+      }
+
+      // governance-repository.ts:1196 — permission removed in onBeforeFinalCheck (no epoch bump)
+      try {
+        const fgAclRevoked = await enforceFileGovernanceRead(appDbHandle.db, {
+          user: viewerUser,
+          fileId,
+          hooks: {
+            onBeforeFinalCheck: async () => {
+              await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+                tx.deleteFrom('permissions').where('tenant_id', '=', tenantId).where('id', '=', permId).execute()
+              );
+            },
+          },
+        });
+        expect(fgAclRevoked.status).toBe('accesskit');
+        if (fgAclRevoked.status === 'accesskit') expect(fgAclRevoked.enforcement.status).toBe('refused');
+      } finally {
+        await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          tx
+            .insertInto('permissions')
+            .values({
+              id: permId,
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: folderId,
+              grantee_type: 'user',
+              grantee_id: viewerId,
+              role: 'viewer',
+              granted_by: adminId,
+            })
+            .execute()
+        );
+      }
+
+      // governance-repository.ts:1225 — API token revoked in onBeforeFinalCheck (no epoch bump)
+      const tok = await createApiToken(appDbHandle.db, viewerUser, {
+        name: 'Gov B1 Token',
+        scopes: ['files:metadata:read'],
+        folderIds: [folderId],
+        includeSubfolders: false,
+        expiresInDays: 7,
+      }, {});
+      const viewerTokUser: OltpAuthUser = {
+        ...viewerUser,
+        apiToken: {
+          id: tok.apiToken.id,
+          tokenPrefix: tok.token.slice(0, 12),
+          scopes: ['files:metadata:read'],
+          folderIds: [folderId],
+          includeSubfolders: false,
+          expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        },
+      };
+      const fgTokRevoked = await enforceFileGovernanceRead(appDbHandle.db, {
+        user: viewerTokUser,
+        fileId,
+        hooks: {
+          onBeforeFinalCheck: async () => {
+            await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+              tx
+                .updateTable('api_tokens')
+                .set({ revoked_at: new Date() })
+                .where('tenant_id', '=', tenantId)
+                .where('id', '=', tok.apiToken.id)
+                .execute()
+            );
+          },
+        },
+      });
+      expect(fgTokRevoked.status).toBe('accesskit');
+      if (fgTokRevoked.status === 'accesskit') expect(fgTokRevoked.enforcement.status).toBe('refused');
     });
   }
 );

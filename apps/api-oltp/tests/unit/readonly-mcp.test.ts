@@ -8,12 +8,37 @@ import { describe, expect, it, vi } from 'vitest';
 let forceMcpListPresenterDeny = false;
 let forceMcpListPresenterProhibitedKey = false;
 let forceEnforceReadStaleRefresh = false;
+let forceAuthorizeDeny = false;
+let forceEnforceReadResult: { status: 'refused'; stage: 'load'; reasonCode: 'NOT_FOUND' | 'STALE_CONTEXT' } | null = null;
 let lastEnforceReadResult: { status: string; stage?: string; reasonCode?: string } | null = null;
+vi.mock('@accesskit/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/core')>();
+  return {
+    ...actual,
+    authorize: (...args: Parameters<typeof actual.authorize>) => {
+      if (forceAuthorizeDeny) {
+        forceAuthorizeDeny = false;
+        return {
+          outcome: 'deny',
+          reasonCode: 'SIMULATED_AUTHZ_DENY',
+          allowedFields: [],
+        } as unknown as ReturnType<typeof actual.authorize>;
+      }
+      return actual.authorize(...args);
+    },
+  };
+});
 vi.mock('@accesskit/enforcement', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@accesskit/enforcement')>();
   return {
     ...actual,
     enforceRead: async (...args: Parameters<typeof actual.enforceRead>) => {
+      if (forceEnforceReadResult) {
+        const forced = forceEnforceReadResult;
+        forceEnforceReadResult = null;
+        lastEnforceReadResult = { ...forced };
+        return forced as unknown as Awaited<ReturnType<typeof actual.enforceRead>>;
+      }
       let result: Awaited<ReturnType<typeof actual.enforceRead>>;
       if (forceEnforceReadStaleRefresh) {
         forceEnforceReadStaleRefresh = false;
@@ -2109,6 +2134,150 @@ describe('Issue #5: read-only MCP adapter (unit)', () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Issue #51 Batch A: rejects malformed principal DTO, inactive principals, enforceRead fallback codes, and guest discovery reads', async () => {
+    // mcp/http-client.ts:148 — validatePrincipalDto rejects malformed status or unsafe id
+    const badStatusClient = new OltpMcpHttpClient(makeConfig(), async () =>
+      new Response(
+        JSON.stringify({
+          user: {
+            id: '../bad',
+            tenantId: 'tenant-1',
+            role: 'member',
+            userType: 'member',
+            status: 'deleted',
+          },
+          accessEpoch: '1:1',
+          mcpSyntheticEligible: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      )
+    );
+    await expect(badStatusClient.getPrincipal('corr-bad-dto', Date.now() + 5000)).rejects.toMatchObject({
+      category: 'TRANSIENT_UNAVAILABLE',
+    });
+
+    // mcp/server.ts:212 — resolveLivePrincipal rejects suspended user
+    const sSuspended = createFilesMcpServer(makeConfig(), {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/v1/oltp/auth/me')) {
+          return meResponse({ status: 'suspended' });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+    await handshake(sSuspended);
+    expect(
+      parseToolError(
+        await sSuspended.handleMessage({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+        })
+      ).category
+    ).toBe('FORBIDDEN');
+
+    // mcp/server.ts:368 & 371 — enforceRead refusal reasonCode mapping without loadOrFinalError
+    const sFallback = createFilesMcpServer(makeConfig(), {
+      fetchImpl: async (url) => {
+        if (String(url).endsWith('/v1/oltp/auth/me')) return meResponse();
+        return new Response('{}', { status: 500 });
+      },
+    });
+    await handshake(sFallback);
+    for (const reasonCode of ['NOT_FOUND', 'STALE_CONTEXT'] as const) {
+      forceEnforceReadResult = { status: 'refused', stage: 'load', reasonCode };
+      try {
+        const resp = await sFallback.handleMessage({
+          jsonrpc: '2.0',
+          id: reasonCode,
+          method: 'tools/call',
+          params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+        });
+        expect(forceEnforceReadResult).toBeNull();
+        expect(parseToolError(resp).category).toBe(reasonCode);
+      } finally {
+        forceEnforceReadResult = null;
+      }
+    }
+
+    // mcp/server.ts:440 & 541 — AccessKit authorize() deny in list_file_versions & find_files
+    const sGuestList = createFilesMcpServer(makeConfig({ enableDiscoveryTools: true }), {
+      fetchImpl: async (url) => {
+        const u = String(url);
+        if (u.endsWith('/v1/oltp/auth/me')) return meResponse();
+        if (u.includes('/versions')) {
+          return new Response(
+            JSON.stringify({
+              fileId: 'f1',
+              currentVersion: 1,
+              currentVersionId: 'v1',
+              evaluatedAt: '2026-12-25T00:00:00.000Z',
+              accessEpoch: '3:5',
+              nextCursor: null,
+              versions: [
+                {
+                  versionId: 'v1',
+                  versionNum: 1,
+                  sizeBytes: 12,
+                  createdAt: '2026-12-25T00:00:00.000Z',
+                  isCurrent: true,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                id: 'f1',
+                name: 'report.txt',
+                updatedAt: '2026-12-25T00:00:00.000Z',
+                currentVersionId: 'v1',
+              },
+            ],
+            totalCount: null,
+            nextCursor: null,
+            accessEpoch: '3:5',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+    await handshake(sGuestList);
+    try {
+      forceAuthorizeDeny = true;
+      expect(
+        parseToolError(
+          await sGuestList.handleMessage({
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'list_file_versions', arguments: { fileId: 'f1' } },
+          })
+        ).category
+      ).toBe('FORBIDDEN');
+      expect(forceAuthorizeDeny).toBe(false);
+
+      forceAuthorizeDeny = true;
+      expect(
+        parseToolError(
+          await sGuestList.handleMessage({
+            jsonrpc: '2.0',
+            id: 3,
+            method: 'tools/call',
+            params: { name: 'find_files', arguments: { folderAlias: 'reports' } },
+          })
+        ).category
+      ).toBe('FORBIDDEN');
+      expect(forceAuthorizeDeny).toBe(false);
+    } finally {
+      forceAuthorizeDeny = false;
     }
   });
 });
