@@ -862,6 +862,22 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
             const list = async (c: any) => c.json(c.req.query());
             app.post(list);
             app.head('/head-items', (c: any) => c.json(c.req.query()));
+            // Hono req alias and destructuring must preserve provenance (PR #80 Codex P2).
+            app.get('/req-alias', (c: any) => {
+              const req = c.req;
+              const r = req;
+              return c.json(r.query());
+            });
+            app.get('/req-destr-body', (c: any) => {
+              const { req } = c;
+              return c.json(req.query());
+            });
+            app.get('/req-destr-param', ({ req }: any) => req.query());
+            app.get('/req-destr-rename', ({ req: r }: any) => r.query());
+            // Non-pg classes named Client / Pool must not trigger pg_direct_client (PR #80 Codex P2).
+            class Client { read() { return 'metadata'; } }
+            class Pool { stats() { return 0; } }
+            app.get('/non-pg-client', (c: any) => c.json({ a: new Client().read(), b: new Pool().stats() }));
           }
         `,
       },
@@ -891,18 +907,30 @@ describe('entry-layer-write-guard (Issue #69 / C-02b)', () => {
                 }
                 return c.req.query('DELETE FROM files');
               };
+              const runReassignedReq = () => {
+                let req: any = c.req;
+                req = deps;
+                return req.query('DELETE FROM files');
+              };
+              const runConditionalReq = () => {
+                const req: any = deps.flag ? c.req : deps;
+                return req.query('DELETE FROM files');
+              };
               await run(deps);
               await runDestr({ c: deps });
               await runLocal();
               await runLateClosure();
               await runVarHoist();
+              await runReassignedReq();
+              await runConditionalReq();
               return c.text('done');
             });
+            app.get('/default-req', ({ req = deps }: any) => req.query('DELETE FROM files'));
           }
         `,
       },
     ]);
-    expect(shadowed.filter((f) => f.kind === 'db_raw_query')).toHaveLength(5);
+    expect(shadowed.filter((f) => f.kind === 'db_raw_query')).toHaveLength(8);
   });
 
   it('enforces strict hash signature ratchet, deduplicated domain totals, and fail-closed base monotonicity (P2-01, P3-01)', () => {

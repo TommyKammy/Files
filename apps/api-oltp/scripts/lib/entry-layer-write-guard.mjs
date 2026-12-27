@@ -1244,6 +1244,8 @@ function createEmptyBinding() {
     arrayElemWriteBuilders: new Set(),
     objectPropWriteBuilders: new Map(),
     isHonoCtx: false,
+    isHonoReq: false,
+    isHonoReqTainted: false,
   };
 }
 
@@ -1296,7 +1298,7 @@ function mergeBindingProvenance(target, source) {
   changed = addAllToSet(target.writeBuilders, source.writeBuilders) || changed;
   changed = addAllToSet(target.arrayElemWriteBuilders, source.arrayElemWriteBuilders) || changed;
   changed = mergeObjectPropWriteBuilders(target.objectPropWriteBuilders, source.objectPropWriteBuilders) || changed;
-  // Intentionally do NOT copy `isHonoCtx` to aliases (fail closed).
+  // Intentionally do NOT copy `isHonoCtx` or `isHonoReq` to aliases (fail closed).
   return changed;
 }
 
@@ -1454,7 +1456,9 @@ function getHonoRouteCallbackCtxIndex(node, constPaths, honoTypedNames) {
   if (!info) return -1;
   if (!info.args.some((arg) => unwrapExprKeepAwait(arg) === node)) return -1;
   const idx = info.ctxParamIndex;
-  return node.parameters.length > idx && ts.isIdentifier(node.parameters[idx].name) ? idx : -1;
+  if (node.parameters.length <= idx) return -1;
+  const paramName = node.parameters[idx].name;
+  return ts.isIdentifier(paramName) || ts.isObjectBindingPattern(paramName) ? idx : -1;
 }
 
 function findNearestFunctionScope(scope) {
@@ -1689,8 +1693,22 @@ function buildScopeTree(sf, rootScope) {
       }
       const ctxIdx = getHonoRouteCallbackCtxIndex(node, constPaths, honoTypedNames);
       if (ctxIdx >= 0) {
-        const paramName = node.parameters[ctxIdx].name.text;
-        nextScope.getOwn(paramName).isHonoCtx = true;
+        const paramName = node.parameters[ctxIdx].name;
+        if (ts.isIdentifier(paramName)) {
+          nextScope.getOwn(paramName.text).isHonoCtx = true;
+        } else if (ts.isObjectBindingPattern(paramName)) {
+          for (const el of paramName.elements) {
+            if (
+              !el.initializer &&
+              !el.dotDotDotToken &&
+              getBindingPropName(el) === 'req' &&
+              ts.isIdentifier(el.name)
+            ) {
+              const reqBinding = nextScope.getOwn(el.name.text);
+              if (reqBinding && !reqBinding.isHonoReqTainted) reqBinding.isHonoReq = true;
+            }
+          }
+        }
       }
       if (honoHandlerTypeNames.size > 0) {
         if (
@@ -1836,12 +1854,29 @@ function buildScopeTree(sf, rootScope) {
 
   walk(sf, rootScope);
 
-  const markFnCtxParam = (fnNode, ctxParamIndex) => {
-    if (fnNode.parameters.length > ctxParamIndex && ts.isIdentifier(fnNode.parameters[ctxParamIndex].name)) {
-      const fnScope = nodeToScope.get(fnNode);
-      const paramBinding = fnScope?.getOwn(fnNode.parameters[ctxParamIndex].name.text);
+  const applyHonoCtxParam = (fnNode, fnScope, ctxParamIndex) => {
+    if (!fnScope || fnNode.parameters.length <= ctxParamIndex) return;
+    const paramName = fnNode.parameters[ctxParamIndex].name;
+    if (ts.isIdentifier(paramName)) {
+      const paramBinding = fnScope.getOwn(paramName.text);
       if (paramBinding) paramBinding.isHonoCtx = true;
+    } else if (ts.isObjectBindingPattern(paramName)) {
+      for (const el of paramName.elements) {
+        if (
+          !el.initializer &&
+          !el.dotDotDotToken &&
+          getBindingPropName(el) === 'req' &&
+          ts.isIdentifier(el.name)
+        ) {
+          const reqBinding = fnScope.getOwn(el.name.text);
+          if (reqBinding && !reqBinding.isHonoReqTainted) reqBinding.isHonoReq = true;
+        }
+      }
     }
+  };
+
+  const markFnCtxParam = (fnNode, ctxParamIndex) => {
+    applyHonoCtxParam(fnNode, nodeToScope.get(fnNode), ctxParamIndex);
   };
 
   for (const ref of routeHandlerRefs) {
@@ -2008,9 +2043,14 @@ function isPgNsExpr(expr, scope) {
   return getDynamicImportModules(expr, scope).includes('pg');
 }
 
-function isHonoReqQueryReceiver(recv, scope) {
-  const inner = unwrapExprKeepAwait(recv);
+function isHonoReqExpr(exprNode, scope) {
+  if (!exprNode) return false;
+  const inner = unwrapExprKeepAwait(exprNode);
   if (!inner) return false;
+  if (ts.isIdentifier(inner)) {
+    const b = scope.resolve(inner.text);
+    return Boolean(b && b.isHonoReq && !b.isHonoReqTainted);
+  }
   if (
     (ts.isPropertyAccessExpression(inner) || ts.isElementAccessExpression(inner)) &&
     getPropertyMethodNames(inner, scope).includes('req')
@@ -2021,6 +2061,10 @@ function isHonoReqQueryReceiver(recv, scope) {
     }
   }
   return false;
+}
+
+function isHonoReqQueryReceiver(recv, scope) {
+  return isHonoReqExpr(recv, scope);
 }
 
 function collectWriteBuilders(expr, scope, sf, out = new Set()) {
@@ -2402,6 +2446,13 @@ function computeExprBinding(exprNode, scope, sf) {
   if (isFsPromisesExpr(init, scope)) next.isFsPromises = true;
   else if (isFsNamespaceExpr(init, scope)) next.isFsNs = true;
   if (isPgNsExpr(init, scope)) next.isPgNs = true;
+  if (
+    (ts.isPropertyAccessExpression(init) || ts.isElementAccessExpression(init)) &&
+    isPgNsExpr(init.expression, scope) &&
+    getPropertyMethodNames(init, scope).some((m) => PG_CLIENT_CLASSES.has(m))
+  ) {
+    next.isPgClient = true;
+  }
 
   const extracted = getExtractedMethods(init, scope);
   if (extracted) {
@@ -2514,12 +2565,14 @@ function getIterableWriteBuilders(expr, scope, sf, seen = new Set()) {
 
 function getPatternSourceInfo(exprNode, scope) {
   if (!exprNode) return {};
+  const inner = unwrapExprKeepAwait(exprNode);
   return {
     isFsNs: isFsNamespaceExpr(exprNode, scope),
     isFsPromises: isFsPromisesExpr(exprNode, scope),
     isKyselyNs: isKyselyNsExpr(exprNode, scope),
     isSql: isKyselySqlExpr(exprNode, scope),
     isPgNs: isPgNsExpr(exprNode, scope),
+    isHonoCtx: Boolean(inner && ts.isIdentifier(inner) && scope.resolve(inner.text)?.isHonoCtx),
   };
 }
 
@@ -2570,6 +2623,21 @@ function propagatePatternToBindings(lhsNode, rhsNode, srcInfo, targetScope, sf, 
         if (!ts.isBindingElement(el) && b.isHonoCtx) {
           b.isHonoCtx = false;
           changed = true;
+        }
+        const canBeHonoReq = !ts.isBindingElement(el) || (!el.initializer && !el.dotDotDotToken);
+        if (orig === 'req' && srcInfo.isHonoCtx && canBeHonoReq) {
+          if (!b.isHonoReqTainted && !b.isHonoReq) {
+            b.isHonoReq = true;
+            changed = true;
+          }
+        } else if (rhsPropExpr && isHonoReqExpr(rhsPropExpr, rhsScope) && canBeHonoReq) {
+          if (!b.isHonoReqTainted && !b.isHonoReq) {
+            b.isHonoReq = true;
+            changed = true;
+          }
+        } else if (!(ts.isBindingElement(el) && srcInfo.isParamPattern)) {
+          if (b.isHonoReq) { b.isHonoReq = false; changed = true; }
+          if (!b.isHonoReqTainted) { b.isHonoReqTainted = true; changed = true; }
         }
         if (orig === 'schema' && !b.isSchema) { b.isSchema = true; changed = true; }
         if (orig === 'default') {
@@ -2642,6 +2710,16 @@ function propagatePatternToBindings(lhsNode, rhsNode, srcInfo, targetScope, sf, 
         if (!ts.isBindingElement(el) && b.isHonoCtx) {
           b.isHonoCtx = false;
           changed = true;
+        }
+        const canBeHonoReq = !ts.isBindingElement(el) || (!el.initializer && !el.dotDotDotToken);
+        if (rhsEl && isHonoReqExpr(rhsEl, rhsScope) && canBeHonoReq) {
+          if (!b.isHonoReqTainted && !b.isHonoReq) {
+            b.isHonoReq = true;
+            changed = true;
+          }
+        } else if (!(ts.isBindingElement(el) && srcInfo.isParamPattern)) {
+          if (b.isHonoReq) { b.isHonoReq = false; changed = true; }
+          if (!b.isHonoReqTainted) { b.isHonoReqTainted = true; changed = true; }
         }
         changed = mergeBindingProvenance(b, computeExprBinding(rhsEl, rhsScope, sf)) || changed;
       } else {
@@ -2743,12 +2821,20 @@ function scanSingleFile(file) {
     if (isFunctionLikeNode(node)) {
       for (const param of node.parameters) {
         if (ts.isObjectBindingPattern(param.name) || ts.isArrayBindingPattern(param.name)) {
-          changed = propagatePatternToBindings(param.name, null, {}, scope, sf) || changed;
+          changed = propagatePatternToBindings(param.name, null, { isParamPattern: true }, scope, sf) || changed;
         }
       }
     }
 
     if (ts.isForOfStatement(node)) {
+      if (ts.isIdentifier(node.initializer)) {
+        const b = scope.resolve(node.initializer.text);
+        if (b) {
+          if (b.isHonoCtx) { b.isHonoCtx = false; changed = true; }
+          if (b.isHonoReq) { b.isHonoReq = false; changed = true; }
+          if (!b.isHonoReqTainted) { b.isHonoReqTainted = true; changed = true; }
+        }
+      }
       const mergedBuilders = getIterableWriteBuilders(node.expression, scope, sf);
       if (mergedBuilders.size > 0) {
         if (ts.isVariableDeclarationList(node.initializer) && node.initializer.declarations.length === 1) {
@@ -2761,7 +2847,6 @@ function scanSingleFile(file) {
         } else if (ts.isIdentifier(node.initializer)) {
           const b = scope.resolve(node.initializer.text);
           if (b) {
-            if (b.isHonoCtx) { b.isHonoCtx = false; changed = true; }
             changed = addAllToSet(b.writeBuilders, mergedBuilders) || changed;
           }
         }
@@ -2826,6 +2911,15 @@ function scanSingleFile(file) {
       const targetScope = getDeclarationTargetScope(node, scope);
       if (ts.isIdentifier(node.name)) {
         const b = targetScope.getOwn(node.name.text) ?? targetScope.declare(node.name.text);
+        if (isHonoReqExpr(node.initializer, scope)) {
+          if (!b.isHonoReqTainted && !b.isHonoReq) {
+            b.isHonoReq = true;
+            changed = true;
+          }
+        } else {
+          if (b.isHonoReq) { b.isHonoReq = false; changed = true; }
+          if (!b.isHonoReqTainted) { b.isHonoReqTainted = true; changed = true; }
+        }
         changed = mergeBindingProvenance(b, computeExprBinding(node.initializer, scope, sf)) || changed;
       } else {
         const srcInfo = getPatternSourceInfo(node.initializer, scope);
@@ -2841,6 +2935,15 @@ function scanSingleFile(file) {
           if (targetBinding.isHonoCtx) {
             targetBinding.isHonoCtx = false;
             changed = true;
+          }
+          if (isHonoReqExpr(node.right, scope)) {
+            if (!targetBinding.isHonoReqTainted && !targetBinding.isHonoReq) {
+              targetBinding.isHonoReq = true;
+              changed = true;
+            }
+          } else {
+            if (targetBinding.isHonoReq) { targetBinding.isHonoReq = false; changed = true; }
+            if (!targetBinding.isHonoReqTainted) { targetBinding.isHonoReqTainted = true; changed = true; }
           }
           changed = mergeBindingProvenance(targetBinding, computeExprBinding(node.right, scope, sf)) || changed;
         }
@@ -2981,13 +3084,10 @@ function scanSingleFile(file) {
       }
     }
 
-    // Direct `new Pool()` / `new Client()` / `new pg.Client()`
+    // Direct `new Pool()` / `new Client()` / `new pg.Client()` (requires PostgreSQL provenance)
     if (ts.isNewExpression(node)) {
       const expr = unwrapExprKeepAwait(node.expression);
-      if (
-        ts.isIdentifier(expr) &&
-        (scope.resolve(expr.text)?.isPgClient || PG_CLIENT_CLASSES.has(expr.text))
-      ) {
+      if (ts.isIdentifier(expr) && scope.resolve(expr.text)?.isPgClient) {
         findings.push(makeFinding(relPath, sf, node, 'pg_direct_client', expr.text, node));
       } else if (
         ts.isPropertyAccessExpression(expr) &&
