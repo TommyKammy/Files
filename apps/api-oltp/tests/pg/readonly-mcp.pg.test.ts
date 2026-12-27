@@ -7,7 +7,24 @@ import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+let forceMcpAuthorizeDeny = false;
+vi.mock('@accesskit/core', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/core')>();
+  return {
+    ...actual,
+    authorize: (...args: Parameters<typeof actual.authorize>) => {
+      if (forceMcpAuthorizeDeny) {
+        return {
+          outcome: 'deny',
+          reasonCode: 'SIMULATED_MCP_AUTHZ_DENY',
+          allowedFields: [],
+        } as unknown as ReturnType<typeof actual.authorize>;
+      }
+      return actual.authorize(...args);
+    },
+  };
+});
 import { createOltpApp } from '../../src/app.js';
 import {
   createOltpDb,
@@ -17,6 +34,7 @@ import {
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { manualClassifyFile } from '../../src/repositories/ai-governance-repository.js';
 import { createApiToken, revokeApiToken } from '../../src/repositories/api-token-repository.js';
+import { resolveAuthzEpoch, type OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 import { createFsSyncObjectStore } from '../../src/repositories/sync-object-store.js';
 import { verifyAndAuditMcpDelivery } from '../../src/repositories/version-retention-repository.js';
@@ -1350,5 +1368,270 @@ describePg('Issue #5: read-only MCP adapter (PG 18 + FORCE RLS + live HTTP + liv
     });
     expect(dlRes.status).toBe(200);
     expect(Buffer.from(await dlRes.arrayBuffer()).equals(afterStopPayload)).toBe(true);
+  });
+
+  it('Batch B-3: authz negative tests for verifyAndAuditMcpDelivery', async () => {
+    const suf = crypto.randomUUID().slice(0, 6);
+    const activeId = `u-mcpb3-act-${suf}`;
+    const suspId = `u-mcpb3-su-${suf}`;
+    const guestId = `u-mcpb3-gu-${suf}`;
+    const noAclId = `u-mcpb3-no-${suf}`;
+    const uplId = `u-mcpb3-up-${suf}`;
+    const adminUser: OltpAuthUser = {
+      id: adminId,
+      tenantId,
+      email: 'admin@mcp.test',
+      role: 'sys_admin',
+      userType: 'member',
+      status: 'active',
+    };
+    const mkUser = (id: string, userType: OltpAuthUser['userType'] = 'member'): OltpAuthUser => ({
+      id,
+      tenantId,
+      email: `${id}@mcpb3.test`,
+      role: 'member',
+      userType,
+      status: 'active',
+    });
+    const actU = mkUser(activeId);
+    const suspU = mkUser(suspId);
+    const guestU = mkUser(guestId, 'member');
+    const noAclU = mkUser(noAclId);
+    const uplU = mkUser(uplId);
+
+    const folderId = await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values([
+          { id: activeId, tenant_id: tenantId, email: actU.email, display_name: 'MCPB3 Act', role: 'member', user_type: 'member', status: 'active' },
+          { id: suspId, tenant_id: tenantId, email: suspU.email, display_name: 'MCPB3 Susp', role: 'member', user_type: 'member', status: 'active' },
+          { id: guestId, tenant_id: tenantId, email: guestU.email, display_name: 'MCPB3 Guest', role: 'member', user_type: 'member', status: 'active' },
+          { id: noAclId, tenant_id: tenantId, email: noAclU.email, display_name: 'MCPB3 NoAcl', role: 'member', user_type: 'member', status: 'active' },
+          { id: uplId, tenant_id: tenantId, email: uplU.email, display_name: 'MCPB3 Upl', role: 'member', user_type: 'member', status: 'active' },
+        ])
+        .execute();
+      const f = await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@mcp.test', parentId: null, name: `MCPB3-${suf}` });
+      await tx
+        .insertInto('permissions')
+        .values([
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: activeId, role: 'viewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: suspId, role: 'viewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: noAclId, role: 'viewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: guestId, role: 'viewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: f.folderId, grantee_type: 'user', grantee_id: uplId, role: 'editor', granted_by: adminId },
+        ])
+        .execute();
+      return f.folderId;
+    });
+
+    const uploaded = await uploadSyncFile(folderId, 'mcpb3.txt', Buffer.from('mcpb3-payload'));
+    const mkTok = async (u: OltpAuthUser, scopes: Array<'search:read' | 'files:versions:read' | 'files:create'>) => {
+      const created = await createApiToken(dbHandle.db, u, {
+        name: `mcpb3-${u.id.slice(-6)}-${crypto.randomUUID().slice(0, 4)}`,
+        scopes,
+        folderIds: [folderId],
+        includeSubfolders: false,
+        expiresInDays: 7,
+      }, {});
+      return {
+        ...u,
+        apiToken: {
+          id: created.apiToken.id,
+          tokenPrefix: created.token.slice(0, 12),
+          scopes: created.apiToken.scopes,
+          folderIds: created.apiToken.folderIds,
+          includeSubfolders: created.apiToken.includeSubfolders,
+          expiresAt: created.apiToken.expiresAt,
+        },
+      };
+    };
+
+    const actBoth = await mkTok(actU, ['search:read', 'files:versions:read']);
+    const actVerOnly = await mkTok(actU, ['files:versions:read']);
+    const suspTok = await mkTok(suspU, ['search:read']);
+    const guestTok = await mkTok(guestU, ['search:read']);
+    const noAclTok = await mkTok(noAclU, ['files:versions:read']);
+    const uplTok = await mkTok(uplU, ['files:versions:read', 'files:create']);
+    const revTok = await mkTok(actU, ['search:read']);
+
+    // Suspend suspU, flip guestU to guest, remove noAclU's grant, and revoke revTok AFTER minting tokens
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx.updateTable('users').set({ status: 'suspended' }).where('tenant_id', '=', tenantId).where('id', '=', suspId).execute();
+      await tx.updateTable('users').set({ user_type: 'guest' }).where('tenant_id', '=', tenantId).where('id', '=', guestId).execute();
+      await tx.deleteFrom('permissions').where('tenant_id', '=', tenantId).where('target_id', '=', folderId).where('grantee_id', '=', noAclId).execute();
+      await tx.updateTable('permissions').set({ role: 'uploader' }).where('tenant_id', '=', tenantId).where('target_id', '=', folderId).where('grantee_id', '=', uplId).execute();
+      await tx.updateTable('api_tokens').set({ revoked_at: new Date() }).where('tenant_id', '=', tenantId).where('id', '=', revTok.apiToken.id).execute();
+    });
+
+    const epochOf = (uid: string) => withTenantTransaction(dbHandle.db, tenantId, (tx) => resolveAuthzEpoch(tx, tenantId, uid));
+    const deps = { mcpSyntheticAllowedTenantIds: [tenantId] };
+
+    // L1501 — missing apiToken rejected 403
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, adminUser, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(adminId),
+        syntheticOnly: true,
+        resultCount: 0,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // L1644 — revoked token denied
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, revTok, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(activeId),
+        syntheticOnly: true,
+        resultCount: 0,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+
+    // Suspended user is rejected 401 by loadLiveUserAndEpochInTx (FOR SHARE at L1515) before L1652
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, suspTok, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(suspId),
+        syntheticOnly: true,
+        resultCount: 0,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).rejects.toMatchObject({ status: 401, code: 'UNAUTHORIZED' });
+
+    // L1660 — guest user denied
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, guestTok, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(guestId),
+        syntheticOnly: true,
+        resultCount: 0,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+
+    // L1671 — insufficient token scope (files:versions:read on find_files)
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, actVerOnly, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(activeId),
+        syntheticOnly: true,
+        resultCount: 0,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+
+    // L1723 — no ACL on file -> 404 RESOURCE_NOT_FOUND
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, noAclTok, {
+        toolName: 'list_file_versions',
+        expectedAccessEpoch: await epochOf(noAclId),
+        syntheticOnly: true,
+        fileId: uploaded.fileId,
+        deliveredVersionIds: [uploaded.versionId],
+        resultCount: 1,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).resolves.toMatchObject({ ok: false, status: 404, code: 'RESOURCE_NOT_FOUND' });
+
+    // L1726 — uploader without item.preview -> 403 FORBIDDEN
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, uplTok, {
+        toolName: 'list_file_versions',
+        expectedAccessEpoch: await epochOf(uplId),
+        syntheticOnly: true,
+        fileId: uploaded.fileId,
+        deliveredVersionIds: [uploaded.versionId],
+        resultCount: 1,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+
+    // L1748 — AccessKit deny on get_file_version
+    forceMcpAuthorizeDeny = true;
+    try {
+      await expect(
+        verifyAndAuditMcpDelivery(dbHandle.db, actBoth, {
+          toolName: 'get_file_version',
+          expectedAccessEpoch: await epochOf(activeId),
+          syntheticOnly: true,
+          fileId: uploaded.fileId,
+          versionId: uploaded.versionId,
+          resultCount: 1,
+          correlationId: crypto.randomUUID(),
+        }, deps)
+      ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+    } finally {
+      forceMcpAuthorizeDeny = false;
+    }
+
+    // L1759 — non-existent versionId -> 404 RESOURCE_NOT_FOUND
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, actBoth, {
+        toolName: 'get_file_version',
+        expectedAccessEpoch: await epochOf(activeId),
+        syntheticOnly: true,
+        fileId: uploaded.fileId,
+        versionId: crypto.randomUUID(),
+        resultCount: 1,
+        correlationId: crypto.randomUUID(),
+      }, deps)
+    ).resolves.toMatchObject({ ok: false, status: 404, code: 'RESOURCE_NOT_FOUND' });
+
+    // L1914 — token expires between L1644 (call #1) and L1914 (call #2), while later calls (#3 buildScopeSnapshot, #4 L1969) see valid time
+    const expMs = new Date(actBoth.apiToken.expiresAt).getTime();
+    let calls1914 = 0;
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, actBoth, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(activeId),
+        syntheticOnly: true,
+        folderId,
+        deliveredFileIds: [],
+        resultCount: 0,
+        correlationId: crypto.randomUUID(),
+      }, {
+        ...deps,
+        nowFn: () => {
+          calls1914 += 1;
+          return new Date(calls1914 === 2 ? expMs + 10_000 : expMs - 10_000);
+        },
+      })
+    ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+    expect(calls1914).toBeGreaterThanOrEqual(2);
+
+    // L1969 — token expires right after allowed audit write:
+    // call #1 = L1644 initial check, call #2 = L1914 pre-audit check, call #3 = L1531 buildScopeSnapshot, call #4 = L1969 post-audit check;
+    // savepoint must roll back the allowed audit row.
+    const corr1969 = crypto.randomUUID();
+    let calls1969 = 0;
+    await expect(
+      verifyAndAuditMcpDelivery(dbHandle.db, actBoth, {
+        toolName: 'find_files',
+        expectedAccessEpoch: await epochOf(activeId),
+        syntheticOnly: true,
+        folderId,
+        deliveredFileIds: [],
+        resultCount: 0,
+        correlationId: corr1969,
+      }, {
+        ...deps,
+        nowFn: () => {
+          calls1969 += 1;
+          return new Date(calls1969 >= 4 ? expMs + 10_000 : expMs - 10_000);
+        },
+      })
+    ).resolves.toMatchObject({ ok: false, status: 403, code: 'FORBIDDEN' });
+    expect(calls1969).toBeGreaterThanOrEqual(4);
+    const allowedAfterRollback = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select('id')
+        .where('tenant_id', '=', tenantId)
+        .where('correlation_id', '=', corr1969)
+        .where('status', '=', 'allowed')
+        .execute()
+    );
+    expect(allowedAfterRollback).toHaveLength(0);
   });
 });

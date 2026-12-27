@@ -1,7 +1,39 @@
 import crypto from 'node:crypto';
 import { RULE_SCHEMA, SEMANTICS_STRICT_1 } from '@draflow/rules';
+import type { KyselyPlugin } from 'kysely';
 import { Pool } from 'pg';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+let forceResumeResult: 'no_wait' | 'wrong_op_id' | null = null;
+vi.mock('../../src/domain/draflow-governance.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/domain/draflow-governance.js')>();
+  return {
+    ...actual,
+    runDraflowStep: async (...args: Parameters<typeof actual.runDraflowStep>) => {
+      const res = await actual.runDraflowStep(...args);
+      const opts = args[0] as { checkpoint?: unknown } | undefined;
+      if (forceResumeResult && opts?.checkpoint) {
+        const mode = forceResumeResult;
+        forceResumeResult = null;
+        if (mode === 'no_wait') {
+          return {
+            runResult: { status: 'completed', output: {} },
+            waitKind: null,
+            approvalWait: null,
+            commandWait: null,
+            checkpoint: null,
+          } as unknown as Awaited<ReturnType<typeof actual.runDraflowStep>>;
+        }
+        return {
+          ...res,
+          commandWait: res.commandWait
+            ? { ...res.commandWait, operationId: 'wrong-op-id' }
+            : res.commandWait,
+        };
+      }
+      return res;
+    },
+  };
+});
 import { createOltpApp } from '../../src/app.js';
 import {
   createOltpDb,
@@ -12,6 +44,16 @@ import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate
 import { createFolder, moveFolderSubtree } from '../../src/repositories/folder-repository.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
 import { buildGovernanceWorkflowDefinition } from '../../src/domain/draflow-governance.js';
+import {
+  cancelGovernanceOperation,
+  decideGovernanceApproval,
+  getGovernanceOperation,
+  listGovernanceRules,
+  listGovernanceWorkflows,
+  publishGovernanceRule,
+  publishGovernanceWorkflow,
+  triggerGovernanceEvent,
+} from '../../src/repositories/draflow-governance-repository.js';
 import { APPROVAL_NODE_TYPE } from '@draflow/human-task';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
@@ -2401,6 +2443,324 @@ describe.skipIf(!ADMIN_URL)(
           )
         ).toBe(true);
       });
+    });
+
+    it('Issue #51 Batch B-2: covers draflow-governance-repository authz, replay, destination, approval commit, and state guards', async () => {
+      const tenant = `t-df-b2-${crypto.randomUUID().slice(0, 8)}`;
+      const secAdminId = `u-sec-${crypto.randomUUID().slice(0, 6)}`;
+      const editorId = `u-ed-${crypto.randomUUID().slice(0, 6)}`;
+      const viewerId = `u-vw-${crypto.randomUUID().slice(0, 6)}`;
+      const uploaderId = `u-up-${crypto.randomUUID().slice(0, 6)}`;
+      const guestId = `u-gu-${crypto.randomUUID().slice(0, 6)}`;
+      const suspId = `u-su-${crypto.randomUUID().slice(0, 6)}`;
+      const otherId = `u-ot-${crypto.randomUUID().slice(0, 6)}`;
+      let srcFolderId = '';
+      let dstFolderId = '';
+      const fileId = crypto.randomUUID();
+      let editorPermId = '';
+      let dstEditorPermId = '';
+      let ruleDigest = '';
+
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenant, name: 'DF B2', slug: tenant }).execute();
+        await tx
+          .insertInto('users')
+          .values([
+            { id: secAdminId, tenant_id: tenant, email: 'sec@dfb2.test', display_name: 'Sec', role: 'sec_admin', user_type: 'member', status: 'active' },
+            { id: editorId, tenant_id: tenant, email: 'ed@dfb2.test', display_name: 'Ed', role: 'member', user_type: 'member', status: 'active' },
+            { id: viewerId, tenant_id: tenant, email: 'vw@dfb2.test', display_name: 'Vw', role: 'member', user_type: 'member', status: 'active' },
+            { id: uploaderId, tenant_id: tenant, email: 'up@dfb2.test', display_name: 'Up', role: 'member', user_type: 'member', status: 'active' },
+            { id: guestId, tenant_id: tenant, email: 'gu@dfb2.test', display_name: 'Gu', role: 'member', user_type: 'guest', status: 'active' },
+            { id: suspId, tenant_id: tenant, email: 'su@dfb2.test', display_name: 'Su', role: 'member', user_type: 'member', status: 'suspended' },
+            { id: otherId, tenant_id: tenant, email: 'ot@dfb2.test', display_name: 'Ot', role: 'member', user_type: 'member', status: 'active' },
+          ])
+          .execute();
+        const src = await createFolder(tx, { tenantId: tenant, actorId: secAdminId, actorEmail: 'sec@dfb2.test', parentId: null, name: 'DFB2Src' });
+        const dst = await createFolder(tx, { tenantId: tenant, actorId: secAdminId, actorEmail: 'sec@dfb2.test', parentId: null, name: 'DFB2Dst' });
+        srcFolderId = src.folderId;
+        dstFolderId = dst.folderId;
+        editorPermId = crypto.randomUUID();
+        dstEditorPermId = crypto.randomUUID();
+        await tx
+          .insertInto('permissions')
+          .values([
+            { id: editorPermId, tenant_id: tenant, target_type: 'folder', target_id: srcFolderId, grantee_type: 'user', grantee_id: editorId, role: 'editor', granted_by: secAdminId },
+            { id: dstEditorPermId, tenant_id: tenant, target_type: 'folder', target_id: dstFolderId, grantee_type: 'user', grantee_id: editorId, role: 'editor', granted_by: secAdminId },
+            { id: crypto.randomUUID(), tenant_id: tenant, target_type: 'folder', target_id: srcFolderId, grantee_type: 'user', grantee_id: viewerId, role: 'viewer', granted_by: secAdminId },
+            { id: crypto.randomUUID(), tenant_id: tenant, target_type: 'folder', target_id: dstFolderId, grantee_type: 'user', grantee_id: viewerId, role: 'viewer', granted_by: secAdminId },
+            { id: crypto.randomUUID(), tenant_id: tenant, target_type: 'folder', target_id: srcFolderId, grantee_type: 'user', grantee_id: uploaderId, role: 'uploader', granted_by: secAdminId },
+            { id: crypto.randomUUID(), tenant_id: tenant, target_type: 'folder', target_id: srcFolderId, grantee_type: 'user', grantee_id: otherId, role: 'viewer', granted_by: secAdminId },
+            { id: crypto.randomUUID(), tenant_id: tenant, target_type: 'folder', target_id: dstFolderId, grantee_type: 'user', grantee_id: otherId, role: 'viewer', granted_by: secAdminId },
+          ])
+          .execute();
+        await tx
+          .insertInto('files')
+          .values({
+            id: fileId,
+            tenant_id: tenant,
+            folder_id: srcFolderId,
+            name: 'dfb2.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '12',
+            classification: 'confidential',
+            upload_state: 'active',
+            version: '1',
+            created_by: secAdminId,
+            updated_by: secAdminId,
+          })
+          .execute();
+        const ruleRes = await publishGovernanceRule(
+          tx,
+          { id: secAdminId, tenantId: tenant, email: 'sec@dfb2.test' },
+          { rule: buildRule({ id: 'b2-rule', revision: 1, classificationEq: 'confidential' }) }
+        );
+        if ('denied' in ruleRes) throw new Error('rule publish denied');
+        ruleDigest = ruleRes.contentDigest;
+        const wfRes = await publishGovernanceWorkflow(
+          tx,
+          { id: secAdminId, tenantId: tenant, email: 'sec@dfb2.test' },
+          {
+            definitionId: 'b2-wf',
+            revision: 1,
+            name: 'B2 Approval WF',
+            triggerEvent: 'file.uploaded',
+            pinnedRuleId: 'b2-rule',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: 'b2-pol',
+            approvalPolicyRevision: 1,
+            autoCommitWhenUnmatched: false,
+            workflow: buildGovernanceWorkflowDefinition({
+              definitionId: 'b2-wf',
+              revision: 1,
+              name: 'B2 Approval WF',
+              pinnedRuleId: 'b2-rule',
+              pinnedRuleRevision: 1,
+              pinnedRuleContentDigest: ruleDigest,
+              approvalPolicyId: 'b2-pol',
+              approvalPolicyRevision: 1,
+              autoCommitWhenUnmatched: false,
+            }).workflow,
+          }
+        );
+        if ('denied' in wfRes) throw new Error('wf publish denied');
+      });
+
+      const mkU = (id: string, email: string) => ({ id, tenantId: tenant, email });
+      const secU = mkU(secAdminId, 'sec@dfb2.test');
+      const edU = mkU(editorId, 'ed@dfb2.test');
+      const vwU = mkU(viewerId, 'vw@dfb2.test');
+      const upU = mkU(uploaderId, 'up@dfb2.test');
+      const guU = mkU(guestId, 'gu@dfb2.test');
+      const suU = mkU(suspId, 'su@dfb2.test');
+      const otU = mkU(otherId, 'ot@dfb2.test');
+
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        // L411 / L1718 / L2951 / L3179 — suspended & guest denied (use .resolves so bypassed throws fail as AssertionError)
+        await expect(triggerGovernanceEvent(tx, suU, { idempotencyKey: 'b2-su-1', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['x'] } })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(triggerGovernanceEvent(tx, guU, { idempotencyKey: 'b2-gu-1', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['x'] } })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(cancelGovernanceOperation(tx, suU, { operationId: crypto.randomUUID() })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(getGovernanceOperation(tx, guU, crypto.randomUUID())).resolves.toMatchObject({ denied: true, status: 403 });
+
+        // L3281 / L3316 — non-admin denied listGovernanceRules / listGovernanceWorkflows
+        expect(await listGovernanceRules(tx, edU)).toMatchObject({ denied: true, status: 403 });
+        expect(await listGovernanceWorkflows(tx, edU)).toMatchObject({ denied: true, status: 403 });
+
+        // L527 — sec_admin with NO ACL on file gets 403 FORBIDDEN on quarantine
+        // (if L527 is bypassed, GOVERNANCE_ADMIN_ROLES passes L539 and creates an operation)
+        const noAclSecId = `u-df-noacl-sec-${crypto.randomUUID().slice(0, 6)}`;
+        await tx
+          .insertInto('users')
+          .values({
+            id: noAclSecId,
+            tenant_id: tenant,
+            email: `${noAclSecId}@dfb2.test`,
+            display_name: 'NoAcl SecAdmin',
+            role: 'sec_admin',
+            user_type: 'member',
+            status: 'active',
+          })
+          .execute();
+        await expect(
+          triggerGovernanceEvent(tx, mkU(noAclSecId, `${noAclSecId}@dfb2.test`), {
+            idempotencyKey: 'b2-noacl-sec-q',
+            triggerEvent: 'file.uploaded',
+            targetFileId: fileId,
+            purpose: 'quarantine',
+            definitionId: 'b2-wf',
+            definitionRevision: 1,
+            actionPayload: { reasonCode: 'NOACL_TEST' },
+          })
+        ).resolves.toMatchObject({ denied: true, status: 403, code: 'FORBIDDEN' });
+
+        // L527 / L538 / L553 / L567 / L1782 — checkRequesterPurposeAccess
+        await expect(triggerGovernanceEvent(tx, upU, { idempotencyKey: 'b2-up-1', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['x'] } })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(triggerGovernanceEvent(tx, vwU, { idempotencyKey: 'b2-vw-q', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'quarantine', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { reasonCode: 'TEST' } })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(triggerGovernanceEvent(tx, vwU, { idempotencyKey: 'b2-vw-t', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['x'] } })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(triggerGovernanceEvent(tx, vwU, { idempotencyKey: 'b2-vw-m', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'move', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { targetFolderId: dstFolderId } })).resolves.toMatchObject({ denied: true, status: 403 });
+        await expect(
+          triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-404', triggerEvent: 'file.uploaded', targetFileId: crypto.randomUUID(), purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['x'] } })
+        ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+        // L473 / L475 / L1819 / L1829 — destination folder check for move & quarantine-move
+        await tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenant).where('id', '=', dstEditorPermId).execute();
+        await expect(
+          triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-dst-m', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'move', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { targetFolderId: dstFolderId } })
+        ).rejects.toMatchObject({ status: 403, code: 'DESTINATION_FORBIDDEN' });
+        await expect(
+          triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-dst-q', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'quarantine', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { targetFolderId: dstFolderId, reasonCode: 'Q' } })
+        ).rejects.toMatchObject({ status: 403, code: 'DESTINATION_FORBIDDEN' });
+        await tx.updateTable('permissions').set({ role: 'editor' }).where('tenant_id', '=', tenant).where('id', '=', dstEditorPermId).execute();
+
+        // L473 — sec_admin moves to folder without explicit ACL -> allowed
+        const secMove = await triggerGovernanceEvent(tx, secU, { idempotencyKey: 'b2-sec-m', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'move', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { targetFolderId: dstFolderId } });
+        expect('operation' in secMove).toBe(true);
+        // L1677 — sec_admin replays own op cleanly
+        const secReplay = await triggerGovernanceEvent(tx, secU, { idempotencyKey: 'b2-sec-m', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'move', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { targetFolderId: dstFolderId } });
+        expect('replayed' in secReplay && secReplay.replayed).toBe(true);
+
+        // Editor triggers tag op -> L3199 other user denied getGovernanceOperation
+        const edTag = await triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-ed-tag', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['t1'] } });
+        if (!('operation' in edTag)) throw new Error('expected edTag op');
+        expect(await getGovernanceOperation(tx, otU, edTag.operation.id)).toMatchObject({ denied: true, status: 403 });
+
+        // L1677 / L1679 — editor loses preview ACL then replays -> 403
+        await tx.deleteFrom('permissions').where('tenant_id', '=', tenant).where('id', '=', editorPermId).execute();
+        expect(await triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-ed-tag', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['t1'] } })).toMatchObject({ denied: true, status: 403 });
+        await tx.insertInto('permissions').values({ id: editorPermId, tenant_id: tenant, target_type: 'folder', target_id: srcFolderId, grantee_type: 'user', grantee_id: editorId, role: 'editor', granted_by: secAdminId }).execute();
+
+        // L1669 — editor suspended then replays -> 403
+        await tx.updateTable('users').set({ status: 'suspended' }).where('tenant_id', '=', tenant).where('id', '=', editorId).execute();
+        expect(await triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-ed-tag', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['t1'] } })).toMatchObject({ denied: true, status: 403 });
+        await tx.updateTable('users').set({ status: 'active' }).where('tenant_id', '=', tenant).where('id', '=', editorId).execute();
+      });
+
+      // L1166 — requester suspended before approval commit
+      await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+        const op = await triggerGovernanceEvent(tx, edU, { idempotencyKey: 'b2-app-su', triggerEvent: 'file.uploaded', targetFileId: fileId, purpose: 'tag', definitionId: 'b2-wf', definitionRevision: 1, actionPayload: { tags: ['su'] } });
+        if (!('approval' in op) || !op.approval) throw new Error('expected approval');
+        await tx.updateTable('users').set({ status: 'suspended' }).where('tenant_id', '=', tenant).where('id', '=', editorId).execute();
+        await expect(
+          decideGovernanceApproval(tx, secU, { requestId: op.approval.id, decision: 'approved' })
+        ).resolves.toMatchObject({
+          operation: {
+            status: 'refused',
+            failureReason: expect.stringContaining('REQUESTER_AUTHZ_REVOKED'),
+          },
+        });
+        await tx.updateTable('users').set({ status: 'active' }).where('tenant_id', '=', tenant).where('id', '=', editorId).execute();
+      });
+
+      // L1221 (move) & L1435 (quarantine) — destination write ACL revoked before approval commit
+      for (const purpose of ['move', 'quarantine'] as const) {
+        await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+          const actionPayload = purpose === 'move' ? { targetFolderId: dstFolderId } : { targetFolderId: dstFolderId, reasonCode: 'Q' };
+          const op = await triggerGovernanceEvent(tx, edU, { idempotencyKey: `b2-app-dst-${purpose}`, triggerEvent: 'file.uploaded', targetFileId: fileId, purpose, definitionId: 'b2-wf', definitionRevision: 1, actionPayload });
+          if (!('approval' in op) || !op.approval) throw new Error('expected approval');
+          await tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenant).where('id', '=', dstEditorPermId).execute();
+          const dec = await decideGovernanceApproval(tx, secU, { requestId: op.approval.id, decision: 'approved' });
+          expect('operation' in dec && dec.operation.status).toBe('refused');
+          await tx.updateTable('permissions').set({ role: 'editor' }).where('tenant_id', '=', tenant).where('id', '=', dstEditorPermId).execute();
+        });
+      }
+
+      // L1156 — approver suspended concurrently under READ COMMITTED between decideGovernanceApproval L2372 and executeHostBusinessCommitInTx L1155
+      {
+        let approvalId = '';
+        await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+          const op = await triggerGovernanceEvent(tx, edU, {
+            idempotencyKey: 'b2-app-approver-revoked',
+            triggerEvent: 'file.uploaded',
+            targetFileId: fileId,
+            purpose: 'tag',
+            definitionId: 'b2-wf',
+            definitionRevision: 1,
+            actionPayload: { tags: ['approver-revoked'] },
+          });
+          if (!('approval' in op) || !op.approval) throw new Error('expected approval for approver-revoked');
+          approvalId = op.approval.id;
+        });
+        let suspendedApproverInHook = false;
+        const usersQueryIds = new Set<string>();
+        const suspendApproverPlugin: KyselyPlugin = {
+          transformQuery(args) {
+            if (!suspendedApproverInHook && JSON.stringify(args.node).includes('"users"')) {
+              usersQueryIds.add(args.queryId.queryId);
+            }
+            return args.node;
+          },
+          async transformResult(args) {
+            if (usersQueryIds.delete(args.queryId.queryId) && !suspendedApproverInHook) {
+              const firstRow = args.result.rows[0] as { id?: string } | undefined;
+              if (firstRow?.id === secAdminId) {
+                suspendedApproverInHook = true;
+                await withTenantTransaction(appDbHandle.db, tenant, (stx) =>
+                  stx
+                    .updateTable('users')
+                    .set({ status: 'suspended' })
+                    .where('tenant_id', '=', tenant)
+                    .where('id', '=', secAdminId)
+                    .execute()
+                );
+              }
+            }
+            return args.result;
+          },
+        };
+        try {
+          await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+            await expect(
+              decideGovernanceApproval(tx.withPlugin(suspendApproverPlugin), secU, {
+                requestId: approvalId,
+                decision: 'approved',
+              })
+            ).resolves.toMatchObject({
+              operation: {
+                status: 'refused',
+                failureReason: expect.stringContaining('APPROVER_AUTHZ_REVOKED'),
+              },
+            });
+          });
+          expect(suspendedApproverInHook).toBe(true);
+        } finally {
+          await withTenantTransaction(appDbHandle.db, tenant, (stx) =>
+            stx
+              .updateTable('users')
+              .set({ status: 'active' })
+              .where('tenant_id', '=', tenant)
+              .where('id', '=', secAdminId)
+              .execute()
+          );
+        }
+      }
+
+      // L2771 & L2783 — malformed resumed approved branch results from runDraflowStep -> 500 INVALID_WORKFLOW_STATE
+      for (const mode of ['no_wait', 'wrong_op_id'] as const) {
+        let approvalId = '';
+        await withTenantTransaction(appDbHandle.db, tenant, async (tx) => {
+          const op = await triggerGovernanceEvent(tx, edU, {
+            idempotencyKey: `b2-bad-${mode}`,
+            triggerEvent: 'file.uploaded',
+            targetFileId: fileId,
+            purpose: 'tag',
+            definitionId: 'b2-wf',
+            definitionRevision: 1,
+            actionPayload: { tags: ['bad'] },
+          });
+          if (!('approval' in op) || !op.approval) throw new Error(`expected approval for ${mode}`);
+          approvalId = op.approval.id;
+        });
+        try {
+          forceResumeResult = mode;
+          await expect(
+            withTenantTransaction(appDbHandle.db, tenant, (tx) =>
+              decideGovernanceApproval(tx, secU, { requestId: approvalId, decision: 'approved' })
+            )
+          ).rejects.toMatchObject({ status: 500, code: 'INVALID_WORKFLOW_STATE' });
+        } finally {
+          forceResumeResult = null;
+        }
+      }
     });
   }
 );

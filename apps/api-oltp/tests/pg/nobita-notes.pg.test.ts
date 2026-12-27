@@ -10,6 +10,12 @@ import {
 } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
+import {
+  createFilesNote,
+  getAuthorizedNoteAttachment,
+  listNoteVersions,
+  registerNoteAttachment,
+} from '../../src/repositories/note-repository.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
@@ -881,6 +887,116 @@ describe.skipIf(!ADMIN_URL)(
         expect(allowedActions.has('note.update')).toBe(true);
         expect(allowedActions.has('note.delete')).toBe(true);
         expect(allowedActions.has('note.attachment_upload')).toBe(true);
+      });
+    });
+
+    it('Issue #51 Batch A: denies listNoteVersions, registerNoteAttachment, and getAuthorizedNoteAttachment when missing capability', async () => {
+      const tenantId = `t-note-ba-${crypto.randomUUID().slice(0, 8)}`;
+      const ownerId = `u-owner-${crypto.randomUUID().slice(0, 6)}`;
+      const viewerId = `u-viewer-${crypto.randomUUID().slice(0, 6)}`;
+      const uploaderId = `u-uploader-${crypto.randomUUID().slice(0, 6)}`;
+      let noteFileId = '';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'Note Batch A', slug: tenantId }).execute();
+        await tx
+          .insertInto('users')
+          .values([
+            { id: ownerId, tenant_id: tenantId, email: 'owner@noteba.test', display_name: 'Owner', role: 'sys_admin' },
+            { id: viewerId, tenant_id: tenantId, email: 'viewer@noteba.test', display_name: 'Viewer', role: 'member' },
+            { id: uploaderId, tenant_id: tenantId, email: 'uploader@noteba.test', display_name: 'Uploader', role: 'member' },
+          ])
+          .execute();
+        const folder = await createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@noteba.test',
+          parentId: null,
+          name: 'Notes',
+        });
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: folder.folderId,
+              grantee_type: 'user',
+              grantee_id: viewerId,
+              role: 'viewer',
+              granted_by: ownerId,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: folder.folderId,
+              grantee_type: 'user',
+              grantee_id: uploaderId,
+              role: 'uploader',
+              granted_by: ownerId,
+            },
+          ])
+          .execute();
+
+        const created = await createFilesNote(
+          tx,
+          { id: ownerId, tenantId, email: 'owner@noteba.test', status: 'active' },
+          {
+            folderId: folder.folderId,
+            name: 'Guard Note',
+            doc: createDoc({
+              title: 'Guard Note',
+              blocks: [createBlock('paragraph', { text: 'hello' })],
+            }),
+          }
+        );
+        expect('file' in created).toBe(true);
+        if (!('file' in created)) throw new Error('expected note creation');
+        noteFileId = created.file.id;
+
+        // note-repository.ts:991 — uploader lacks item.preview for listNoteVersions
+        const listDenied = await listNoteVersions(
+          tx,
+          { id: uploaderId, tenantId, status: 'active' },
+          noteFileId
+        );
+        expect(listDenied).toMatchObject({ denied: { action: 'note.read.denied' } });
+
+        // note-repository.ts:1406 — uploader lacks item.preview for getAuthorizedNoteAttachment on a REAL attachment
+        const ownerAtt = await registerNoteAttachment(
+          tx,
+          { id: ownerId, tenantId, email: 'owner@noteba.test', status: 'active' },
+          {
+            fileId: noteFileId,
+            fileName: 'real.png',
+            declaredMimeType: 'image/png',
+            bytes: PNG_BYTES,
+          }
+        );
+        expect('id' in ownerAtt).toBe(true);
+        if (!('id' in ownerAtt)) throw new Error('expected attachment creation');
+        const readAttDenied = await getAuthorizedNoteAttachment(
+          tx,
+          { id: uploaderId, tenantId, status: 'active' },
+          noteFileId,
+          ownerAtt.id
+        );
+        expect(readAttDenied).toMatchObject({ denied: { action: 'note.attachment_read.denied' } });
+
+        // note-repository.ts:1288 — viewer lacks item.edit_content for registerNoteAttachment
+        const uploadAttDenied = await registerNoteAttachment(
+          tx,
+          { id: viewerId, tenantId, email: 'viewer@noteba.test', status: 'active' },
+          {
+            fileId: noteFileId,
+            fileName: 'img.png',
+            declaredMimeType: 'image/png',
+            bytes: PNG_BYTES,
+          }
+        );
+        expect(uploadAttDenied).toMatchObject({ denied: { action: 'note.attachment_upload.denied' } });
       });
     });
   }

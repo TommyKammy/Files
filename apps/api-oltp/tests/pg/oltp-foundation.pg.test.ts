@@ -2889,5 +2889,179 @@ describe.skipIf(!ADMIN_URL)(
         ).rejects.toThrow(StaleCursorError);
       });
     });
+
+    it('Issue #51 Batch A: guards folder move destination/root-promotion and cursor principalHash mismatch', async () => {
+      const tenantId = `t-batcha-${crypto.randomUUID().slice(0, 8)}`;
+      const adminId = `admin-${crypto.randomUUID().slice(0, 8)}`;
+      const memberId = `mem-${crypto.randomUUID().slice(0, 8)}`;
+      const app = createOltpApp({ db: appDbHandle.db, allowTestHeaderAuth: true });
+      let srcParentId = '';
+      let srcChildId = '';
+      let dstFolderId = '';
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('tenants')
+          .values({ id: tenantId, name: 'Batch A Tenant', slug: tenantId })
+          .execute();
+        await tx
+          .insertInto('users')
+          .values([
+            {
+              id: adminId,
+              tenant_id: tenantId,
+              email: 'admin@batcha.test',
+              display_name: 'Admin',
+              role: 'sys_admin',
+            },
+            {
+              id: memberId,
+              tenant_id: tenantId,
+              email: 'member@batcha.test',
+              display_name: 'Member',
+              role: 'member',
+            },
+          ])
+          .execute();
+        const srcParent = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          actorEmail: 'admin@batcha.test',
+          parentId: null,
+          name: 'SrcParent',
+        });
+        const srcChild = await createFolder(tx, {
+          tenantId,
+          actorId: memberId,
+          actorEmail: 'member@batcha.test',
+          parentId: srcParent.folderId,
+          name: 'SrcChild',
+        });
+        const dst = await createFolder(tx, {
+          tenantId,
+          actorId: adminId,
+          actorEmail: 'admin@batcha.test',
+          parentId: null,
+          name: 'DstViewerOnly',
+        });
+        srcParentId = srcParent.folderId;
+        srcChildId = srcChild.folderId;
+        dstFolderId = dst.folderId;
+        await tx
+          .insertInto('permissions')
+          .values([
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: srcChildId,
+              grantee_type: 'user',
+              grantee_id: memberId,
+              role: 'owner',
+              granted_by: adminId,
+            },
+            {
+              id: crypto.randomUUID(),
+              tenant_id: tenantId,
+              target_type: 'folder',
+              target_id: dstFolderId,
+              grantee_type: 'user',
+              grantee_id: memberId,
+              role: 'viewer',
+              granted_by: adminId,
+            },
+          ])
+          .execute();
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: `f-ba-1-${crypto.randomUUID().slice(0, 6)}`,
+              tenant_id: tenantId,
+              folder_id: dstFolderId,
+              name: 'alpha.txt',
+              extension: 'txt',
+              mime_type: 'text/plain',
+              size_bytes: '10',
+              upload_state: 'active',
+              classification: 'public',
+              version: '1',
+              created_by: adminId,
+              updated_by: adminId,
+            },
+            {
+              id: `f-ba-2-${crypto.randomUUID().slice(0, 6)}`,
+              tenant_id: tenantId,
+              folder_id: dstFolderId,
+              name: 'beta.txt',
+              extension: 'txt',
+              mime_type: 'text/plain',
+              size_bytes: '10',
+              upload_state: 'active',
+              classification: 'public',
+              version: '1',
+              created_by: adminId,
+              updated_by: adminId,
+            },
+          ])
+          .execute();
+      });
+
+      expect(srcParentId).toBeTruthy();
+
+      // app.ts:2987 — missing folder.create on destination folder returns 403
+      const moveNoDstCreate = await app.request(`/v1/oltp/folders/${srcChildId}/move`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Oltp-Tenant-Id': tenantId,
+          'X-Oltp-User-Id': memberId,
+        },
+        body: JSON.stringify({ targetParentId: dstFolderId, expectedVersion: 1 }),
+      });
+      expect(moveNoDstCreate.status).toBe(403);
+
+      // app.ts:3008 — non-admin owner cannot promote nested folder to root
+      const moveToRootDenied = await app.request(`/v1/oltp/folders/${srcChildId}/move`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Oltp-Tenant-Id': tenantId,
+          'X-Oltp-User-Id': memberId,
+        },
+        body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
+      });
+      expect(moveToRootDenied.status).toBe(403);
+
+      // repositories/authorization-repository.ts:1144 — cursor principalHash mismatch throws StaleCursorError
+      const adminUser: OltpAuthUser = {
+        id: adminId,
+        tenantId,
+        email: 'admin@batcha.test',
+        role: 'sys_admin',
+        userType: 'member',
+        status: 'active',
+      };
+      const memberUser: OltpAuthUser = {
+        id: memberId,
+        tenantId,
+        email: 'member@batcha.test',
+        role: 'member',
+        userType: 'member',
+        status: 'active',
+      };
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        const page1 = await listAndSearchAuthorizedFiles(tx, adminUser, { limit: 1 });
+        expect(page1.nextCursor).toBeTruthy();
+        const decoded = decodeKeysetCursor(page1.nextCursor!);
+        expect(decoded).toBeTruthy();
+        await expect(
+          listAndSearchAuthorizedFiles(tx, memberUser, {
+            limit: 1,
+            cursor: decoded!,
+          })
+        ).rejects.toThrow(StaleCursorError);
+      });
+    });
   }
 );

@@ -261,7 +261,9 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/oidc-scim.pg.test.ts');
   } else if (base === 'repositories/delivery-repository.ts') {
     unit.push('tests/unit/data-plane-ticket.test.ts');
-    pgTests.push('tests/pg/data-plane-gateway.pg.test.ts', 'tests/pg/web-bff.pg.test.ts');
+    pgTests.push('tests/pg/data-plane-gateway.pg.test.ts', 'tests/pg/web-bff.pg.test.ts', 'tests/pg/api-tokens.pg.test.ts');
+  } else if (base === 'repositories/authorization-repository.ts') {
+    pgTests.push('tests/pg/oltp-foundation.pg.test.ts', 'tests/pg/api-tokens.pg.test.ts');
   } else if (base === 'repositories/draflow-governance-repository.ts') {
     unit.push('tests/unit/draflow-governance.test.ts');
     pgTests.push('tests/pg/draflow-governance.pg.test.ts');
@@ -306,7 +308,10 @@ function mapStage1Tests(relPath) {
       'tests/pg/files-sync.pg.test.ts',
       'tests/pg/accesskit-governance.pg.test.ts',
       'tests/pg/nobita-notes.pg.test.ts',
-      'tests/pg/folder-ai-policies.pg.test.ts'
+      'tests/pg/folder-ai-policies.pg.test.ts',
+      'tests/pg/data-plane-gateway.pg.test.ts',
+      'tests/pg/tenant-storage-stats.pg.test.ts',
+      'tests/pg/tenant-cas.pg.test.ts'
     );
   } else {
     pgTests.push('tests/pg/oltp-foundation.pg.test.ts');
@@ -486,47 +491,115 @@ async function buildDist(workerDir, timeoutMs) {
   return runAsync(tscBin, ['-p', 'tsconfig.build.json'], { cwd: workerDir, timeoutMs });
 }
 
+export function buildDiscoveryDiagnosticPayload(diagnostics, excludedTargets = []) {
+  const exclusions = Array.isArray(excludedTargets) ? excludedTargets : [];
+  return {
+    summary: {
+      total: 0,
+      killed: 0,
+      survived: 0,
+      timeout: 0,
+      errors: diagnostics.length,
+      auditedExclusions: exclusions.length,
+    },
+    diagnostics,
+    results: [],
+    auditedExclusions: exclusions,
+  };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const writeEarlyJson = (payload) => {
+    if (!opts.jsonOut) return;
+    fs.mkdirSync(path.dirname(path.resolve(opts.jsonOut)), { recursive: true });
+    fs.writeFileSync(opts.jsonOut, JSON.stringify(payload, null, 2), 'utf8');
+  };
+
   const discovered = discoverSecurityMutationTargets(srcRoot);
   const diagnostics = discovered.diagnostics ?? [];
   if (diagnostics.length > 0) {
-    console.error(`[verify-mutations] ERROR: ${diagnostics.length} unresolved audit diagnostic(s):`);
+    console.error(`[verify-mutations] ERROR: ${diagnostics.length} unresolved discovery/exclusion diagnostic(s):`);
     for (const d of diagnostics) {
       console.error(`  [${d.kind}] ${d.relPath}:${d.line} (${d.callee}) — ${d.reason}`);
     }
+    writeEarlyJson(buildDiscoveryDiagnosticPayload(diagnostics, discovered.excludedTargets ?? []));
     process.exitCode = 1;
     return;
   }
   let targets = discovered;
+  let excludedTargets = discovered.excludedTargets ?? [];
 
   if (opts.category) {
     targets = targets.filter((t) => t.category === opts.category);
+    excludedTargets = excludedTargets.filter((e) => e.category === opts.category);
   }
   if (opts.fileFilter) {
     targets = targets.filter((t) => t.relPath.includes(opts.fileFilter));
+    excludedTargets = excludedTargets.filter((e) => e.relPath.includes(opts.fileFilter));
   }
   if (opts.idFilter) {
     targets = targets.filter((t) => t.id === opts.idFilter);
+    excludedTargets = excludedTargets.filter(
+      (e) => e.targetId === opts.idFilter || e.exclusionId === opts.idFilter
+    );
   }
 
   const byCat = { audit: 0, authz: 0, worker_cli_guard: 0 };
   for (const t of targets) byCat[t.category] = (byCat[t.category] ?? 0) + 1;
 
   console.log(
-    `[verify-mutations] Discovered ${targets.length} targets (audit=${byCat.audit}, authz=${byCat.authz}, worker_cli_guard=${byCat.worker_cli_guard})`
+    `[verify-mutations] Discovered ${targets.length} targets (audit=${byCat.audit}, authz=${byCat.authz}, worker_cli_guard=${byCat.worker_cli_guard}; auditedExclusions=${excludedTargets.length})`
   );
-
-  if (targets.length === 0) {
-    console.error('[verify-mutations] ERROR: 0 matching targets discovered.');
-    process.exitCode = 1;
-    return;
-  }
 
   if (opts.dryRun) {
     for (const t of targets) {
       console.log(`  [${t.category}] ${t.relPath}:${t.line} (${t.enclosingFn}) — ${t.description}`);
     }
+    if (excludedTargets.length > 0) {
+      console.log(`\n[verify-mutations] Audited equivalent/unreachable exclusions (${excludedTargets.length}):`);
+      for (const ex of excludedTargets) {
+        console.log(`  [${ex.category}] [${ex.classification}] ${ex.relPath}:${ex.line} (${ex.exclusionId} | ${ex.targetId}) — ${ex.reason}`);
+      }
+    }
+    writeEarlyJson({
+      summary: {
+        dryRun: true,
+        total: targets.length,
+        auditedExclusions: excludedTargets.length,
+        byCategory: byCat,
+      },
+      targets: targets.map((t) => ({
+        id: t.id,
+        category: t.category,
+        relPath: t.relPath,
+        line: t.line,
+        enclosingFn: t.enclosingFn,
+        description: t.description,
+      })),
+      auditedExclusions: excludedTargets,
+    });
+    if (targets.length === 0 && excludedTargets.length === 0) {
+      console.error('[verify-mutations] ERROR: 0 matching active or excluded targets discovered.');
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  if (targets.length === 0) {
+    if (excludedTargets.length > 0) {
+      console.error(
+        `[verify-mutations] ERROR: 0 active targets matched (${excludedTargets.length} matched only audited exclusion(s): ${excludedTargets.map((e) => e.exclusionId).join(', ')}).`
+      );
+    } else {
+      console.error('[verify-mutations] ERROR: 0 matching targets discovered.');
+    }
+    writeEarlyJson({
+      summary: { total: 0, killed: 0, survived: 0, timeout: 0, errors: 1, auditedExclusions: excludedTargets.length },
+      results: [],
+      auditedExclusions: excludedTargets,
+    });
+    process.exitCode = 1;
     return;
   }
 
@@ -910,6 +983,7 @@ async function main() {
       survived: results.filter((r) => r.status === 'survived').length,
       timeout: results.filter((r) => r.status === 'timeout').length,
       errors: results.filter((r) => r.status === 'error').length,
+      auditedExclusions: excludedTargets.length,
       elapsedSeconds: Number(((Date.now() - startMs) / 1000).toFixed(1)),
       byCategory: {},
     };
@@ -921,6 +995,7 @@ async function main() {
         survived: catRows.filter((r) => r.status === 'survived').length,
         timeout: catRows.filter((r) => r.status === 'timeout').length,
         errors: catRows.filter((r) => r.status === 'error').length,
+        auditedExclusions: excludedTargets.filter((e) => e.category === cat).length,
       };
     }
 
@@ -937,7 +1012,11 @@ async function main() {
 
     if (opts.jsonOut) {
       fs.mkdirSync(path.dirname(path.resolve(opts.jsonOut)), { recursive: true });
-      fs.writeFileSync(opts.jsonOut, JSON.stringify({ summary, results }, null, 2), 'utf8');
+      fs.writeFileSync(
+        opts.jsonOut,
+        JSON.stringify({ summary, results, auditedExclusions: excludedTargets }, null, 2),
+        'utf8'
+      );
     }
 
     if (summary.survived > 0 || summary.timeout > 0 || summary.errors > 0) {

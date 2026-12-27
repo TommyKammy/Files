@@ -4,14 +4,15 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { RULE_SCHEMA, SEMANTICS_STRICT_1 } from '@draflow/rules';
-import { sql } from 'kysely';
+import { sql, type KyselyPlugin } from 'kysely';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOltpApp } from '../../src/app.js';
 import { createOltpDb, withTenantTransaction, type OltpDbHandle } from '../../src/db/connection.js';
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
-import { countEffectiveOwners } from '../../src/repositories/authorization-repository.js';
+import { createApiToken } from '../../src/repositories/api-token-repository.js';
+import { countEffectiveOwners, type OltpAuthUser } from '../../src/repositories/authorization-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 import {
   createFsNoteAttachmentStore,
@@ -4695,5 +4696,1063 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       body: JSON.stringify({ versionId: initBody.versionId }),
     });
     expect(completeRes.status).toBe(201);
+  });
+
+  it('Batch C-1: authz negative tests for auth, folders, files, permissions, principals, governance, and api-tokens', async () => {
+    const suf = crypto.randomBytes(4).toString('hex');
+    const cApp = createOltpApp({
+      db: dbHandle.db,
+      syncObjectStore: createFsSyncObjectStore(storeDir),
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        defaultTenantId: tenantId,
+        stateCookieKey: 'batch-c1-test-key-32-characters!',
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const mkId = (p: string) => `u-c1-${p}-${suf}`;
+    const ownId = mkId('own');
+    const coOwnId = mkId('co');
+    const edId = mkId('ed');
+    const vwId = mkId('vw');
+    const pvId = mkId('pv');
+    const upId = mkId('up');
+    const outId = mkId('out');
+    const pathOnlyId = mkId('path');
+    const guestId = mkId('guest');
+    const suspId = mkId('susp');
+
+    const { rootF, childF, dstF, mvRepF, mvRepChild, repF, repChild, viewerPermId, ownerPermId } =
+      await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values([
+            { id: ownId, tenant_id: tenantId, email: `${ownId}@c1.test`, display_name: 'C1 Owner', role: 'member', user_type: 'member', status: 'active' },
+            { id: coOwnId, tenant_id: tenantId, email: `${coOwnId}@c1.test`, display_name: 'C1 CoOwner', role: 'member', user_type: 'member', status: 'active' },
+            { id: edId, tenant_id: tenantId, email: `${edId}@c1.test`, display_name: 'C1 Editor', role: 'member', user_type: 'member', status: 'active' },
+            { id: vwId, tenant_id: tenantId, email: `${vwId}@c1.test`, display_name: 'C1 Viewer', role: 'member', user_type: 'member', status: 'active' },
+            { id: pvId, tenant_id: tenantId, email: `${pvId}@c1.test`, display_name: 'C1 Previewer', role: 'member', user_type: 'member', status: 'active' },
+            { id: upId, tenant_id: tenantId, email: `${upId}@c1.test`, display_name: 'C1 Uploader', role: 'member', user_type: 'member', status: 'active' },
+            { id: outId, tenant_id: tenantId, email: `${outId}@c1.test`, display_name: 'C1 Outsider', role: 'member', user_type: 'member', status: 'active' },
+            { id: pathOnlyId, tenant_id: tenantId, email: `${pathOnlyId}@c1.test`, display_name: 'C1 PathOnly', role: 'member', user_type: 'member', status: 'active' },
+            { id: guestId, tenant_id: tenantId, email: `${guestId}@c1.test`, display_name: 'C1 Guest', role: 'member', user_type: 'member', status: 'active' },
+            { id: suspId, tenant_id: tenantId, email: `${suspId}@c1.test`, display_name: 'C1 Suspended', role: 'member', user_type: 'member', status: 'suspended' },
+          ])
+          .execute();
+        const rf = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: null, name: `C1Root-${suf}` })).folderId;
+        const cf = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: rf, name: `C1Child-${suf}` })).folderId;
+        const df = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: null, name: `C1Dst-${suf}` })).folderId;
+        const mrf = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: null, name: `C1MvRep-${suf}` })).folderId;
+        const mrc = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: mrf, name: `C1MvRepChild-${suf}` })).folderId;
+        const rpfParent = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: null, name: `C1RepParent-${suf}` })).folderId;
+        const vpId = crypto.randomUUID();
+        const opId = crypto.randomUUID();
+        await tx
+          .insertInto('permissions')
+          .values([
+            { id: opId, tenant_id: tenantId, target_type: 'folder', target_id: rf, grantee_type: 'user', grantee_id: ownId, role: 'owner', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: rf, grantee_type: 'user', grantee_id: coOwnId, role: 'co_owner', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: rf, grantee_type: 'user', grantee_id: edId, role: 'editor', granted_by: adminId },
+            { id: vpId, tenant_id: tenantId, target_type: 'folder', target_id: rf, grantee_type: 'user', grantee_id: vwId, role: 'viewer', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: rf, grantee_type: 'user', grantee_id: pvId, role: 'previewer', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: rf, grantee_type: 'user', grantee_id: upId, role: 'uploader', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: cf, grantee_type: 'user', grantee_id: pathOnlyId, role: 'viewer', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: df, grantee_type: 'user', grantee_id: ownId, role: 'editor', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: df, grantee_type: 'user', grantee_id: edId, role: 'viewer', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: mrf, grantee_type: 'user', grantee_id: ownId, role: 'editor', granted_by: adminId },
+            { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: rpfParent, grantee_type: 'user', grantee_id: ownId, role: 'editor', granted_by: adminId },
+          ])
+          .execute();
+        return { rootF: rf, childF: cf, dstF: df, mvRepF: mrf, mvRepChild: mrc, repF: rpfParent, repChild: '', viewerPermId: vpId, ownerPermId: opId };
+      });
+    void repChild;
+
+    const login = async (userId: string) => {
+      const r = await cApp.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(r.status).toBe(200);
+      return `files_session_local=${encodeURIComponent(extractCookie(r, 'files_session_local')!)}`;
+    };
+
+    const ownC = await login(ownId);
+    const coOwnC = await login(coOwnId);
+    const edC = await login(edId);
+    const vwC = await login(vwId);
+    const pvC = await login(pvId);
+    const outC = await login(outId);
+    const pathC = await login(pathOnlyId);
+    const guestC = await login(guestId);
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('users').set({ user_type: 'guest' }).where('tenant_id', '=', tenantId).where('id', '=', guestId).execute()
+    );
+
+    const req = (cookie: string, method: string, p: string, body?: unknown, extraHeaders?: Record<string, string>) =>
+      cApp.request(`${API_ORIGIN}${p}`, {
+        method,
+        headers: {
+          Cookie: cookie,
+          Origin: APP_ORIGIN,
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          ...extraHeaders,
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+
+    // Seed an active file in rootF
+    const fileBytes = Buffer.from(`batch-c1-file-${suf}`, 'utf8');
+    const initF = await req(ownC, 'POST', '/api/files/upload-init', {
+      folderId: rootF,
+      fileName: `c1-${suf}.txt`,
+      sizeBytes: fileBytes.byteLength,
+      mimeType: 'text/plain',
+    });
+    expect(initF.status).toBe(200);
+    const initFJson = (await initF.json()) as { versionId: string; uploadUrl: string };
+    expect((await cApp.request(`${API_ORIGIN}${initFJson.uploadUrl}`, { method: 'PUT', headers: { Cookie: ownC, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' }, body: fileBytes })).status).toBe(200);
+    const compF = await req(ownC, 'POST', '/api/files/upload-complete', { versionId: initFJson.versionId });
+    expect(compF.status).toBe(201);
+    const activeFileId = ((await compF.json()) as { file: { id: string } }).file.id;
+
+    // L1190 — invalid session token returns 401
+    expect((await req('files_session_local=invalid-token-c1', 'GET', `/api/folders/${rootF}/breadcrumbs`)).status).toBe(401);
+
+    // L1292 — unknown dev-login account returns 404 NOT_FOUND
+    const badLogin = await cApp.request(`${API_ORIGIN}/auth/dev-login`, {
+      method: 'POST',
+      headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId: `missing-dev-${suf}` }),
+    });
+    expect(badLogin.status).toBe(404);
+    expect(await badLogin.json()).toMatchObject({ code: 'NOT_FOUND' });
+
+    // L1816 & L1877 — outsider gets 404 on breadcrumbs & children
+    expect((await req(outC, 'GET', `/api/folders/${rootF}/breadcrumbs`)).status).toBe(404);
+    expect((await req(outC, 'GET', `/api/folders/${rootF}/children`)).status).toBe(404);
+
+    // L2093 — POST /api/folders replay with accessMode === 'path' -> 403 FORBIDDEN
+    const repKey = `c1-rep-${suf}`;
+    const repCreate = await req(ownC, 'POST', '/api/folders', { parentId: repF, name: `RepTarget-${suf}` }, { 'Idempotency-Key': repKey });
+    expect(repCreate.status).toBe(201);
+    const repCreatedId = ((await repCreate.json()) as { folder: { id: string } }).folder.id;
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      const sub = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: repCreatedId, name: `RepSub-${suf}` })).folderId;
+      await tx.deleteFrom('permissions').where('tenant_id', '=', tenantId).where('target_id', '=', repF).where('grantee_id', '=', ownId).execute();
+      await tx.insertInto('permissions').values({ id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: sub, grantee_type: 'user', grantee_id: ownId, role: 'viewer', granted_by: adminId }).execute();
+    });
+    const repAgain = await req(ownC, 'POST', '/api/folders', { parentId: repF, name: `RepTarget-${suf}` }, { 'Idempotency-Key': repKey });
+    expect(repAgain.status).toBe(403);
+    expect(await repAgain.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L2128 — viewer cannot create folder under rootF
+    const vwMkdir = await req(vwC, 'POST', '/api/folders', { parentId: rootF, name: 'denied-dir' });
+    expect(vwMkdir.status).toBe(403);
+    expect(await vwMkdir.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L2238 — pathOnlyU (accessMode 'path') cannot PATCH rootF
+    const pathPatch = await req(pathC, 'PATCH', `/api/folders/${rootF}`, { name: 'nope' });
+    expect(pathPatch.status).toBe(403);
+    expect(await pathPatch.json()).toMatchObject({ code: 'FORBIDDEN', error: expect.stringContaining('folder write access') });
+
+    // L2266 — viewer cannot change classification
+    const vwCls = await req(vwC, 'PATCH', `/api/folders/${rootF}`, { classification: 'internal' });
+    expect(vwCls.status).toBe(403);
+    expect(await vwCls.json()).toMatchObject({ code: 'FORBIDDEN', error: expect.stringContaining('classification.edit') });
+
+    // L2282 — viewer cannot pin/unpin folder
+    const vwPin = await req(vwC, 'PATCH', `/api/folders/${rootF}`, { isPinned: true });
+    expect(vwPin.status).toBe(403);
+    expect(await vwPin.json()).toMatchObject({ code: 'FORBIDDEN', error: expect.stringContaining('folder.rename') });
+
+    // L2583 — POST /api/folders/:folderId/move replay with accessMode === 'path' -> 403 FORBIDDEN
+    const mvKey = `c1-mv-${suf}`;
+    const mvOnce = await req(ownC, 'POST', `/api/folders/${mvRepF}/move`, { targetParentId: dstF }, { 'Idempotency-Key': mvKey });
+    expect(mvOnce.status).toBe(200);
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx.deleteFrom('permissions').where('tenant_id', '=', tenantId).where('target_id', 'in', [mvRepF, dstF]).where('grantee_id', '=', ownId).execute();
+      await tx.insertInto('permissions').values({ id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: mvRepChild, grantee_type: 'user', grantee_id: ownId, role: 'viewer', granted_by: adminId }).execute();
+    });
+    const mvAgain = await req(ownC, 'POST', `/api/folders/${mvRepF}/move`, { targetParentId: dstF }, { 'Idempotency-Key': mvKey });
+    expect(mvAgain.status).toBe(403);
+    expect(await mvAgain.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L2625 — viewer lacks folder.move on source
+    const vwMove = await req(vwC, 'POST', `/api/folders/${childF}/move`, { targetParentId: dstF });
+    expect(vwMove.status).toBe(403);
+    expect(await vwMove.json()).toMatchObject({ code: 'FORBIDDEN', error: expect.stringContaining('folder.move required') });
+
+    // L2636 — editor has editor on childF but only viewer on dstF
+    expect((await req(edC, 'POST', `/api/folders/${childF}/move`, { targetParentId: dstF })).status).toBe(403);
+
+    // L2646 — non-admin owner cannot promote childF to root (targetParentId: null)
+    const rootPromo = await req(ownC, 'POST', `/api/folders/${childF}/move`, { targetParentId: null });
+    expect(rootPromo.status).toBe(403);
+    expect(await rootPromo.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L2768 — viewer lacks folder.delete; co_owner lacks folder.delete_root
+    expect((await req(vwC, 'DELETE', `/api/folders/${childF}`)).status).toBe(403);
+    expect((await req(coOwnC, 'DELETE', `/api/folders/${rootF}`)).status).toBe(403);
+
+    // L5685 — viewer lacks item.delete
+    const vwDelFile = await req(vwC, 'DELETE', `/api/files/${activeFileId}`);
+    expect(vwDelFile.status).toBe(403);
+    expect(await vwDelFile.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L6428 — previewer lacks permission.view & permission.invite
+    const pvPerms = await req(pvC, 'GET', `/api/permissions?targetType=folder&targetId=${rootF}`);
+    expect(pvPerms.status).toBe(403);
+    expect(await pvPerms.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L6683 — granting permission to suspended user blocked
+    const suspGrant = await req(ownC, 'POST', '/api/permissions', {
+      targetType: 'folder',
+      targetId: rootF,
+      granteeType: 'user',
+      granteeId: suspId,
+      role: 'viewer',
+    });
+    expect(suspGrant.status).toBe(400);
+    expect(await suspGrant.json()).toMatchObject({ code: 'SUSPENDED_USER_BLOCKED' });
+
+    // L6690 — granting co_owner to guest blocked
+    const guestGrant = await req(ownC, 'POST', '/api/permissions', {
+      targetType: 'folder',
+      targetId: rootF,
+      granteeType: 'user',
+      granteeId: guestId,
+      role: 'co_owner',
+    });
+    expect(guestGrant.status).toBe(403);
+    expect(await guestGrant.json()).toMatchObject({ code: 'GUEST_ROLE_RESTRICTED' });
+
+    // L6727 — co_owner cannot grant owner
+    const coGrantOwner = await req(coOwnC, 'POST', '/api/permissions', {
+      targetType: 'folder',
+      targetId: rootF,
+      granteeType: 'user',
+      granteeId: vwId,
+      role: 'owner',
+    });
+    expect(coGrantOwner.status).toBe(403);
+    expect(await coGrantOwner.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L6885 — editor cannot revoke permission
+    const edRevoke = await req(edC, 'DELETE', `/api/permissions/${viewerPermId}`);
+    expect(edRevoke.status).toBe(403);
+    expect(await edRevoke.json()).toMatchObject({ code: 'MANAGE_PERMISSION_REQUIRED' });
+
+    // L6894 — co_owner cannot revoke owner permission
+    const coRevokeOwner = await req(coOwnC, 'DELETE', `/api/permissions/${ownerPermId}`);
+    expect(coRevokeOwner.status).toBe(403);
+    expect(await coRevokeOwner.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L6995 — guest cannot search principals
+    const guestSearch = await req(guestC, 'GET', '/api/principals/search?q=a');
+    expect(guestSearch.status).toBe(403);
+    expect(await guestSearch.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L7745 & L7830 — non-admin denied governance rule/workflow publish BEFORE body validation
+    const edRule = await req(edC, 'POST', '/api/governance/rules', {});
+    expect(edRule.status).toBe(403);
+    expect(await edRule.json()).toMatchObject({ code: 'FORBIDDEN' });
+    const edWf = await cApp.request(`${API_ORIGIN}/api/governance/workflows`, {
+      method: 'POST',
+      headers: { Cookie: edC, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      body: 'not-json',
+    });
+    expect(edWf.status).toBe(403);
+    expect(await edWf.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L8316 — missing API token returns 404 API_TOKEN_NOT_FOUND
+    const missingTok = await req(ownC, 'GET', `/api/api-tokens/${crypto.randomUUID()}`);
+    expect(missingTok.status).toBe(404);
+    expect(await missingTok.json()).toMatchObject({ code: 'API_TOKEN_NOT_FOUND' });
+  });
+
+  it('Batch C-2: authz negative tests for upload-init, upload-put, upload-complete, content-url, and content', async () => {
+    const suf = crypto.randomBytes(4).toString('hex');
+    let revokeOnTx: { remaining: number; tokenId: string; fired: boolean } | null = null;
+    let rebindOnTx: { remaining: number; sessionId: string; newTokenId: string; fired: boolean } | null = null;
+    let downgradeOnExistingFileSelect: { targetFileId: string; folderId: string; userId: string; fired: boolean } | null = null;
+    const existingFileSelectIds = new Set<string>();
+    const queryHookPlugin: KyselyPlugin = {
+      transformQuery(args) {
+        if (
+          downgradeOnExistingFileSelect &&
+          !downgradeOnExistingFileSelect.fired &&
+          args.node.kind === 'SelectQueryNode' &&
+          JSON.stringify(args.node).includes('"files"') &&
+          JSON.stringify(args.node).includes('"current_version_id"')
+        ) {
+          existingFileSelectIds.add(args.queryId.queryId);
+        }
+        return args.node;
+      },
+      async transformResult(args) {
+        if (existingFileSelectIds.delete(args.queryId.queryId) && downgradeOnExistingFileSelect && !downgradeOnExistingFileSelect.fired) {
+          const firstRow = args.result.rows[0] as { id?: string } | undefined;
+          if (firstRow?.id === downgradeOnExistingFileSelect.targetFileId) {
+            const cfg = downgradeOnExistingFileSelect;
+            cfg.fired = true;
+            await withTenantTransaction(dbHandle.db, tenantId, (stx) =>
+              stx
+                .updateTable('permissions')
+                .set({ role: 'viewer' })
+                .where('tenant_id', '=', tenantId)
+                .where('target_type', '=', 'folder')
+                .where('target_id', '=', cfg.folderId)
+                .where('grantee_id', '=', cfg.userId)
+                .execute()
+            );
+          }
+        }
+        return args.result;
+      },
+    };
+    const hookedDb = dbHandle.db.withPlugin(queryHookPlugin);
+    const proxyDb = new Proxy(hookedDb, {
+      get(target, prop) {
+        if (prop === 'transaction') {
+          return () => {
+            const builder = target.transaction();
+            return new Proxy(builder, {
+              get(bTarget, bProp) {
+                if (bProp === 'execute') {
+                  return async (fn: Parameters<typeof bTarget.execute>[0]) => {
+                    if (revokeOnTx) {
+                      revokeOnTx.remaining -= 1;
+                      if (revokeOnTx.remaining === 0) {
+                        const hook = revokeOnTx;
+                        revokeOnTx = null;
+                        hook.fired = true;
+                        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+                          tx
+                            .updateTable('api_tokens')
+                            .set({ revoked_at: new Date() })
+                            .where('tenant_id', '=', tenantId)
+                            .where('id', '=', hook.tokenId)
+                            .execute()
+                        );
+                      }
+                    }
+                    if (rebindOnTx) {
+                      rebindOnTx.remaining -= 1;
+                      if (rebindOnTx.remaining === 0) {
+                        const hook = rebindOnTx;
+                        rebindOnTx = null;
+                        hook.fired = true;
+                        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+                          tx
+                            .updateTable('sync_upload_sessions')
+                            .set({ api_token_id: hook.newTokenId })
+                            .where('tenant_id', '=', tenantId)
+                            .where('id', '=', hook.sessionId)
+                            .execute()
+                        );
+                      }
+                    }
+                    return bTarget.execute(fn);
+                  };
+                }
+                const bv = Reflect.get(bTarget, bProp, bTarget);
+                return typeof bv === 'function' ? bv.bind(bTarget) : bv;
+              },
+            });
+          };
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+
+    const baseStore = createFsSyncObjectStore(storeDir);
+    let putChunkCalls = 0;
+    let onBeforePutChunk: (() => Promise<void>) | null = null;
+    const spyStore: typeof baseStore = {
+      ...baseStore,
+      async putChunk(sessionKey, chunkIndex, bytes) {
+        putChunkCalls += 1;
+        if (onBeforePutChunk) await onBeforePutChunk();
+        return baseStore.putChunk(sessionKey, chunkIndex, bytes);
+      },
+    };
+
+    const cApp = createOltpApp({
+      db: proxyDb,
+      syncObjectStore: spyStore,
+      allowDevAuth: true,
+      devAuthTenantId: tenantId,
+      oidc: {
+        appOrigin: APP_ORIGIN,
+        defaultTenantId: tenantId,
+        stateCookieKey: 'batch-c2-test-key-32-characters!',
+        allowInsecureLocalCookies: true,
+        providers: [],
+      },
+    });
+
+    const mkId = (p: string) => `u-c2-${p}-${suf}`;
+    const ownId = mkId('own');
+    const edId = mkId('ed');
+    const vwId = mkId('vw');
+    const pvId = mkId('pv');
+    const upId = mkId('up');
+    const pathId = mkId('path');
+
+    const { fMain, fOther, noteFileId } = await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      await tx
+        .insertInto('users')
+        .values([
+          { id: ownId, tenant_id: tenantId, email: `${ownId}@c2.test`, display_name: 'C2 Owner', role: 'member', user_type: 'member', status: 'active' },
+          { id: edId, tenant_id: tenantId, email: `${edId}@c2.test`, display_name: 'C2 Editor', role: 'member', user_type: 'member', status: 'active' },
+          { id: vwId, tenant_id: tenantId, email: `${vwId}@c2.test`, display_name: 'C2 Viewer', role: 'member', user_type: 'member', status: 'active' },
+          { id: pvId, tenant_id: tenantId, email: `${pvId}@c2.test`, display_name: 'C2 Previewer', role: 'member', user_type: 'member', status: 'active' },
+          { id: upId, tenant_id: tenantId, email: `${upId}@c2.test`, display_name: 'C2 Uploader', role: 'member', user_type: 'member', status: 'active' },
+          { id: pathId, tenant_id: tenantId, email: `${pathId}@c2.test`, display_name: 'C2 PathOnly', role: 'member', user_type: 'member', status: 'active' },
+        ])
+        .execute();
+      const fm = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: null, name: `C2Main-${suf}` })).folderId;
+      const fc = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: fm, name: `C2Child-${suf}` })).folderId;
+      const fo = (await createFolder(tx, { tenantId, actorId: adminId, actorEmail: 'admin@bff.test', parentId: null, name: `C2Other-${suf}` })).folderId;
+      const nf = crypto.randomUUID();
+      await tx
+        .insertInto('files')
+        .values({
+          id: nf,
+          tenant_id: tenantId,
+          folder_id: fm,
+          name: `c2-note-${suf}.note`,
+          extension: 'note',
+          mime_type: 'application/vnd.files.nobita+json',
+          size_bytes: '2',
+          upload_state: 'active',
+          classification: 'unset',
+          version: '1',
+          created_by: adminId,
+          updated_by: adminId,
+        })
+        .execute();
+      await tx
+        .insertInto('permissions')
+        .values([
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fm, grantee_type: 'user', grantee_id: ownId, role: 'owner', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fo, grantee_type: 'user', grantee_id: ownId, role: 'editor', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fm, grantee_type: 'user', grantee_id: edId, role: 'editor', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fo, grantee_type: 'user', grantee_id: edId, role: 'viewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fm, grantee_type: 'user', grantee_id: vwId, role: 'viewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fm, grantee_type: 'user', grantee_id: pvId, role: 'previewer', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fm, grantee_type: 'user', grantee_id: upId, role: 'uploader', granted_by: adminId },
+          { id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: fc, grantee_type: 'user', grantee_id: pathId, role: 'viewer', granted_by: adminId },
+        ])
+        .execute();
+      return { fMain: fm, fOther: fo, noteFileId: nf };
+    });
+
+    const mkUser = (id: string): OltpAuthUser => ({
+      id,
+      tenantId,
+      email: `${id}@c2.test`,
+      role: 'member',
+      userType: 'member',
+      status: 'active',
+    });
+    const ownUser = mkUser(ownId);
+    const edUser = mkUser(edId);
+    const mint = (u: OltpAuthUser, scopes: Array<'files:create' | 'files:version:create' | 'files:content:read'>, folderIds: string[]) =>
+      createApiToken(dbHandle.db, u, {
+        name: `c2-${crypto.randomUUID().slice(0, 6)}`,
+        scopes,
+        folderIds,
+        includeSubfolders: false,
+        expiresInDays: 7,
+      }, {});
+
+    const createTok = await mint(ownUser, ['files:create'], [fMain]);
+    const createTok2 = await mint(ownUser, ['files:create'], [fMain]);
+    const bothTok = await mint(ownUser, ['files:create', 'files:version:create'], [fMain]);
+    const otherScopeTok = await mint(ownUser, ['files:create', 'files:version:create'], [fOther]);
+    const verOnlyTok = await mint(edUser, ['files:version:create'], [fMain]);
+    const contentOtherTok = await mint(ownUser, ['files:content:read'], [fOther]);
+    const tokToRevokeInitReplay = await mint(ownUser, ['files:create'], [fMain]);
+    const tokToRevokeInitFresh = await mint(ownUser, ['files:create'], [fMain]);
+    const tokToRevokeCompDone = await mint(ownUser, ['files:create'], [fMain]);
+    const tokToRevokeCompOpen = await mint(ownUser, ['files:create'], [fMain]);
+    const tokToRevokeContentUrl = await mint(ownUser, ['files:content:read'], [fMain]);
+    const tokToRevokeContentDirect = await mint(ownUser, ['files:content:read'], [fMain]);
+    const tokP1Rev = await mint(ownUser, ['files:create'], [fMain]);
+    const tokP3Rev = await mint(ownUser, ['files:create'], [fMain]);
+
+    const login = async (userId: string) => {
+      const r = await cApp.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      expect(r.status).toBe(200);
+      return `files_session_local=${encodeURIComponent(extractCookie(r, 'files_session_local')!)}`;
+    };
+    const ownC = await login(ownId);
+    const edC = await login(edId);
+    const vwC = await login(vwId);
+    const pvC = await login(pvId);
+    const upC = await login(upId);
+    const pathC = await login(pathId);
+
+    const apiReq = (auth: { cookie?: string; token?: string }, method: string, p: string, body?: unknown) =>
+      cApp.request(`${API_ORIGIN}${p}`, {
+        method,
+        headers: {
+          ...(auth.token ? { Authorization: `Bearer ${auth.token}` } : { Cookie: auth.cookie!, Origin: APP_ORIGIN }),
+          ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+
+    const sha = (b: Buffer) => crypto.createHash('sha256').update(b).digest('hex');
+    const bytes = Buffer.from(`batch-c2-data-${suf}`, 'utf8');
+
+    // Seed existingFile in fMain
+    const seedInit = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-init', {
+      folderId: fMain,
+      fileName: `c2-existing-${suf}.txt`,
+      sizeBytes: bytes.byteLength,
+      mimeType: 'text/plain',
+    });
+    expect(seedInit.status).toBe(200);
+    const seedInitJ = (await seedInit.json()) as { versionId: string; uploadUrl: string };
+    expect((await cApp.request(`${API_ORIGIN}${seedInitJ.uploadUrl}`, { method: 'PUT', headers: { Cookie: ownC, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(200);
+    const seedComp = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-complete', { versionId: seedInitJ.versionId });
+    expect(seedComp.status).toBe(201);
+    const existingFileId = ((await seedComp.json()) as { file: { id: string } }).file.id;
+
+    // Helper: create a session with optional operationId and bytes
+    const openUpload = async (
+      auth: { cookie?: string; token?: string },
+      extra: Record<string, unknown> = {}
+    ) => {
+      const r = await apiReq(auth, 'POST', '/api/files/upload-init', {
+        folderId: fMain,
+        fileName: `c2-${crypto.randomUUID().slice(0, 6)}.txt`,
+        sizeBytes: bytes.byteLength,
+        mimeType: 'text/plain',
+        ...extra,
+      });
+      expect(r.status).toBe(200);
+      return (await r.json()) as { versionId: string; uploadUrl: string; operationId?: string };
+    };
+
+    const withRevokeAfterAuth = async (tokenId: string, fn: () => Response | Promise<Response>) => {
+      // authenticateApiToken calls transaction() #1; route handler calls transaction() #2
+      const hook = { remaining: 2, tokenId, fired: false };
+      revokeOnTx = hook;
+      try {
+        const res = await fn();
+        expect(hook.fired).toBe(true);
+        expect(revokeOnTx).toBeNull();
+        return res;
+      } finally {
+        revokeOnTx = null;
+      }
+    };
+
+    const streamMutating = (payload: Buffer, mutate: () => Promise<void>) => {
+      let sent = false;
+      return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(payload);
+            return;
+          }
+          await mutate();
+          controller.close();
+        },
+      });
+    };
+
+    // --- A. upload-init replay checks ---
+    const opNewId = crypto.randomUUID();
+    await openUpload({ token: bothTok.token }, { operationId: opNewId, conflictPolicy: 'fail', fileName: `c2-opnew-${suf}.txt` });
+    // L3042 — out-of-scope token replay -> 404 UPLOAD_OPERATION_NOT_FOUND
+    const repOutScope = await apiReq({ token: otherScopeTok.token }, 'POST', '/api/files/upload-init', {
+      folderId: fMain, fileName: `c2-opnew-${suf}.txt`, sizeBytes: bytes.byteLength, mimeType: 'text/plain', operationId: opNewId, conflictPolicy: 'fail',
+    });
+    expect(repOutScope.status).toBe(404);
+    expect(await repOutScope.json()).toMatchObject({ code: 'UPLOAD_OPERATION_NOT_FOUND' });
+
+    // L3032, L3041 — revoked token right after auth middleware
+    const repRev = await withRevokeAfterAuth(tokToRevokeInitReplay.apiToken.id, () =>
+      apiReq({ token: tokToRevokeInitReplay.token }, 'POST', '/api/files/upload-init', {
+        folderId: fMain, fileName: `c2-opnew-${suf}.txt`, sizeBytes: bytes.byteLength, mimeType: 'text/plain', operationId: opNewId, conflictPolicy: 'fail',
+      })
+    );
+    expect(repRev.status).toBe(401);
+    expect(await repRev.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // Open new_version operation as edC
+    const opVerId = crypto.randomUUID();
+    await openUpload({ cookie: edC }, { operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+
+    // L3061 — downgrade ownId on fMain and replay opNewId (no targetFileId) -> 403
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', ownId).execute()
+    );
+    const repFldDeny = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: `c2-opnew-${suf}.txt`, sizeBytes: bytes.byteLength, mimeType: 'text/plain', operationId: opNewId, conflictPolicy: 'fail' });
+    expect(repFldDeny.status).toBe(403);
+    expect(await repFldDeny.json()).toMatchObject({ code: 'FORBIDDEN' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'owner' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', ownId).execute()
+    );
+
+    // L3074, L3094 — quarantined file replay -> 403 FILE_QUARANTINED
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.insertInto('file_tags').values({ tenant_id: tenantId, file_id: existingFileId, tag: 'quarantined', applied_by: adminId, operation_id: null }).execute()
+    );
+    const repQ = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: bytes.byteLength, operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    expect(repQ.status).toBe(403);
+    expect(await repQ.json()).toMatchObject({ code: 'FILE_QUARANTINED' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.deleteFrom('file_tags').where('tenant_id', '=', tenantId).where('file_id', '=', existingFileId).where('tag', '=', 'quarantined').execute()
+    );
+
+    // L3081 — move existingFile to fOther (edId is viewer there) -> 403 FORBIDDEN
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('files').set({ folder_id: fOther }).where('tenant_id', '=', tenantId).where('id', '=', existingFileId).execute()
+    );
+    const repMoved = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: bytes.byteLength, operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    expect(repMoved.status).toBe(403);
+    expect(await repMoved.json()).toMatchObject({ code: 'FORBIDDEN' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('files').set({ folder_id: fMain }).where('tenant_id', '=', tenantId).where('id', '=', existingFileId).execute()
+    );
+
+    // L3276 — failed non-retryable operation replay -> 409
+    const opFailId = crypto.randomUUID();
+    const opFailFileName = `c2-fail-${suf}.txt`;
+    await openUpload({ cookie: ownC }, { operationId: opFailId, conflictPolicy: 'fail', fileName: opFailFileName });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('upload_operations').set({ status: 'failed', retryable: false, failure_code: 'FORBIDDEN' }).where('tenant_id', '=', tenantId).where('operation_id', '=', opFailId).execute()
+    );
+    const repFail = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: opFailFileName, sizeBytes: bytes.byteLength, mimeType: 'text/plain', operationId: opFailId, conflictPolicy: 'fail' });
+    expect(repFail.status).toBe(409);
+    expect(await repFail.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // --- A2. Fresh upload-init checks ---
+    // L3304, L3307 — fresh upload-init revoked token right after auth
+    const freshRev = await withRevokeAfterAuth(tokToRevokeInitFresh.apiToken.id, () =>
+      apiReq({ token: tokToRevokeInitFresh.token }, 'POST', '/api/files/upload-init', {
+        folderId: fMain, fileName: `c2-fr-${suf}.txt`, sizeBytes: bytes.byteLength, conflictPolicy: 'fail',
+      })
+    );
+    expect(freshRev.status).toBe(401);
+    expect(await freshRev.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L3324 — missing folderId -> 404
+    const missF = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-init', { folderId: crypto.randomUUID(), fileName: 'x.txt', sizeBytes: 1 });
+    expect(missF.status).toBe(404);
+    expect(await missF.json()).toMatchObject({ code: 'FOLDER_NOT_FOUND' });
+
+    // L3329 — pathOnlyU -> 403 full folder access required
+    const pathInit = await apiReq({ cookie: pathC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: 1 });
+    expect(pathInit.status).toBe(403);
+    expect(await pathInit.json()).toMatchObject({ code: 'FORBIDDEN', error: expect.stringContaining('full folder access') });
+
+    // L3347 — viewer cannot upload new (reuse existing file name so bypassing L3347 hits 409 FILE_CONFLICT instead of L3464 403)
+    const vwUploadFail = await apiReq({ cookie: vwC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: `c2-existing-${suf}.txt`, sizeBytes: 1, conflictPolicy: 'fail' });
+    expect(vwUploadFail.status).toBe(403);
+    expect(await vwUploadFail.json()).toMatchObject({ code: 'FORBIDDEN', error: 'Forbidden: item.upload_new required' });
+
+    // L3358 — uploader lacks item.upload_version with nonexistent targetFileId (bypassing hits 404 FILE_NOT_FOUND)
+    const upVerMissing = await apiReq({ cookie: upC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: 1, conflictPolicy: 'new_version', targetFileId: crypto.randomUUID() });
+    expect(upVerMissing.status).toBe(403);
+    expect(await upVerMissing.json()).toMatchObject({ code: 'FORBIDDEN', error: 'Forbidden: item.upload_version required' });
+
+    // L3371 — uploader lacks item.upload_version without targetFileId
+    expect((await apiReq({ cookie: upC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: 1, conflictPolicy: 'new_version' })).status).toBe(403);
+
+    // L3397 — nonexistent targetFileId -> 404 FILE_NOT_FOUND
+    const missTarget = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: 1, conflictPolicy: 'new_version', targetFileId: crypto.randomUUID() });
+    expect(missTarget.status).toBe(404);
+    expect(await missTarget.json()).toMatchObject({ code: 'FILE_NOT_FOUND' });
+
+    // L3403 — native note target -> 409 NOTE_BINARY_SYNC_UNSUPPORTED
+    const noteTarget = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.note', sizeBytes: 1, conflictPolicy: 'new_version', targetFileId: noteFileId });
+    expect(noteTarget.status).toBe(409);
+    expect(await noteTarget.json()).toMatchObject({ code: 'NOTE_BINARY_SYNC_UNSUPPORTED' });
+
+    // L3424 — quarantined targetFileId -> 403 FILE_QUARANTINED
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.insertInto('file_tags').values({ tenant_id: tenantId, file_id: existingFileId, tag: 'quarantined', applied_by: adminId, operation_id: null }).execute()
+    );
+    const qInit = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: 1, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    expect(qInit.status).toBe(403);
+    expect(await qInit.json()).toMatchObject({ code: 'FILE_QUARANTINED' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.deleteFrom('file_tags').where('tenant_id', '=', tenantId).where('file_id', '=', existingFileId).where('tag', '=', 'quarantined').execute()
+    );
+
+    // L3457 — verOnlyTok (files:version:create only) creating brand-new file with new_version -> 403 TOKEN_SCOPE_INSUFFICIENT
+    const voNew = await apiReq({ token: verOnlyTok.token }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: `brand-new-vo-${suf}.txt`, sizeBytes: 1, conflictPolicy: 'new_version' });
+    expect(voNew.status).toBe(403);
+    expect(await voNew.json()).toMatchObject({ code: 'TOKEN_SCOPE_INSUFFICIENT' });
+
+    // --- B. upload-put Phase 0, 1, 2, 3, and catch-block fences ---
+    const sOwn = await openUpload({ cookie: ownC });
+    const sTok = await openUpload({ token: createTok.token });
+
+    // L3817 & L3820 — Phase 0 owner & credential checks (Content-Length mismatch differentiates from 422)
+    expect((await cApp.request(`${API_ORIGIN}${sOwn.uploadUrl}`, { method: 'PUT', headers: { Cookie: edC, Origin: APP_ORIGIN, 'Content-Length': '999' }, body: Buffer.alloc(0) })).status).toBe(403);
+    expect((await cApp.request(`${API_ORIGIN}${sTok.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${createTok2.token}`, 'Content-Length': '999' }, body: Buffer.alloc(0) })).status).toBe(403);
+
+    // Phase 1 checks via ReadableStream mutating DB between Phase 0 and Phase 1
+    const sP1Actor = await openUpload({ cookie: ownC });
+    putChunkCalls = 0;
+    const p1ActorRes = await cApp.request(`${API_ORIGIN}${sP1Actor.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: ownC, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: streamMutating(bytes, async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('sync_upload_sessions').set({ actor_id: edId }).where('tenant_id', '=', tenantId).where('id', '=', sP1Actor.versionId).execute()
+        );
+      }),
+      duplex: 'half',
+    } as RequestInit);
+    expect(p1ActorRes.status).toBe(403);
+    expect(putChunkCalls).toBe(0);
+
+    const sP1TokCred = await openUpload({ token: createTok.token });
+    putChunkCalls = 0;
+    const p1TokCredRes = await cApp.request(`${API_ORIGIN}${sP1TokCred.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${createTok.token}`, 'Content-Type': 'text/plain' },
+      body: streamMutating(bytes, async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('sync_upload_sessions').set({ api_token_id: createTok2.apiToken.id }).where('tenant_id', '=', tenantId).where('id', '=', sP1TokCred.versionId).execute()
+        );
+      }),
+      duplex: 'half',
+    } as RequestInit);
+    expect(p1TokCredRes.status).toBe(403);
+    expect(putChunkCalls).toBe(0);
+
+    const sP1TokRev = await openUpload({ token: tokP1Rev.token });
+    putChunkCalls = 0;
+    const p1TokRevRes = await cApp.request(`${API_ORIGIN}${sP1TokRev.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${tokP1Rev.token}`, 'Content-Type': 'text/plain' },
+      body: streamMutating(bytes, async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('api_tokens').set({ revoked_at: new Date() }).where('tenant_id', '=', tenantId).where('id', '=', tokP1Rev.apiToken.id).execute()
+        );
+      }),
+      duplex: 'half',
+    } as RequestInit);
+    expect(p1TokRevRes.status).toBe(401);
+    expect(await p1TokRevRes.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+    expect(putChunkCalls).toBe(0);
+
+    const sP1Acl = await openUpload({ cookie: edC });
+    putChunkCalls = 0;
+    const p1AclRes = await cApp.request(`${API_ORIGIN}${sP1Acl.uploadUrl}`, {
+      method: 'PUT',
+      headers: { Cookie: edC, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' },
+      body: streamMutating(bytes, async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', edId).execute()
+        );
+      }),
+      duplex: 'half',
+    } as RequestInit);
+    expect(p1AclRes.status).toBe(403);
+    expect(putChunkCalls).toBe(0);
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'editor' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', edId).execute()
+    );
+
+    // L3411 — upload-init new_version fileAccess revoked concurrently under READ COMMITTED between folderAccess and resolveTargetAccess('file', existing.id)
+    {
+      const hook = { targetFileId: existingFileId, folderId: fMain, userId: edId, fired: false };
+      downgradeOnExistingFileSelect = hook;
+      try {
+        const fileAccessRevokedRes = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', {
+          folderId: fMain,
+          fileName: `c2-existing-${suf}.txt`,
+          targetFileId: existingFileId,
+          conflictPolicy: 'new_version',
+          sizeBytes: bytes.byteLength,
+          mimeType: 'text/plain',
+        });
+        expect(hook.fired).toBe(true);
+        expect(fileAccessRevokedRes.status).toBe(403);
+        expect(await fileAccessRevokedRes.json()).toMatchObject({
+          code: 'FORBIDDEN',
+          error: expect.stringContaining('item.upload_version required on target file'),
+        });
+      } finally {
+        downgradeOnExistingFileSelect = null;
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx
+            .updateTable('permissions')
+            .set({ role: 'editor' })
+            .where('tenant_id', '=', tenantId)
+            .where('target_type', '=', 'folder')
+            .where('target_id', '=', fMain)
+            .where('grantee_id', '=', edId)
+            .execute()
+        );
+      }
+    }
+
+    // L3987 — Phase 2 SHA-256 mismatch fence against concurrent credential rebinding (deterministic tx #4 hook, zero timers)
+    const wrongBytes = Buffer.from(`batch-c2-BAD!-${suf}`, 'utf8');
+    expect(wrongBytes.byteLength).toBe(bytes.byteLength);
+    const sShaFence = await openUpload({ token: createTok.token }, { expectedSha256: sha(bytes) });
+    // tx #1: authenticateApiToken, tx #2: Phase 0 size check, tx #3: Phase 1 prep, tx #4: Phase 2 SHA-mismatch cleanup
+    const rebindHook = {
+      remaining: 4,
+      sessionId: sShaFence.versionId,
+      newTokenId: createTok2.apiToken.id,
+      fired: false,
+    };
+    rebindOnTx = rebindHook;
+    try {
+      const shaPutRes = await cApp.request(`${API_ORIGIN}${sShaFence.uploadUrl}`, {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${createTok.token}`, 'Content-Type': 'text/plain' },
+        body: wrongBytes,
+      });
+      expect(rebindHook.fired).toBe(true);
+      expect(rebindOnTx).toBeNull();
+      expect(shaPutRes.status).toBe(422);
+      expect(await shaPutRes.json()).toMatchObject({ code: 'FILE_HASH_MISMATCH' });
+    } finally {
+      rebindOnTx = null;
+    }
+    const shaRow = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.selectFrom('sync_upload_sessions').select('status').where('tenant_id', '=', tenantId).where('id', '=', sShaFence.versionId).executeTakeFirstOrThrow()
+    );
+    expect(shaRow.status).toBe('open');
+
+    // Phase 3 checks (L4125, L4128, L4137, L4147, L4157) & catch-block fence (L4255)
+    try {
+      const sP3Actor = await openUpload({ cookie: ownC });
+      putChunkCalls = 0;
+      onBeforePutChunk = async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('sync_upload_sessions').set({ actor_id: edId }).where('tenant_id', '=', tenantId).where('id', '=', sP3Actor.versionId).execute()
+        );
+      };
+      expect((await cApp.request(`${API_ORIGIN}${sP3Actor.uploadUrl}`, { method: 'PUT', headers: { Cookie: ownC, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(403);
+      expect(putChunkCalls).toBe(1);
+
+      const p3CredOpId = crypto.randomUUID();
+      const sP3TokCred = await openUpload({ token: createTok.token }, { operationId: p3CredOpId });
+      putChunkCalls = 0;
+      onBeforePutChunk = async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('sync_upload_sessions').set({ api_token_id: createTok2.apiToken.id }).where('tenant_id', '=', tenantId).where('id', '=', sP3TokCred.versionId).execute()
+        );
+      };
+      expect((await cApp.request(`${API_ORIGIN}${sP3TokCred.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${createTok.token}`, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(403);
+      expect(putChunkCalls).toBe(1);
+      const p3CredRow = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        tx.selectFrom('sync_upload_sessions').select('status').where('tenant_id', '=', tenantId).where('id', '=', sP3TokCred.versionId).executeTakeFirstOrThrow()
+      );
+      expect(p3CredRow.status).toBe('open');
+      const p3CredOpRow = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        tx.selectFrom('upload_operations').select('status').where('tenant_id', '=', tenantId).where('operation_id', '=', p3CredOpId).executeTakeFirstOrThrow()
+      );
+      expect(p3CredOpRow.status).toBe('pending');
+
+      const sP3TokRev = await openUpload({ token: tokP3Rev.token });
+      putChunkCalls = 0;
+      onBeforePutChunk = async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('api_tokens').set({ revoked_at: new Date() }).where('tenant_id', '=', tenantId).where('id', '=', tokP3Rev.apiToken.id).execute()
+        );
+      };
+      const p3TokRevRes = await cApp.request(`${API_ORIGIN}${sP3TokRev.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${tokP3Rev.token}`, 'Content-Type': 'text/plain' }, body: bytes });
+      expect(p3TokRevRes.status).toBe(401);
+      expect(await p3TokRevRes.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+      expect(putChunkCalls).toBe(1);
+
+      const sP3Acl = await openUpload({ cookie: edC });
+      putChunkCalls = 0;
+      onBeforePutChunk = async () => {
+        await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', edId).execute()
+        );
+      };
+      expect((await cApp.request(`${API_ORIGIN}${sP3Acl.uploadUrl}`, { method: 'PUT', headers: { Cookie: edC, Origin: APP_ORIGIN, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(403);
+      expect(putChunkCalls).toBe(1);
+    } finally {
+      onBeforePutChunk = null;
+      await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        tx.updateTable('permissions').set({ role: 'editor' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', edId).execute()
+      );
+    }
+
+    // --- C. upload-complete checks ---
+    // L4401 — nonexistent operationId -> 404
+    const missOp = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-complete', { operationId: crypto.randomUUID() });
+    expect(missOp.status).toBe(404);
+    expect(await missOp.json()).toMatchObject({ code: 'UPLOAD_OPERATION_NOT_FOUND' });
+
+    // Complete an operation opDone
+    const opDoneId = crypto.randomUUID();
+    const sDone = await openUpload({ token: createTok.token }, { operationId: opDoneId });
+    expect((await cApp.request(`${API_ORIGIN}${sDone.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${createTok.token}`, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(200);
+    expect((await apiReq({ token: createTok.token }, 'POST', '/api/files/upload-complete', { operationId: opDoneId })).status).toBe(201);
+
+    // L4447 — out-of-scope token replay -> 404 UPLOAD_OPERATION_NOT_FOUND
+    const doneOut = await apiReq({ token: otherScopeTok.token }, 'POST', '/api/files/upload-complete', { operationId: opDoneId });
+    expect(doneOut.status).toBe(404);
+    expect(await doneOut.json()).toMatchObject({ code: 'UPLOAD_OPERATION_NOT_FOUND' });
+
+    // L4437, L4446 — revoked token right after auth
+    const doneRev = await withRevokeAfterAuth(tokToRevokeCompDone.apiToken.id, () =>
+      apiReq({ token: tokToRevokeCompDone.token }, 'POST', '/api/files/upload-complete', { operationId: opDoneId })
+    );
+    expect(doneRev.status).toBe(401);
+    expect(await doneRev.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L4459 — downgraded folder grant on completed replay -> 403
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', ownId).execute()
+    );
+    expect((await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-complete', { operationId: opDoneId })).status).toBe(403);
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'owner' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', ownId).execute()
+    );
+
+    // L4468 — mismatched versionId on completed replay -> 409 OPERATION_ID_CONFLICT
+    const doneMismatch = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-complete', { operationId: opDoneId, versionId: crypto.randomUUID() });
+    expect(doneMismatch.status).toBe(409);
+    expect(await doneMismatch.json()).toMatchObject({ code: 'OPERATION_ID_CONFLICT' });
+
+    // Open operation opOpen (uploaded, not yet completed)
+    const opOpenId = crypto.randomUUID();
+    const sOpen = await openUpload({ token: createTok.token }, { operationId: opOpenId });
+    expect((await cApp.request(`${API_ORIGIN}${sOpen.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${createTok.token}`, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(200);
+
+    // L4547 — mismatched versionId on open op -> 409
+    const openMismatch = await apiReq({ token: createTok.token }, 'POST', '/api/files/upload-complete', { operationId: opOpenId, versionId: crypto.randomUUID() });
+    expect(openMismatch.status).toBe(409);
+    expect(await openMismatch.json()).toMatchObject({ code: 'OPERATION_ID_CONFLICT' });
+
+    // L4554 — pending op with session_id = NULL -> 404 UPLOAD_SESSION_NOT_FOUND
+    const opNoSessId = crypto.randomUUID();
+    await openUpload({ cookie: ownC }, { operationId: opNoSessId });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('upload_operations').set({ session_id: null }).where('tenant_id', '=', tenantId).where('operation_id', '=', opNoSessId).execute()
+    );
+    const noSessRes = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-complete', { operationId: opNoSessId });
+    expect(noSessRes.status).toBe(404);
+    expect(await noSessRes.json()).toMatchObject({ code: 'UPLOAD_SESSION_NOT_FOUND', error: 'Upload session not found' });
+
+    // L4582 — out-of-scope token on open op -> 404
+    const openOut = await apiReq({ token: otherScopeTok.token }, 'POST', '/api/files/upload-complete', { operationId: opOpenId });
+    expect(openOut.status).toBe(404);
+    expect(await openOut.json()).toMatchObject({ code: 'UPLOAD_OPERATION_NOT_FOUND' });
+
+    // L4581 — revoked token right after auth on open op -> 401
+    const openRev = await withRevokeAfterAuth(tokToRevokeCompOpen.apiToken.id, () =>
+      apiReq({ token: tokToRevokeCompOpen.token }, 'POST', '/api/files/upload-complete', { operationId: opOpenId })
+    );
+    expect(openRev.status).toBe(401);
+    expect(await openRev.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L4593 — downgraded folder grant on open op -> 403
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'viewer' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', ownId).execute()
+    );
+    const openAclRes = await apiReq({ token: createTok.token }, 'POST', '/api/files/upload-complete', { operationId: opOpenId });
+    expect(openAclRes.status).toBe(403);
+    expect(await openAclRes.json()).toMatchObject({ code: 'FORBIDDEN', error: 'Forbidden: item.upload_new required' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('permissions').set({ role: 'owner' }).where('tenant_id', '=', tenantId).where('target_id', '=', fMain).where('grantee_id', '=', ownId).execute()
+    );
+
+    // Open new_version op opOpenVer on existingFile with bothTok (skip PUT so bypassing L4613 hits 400 MISSING_CHUNK instead of commitSyncUpload 403 FILE_QUARANTINED)
+    const opOpenVerId = crypto.randomUUID();
+    await openUpload({ token: bothTok.token }, { operationId: opOpenVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+
+    // L4602, L4613 — quarantined target file on upload-complete -> 403 FILE_QUARANTINED
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.insertInto('file_tags').values({ tenant_id: tenantId, file_id: existingFileId, tag: 'quarantined', applied_by: adminId, operation_id: null }).execute()
+    );
+    const compQ = await apiReq({ token: bothTok.token }, 'POST', '/api/files/upload-complete', { operationId: opOpenVerId });
+    expect(compQ.status).toBe(403);
+    expect(await compQ.json()).toMatchObject({ code: 'FILE_QUARANTINED' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.deleteFrom('file_tags').where('tenant_id', '=', tenantId).where('file_id', '=', existingFileId).where('tag', '=', 'quarantined').execute()
+    );
+
+    // L4604 — existingFile moved to fOther (edId is viewer there) with edC/verOnlyTok -> 403 FORBIDDEN
+    const opEdVerId = crypto.randomUUID();
+    const sEdVer = await openUpload({ token: verOnlyTok.token }, { operationId: opEdVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    expect((await cApp.request(`${API_ORIGIN}${sEdVer.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${verOnlyTok.token}`, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(200);
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('files').set({ folder_id: fOther }).where('tenant_id', '=', tenantId).where('id', '=', existingFileId).execute()
+    );
+    const compMoved = await apiReq({ token: verOnlyTok.token }, 'POST', '/api/files/upload-complete', { operationId: opEdVerId });
+    expect(compMoved.status).toBe(403);
+    expect(await compMoved.json()).toMatchObject({ code: 'FORBIDDEN' });
+    await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.updateTable('files').set({ folder_id: fMain }).where('tenant_id', '=', tenantId).where('id', '=', existingFileId).execute()
+    );
+
+    // L4808, L4822 — catch-block fence: revoked different token hitting terminal 401 on open op+session must NOT abort session OR fail upload_operations
+    const tokFence2 = await mint(ownUser, ['files:create'], [fMain]);
+    const sFenceOpId = crypto.randomUUID();
+    const sFence = await openUpload({ token: createTok.token }, { operationId: sFenceOpId });
+    const fenceRes = await withRevokeAfterAuth(tokFence2.apiToken.id, () =>
+      apiReq({ token: tokFence2.token }, 'POST', '/api/files/upload-complete', { operationId: sFenceOpId, versionId: sFence.versionId })
+    );
+    expect(fenceRes.status).toBe(401);
+    const fenceRow = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.selectFrom('sync_upload_sessions').select('status').where('tenant_id', '=', tenantId).where('id', '=', sFence.versionId).executeTakeFirstOrThrow()
+    );
+    expect(fenceRow.status).toBe('open');
+    const fenceOpRow = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+      tx.selectFrom('upload_operations').select('status').where('tenant_id', '=', tenantId).where('operation_id', '=', sFenceOpId).executeTakeFirstOrThrow()
+    );
+    expect(fenceOpRow.status).toBe('pending');
+
+    // --- D. content-url & content ---
+    // L4997 — out-of-scope content-url -> 404 NOT_FOUND
+    const cuOut = await apiReq({ token: contentOtherTok.token }, 'GET', `/api/files/${existingFileId}/content-url?intent=download`);
+    expect(cuOut.status).toBe(404);
+    expect(await cuOut.json()).toMatchObject({ code: 'NOT_FOUND' });
+
+    // L4987, L4996 — revoked token right after auth on content-url -> 401
+    const cuRev = await withRevokeAfterAuth(tokToRevokeContentUrl.apiToken.id, () =>
+      apiReq({ token: tokToRevokeContentUrl.token }, 'GET', `/api/files/${existingFileId}/content-url?intent=download`)
+    );
+    expect(cuRev.status).toBe(401);
+    expect(await cuRev.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
+
+    // L5009 — previewer cannot get download content-url
+    const cuPv = await apiReq({ cookie: pvC }, 'GET', `/api/files/${existingFileId}/content-url?intent=download`);
+    expect(cuPv.status).toBe(403);
+    expect(await cuPv.json()).toMatchObject({ code: 'FORBIDDEN' });
+
+    // L5211 — out-of-scope direct content -> 404 NOT_FOUND
+    const cdOut = await apiReq({ token: contentOtherTok.token }, 'GET', `/api/files/${existingFileId}/content?intent=download`);
+    expect(cdOut.status).toBe(404);
+    expect(await cdOut.json()).toMatchObject({ code: 'NOT_FOUND' });
+
+    // L5201, L5210 — revoked token right after auth on direct content -> 401
+    const cdRev = await withRevokeAfterAuth(tokToRevokeContentDirect.apiToken.id, () =>
+      apiReq({ token: tokToRevokeContentDirect.token }, 'GET', `/api/files/${existingFileId}/content?intent=download`)
+    );
+    expect(cdRev.status).toBe(401);
+    expect(await cdRev.json()).toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
   });
 });

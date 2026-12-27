@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { KyselyPlugin } from 'kysely';
 import { Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOltpApp } from '../../src/app.js';
@@ -16,7 +17,11 @@ import {
   buildRetracedEventPayload,
   resolveRetracedCrud,
 } from '../../src/observability/retraced-publisher.js';
-import { classifyFileWithAiGuard } from '../../src/repositories/ai-governance-repository.js';
+import {
+  classifyFileWithAiGuard,
+  decideAiClassificationSuggestion,
+  manualClassifyFile,
+} from '../../src/repositories/ai-governance-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
@@ -1668,5 +1673,202 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     });
     expect(acceptQuarRes.status).toBe(403);
     expect(((await acceptQuarRes.json()) as { code?: string }).code).toBe('FILE_QUARANTINED');
+  });
+
+  it('Issue #51 Batch B-1: rejects inactive user, viewer authz, and post-lock TOCTOU revocation in ai-governance-repository', async () => {
+    const tId = `t-aig-b1-${crypto.randomUUID().slice(0, 8)}`;
+    const oId = `u-o-${crypto.randomUUID().slice(0, 6)}`;
+    const vId = `u-v-${crypto.randomUUID().slice(0, 6)}`;
+    const sId = `u-s-${crypto.randomUUID().slice(0, 6)}`;
+    const fId = `f-aig-${crypto.randomUUID().slice(0, 6)}`;
+    const sugId = crypto.randomUUID();
+    const sugOpId = `op-sug-${crypto.randomUUID().slice(0, 6)}`;
+    const toctouUserId = `u-t-${crypto.randomUUID().slice(0, 6)}`;
+    const toctouPermId = crypto.randomUUID();
+
+    await withTenantTransaction(dbHandle.db, tId, async (tx) => {
+      await tx.insertInto('tenants').values({ id: tId, name: 'AI Gov B1', slug: tId }).execute();
+      await tx
+        .insertInto('users')
+        .values([
+          { id: oId, tenant_id: tId, email: 'o@aigb1.test', display_name: 'Owner', role: 'sys_admin', status: 'active' },
+          { id: vId, tenant_id: tId, email: 'v@aigb1.test', display_name: 'Viewer', role: 'member', status: 'active' },
+          { id: sId, tenant_id: tId, email: 's@aigb1.test', display_name: 'Susp', role: 'member', status: 'suspended' },
+          { id: toctouUserId, tenant_id: tId, email: 't@aigb1.test', display_name: 'Toctou', role: 'member', status: 'active' },
+        ])
+        .execute();
+      const folder = await createFolder(tx, {
+        tenantId: tId,
+        actorId: oId,
+        actorEmail: 'o@aigb1.test',
+        parentId: null,
+        name: 'AiGovB1',
+      });
+      await tx
+        .insertInto('permissions')
+        .values([
+          {
+            id: crypto.randomUUID(),
+            tenant_id: tId,
+            target_type: 'folder',
+            target_id: folder.folderId,
+            grantee_type: 'user',
+            grantee_id: vId,
+            role: 'viewer',
+            granted_by: oId,
+          },
+          {
+            id: toctouPermId,
+            tenant_id: tId,
+            target_type: 'folder',
+            target_id: folder.folderId,
+            grantee_type: 'user',
+            grantee_id: toctouUserId,
+            role: 'editor',
+            granted_by: oId,
+          },
+        ])
+        .execute();
+      await tx
+        .insertInto('files')
+        .values({
+          id: fId,
+          tenant_id: tId,
+          folder_id: folder.folderId,
+          name: 'doc.txt',
+          extension: 'txt',
+          mime_type: 'text/plain',
+          size_bytes: '20',
+          upload_state: 'active',
+          classification: 'internal',
+          version: '1',
+          created_by: oId,
+          updated_by: oId,
+        })
+        .execute();
+      await tx
+        .insertInto('ai_classification_suggestions')
+        .values({
+          id: sugId,
+          tenant_id: tId,
+          file_id: fId,
+          file_version: '1',
+          operation_id: sugOpId,
+          requested_by: oId,
+          suggested_label: 'confidential',
+          confidence: 0.9,
+          reason: 'synthetic pending suggestion',
+          data_scope: 'confidential_local_only',
+          destination_zone: 'local_closed',
+          model_name: LOCAL_ROUTE.model,
+          route_id: LOCAL_ROUTE.id,
+          status: 'pending_review',
+          decided_by: null,
+          decided_at: null,
+        })
+        .execute();
+    });
+
+    const viewerUser = {
+      id: vId,
+      tenantId: tId,
+      email: 'v@aigb1.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const suspendedUser = {
+      id: sId,
+      tenantId: tId,
+      email: 's@aigb1.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const toctouUser = {
+      id: toctouUserId,
+      tenantId: tId,
+      email: 't@aigb1.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const runtime = createAiModelRuntime(
+      { routes: [LOCAL_ROUTE] },
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ classification: 'internal', confidence: 0.8 }) } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        )
+    );
+
+    // ai-governance-repository.ts:107 — suspended user rejected by ensureActiveUserInTx
+    await expect(
+      manualClassifyFile(dbHandle.db, suspendedUser, { fileId: fId, classification: 'public' }, {})
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // ai-governance-repository.ts:362 — viewer denied pre-LLM classification even when replaying existing operationId
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db,
+        viewerUser,
+        { fileId: fId, operationId: sugOpId },
+        { aiRuntime: runtime }
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // ai-governance-repository.ts:1276 — viewer denied deciding pending suggestion
+    await expect(
+      decideAiClassificationSuggestion(
+        dbHandle.db,
+        viewerUser,
+        { suggestionId: sugId, decision: 'accept' },
+        { aiRuntime: runtime }
+      )
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // ai-governance-repository.ts:1478 — viewer denied manual classification
+    await expect(
+      manualClassifyFile(dbHandle.db, viewerUser, { fileId: fId, classification: 'confidential' }, {})
+    ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
+
+    // ai-governance-repository.ts:467 — post-lock accessLocked TOCTOU revocation guard (deterministic KyselyPlugin hook after files FOR SHARE, zero timers)
+    let revokedAfterFileLock = false;
+    const fileLockQueryIds = new Set<string>();
+    const revokeAfterFileLockPlugin: KyselyPlugin = {
+      transformQuery(args) {
+        if (!revokedAfterFileLock && args.node.kind === 'SelectQueryNode') {
+          const serialized = JSON.stringify(args.node);
+          if (serialized.includes('"files"') && serialized.includes('ForShare')) {
+            fileLockQueryIds.add(args.queryId.queryId);
+          }
+        }
+        return args.node;
+      },
+      async transformResult(args) {
+        if (fileLockQueryIds.delete(args.queryId.queryId) && !revokedAfterFileLock) {
+          revokedAfterFileLock = true;
+          await withTenantTransaction(dbHandle.db, tId, (tx) =>
+            tx
+              .deleteFrom('permissions')
+              .where('tenant_id', '=', tId)
+              .where('id', '=', toctouPermId)
+              .execute()
+          );
+        }
+        return args.result;
+      },
+    };
+    await expect(
+      classifyFileWithAiGuard(
+        dbHandle.db.withPlugin(revokeAfterFileLockPlugin),
+        toctouUser,
+        { fileId: fId, operationId: `op-t-${crypto.randomUUID().slice(0, 6)}` },
+        { aiRuntime: runtime }
+      )
+    ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 });
+    expect(revokedAfterFileLock).toBe(true);
   });
 });

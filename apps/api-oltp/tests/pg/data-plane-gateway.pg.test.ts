@@ -16,6 +16,10 @@ import {
 import { provisionAppRuntimeRole, runOltpMigrations } from '../../src/db/migrate.js';
 import { buildRetracedEventPayload } from '../../src/observability/retraced-publisher.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
+import {
+  issueDeliveryTicket,
+  reauthorizeDelivery,
+} from '../../src/repositories/delivery-repository.js';
 
 const ADMIN_URL = process.env.OLTP_PG_ADMIN_URL;
 const APP_ROLE = 'files_app_dataplane';
@@ -1201,6 +1205,127 @@ describe.skipIf(!ADMIN_URL)(
           await new Promise<void>((resolve) => cpServer.close(() => resolve()));
         }
       }
+    });
+
+    it('Issue #51 Batch A: rejects invalid internal bearer token, unauthorized issueDeliveryTicket, and suspended reauthorizeDelivery', async () => {
+      const tenantId = `tenant-dp-ba-${crypto.randomUUID().slice(0, 8)}`;
+      const ownerId = `u-dp-ba-owner-${crypto.randomUUID().slice(0, 6)}`;
+      const outsiderId = `u-dp-ba-out-${crypto.randomUUID().slice(0, 6)}`;
+      const fileId = crypto.randomUUID();
+
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx.insertInto('tenants').values({ id: tenantId, name: 'DP Batch A', slug: tenantId }).execute();
+        await tx
+          .insertInto('users')
+          .values([
+            { id: ownerId, tenant_id: tenantId, email: 'owner@dpba.test', display_name: 'Owner', role: 'sys_admin' },
+            { id: outsiderId, tenant_id: tenantId, email: 'out@dpba.test', display_name: 'Outsider', role: 'member' },
+          ])
+          .execute();
+        const folder = await createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@dpba.test',
+          parentId: null,
+          name: 'DPBatchA',
+        });
+        await tx
+          .insertInto('files')
+          .values({
+            id: fileId,
+            tenant_id: tenantId,
+            folder_id: folder.folderId,
+            name: 'secret.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '12',
+            classification: 'internal',
+            upload_state: 'active',
+            version: '1',
+            created_by: ownerId,
+            updated_by: ownerId,
+          })
+          .execute();
+      });
+
+      const app = createOltpApp({
+        db: appDbHandle.db,
+        allowTestHeaderAuth: true,
+        dataPlane: {
+          gatewayBaseUrl: 'http://127.0.0.1:18080',
+          ticketSecret: TICKET_SECRET,
+          internalToken: INTERNAL_TOKEN,
+        },
+      });
+
+      // app.ts:660 — missing or wrong internal bearer token -> 401 UNAUTHORIZED
+      const missingTokRes = await app.request('/v1/oltp/internal/delivery/reauthorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(missingTokRes.status).toBe(401);
+      expect(((await missingTokRes.json()) as { code?: string }).code).toBe('UNAUTHORIZED');
+
+      const wrongTokRes = await app.request('/v1/oltp/internal/delivery/reauthorize', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${'x'.repeat(INTERNAL_TOKEN.length)}`,
+        },
+        body: JSON.stringify({}),
+      });
+      expect(wrongTokRes.status).toBe(401);
+      expect(((await wrongTokRes.json()) as { code?: string }).code).toBe('UNAUTHORIZED');
+
+      // delivery-repository.ts:215 — user with no ACL on file gets 404 FILE_NOT_FOUND
+      await expect(
+        withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+          issueDeliveryTicket(
+            tx,
+            {
+              id: outsiderId,
+              tenantId,
+              email: 'out@dpba.test',
+              role: 'member',
+              userType: 'member',
+              status: 'active',
+            },
+            {
+              fileId,
+              intent: 'download',
+              ticketSecret: TICKET_SECRET,
+              gatewayBaseUrl: 'http://127.0.0.1:18080',
+            }
+          )
+        )
+      ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
+
+      // delivery-repository.ts:477 — suspended user rejected by reauthorizeDelivery with USER_INACTIVE
+      await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        tx
+          .updateTable('users')
+          .set({ status: 'suspended' })
+          .where('tenant_id', '=', tenantId)
+          .where('id', '=', ownerId)
+          .execute()
+      );
+      const suspendedReauthz = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        reauthorizeDelivery(tx, {
+          ticketJti: crypto.randomUUID(),
+          tenantId,
+          actorId: ownerId,
+          fileId,
+          fileVersion: '1',
+          authzEpoch: '1:1',
+          intent: 'download',
+        })
+      );
+      expect(suspendedReauthz).toMatchObject({
+        allowed: false,
+        status: 403,
+        code: 'USER_INACTIVE',
+      });
     });
   }
 );

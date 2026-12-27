@@ -25,6 +25,7 @@ import {
   compileTenantAccessKitBundle,
   toPrincipalSnapshot,
 } from '../../src/security/accesskit-policy.js';
+import { projectUploadOperationDto } from '../../src/repositories/upload-operation-repository.js';
 
 describe('Issue #2: Upload operations domain, AccessKit protector-json, ticket pinning, and observability', () => {
   it('normalizes operationId, sha256, baseVersionId, and classification strictly', () => {
@@ -356,5 +357,71 @@ describe('Issue #2: Upload operations domain, AccessKit protector-json, ticket p
     if (failedPayload.ok) {
       expect(failedPayload.payload.crud).toBe('u');
     }
+  });
+
+  it('Issue #51 Batch B-1: rejects non-owner and oversized projections in projectUploadOperationDto', () => {
+    const now = new Date('2026-12-27T00:00:00.000Z');
+    const row = {
+      id: 'op-row-guard',
+      tenant_id: 'tenant-op-guard',
+      operation_id: '11111111-2222-4333-8444-555555555555',
+      actor_id: 'owner-1',
+      api_token_id: null,
+      folder_id: 'folder-1',
+      target_file_id: null,
+      file_name: 'report.pdf',
+      mime_type: 'application/pdf',
+      size_bytes: '42',
+      conflict_policy: 'fail' as const,
+      expected_base_version_id: null,
+      expected_sha256: 'a'.repeat(64),
+      requested_classification: null,
+      request_fingerprint: 'b'.repeat(64),
+      session_id: 'sess-1',
+      status: 'completed' as const,
+      retryable: false,
+      failure_code: null,
+      failure_message: null,
+      file_id: 'file-1',
+      version_id: 'ver-1',
+      version_num: '1',
+      sha256: 'a'.repeat(64),
+      committed_size_bytes: '42',
+      classification: 'internal' as const,
+      completed_at: now,
+      expires_at: now,
+      retention_until: now,
+      created_at: now,
+      updated_at: now,
+    };
+    const otherUser = {
+      id: 'member-2',
+      tenantId: 'tenant-op-guard',
+      email: 'm2@example.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+    const ownerUser = {
+      id: 'owner-1',
+      tenantId: 'tenant-op-guard',
+      email: 'o1@example.test',
+      role: 'member' as const,
+      userType: 'member' as const,
+      status: 'active' as const,
+    };
+
+    // upload-operation-repository.ts:164 — non-owner denied by AccessKit authorize()
+    expect(() => projectUploadOperationDto(otherUser, '1:1', row)).toThrowError(
+      /AccessKit denied upload_operation read/
+    );
+
+    // upload-operation-repository.ts:206 — oversized payload rejected by protectRead()
+    expect(() =>
+      projectUploadOperationDto(ownerUser, '1:1', {
+        ...row,
+        file_name: 'x'.repeat(200_000),
+      })
+    ).toThrowError('LIMIT_EXCEEDED');
   });
 });

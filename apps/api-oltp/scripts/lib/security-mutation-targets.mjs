@@ -59,6 +59,50 @@ export const DOUBLE_DEFENSE_GROUPS = [
       t.snippet === '!config.enabled' &&
       (t.enclosingFn === 'runTool' || t.branchTag === 'tools/call'),
   },
+  {
+    id: 'sync-bootstrap-root-folder-list-guards',
+    reason:
+      'getSyncBootstrap enforces rootAccess.accessMode === full && folder.list in both the compound sync-root guard and the immediately following folder.list guard',
+    requiredKilledBy:
+      /C-12d double-defense: rejects path-only caller lacking folder\.list on sync root in getSyncBootstrap and getSyncDelta/,
+    keepIndividual: (t) =>
+      typeof t.fullCondition === 'string' && t.fullCondition.includes("'item.download'"),
+    match: (t) =>
+      t.category === 'authz' &&
+      t.relPath === 'repositories/sync-repository.ts' &&
+      t.enclosingFn === 'getSyncBootstrap' &&
+      typeof t.fullCondition === 'string' &&
+      (t.fullCondition ===
+        normalizeTsTokens(
+          "rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list') || !can(rootAccess.capabilities, 'item.download')"
+        ) ||
+        t.fullCondition ===
+          normalizeTsTokens(
+            "rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list')"
+          )),
+  },
+  {
+    id: 'sync-delta-root-folder-list-guards',
+    reason:
+      'getSyncDelta enforces rootAccess.accessMode === full && folder.list in both the compound sync-root guard and the immediately following folder.list guard',
+    requiredKilledBy:
+      /C-12d double-defense: rejects path-only caller lacking folder\.list on sync root in getSyncBootstrap and getSyncDelta/,
+    keepIndividual: (t) =>
+      typeof t.fullCondition === 'string' && t.fullCondition.includes("'item.download'"),
+    match: (t) =>
+      t.category === 'authz' &&
+      t.relPath === 'repositories/sync-repository.ts' &&
+      t.enclosingFn === 'getSyncDelta' &&
+      typeof t.fullCondition === 'string' &&
+      (t.fullCondition ===
+        normalizeTsTokens(
+          "rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list') || !can(rootAccess.capabilities, 'item.download')"
+        ) ||
+        t.fullCondition ===
+          normalizeTsTokens(
+            "rootAccess.accessMode !== 'full' || !can(rootAccess.capabilities, 'folder.list')"
+          )),
+  },
 ];
 
 const AUTHZ_PREDICATE_CALL_NAMES = new Set([
@@ -201,6 +245,127 @@ function walkTsFiles(dir, rootDir, acc = []) {
 
 function getLine(sf, pos) {
   return sf.getLineAndCharacterOfPosition(pos).line + 1;
+}
+
+/**
+ * Token-aware TypeScript normalization using the full TypeScript AST parser:
+ * strips comments and collapses inter-token whitespace while preserving every
+ * character inside string, template, and regex literals verbatim.
+ */
+function collectAstLeafTokens(node, sf, out) {
+  const children = node.getChildren(sf);
+  if (children.length === 0) {
+    if (node.kind === ts.SyntaxKind.EndOfFileToken) return;
+    const text = node.getText(sf);
+    if (text) out.push(text);
+    return;
+  }
+  for (const child of children) {
+    collectAstLeafTokens(child, sf, out);
+  }
+}
+
+function normalizeTsTokenList(text, existingNode = null, existingSf = null) {
+  const tokens = [];
+  if (existingNode && existingSf) {
+    collectAstLeafTokens(existingNode, existingSf, tokens);
+    return tokens;
+  }
+  const sf = ts.createSourceFile(
+    '__norm__.ts',
+    String(text),
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TS
+  );
+  collectAstLeafTokens(sf, sf, tokens);
+  return tokens;
+}
+
+function normalizeTsTokens(text, existingNode = null, existingSf = null) {
+  return normalizeTsTokenList(text, existingNode, existingSf).join(' ');
+}
+
+function findTokenSubsequence(haystackTokens, needleTokens, fromIdx = 0) {
+  if (needleTokens.length === 0) return fromIdx;
+  const limit = haystackTokens.length - needleTokens.length;
+  outer: for (let i = fromIdx; i <= limit; i += 1) {
+    for (let j = 0; j < needleTokens.length; j += 1) {
+      if (haystackTokens[i + j] !== needleTokens[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
+}
+
+function normalizeEnclosingIfHeader(header) {
+  const m = String(header)
+    .trim()
+    .match(/^(then|else)\s+of\s+if\s*\(([\s\S]+)\)$/);
+  if (!m) return normalizeTsTokens(header);
+  return `${m[1]} of if (${normalizeTsTokens(m[2])})`;
+}
+
+function extractIfStructuralIdentity(ifNode, sf) {
+  const fullCondition = normalizeTsTokens('', ifNode.expression, sf);
+  const statementText = normalizeTsTokens('', ifNode, sf);
+  let precedingStatementText = '';
+  let followingStatementText = '';
+  if (ifNode.parent && ts.isBlock(ifNode.parent)) {
+    const idx = ifNode.parent.statements.indexOf(ifNode);
+    if (idx > 0) {
+      precedingStatementText = normalizeTsTokens('', ifNode.parent.statements[idx - 1], sf);
+    }
+    if (idx >= 0 && idx + 1 < ifNode.parent.statements.length) {
+      followingStatementText = normalizeTsTokens('', ifNode.parent.statements[idx + 1], sf);
+    }
+  }
+  let enclosingIfHeader = '';
+  const ancestorPrecedingStatements = [];
+  let child = ifNode;
+  let cur = ifNode.parent;
+  while (cur && !ts.isSourceFile(cur)) {
+    if (ts.isFunctionLike(cur)) {
+      const parentCall = cur.parent;
+      const isInlineTxCallback =
+        parentCall &&
+        ts.isCallExpression(parentCall) &&
+        ts.isIdentifier(parentCall.expression) &&
+        parentCall.expression.text === 'withTenantTransaction';
+      if (!isInlineTxCallback) {
+        break;
+      }
+      // Resume ordinary ancestor traversal from the `withTenantTransaction(...)` call
+      // so intervening concise arrow functions still terminate traversal at `isFunctionLike`.
+      child = parentCall;
+      cur = parentCall.parent;
+      continue;
+    }
+    if (!enclosingIfHeader && ts.isIfStatement(cur)) {
+      const branch = cur.elseStatement === child ? 'else' : 'then';
+      enclosingIfHeader = `${branch} of if (${normalizeTsTokens('', cur.expression, sf)})`;
+    }
+    if (ts.isBlock(cur)) {
+      const idx = cur.statements.indexOf(child);
+      if (idx > 0) {
+        const blockPreceding = [];
+        for (let i = 0; i < idx; i += 1) {
+          blockPreceding.push(normalizeTsTokens('', cur.statements[i], sf));
+        }
+        ancestorPrecedingStatements.unshift(...blockPreceding);
+      }
+    }
+    child = cur;
+    cur = cur.parent;
+  }
+  return {
+    fullCondition,
+    statementText,
+    precedingStatementText,
+    followingStatementText,
+    enclosingIfHeader,
+    ancestorPrecedingStatements,
+  };
 }
 
 function compactSnippet(text, maxLen = 110) {
@@ -1998,6 +2163,7 @@ export function inspectSecurityMutationTargetsFromFiles(fileEntries) {
 
         if (isAuthzGuard) {
           const replacement = denyOnThen ? 'false' : 'true';
+          const structural = extractIfStructuralIdentity(n, sf);
           ordinal += 1;
           targets.push({
             id: makeTargetId('authz', relPath, enclosingFn, line, ordinal),
@@ -2008,6 +2174,12 @@ export function inspectSecurityMutationTargetsFromFiles(fileEntries) {
             ...(branchTag ? { branchTag } : {}),
             description: `bypass authz if (${compactSnippet(condText, 70)}) -> ${replacement}`,
             snippet: compactSnippet(condText),
+            fullCondition: structural.fullCondition,
+            statementText: structural.statementText,
+            precedingStatementText: structural.precedingStatementText,
+            followingStatementText: structural.followingStatementText,
+            enclosingIfHeader: structural.enclosingIfHeader,
+            ancestorPrecedingStatements: structural.ancestorPrecedingStatements,
             edits: [{ relPath, start: cond.getStart(sf), end: cond.getEnd(), replacement }],
           });
         }
@@ -2079,13 +2251,17 @@ export function groupDoubleDefenseTargets(targets, groups = DOUBLE_DEFENSE_GROUP
     if (members.length < 2) {
       continue;
     }
-    for (const m of members) coveredByGroup.add(m.id);
+    for (const m of members) {
+      if (!group.keepIndividual || !group.keepIndividual(m)) {
+        coveredByGroup.add(m.id);
+      }
+    }
     grouped.push({
       id: `group:${group.id}`,
       category: members[0].category,
-      relPath: members.map((m) => m.relPath).join(','),
+      relPath: [...new Set(members.map((m) => m.relPath))].join(','),
       line: members[0].line,
-      enclosingFn: members.map((m) => m.enclosingFn).join(','),
+      enclosingFn: [...new Set(members.map((m) => m.enclosingFn))].join(','),
       description: `[double-defense: ${group.id}] ${group.reason} (${members.length} sites)`,
       snippet: members.map((m) => `${m.relPath}:${m.line}`).join(' + '),
       memberIds: members.map((m) => m.id),
@@ -2098,17 +2274,615 @@ export function groupDoubleDefenseTargets(targets, groups = DOUBLE_DEFENSE_GROUP
   return [...grouped, ...remaining];
 }
 
+const VALID_EXCLUSION_CLASSIFICATIONS = new Set([
+  'duplicate_guard',
+  'mathematically_equivalent',
+  'unreachable_defense_in_depth',
+]);
+
+/**
+ * Audited equivalent / unreachable defense-in-depth `authz` exclusions (Issue #51 PR 3/3).
+ *
+ * Production `apps/api-oltp/src/*` defense-in-depth checks are preserved verbatim.
+ * Every entry MUST uniquely match EXACTLY ONE discovered target structurally via token-aware TS
+ * normalization (preserving string/template/regex literal contents verbatim):
+ * - exact complete AST condition equality (`fullCondition`, never truncated),
+ * - exact complete `IfStatement` AST equality (`statementText`, never a substring),
+ * - optional exact AST parent-`if` header (`enclosingIfHeader`) and/or immediately preceding
+ *   sibling statement (`precedingStatementText`), and
+ * - `requiredSourceInvariants` pinning non-adjacent locking, earlier-check, UUID-generation, or
+ *   cross-file capability contracts whose drift invalidates the exclusion justification.
+ * 0 matches (`stale_audited_exclusion`), missing prerequisite invariants (`stale_audited_exclusion`),
+ * or >=2 matches (`ambiguous_audited_exclusion`) emit blocking diagnostics so drift fails closed.
+ */
+const UPLOAD_VERSION_CAPABILITY_INVARIANTS = {
+  scope: 'file',
+  relPath: 'domain/capabilities.ts',
+  snippets: [
+    "export const CAPABILITIES = [ 'folder.list', 'folder.traverse', 'folder.create', 'folder.rename', 'folder.move', 'folder.delete', 'folder.delete_root', 'folder.settings', 'item.preview', 'item.download', 'item.upload_new', 'item.upload_version', 'item.edit_content', 'item.rename', 'item.move', 'item.delete', 'metadata.edit', 'classification.edit', 'permission.view', 'permission.invite', 'permission.manage', 'share_link.create', 'share_link.manage', 'trash.restore', 'trash.purge', 'owner.transfer', ] as const;",
+    'const OWNER_CAPABILITIES = capabilitySet(...CAPABILITIES);',
+    "const CO_OWNER_CAPABILITIES = capabilitySet( ...CAPABILITIES.filter( (capability) => capability !== 'owner.transfer' && capability !== 'folder.delete_root' ) );",
+    "const EDITOR_CAPABILITIES = capabilitySet( 'folder.list', 'folder.traverse', 'folder.create', 'folder.rename', 'folder.move', 'folder.delete', 'item.preview', 'item.download', 'item.upload_new', 'item.upload_version', 'item.edit_content', 'item.rename', 'item.move', 'item.delete', 'metadata.edit', 'classification.edit', 'permission.view', 'share_link.create', 'share_link.manage', 'trash.restore' );",
+    "const VIEWER_UPLOADER_CAPABILITIES = capabilitySet( 'folder.list', 'folder.traverse', 'folder.create', 'item.preview', 'item.download', 'item.upload_new', 'item.upload_version', 'item.edit_content', 'permission.view', 'share_link.create' );",
+    "const PREVIEWER_UPLOADER_CAPABILITIES = capabilitySet( 'folder.list', 'folder.traverse', 'folder.create', 'item.preview', 'item.upload_new' );",
+    "const VIEWER_CAPABILITIES = capabilitySet( 'folder.list', 'folder.traverse', 'item.preview', 'item.download', 'permission.view' );",
+    "const PREVIEWER_CAPABILITIES = capabilitySet( 'folder.list', 'folder.traverse', 'item.preview' );",
+    "const UPLOADER_CAPABILITIES = capabilitySet( 'folder.list', 'folder.traverse', 'folder.create', 'item.upload_new' );",
+    'export const ROLE_CAPABILITIES: Record<ResourceRole, ReadonlySet<Capability>> = { owner: OWNER_CAPABILITIES, co_owner: CO_OWNER_CAPABILITIES, editor: EDITOR_CAPABILITIES, viewer_uploader: VIEWER_UPLOADER_CAPABILITIES, previewer_uploader: PREVIEWER_UPLOADER_CAPABILITIES, viewer: VIEWER_CAPABILITIES, previewer: PREVIEWER_CAPABILITIES, uploader: UPLOADER_CAPABILITIES, };',
+  ],
+};
+
+const UPLOAD_INIT_TARGET_FILE_ID_DECL_STMT =
+  "const targetFileId = typeof body?.targetFileId === 'string' && body.targetFileId.trim().length > 0 ? body.targetFileId.trim() : null;";
+
+const UPLOAD_INIT_TARGET_FILE_CONFLICT_POLICY_GUARD_STMT =
+  "if (targetFileId && conflictPolicy !== 'new_version') { return c.json({ error: 'targetFileId is only allowed when conflictPolicy is new_version', code: 'INVALID_REQUEST' }, 400); }";
+
+const UPLOAD_INIT_BASE_VERSION_CONFLICT_POLICY_GUARD_STMT =
+  "if (expectedBaseVersionId !== null && conflictPolicy !== 'new_version') { return c.json({ error: 'expectedBaseVersionId is only allowed when conflictPolicy is new_version', code: 'INVALID_REQUEST' }, 400); }";
+
+const UPLOAD_INIT_LIVE_TOKEN_GUARD_STMT =
+  "if (effectiveUser.apiToken) { const initialScope = targetFileId !== null || expectedBaseVersionId !== null || conflictPolicy === 'new_version' ? 'files:version:create' : 'files:create'; const liveToken = await verifyApiTokenLiveInTx(tx, { tenantId: effectiveUser.tenantId, tokenId: effectiveUser.apiToken.id, userId: effectiveUser.id, requiredScope: initialScope, folderId, lockMode: 'share', }); if (!liveToken.ok) { if (!(liveToken.code === 'TOKEN_SCOPE_INSUFFICIENT' && conflictPolicy === 'new_version' && targetFileId === null && expectedBaseVersionId === null)) { if (liveToken.code === 'TOKEN_FOLDER_OUT_OF_SCOPE') { throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found'); } throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message); } } }";
+
+const UPLOAD_INIT_PRECHECK_IF_STMT =
+  "if (conflictPolicy === 'fail' || conflictPolicy === 'rename') { if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:create')) { throw new OltpDomainError('TOKEN_SCOPE_INSUFFICIENT', 403, 'API token lacks required scope: files:create'); } if (!can(folderAccess.capabilities, 'item.upload_new')) { throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required'); } } else if (targetFileId !== null || expectedBaseVersionId !== null) { if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:version:create')) { throw new OltpDomainError('TOKEN_SCOPE_INSUFFICIENT', 403, 'API token lacks required scope: files:version:create'); } if (!can(folderAccess.capabilities, 'item.upload_version')) { throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required'); } } else { if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:version:create')) { throw new OltpDomainError('TOKEN_SCOPE_INSUFFICIENT', 403, 'API token lacks required scope: files:version:create'); } if (!can(folderAccess.capabilities, 'item.upload_version')) { throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version required'); } }";
+
+export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
+  {
+    id: 'draflow:executeHostBusinessCommitInTx:self_approval',
+    category: 'authz',
+    relPath: 'repositories/draflow-governance-repository.ts',
+    enclosingFn: 'executeHostBusinessCommitInTx',
+    fullCondition: 'approval.decided_by === operation.requested_by',
+    statementText:
+      "if (approval.decided_by === operation.requested_by) { return { status: 'refused', reason: 'SELF_APPROVAL_FORBIDDEN: requester cannot approve own operation', }; }",
+    enclosingIfHeader: 'then of if (requireApprovalReceipt)',
+    requiredSourceInvariants: [
+      {
+        scope: 'function',
+        relPath: 'repositories/draflow-governance-repository.ts',
+        functionName: 'decideGovernanceApproval',
+        snippets: [
+          'if (admin.id === operation.requested_by)',
+          "code: 'SELF_APPROVAL_FORBIDDEN'",
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/draflow-governance-repository.ts',
+        functionName: 'triggerGovernanceEvent',
+        snippets: ['requireApprovalReceipt: false'],
+      },
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'Within the requireApprovalReceipt=true branch (entered only from decideGovernanceApproval; the other caller at L2154 sets requireApprovalReceipt: false), decideGovernanceApproval already rejected self-approval by comparing admin.id === operation.requested_by on the locked operation row.',
+  },
+  {
+    id: 'version-retention:verifyAndAuditMcpDelivery:liveTokenRow_user_status',
+    category: 'authz',
+    relPath: 'repositories/version-retention-repository.ts',
+    enclosingFn: 'verifyAndAuditMcpDelivery',
+    fullCondition: "liveTokenRow.user_status !== 'active'",
+    statementText:
+      "if (liveTokenRow.user_status !== 'active') { return persistDenied( 'ACCOUNT_SUSPENDED', 403, 'FORBIDDEN', 'Access denied by policy' ); }",
+    requiredSourceInvariants: [
+      {
+        scope: 'ancestor_statement',
+        relPath: 'repositories/version-retention-repository.ts',
+        snippets: [
+          'const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx( tx, caller.tenantId, caller.id, { lockUser: true, lockTenant: true } );',
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/version-retention-repository.ts',
+        functionName: 'loadLiveUserAndEpochInTx',
+        snippets: [
+          'const row = await (opts?.lockUser ? userQuery.forShare() : userQuery).executeTakeFirst();',
+          "if (!row || row.status !== 'active') { throw new OltpDomainError('UNAUTHORIZED', 401, 'Active user required'); }",
+        ],
+      },
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'loadLiveUserAndEpochInTx already acquired users FOR SHARE for the same user_id and threw 401 UNAUTHORIZED for any non-active status earlier in the same transaction; the row lock prevents concurrent suspension before this check.',
+  },
+  {
+    id: 'web-bff:uploadInitReplay:replayPolicyRes_ok',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'registerWebBffRoutes',
+    fullCondition: '!replayPolicyRes.ok',
+    statementText:
+      "if (!replayPolicyRes.ok) { throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found'); }",
+    enclosingIfHeader: 'then of if (sessionOpen && sessionRow)',
+    precedingStatementText:
+      'const replayPolicyRes = await resolveEffectiveFolderAiPolicyInTx( tx, effectiveUser.tenantId, existingOp.folder_id );',
+    requiredSourceInvariants: [
+      {
+        scope: 'ancestor_statement',
+        relPath: 'web-bff-routes.ts',
+        snippets: [
+          'await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);',
+          "const opFolderAccess = await resolveTargetAccess( tx, effectiveUser, 'folder', existingOp.folder_id );",
+          "if ( !opFolderAccess || !opFolderAccess.exists || opFolderAccess.deletedAt !== null || opFolderAccess.accessMode !== 'full' || !can(opFolderAccess.capabilities, opRequiredCap) ) { throw new OltpDomainError( 'FORBIDDEN', 403, `Forbidden: ${opRequiredCap} required` ); }",
+        ],
+      },
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'Exclusive lockTenantFolderHierarchy is held before opFolderAccess confirms existingOp.folder_id is active with an intact closure, preventing concurrent folder deletion or move before resolveEffectiveFolderAiPolicyInTx.',
+  },
+  {
+    id: 'web-bff:uploadInit:failRename_filesCreateScope',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'registerWebBffRoutes',
+    fullCondition: "effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:create')",
+    statementText:
+      "if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:create')) { throw new OltpDomainError( 'TOKEN_SCOPE_INSUFFICIENT', 403, 'API token lacks required scope: files:create' ); }",
+    enclosingIfHeader: "then of if (conflictPolicy === 'fail' || conflictPolicy === 'rename')",
+    requiredSourceInvariants: [
+      {
+        scope: 'ancestor_statement',
+        relPath: 'web-bff-routes.ts',
+        snippets: [
+          UPLOAD_INIT_TARGET_FILE_ID_DECL_STMT,
+          UPLOAD_INIT_TARGET_FILE_CONFLICT_POLICY_GUARD_STMT,
+          UPLOAD_INIT_BASE_VERSION_CONFLICT_POLICY_GUARD_STMT,
+          UPLOAD_INIT_LIVE_TOKEN_GUARD_STMT,
+        ],
+      },
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'Input validation earlier in upload-init rejects targetFileId and expectedBaseVersionId whenever conflictPolicy !== new_version, so verifyApiTokenLiveInTx always enforces initialScope = files:create for fail/rename (and effectiveUser.apiToken.scopes is immutable in memory).',
+  },
+  {
+    id: 'web-bff:uploadInit:targetFile_filesVersionCreateScope',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'registerWebBffRoutes',
+    fullCondition: "effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:version:create')",
+    statementText:
+      "if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:version:create')) { throw new OltpDomainError( 'TOKEN_SCOPE_INSUFFICIENT', 403, 'API token lacks required scope: files:version:create' ); }",
+    enclosingIfHeader: 'then of if (targetFileId !== null || expectedBaseVersionId !== null)',
+    requiredSourceInvariants: [
+      {
+        scope: 'ancestor_statement',
+        relPath: 'web-bff-routes.ts',
+        snippets: [UPLOAD_INIT_LIVE_TOKEN_GUARD_STMT],
+      },
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'Already enforced earlier in the same handler by verifyApiTokenLiveInTx with initialScope = files:version:create when targetFileId or expectedBaseVersionId is non-null.',
+  },
+  {
+    id: 'web-bff:uploadInit:newFileBranch_itemUploadNew',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'registerWebBffRoutes',
+    fullCondition: "!can(folderAccess.capabilities, 'item.upload_new')",
+    statementText:
+      "if (!can(folderAccess.capabilities, 'item.upload_new')) { throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_new required'); }",
+    enclosingIfHeader: 'else of if (existing)',
+    precedingStatementText:
+      "if (effectiveUser.apiToken && !tokenHasScope(effectiveUser.apiToken.scopes, 'files:create')) { throw new OltpDomainError( 'TOKEN_SCOPE_INSUFFICIENT', 403, 'API token lacks required scope: files:create' ); }",
+    requiredSourceInvariants: [
+      {
+        scope: 'ancestor_statement',
+        relPath: 'web-bff-routes.ts',
+        snippets: [UPLOAD_INIT_PRECHECK_IF_STMT],
+      },
+      UPLOAD_VERSION_CAPABILITY_INVARIANTS,
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'Every role in domain/capabilities.ts that grants item.upload_version (already verified on the same in-memory folderAccess above) also grants item.upload_new.',
+  },
+  {
+    id: 'web-bff:uploadInit:folderPolicyRes_ok',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'registerWebBffRoutes',
+    fullCondition: '!folderPolicyRes.ok',
+    statementText:
+      "if (!folderPolicyRes.ok) { throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found'); }",
+    precedingStatementText:
+      'const folderPolicyRes = await resolveEffectiveFolderAiPolicyInTx( tx, effectiveUser.tenantId, folderId );',
+    requiredSourceInvariants: [
+      {
+        scope: 'ancestor_statement',
+        relPath: 'web-bff-routes.ts',
+        snippets: [
+          'await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);',
+          "const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId);",
+          "if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) { throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found'); }",
+        ],
+      },
+    ],
+    classification: 'unreachable_defense_in_depth',
+    reason:
+      'Exclusive lockTenantFolderHierarchy is held before folderAccess confirms folderId is active with an intact closure, preventing concurrent folder deletion or move before resolveEffectiveFolderAiPolicyInTx.',
+  },
+  {
+    id: 'web-bff:uploadCompleteCatch:resolvedSessionId_guard',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'registerWebBffRoutes',
+    fullCondition: '!resolvedSessionId',
+    statementText: 'if (!resolvedSessionId) return null;',
+    requiredSourceInvariants: [
+      {
+        scope: 'function',
+        relPath: 'web-bff-routes.ts',
+        functionName: 'registerWebBffRoutes',
+        snippets: [
+          'const sessionId = crypto.randomUUID();',
+          "await tx.insertInto('sync_upload_sessions').values({ id: sessionId, tenant_id: effectiveUser.tenantId, actor_id: effectiveUser.id, folder_id: folderId, file_id: existingFileId, file_name: resolvedName, relative_path: resolvedName, mime_type: mimeType, expected_version: expectedVersion, expected_sha256: expectedSha256 ?? '0'.repeat(64), expected_sha256_required: Boolean(expectedSha256), requested_classification: requestedClassification, operation_id: operationId, total_size_bytes: String(sizeBytes), chunk_size_bytes: chunkSizeBytes, chunk_count: chunkCount, uploaded_chunks_json: {}, status: 'open', authz_epoch: liveEpoch, api_token_id: effectiveUser.apiToken?.id ?? null, expires_at: expiresAt, }).execute();",
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/sync-repository.ts',
+        functionName: 'initSyncUpload',
+        snippets: [
+          'const sessionId = crypto.randomUUID();',
+          "await tx.insertInto('sync_upload_sessions').values({ id: sessionId, tenant_id: user.tenantId, actor_id: user.id, folder_id: targetFolderId, file_id: existingFile?.id ?? null, file_name: parsedPath.fileName, relative_path: parsedPath.normalized, mime_type: mimeType, expected_version: expectedVersion, expected_sha256: expectedSha256, requested_classification: requestedClassification, total_size_bytes: String(input.totalSizeBytes), chunk_size_bytes: input.chunkSizeBytes, chunk_count: input.chunkCount, uploaded_chunks_json: {}, status: 'open', authz_epoch: authzEpoch, api_token_id: user.apiToken?.id ?? null, expires_at: expiresAt, }).execute();",
+        ],
+      },
+    ],
+    classification: 'mathematically_equivalent',
+    reason:
+      "Application-generated sync_upload_sessions.id values are always non-empty UUIDs; when resolvedSessionId is '', bypassing the early return executes UPDATE sync_upload_sessions WHERE id = '' which updates 0 rows and returns null identically.",
+  },
+  {
+    id: 'web-bff:computeGrantableRolesForCaller:owner_role_guard',
+    category: 'authz',
+    relPath: 'web-bff-routes.ts',
+    enclosingFn: 'computeGrantableRolesForCaller',
+    fullCondition: "role === 'owner' && input.callerRole !== 'owner' && !input.isAdmin",
+    statementText: "if (role === 'owner' && input.callerRole !== 'owner' && !input.isAdmin) { return false; }",
+    requiredSourceInvariants: [
+      {
+        scope: 'following_statement',
+        relPath: 'web-bff-routes.ts',
+        snippets: ['return capabilitiesForRole(role).every((cap) => callerCapSet.has(cap));'],
+      },
+      UPLOAD_VERSION_CAPABILITY_INVARIANTS,
+    ],
+    classification: 'mathematically_equivalent',
+    reason:
+      'In domain/capabilities.ts only owner holds owner.transfer and folder.delete_root, so the immediately following capabilitiesForRole(role).every(...) check already returns false for all non-owner callers.',
+  },
+];
+
+const VALID_INVARIANT_SCOPES = new Set([
+  'ancestor_statement',
+  'following_statement',
+  'function',
+  'file',
+]);
+
+function extractNamedFunctionTokenLists(sf, functionName) {
+  const found = [];
+  function visit(node) {
+    let name = null;
+    if (ts.isFunctionDeclaration(node) && node.name) {
+      name = node.name.text;
+    } else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+    ) {
+      name = node.name.text;
+    }
+    if (name === functionName) {
+      found.push(normalizeTsTokenList('', node, sf));
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(sf);
+  return found;
+}
+
+export function applyAuditedEquivalentExclusions(
+  targets,
+  fileEntries,
+  exclusions = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS
+) {
+  if (!exclusions || exclusions.length === 0) {
+    return { targets, excludedTargets: [], diagnostics: [] };
+  }
+  const sourceByRelPath = new Map();
+  const sfByRelPath = new Map();
+  const normalizedTokenListByRelPath = new Map();
+  const functionTokenListsCache = new Map();
+  for (const entry of fileEntries) {
+    sourceByRelPath.set(entry.relPath, entry.sourceText);
+  }
+  const getSourceFile = (relPath) => {
+    if (!sfByRelPath.has(relPath)) {
+      const raw = sourceByRelPath.get(relPath);
+      sfByRelPath.set(
+        relPath,
+        typeof raw === 'string'
+          ? ts.createSourceFile(relPath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+          : null
+      );
+    }
+    return sfByRelPath.get(relPath);
+  };
+  const getNormalizedTokenList = (relPath) => {
+    if (!normalizedTokenListByRelPath.has(relPath)) {
+      const sf = getSourceFile(relPath);
+      normalizedTokenListByRelPath.set(relPath, sf ? normalizeTsTokenList('', sf, sf) : null);
+    }
+    return normalizedTokenListByRelPath.get(relPath);
+  };
+  const getNamedFunctionTokenLists = (relPath, fnName) => {
+    const key = `${relPath}::${fnName}`;
+    if (!functionTokenListsCache.has(key)) {
+      const sf = getSourceFile(relPath);
+      functionTokenListsCache.set(key, sf ? extractNamedFunctionTokenLists(sf, fnName) : null);
+    }
+    return functionTokenListsCache.get(key);
+  };
+
+  const diagnostics = [];
+  const excludedByTargetId = new Map();
+  const seenExclusionIds = new Set();
+
+  for (const ex of exclusions) {
+    const hasValidOptionalHeader =
+      ex?.enclosingIfHeader === undefined ||
+      (typeof ex.enclosingIfHeader === 'string' && ex.enclosingIfHeader.trim().length > 0);
+    const hasValidOptionalPreceding =
+      ex?.precedingStatementText === undefined ||
+      (typeof ex.precedingStatementText === 'string' && ex.precedingStatementText.trim().length > 0);
+    const hasValidOptionalInvariants =
+      ex?.requiredSourceInvariants === undefined ||
+      (Array.isArray(ex.requiredSourceInvariants) &&
+        ex.requiredSourceInvariants.every(
+          (inv) =>
+            inv &&
+            VALID_INVARIANT_SCOPES.has(inv.scope) &&
+            typeof inv.relPath === 'string' &&
+            inv.relPath.trim().length > 0 &&
+            (inv.scope !== 'function' ||
+              (typeof inv.functionName === 'string' && inv.functionName.trim().length > 0)) &&
+            Array.isArray(inv.snippets) &&
+            inv.snippets.length > 0 &&
+            inv.snippets.every((s) => typeof s === 'string' && s.trim().length > 0)
+        ));
+    if (
+      !ex ||
+      typeof ex.id !== 'string' ||
+      !ex.id.trim() ||
+      !['audit', 'authz', 'worker_cli_guard'].includes(ex.category) ||
+      typeof ex.relPath !== 'string' ||
+      !ex.relPath.trim() ||
+      typeof ex.enclosingFn !== 'string' ||
+      !ex.enclosingFn.trim() ||
+      typeof ex.fullCondition !== 'string' ||
+      !ex.fullCondition.trim() ||
+      typeof ex.statementText !== 'string' ||
+      !ex.statementText.trim() ||
+      !hasValidOptionalHeader ||
+      !hasValidOptionalPreceding ||
+      !hasValidOptionalInvariants ||
+      !VALID_EXCLUSION_CLASSIFICATIONS.has(ex.classification) ||
+      typeof ex.reason !== 'string' ||
+      !ex.reason.trim()
+    ) {
+      diagnostics.push({
+        kind: 'malformed_audited_exclusion',
+        relPath: ex?.relPath ?? '<unknown>',
+        line: 0,
+        callee: ex?.id ?? '<unnamed>',
+        reason:
+          'Audited exclusion entry is missing required fields (id, category, relPath, enclosingFn, fullCondition, statementText, classification, reason)',
+      });
+      continue;
+    }
+    if (seenExclusionIds.has(ex.id)) {
+      diagnostics.push({
+        kind: 'duplicate_audited_exclusion',
+        relPath: ex.relPath,
+        line: 0,
+        callee: ex.id,
+        reason: `Duplicate audited exclusion id "${ex.id}"`,
+      });
+      continue;
+    }
+    seenExclusionIds.add(ex.id);
+
+    const expectedCond = normalizeTsTokens(ex.fullCondition);
+    const expectedStmt = normalizeTsTokens(ex.statementText);
+    const expectedHeader = ex.enclosingIfHeader ? normalizeEnclosingIfHeader(ex.enclosingIfHeader) : null;
+    const expectedPrev = ex.precedingStatementText
+      ? normalizeTsTokens(ex.precedingStatementText)
+      : null;
+
+    const matches = targets.filter((t) => {
+      if (t.category !== ex.category) return false;
+      if (t.relPath !== ex.relPath) return false;
+      if (t.enclosingFn !== ex.enclosingFn) return false;
+      if (!Array.isArray(t.edits) || t.edits.length !== 1 || t.edits[0].relPath !== ex.relPath) {
+        return false;
+      }
+      const src = sourceByRelPath.get(ex.relPath);
+      if (typeof src !== 'string') return false;
+      const actualCond =
+        typeof t.fullCondition === 'string'
+          ? t.fullCondition
+          : normalizeTsTokens(src.slice(t.edits[0].start, t.edits[0].end));
+      if (actualCond !== expectedCond) return false;
+      if (typeof t.statementText !== 'string' || t.statementText !== expectedStmt) {
+        return false;
+      }
+      if (expectedHeader && t.enclosingIfHeader !== expectedHeader) {
+        return false;
+      }
+      if (expectedPrev && (typeof t.precedingStatementText !== 'string' || t.precedingStatementText !== expectedPrev)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (matches.length === 0) {
+      diagnostics.push({
+        kind: 'stale_audited_exclusion',
+        relPath: ex.relPath,
+        line: 0,
+        callee: ex.id,
+        reason: `Audited exclusion "${ex.id}" matched 0 targets (source changed or guard removed; re-audit required)`,
+      });
+      continue;
+    }
+    if (matches.length > 1) {
+      diagnostics.push({
+        kind: 'ambiguous_audited_exclusion',
+        relPath: ex.relPath,
+        line: matches[0].line,
+        callee: ex.id,
+        reason: `Audited exclusion "${ex.id}" matched ${matches.length} targets (lines ${matches.map((m) => m.line).join(', ')}); structural selectors must uniquely pin 1 site`,
+      });
+      continue;
+    }
+
+    if (ex.requiredSourceInvariants) {
+      const matchedTarget = matches[0];
+      let failedInvariant = null;
+      for (const inv of ex.requiredSourceInvariants) {
+        if (inv.scope === 'ancestor_statement') {
+          const stmts = Array.isArray(matchedTarget.ancestorPrecedingStatements)
+            ? matchedTarget.ancestorPrecedingStatements
+            : [];
+          let searchFrom = 0;
+          for (const snippet of inv.snippets) {
+            const normSnippet = normalizeTsTokens(snippet);
+            const foundIdx = stmts.indexOf(normSnippet, searchFrom);
+            if (foundIdx === -1) {
+              failedInvariant = `${inv.relPath} (ancestor_statement) missing ordered prerequisite "${snippet.slice(0, 80)}"`;
+              break;
+            }
+            searchFrom = foundIdx + 1;
+          }
+        } else if (inv.scope === 'following_statement') {
+          const actualFollowing =
+            typeof matchedTarget.followingStatementText === 'string'
+              ? matchedTarget.followingStatementText
+              : '';
+          for (const snippet of inv.snippets) {
+            if (actualFollowing !== normalizeTsTokens(snippet)) {
+              failedInvariant = `${inv.relPath} (following_statement) mismatch "${snippet.slice(0, 80)}"`;
+              break;
+            }
+          }
+        } else if (inv.scope === 'function') {
+          const fnBodies = getNamedFunctionTokenLists(inv.relPath, inv.functionName);
+          if (!fnBodies || fnBodies.length === 0) {
+            failedInvariant = `${inv.relPath} missing function "${inv.functionName}"`;
+          } else {
+            const matchedFn = fnBodies.some((bodyTokens) => {
+              let searchFrom = 0;
+              for (const snippet of inv.snippets) {
+                const needleTokens = normalizeTsTokenList(snippet);
+                const foundIdx = findTokenSubsequence(bodyTokens, needleTokens, searchFrom);
+                if (foundIdx === -1) return false;
+                searchFrom = foundIdx + needleTokens.length;
+              }
+              return true;
+            });
+            if (!matchedFn) {
+              failedInvariant = `${inv.relPath}#${inv.functionName} missing ordered prerequisite(s)`;
+            }
+          }
+        } else {
+          const fileTokens = getNormalizedTokenList(inv.relPath);
+          if (fileTokens === null) {
+            failedInvariant = `${inv.relPath} (source file missing)`;
+          } else {
+            for (const snippet of inv.snippets) {
+              const needleTokens = normalizeTsTokenList(snippet);
+              if (findTokenSubsequence(fileTokens, needleTokens, 0) === -1) {
+                failedInvariant = `${inv.relPath} missing prerequisite "${snippet.slice(0, 80)}"`;
+                break;
+              }
+            }
+          }
+        }
+        if (failedInvariant) break;
+      }
+      if (failedInvariant) {
+        diagnostics.push({
+          kind: 'stale_audited_exclusion',
+          relPath: ex.relPath,
+          line: matchedTarget.line,
+          callee: ex.id,
+          reason: `Audited exclusion "${ex.id}" prerequisite invariant drifted: ${failedInvariant} (re-audit required)`,
+        });
+        continue;
+      }
+    }
+
+    const matched = matches[0];
+    if (excludedByTargetId.has(matched.id)) {
+      diagnostics.push({
+        kind: 'duplicate_audited_exclusion',
+        relPath: ex.relPath,
+        line: matched.line,
+        callee: ex.id,
+        reason: `Target ${matched.id} matched by multiple audited exclusions ("${excludedByTargetId.get(matched.id).exclusionId}" and "${ex.id}")`,
+      });
+      continue;
+    }
+    excludedByTargetId.set(matched.id, {
+      exclusionId: ex.id,
+      targetId: matched.id,
+      category: matched.category,
+      relPath: matched.relPath,
+      line: matched.line,
+      enclosingFn: matched.enclosingFn,
+      description: matched.description,
+      classification: ex.classification,
+      reason: ex.reason,
+    });
+  }
+
+  const activeTargets = targets.filter((t) => !excludedByTargetId.has(t.id));
+  const excludedTargets = [...excludedByTargetId.values()];
+  return { targets: activeTargets, excludedTargets, diagnostics };
+}
+
 export function discoverSecurityMutationTargets(srcRoot, options = {}) {
   const fileEntries = walkTsFiles(srcRoot, srcRoot);
   const { targets: rawTargets, diagnostics } = inspectSecurityMutationTargetsFromFiles(fileEntries);
   const groups = options.groups ?? DOUBLE_DEFENSE_GROUPS;
   const grouped = groupDoubleDefenseTargets(rawTargets, groups);
-  Object.defineProperty(grouped, 'diagnostics', {
-    value: diagnostics,
+  const exclusions =
+    options.exclusions !== undefined ? options.exclusions : AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS;
+  const {
+    targets: activeTargets,
+    excludedTargets,
+    diagnostics: exclusionDiagnostics,
+  } = applyAuditedEquivalentExclusions(grouped, fileEntries, exclusions);
+  const allDiagnostics = [...diagnostics, ...exclusionDiagnostics];
+  Object.defineProperty(activeTargets, 'diagnostics', {
+    value: allDiagnostics,
     enumerable: false,
     configurable: true,
   });
-  return grouped;
+  Object.defineProperty(activeTargets, 'excludedTargets', {
+    value: excludedTargets,
+    enumerable: false,
+    configurable: true,
+  });
+  return activeTargets;
 }
 
 export function applyEditsToSource(sourceText, edits) {
