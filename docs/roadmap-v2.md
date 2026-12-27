@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `2ddf4a8`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `32cc221`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -233,9 +233,13 @@
   - upload commit（`sync.upload.committed` + outbox）・share grant/update/revoke（`permission.granted|updated|revoked` + outbox）の PG 監査回帰テスト、および `worker-guards.test.ts` / `server-startup-guards.test.ts` / `migrate-guards.test.ts` 等の単体回帰テストを追加し、`AGENTS.md`（`C-12d` 実行時期）と `docs/Project_Profile.md`（`C-02a` 台帳）を同期。
   - 本番コード（`apps/api-oltp/src/`）変更 **0 件**・新規依存 **0 件**・新規マイグレーション **0 本**（`FORCE RLS` 47 テーブル維持）。
   - **検証（PR #76 / `2ddf4a8`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）10 ラウンド（**`LGTM`: 0 P0 / 0 P1 / 0 P2 / 0 P3**、Option A スコープ内）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **25 ファイル / 176 テスト**・PG 18 統合 **19 ファイル / 104 テスト**、隔離ミューテーション **`worker_cli_guard` 166/166 KILLED**・upload/share 監査 **3/3 KILLED**（0 survived / 0 timeout / 0 errors）。
+- [x] **Issue #51 PR 2/3 — `C-12d` `audit` ミューテーション全件解消（129/129 KILLED）＆ Retraced 未検証メール分類修正（PR #77 / `32cc221`、`Part of #51`）**
+  - PG 統合 16 スイート・単体 2 スイートへ操作所有スコープ（`target_id` / `operation_id` / `sessionId` / `metadata_json` / `status`）の `audit_logs` アサーションを追加し、`verify-security-mutations.mjs` の Stage 1 マッピングを更新（`sync-repository.ts` へ `folder-ai-policies.pg.test.ts` を追加、`scim-repository.ts` を `auth-session-repository.ts` から分離）。
+  - 本番コード修正 2 件（`+1 / -62`）: `apps/api-oltp/src/observability/retraced-publisher.ts`（`+1`: `resolveRetracedCrud` へ `case 'email_unverified_blocked':` を追加＋回帰単体テスト）、`apps/api-oltp/src/app.ts`（`-62`: `PUT /v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex` 内の到達不能な `UploadClassificationRejectedError` ハンドラを削除）。新規依存 **0 件**・新規マイグレーション **0 本**（`FORCE RLS` 47 テーブル維持）。
+  - **検証（PR #77 / `32cc221`）**: CI **4/4 `SUCCESS`**（リトライ 1 回: `ebc4ad9` にて 683 対象 AST 構文チェック単体テストの個別タイムアウトを `120_000` へ拡張）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）2 ラウンド（**`LGTM`: 0 P0 / 0 P1 / 0 P2 / P3×3 残余メモ**）、GitHub Codex レビュー **`has_any_findings: false`**（`c0551e4` / `ebc4ad9`）、`@files/api-oltp` 単体 **25 ファイル / 177 テスト**・PG 18 統合 **19 ファイル / 105 テスト**、隔離ミューテーション **AST 683 件・診断 0**・**`audit` 129/129 KILLED（全 129 件 `stage1_pg`）**・`retraced` ガード **13/13 KILLED**（0 survived / 0 timeout / 0 errors）。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **Issue #51 PR 2/3（残り `audit` 127 件）・PR 3/3（残り `authz` 388 件、`Closes #51`）**: 隔離ミューテーション検証でのサバイバー特定・回帰テスト補強・起動設定ローダー / inline DI / リポジトリ固有 authz パターンの後続拡張。
+- [ ] **Issue #51 PR 3/3（残り `authz` 388 件、`Closes #51`）**: 隔離ミューテーション検証でのサバイバー特定・回帰テスト補強・起動設定ローダー / inline DI / リポジトリ固有 authz パターンの後続拡張。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
