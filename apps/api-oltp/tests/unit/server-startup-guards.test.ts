@@ -7,7 +7,19 @@ const mockGetQueue = vi.fn<(name: string) => Promise<{ name: string } | null>>(a
 const mockBossStart = vi.fn(async () => undefined);
 const mockBossStop = vi.fn(async () => undefined);
 const mockRoleExecute = vi.fn(async () => ({
-  rows: [{ current_user: 'files_app', rolsuper: false, rolbypassrls: false }],
+  rows: [
+    {
+      current_user: 'files_app',
+      session_user: 'files_app',
+      direct_super: false,
+      direct_bypassrls: false,
+      direct_createrole: false,
+      member_of_super: false,
+      member_of_bypassrls: false,
+      member_of_createrole: false,
+      owns_or_member_of_table_owner: false,
+    },
+  ],
 }));
 
 vi.mock('../../src/db/connection.js', () => ({
@@ -106,22 +118,35 @@ function stripDisallowedEnvKeys(env: NodeJS.ProcessEnv): void {
   }
 }
 
-describe('server.ts startup fail-closed guards (Issue #51 / C-12d)', () => {
+const STRONG_DB_PW = 'K9mP2xQ7vL4nR8wT1yU6zB3c';
+const STRONG_CURSOR_SECRET = 'R4tY8uI2oP6aS9dF3gH7jK1lZ5xC0vBn';
+
+const CLEAN_ROLE_ROW = {
+  current_user: 'files_app',
+  session_user: 'files_app',
+  direct_super: false,
+  direct_bypassrls: false,
+  direct_createrole: false,
+  member_of_super: false,
+  member_of_bypassrls: false,
+  member_of_createrole: false,
+  owns_or_member_of_table_owner: false,
+};
+
+describe('server.ts startup fail-closed guards (Issue #51 / C-12d & Issue #48 / C-09d)', () => {
   let savedEnv: Record<string, string | undefined> = {};
 
   beforeEach(() => {
     vi.clearAllMocks();
     savedEnv = { ...process.env };
     stripDisallowedEnvKeys(process.env);
-    process.env.OLTP_DATABASE_URL = 'postgres://files_app:pw@127.0.0.1:5432/files';
-    process.env.OLTP_CURSOR_SIGNING_SECRET = 'c'.repeat(32);
+    process.env.OLTP_DATABASE_URL = `postgres://files_app:${STRONG_DB_PW}@127.0.0.1:5432/files`;
+    process.env.OLTP_CURSOR_SIGNING_SECRET = STRONG_CURSOR_SECRET;
     process.env.OLTP_OUTBOX_WORKER_ENABLED = 'true';
     process.env.OLTP_CAS_GC_WORKER_ENABLED = 'true';
     process.env.OLTP_AI_CLASSIFY_WORKER_ENABLED = 'true';
     process.env.OLTP_RETENTION_PURGE_WORKER_ENABLED = 'true';
-    mockRoleExecute.mockResolvedValue({
-      rows: [{ current_user: 'files_app', rolsuper: false, rolbypassrls: false }],
-    });
+    mockRoleExecute.mockResolvedValue({ rows: [{ ...CLEAN_ROLE_ROW }] });
     mockGetQueue.mockImplementation(async (name) => ({ name }));
   });
 
@@ -163,11 +188,13 @@ describe('server.ts startup fail-closed guards (Issue #51 / C-12d)', () => {
   });
 
   it('rejects partial Retraced configuration', async () => {
+    process.env.NODE_ENV = 'test';
     process.env.RETRACED_BASE_URL = 'https://retraced.example.test';
     await expect(startServer()).rejects.toThrow(/Partial Retraced configuration/);
   });
 
   it('rejects partial Data Plane configuration and non-ASCII internal tokens', async () => {
+    process.env.NODE_ENV = 'test';
     process.env.DATA_PLANE_GATEWAY_URL = 'https://dp.example.test';
     await expect(startServer()).rejects.toThrow(/Partial data plane configuration/);
 
@@ -183,11 +210,76 @@ describe('server.ts startup fail-closed guards (Issue #51 / C-12d)', () => {
     );
 
     mockRoleExecute.mockResolvedValueOnce({
-      rows: [{ current_user: 'postgres', rolsuper: true, rolbypassrls: true }],
+      rows: [
+        {
+          ...CLEAN_ROLE_ROW,
+          current_user: 'postgres',
+          direct_super: true,
+          direct_bypassrls: true,
+        },
+      ],
     });
     await expect(assertNonPrivilegedDbRole({} as Kysely<OltpDatabase>)).rejects.toThrow(
       /Refusing startup with privileged PostgreSQL role/
     );
+  });
+
+  it.each([
+    ['direct_super', /rolsuper=true/],
+    ['direct_bypassrls', /rolbypassrls=true/],
+    ['direct_createrole', /rolcreaterole=true/],
+    ['member_of_super', /member_of_super=true/],
+    ['member_of_bypassrls', /member_of_bypassrls=true/],
+    ['member_of_createrole', /member_of_createrole=true/],
+    ['owns_or_member_of_table_owner', /owns_or_member_of_table_owner=true/],
+  ] as const)('rejects startup when %s is true', async (flag, expectedPattern) => {
+    mockRoleExecute.mockResolvedValueOnce({
+      rows: [{ ...CLEAN_ROLE_ROW, [flag]: true }],
+    });
+    await expect(assertNonPrivilegedDbRole({} as Kysely<OltpDatabase>)).rejects.toThrow(
+      expectedPattern
+    );
+  });
+
+  it.each([
+    'direct_super',
+    'direct_bypassrls',
+    'direct_createrole',
+    'member_of_super',
+    'member_of_bypassrls',
+    'member_of_createrole',
+    'owns_or_member_of_table_owner',
+  ] as const)('fails closed when %s is missing or non-boolean', async (flag) => {
+    mockRoleExecute.mockResolvedValueOnce({
+      rows: [{ ...CLEAN_ROLE_ROW, [flag]: 'false' as unknown as boolean }],
+    });
+    await expect(assertNonPrivilegedDbRole({} as Kysely<OltpDatabase>)).rejects.toThrow(
+      /Failed to verify current PostgreSQL role/
+    );
+  });
+
+  it('refuses OLTP_ALLOW_PRIVILEGED_DB_ROLE bypass in production and unset NODE_ENV', async () => {
+    for (const nodeEnv of ['production', undefined] as const) {
+      const env: NodeJS.ProcessEnv = nodeEnv === undefined ? {} : { NODE_ENV: nodeEnv };
+      await expect(
+        assertNonPrivilegedDbRole({} as Kysely<OltpDatabase>, { allowPrivileged: true, env })
+      ).rejects.toThrow(/OLTP_ALLOW_PRIVILEGED_DB_ROLE/);
+    }
+
+    mockRoleExecute.mockResolvedValueOnce({
+      rows: [{ ...CLEAN_ROLE_ROW, direct_super: true }],
+    });
+    const res = await assertNonPrivilegedDbRole({} as Kysely<OltpDatabase>, {
+      allowPrivileged: true,
+      env: { NODE_ENV: 'development' },
+    });
+    expect(res.isSuperuser).toBe(true);
+  });
+
+  it('rejects dev flags when NODE_ENV is unset via startServer', async () => {
+    delete process.env.NODE_ENV;
+    process.env.ALLOW_DEV_AUTH = 'true';
+    await expect(startServer()).rejects.toThrow(/ALLOW_DEV_AUTH/);
   });
 
   it.each([

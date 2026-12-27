@@ -16,6 +16,8 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
 
+process.env.NODE_ENV ??= 'test';
+
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
 const apiOltpDir = path.join(repoRoot, 'apps', 'api-oltp');
 const apiOltpDist = path.join(apiOltpDir, 'dist');

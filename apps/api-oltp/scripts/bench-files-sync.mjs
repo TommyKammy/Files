@@ -25,6 +25,8 @@ import {
 
 const { Pool } = pg;
 
+process.env.NODE_ENV = 'test';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 const manifestPath = path.join(repoRoot, 'services/content-engine/Cargo.toml');

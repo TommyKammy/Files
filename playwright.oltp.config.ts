@@ -60,6 +60,7 @@ export default defineConfig({
       reuseExistingServer: false,
       gracefulShutdown: { signal: 'SIGTERM', timeout: 15_000 },
       env: childEnv({
+        NODE_ENV: 'test',
         E2E_OLTP_API_PORT: String(apiPort),
         E2E_OLTP_WEB_PORT: String(webPort),
         E2E_OLTP_WEB_ORIGIN: webOrigin,

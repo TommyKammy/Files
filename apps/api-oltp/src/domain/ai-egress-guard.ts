@@ -1,4 +1,5 @@
 import net from 'node:net';
+import { hasExternalAiProviderConfig } from '../security/startup-guards.js';
 import {
   pickStricterClassification,
   type ClassificationLabel,
@@ -867,7 +868,7 @@ export function createAiModelRuntimeFromEnv(
   const extZdr = env.AI_EXTERNAL_ZERO_DATA_RETENTION?.trim().toLowerCase() === 'true';
 
   const hasAnyLocal = Boolean(localUrl || localModel);
-  const hasAnyExt = Boolean(extUrl || extModel || extRegion || extContract);
+  const hasAnyExt = hasExternalAiProviderConfig(env);
 
   if (!hasAnyLocal && !hasAnyExt) {
     return undefined;

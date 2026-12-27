@@ -70,6 +70,7 @@ function spawnMcpStdio(env: Record<string, string>): McpStdioClient {
   const child: ChildProcessWithoutNullStreams = spawn(process.execPath, [STDIO_ENTRY], {
     env: {
       PATH: process.env.PATH ?? '',
+      NODE_ENV: 'test',
       ...env,
     },
     stdio: ['pipe', 'pipe', 'pipe'],
