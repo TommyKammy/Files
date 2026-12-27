@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `fbfec6e`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `9487b66`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#79 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#80 完了）
 
-### 完了済み（PR #24〜#79）
+### 完了済み（PR #24〜#80）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -245,8 +245,13 @@
   - 新規モジュール `apps/api-oltp/src/security/startup-guards.ts` を追加し、`NODE_ENV` 未設定／空文字／未知値の本番扱い（fail-closed）・`OLTP_ALLOW_NON_LOOPBACK=true` 時の本番厳格化・開発用設定単一台帳（`DEV_ONLY_SETTINGS_CATALOG`＋AST 漏れ検知 CI テスト）・全秘密の強度/見本/低エントロピー検証（`replace-`/`replace_`/`replace_with` 等拒否・マルチバイト長整合・秘密値非露出）・`hasExternalAiProviderConfig` / `hasValidCursorSigningSecretLength` の共通化を実装。
   - `server.ts` の `assertNonPrivilegedDbRole` を `current_user` / `session_user` の直接権限・`pg_has_role(..., 'MEMBER')` による推移的ロール所属・非システム表所有権/所属の検査へ強化し、`oidc.ts`・`app.ts`・`mcp/config.ts` で試験用 IdP（`allowLoopbackHttp` / loopback URL）と `allowTestHeaderAuth` を `NODE_ENV=test` 限定化。`docs/Project_Profile.md`（`C-02a`）および `docs/runbooks/oltp-readonly-mcp-contract.md` を同期（新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` 47 テーブル維持）。
   - **検証（PR #79 / `fbfec6e`）**: CI **4/4 一発 `SUCCESS`**（リトライ 0 回：`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）4 ラウンド（**`LGTM`: 0 P0 / 0 P1 / 0 P2 / 0 P3**）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **26 ファイル / 280 テスト**（`startup-guards.test.ts` +83）・PG 18 統合 **20 ファイル / 130 テスト**（`startup-db-role-guards.pg.test.ts` +7：2 ホップ推移所属拒否・`NODE_ENV=development` 開発ログイン E2E 含む）、隔離ミューテーション **`worker_cli_guard` 172/172 KILLED**（0 survived / 0 timeout / 0 errors / 0 diagnostics）。
+- [x] **Issue #69 先行ガード — `C-02b` 入口層 DB/保存先直接更新 AST ガード ＆ 単調減少ベースライン（PR #80 / `9487b66`、`Part of #69`・Wave 0 完了）**
+  - ローカル読取専用 AST 静的検査スクリプト（`pnpm oltp:verify:entry-writes`: `apps/api-oltp/scripts/lib/entry-layer-write-guard.{mjs,d.mts}`, `apps/api-oltp/scripts/verify-entry-layer-writes.mjs`）と単体回帰テスト（`entry-layer-write-guard.test.ts`、9 テスト）を追加し、`.github/workflows/oltp-ci.yml`（`oltp-pg-foundation`、`fetch-depth: 0` + `--summary --check-base`）へ組み込み。`docs/Project_Profile.md`（`C-02a`）を同期。
+  - 既存レガシー直接更新 **68 件**（`app.ts`: 18 / `web-bff-routes.ts`: 50、ドメイン別: `uploads: 45`, `folders: 8`, `permissions: 7`, `files: 5`, `note_attachments: 3`、`server.ts`/`mcp/*`/`outbox/*-worker.ts`: 0）を AST 葉トークン SHA-256 署名ベースの単調減少ベースライン（`68 → 0`）へ固定し、新規直接更新・置換・増加を CI で fail-closed 拒否（`apps/api-oltp/src/` 変更 **0 件**・新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` 47 テーブル維持）。
+  - **検証（PR #80 / `9487b66`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）10 ラウンド、GitHub Codex レビュー 4 リトライ（有効 P2×9 解消、R5 難読化エッジケース P2×2 見送り・根拠付き返信済み）、`@files/api-oltp` 単体 **27 ファイル / 289 テスト**・PG 18 統合 **20 ファイル / 130 テスト**、`oltp:verify:entry-writes --summary --check-base` 68/68 PASS。
 
 ### 未完了バックログ（残課題）
 
+- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`68 → 0`）**: GitHub Issues にて管理（Wave 1: `#49` / `#45` / `#47` / `#46` / `#63`〜）。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
