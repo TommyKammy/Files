@@ -28,7 +28,8 @@
     "oltp:bench:sync": "pnpm --filter @files/api-oltp bench:sync",
     "oltp:drill:pitr": "pnpm --filter @files/api-oltp drill:pitr",
     "oltp:verify:idp": "pnpm --filter @files/api-oltp verify:idp",
-    "oltp:verify:mutations": "pnpm --filter @files/api-oltp verify:mutations"
+    "oltp:verify:mutations": "pnpm --filter @files/api-oltp verify:mutations",
+    "oltp:verify:entry-writes": "pnpm --filter @files/api-oltp verify:entry-writes"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

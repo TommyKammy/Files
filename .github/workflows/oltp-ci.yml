@@ -26,6 +26,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v4
 
@@ -54,6 +56,16 @@ jobs:
         run: |
           pnpm --filter @files/api-oltp typecheck
           pnpm --filter @files/api-oltp build
+
+      - name: Verify entry-layer write guard & baseline monotonicity (C-02b)
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            pnpm oltp:verify:entry-writes --summary --check-base "origin/${{ github.base_ref }}"
+          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != "0000000000000000000000000000000000000000" ]; then
+            pnpm oltp:verify:entry-writes --summary --check-base "${{ github.event.before }}"
+          else
+            pnpm oltp:verify:entry-writes --summary --check-base "HEAD^1"
+          fi
 
       - name: Run @files/api-oltp unit tests
         run: pnpm --filter @files/api-oltp test
