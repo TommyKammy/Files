@@ -831,4 +831,51 @@ describe('OpenTelemetry SDK wrapper resilience & sampling (OBS-03 / AC-28 / AC-2
       }
     }
   });
+
+  it('enforces fail-closed CRUD/payload rejection, 4xx client_error rejection, and mid-flight abort retry (Issue #51 / C-12d)', async () => {
+    const unmapped = makeOutboxRow({ id: 'evt-unmapped', event_type: 'unknown.unmapped_event' });
+    expect(buildRetracedEventPayload(unmapped)).toEqual({ ok: false, reason: 'invalid_event' });
+
+    let fetchCalls = 0;
+    const publisherNoFetch = createRetracedPublisher({
+      baseUrl: 'https://retraced.example.test',
+      projectId: 'proj-1',
+      token: 'tok-test',
+      fetch: async () => {
+        fetchCalls += 1;
+        return new Response(JSON.stringify({ id: 'r1' }), { status: 201 });
+      },
+    });
+    expect(await publisherNoFetch.publishEvent(unmapped)).toEqual({
+      status: 'rejected',
+      reason: 'invalid_event',
+    });
+    expect(fetchCalls).toBe(0);
+
+    const publisher418 = createRetracedPublisher({
+      baseUrl: 'https://retraced.example.test',
+      projectId: 'proj-1',
+      token: 'tok-test',
+      fetch: async () => new Response('teapot', { status: 418 }),
+    });
+    expect(await publisher418.publishEvent(makeOutboxRow({ id: 'evt-418' }))).toEqual({
+      status: 'rejected',
+      reason: 'client_error',
+    });
+
+    const ac = new AbortController();
+    const publisherAbort = createRetracedPublisher({
+      baseUrl: 'https://retraced.example.test',
+      projectId: 'proj-1',
+      token: 'tok-test',
+      fetch: async () => {
+        ac.abort();
+        throw new TypeError('aborted mid-flight');
+      },
+    });
+    expect(await publisherAbort.publishEvent(makeOutboxRow({ id: 'evt-abort' }), { signal: ac.signal })).toEqual({
+      status: 'retry',
+      reason: 'aborted',
+    });
+  });
 });

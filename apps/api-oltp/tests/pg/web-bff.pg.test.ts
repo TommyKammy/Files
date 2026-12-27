@@ -3196,6 +3196,50 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(grantRes.status).toBe(201);
     const memberPermId = ((await grantRes.json()) as { id: string }).id;
 
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      const audits = await tx
+        .selectFrom('audit_logs')
+        .select(['operation_id', 'actor_id', 'target_type', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('target_id', '=', folderId)
+        .where('action', '=', 'permission.granted')
+        .execute();
+      expect(audits).toHaveLength(1);
+      const audit = audits[0]!;
+      expect(audit.actor_id).toBe(adminId);
+      expect(audit.target_type).toBe('folder');
+      expect(audit.status).toBe('allowed');
+      expect(audit.operation_id).toBeTruthy();
+      expect(audit.metadata_json).toMatchObject({
+        permissionId: memberPermId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'co_owner',
+      });
+      const outbox = await tx
+        .selectFrom('outbox_events')
+        .select(['event_type', 'payload_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('operation_id', '=', audit.operation_id!)
+        .where('sink', '=', 'retraced')
+        .execute();
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]!.event_type).toBe('permission.granted');
+      expect(outbox[0]!.payload_json).toMatchObject({
+        operationId: audit.operation_id,
+        action: 'permission.granted',
+        status: 'allowed',
+        actorId: adminId,
+        targetType: 'folder',
+        targetId: folderId,
+        permissionId: memberPermId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'co_owner',
+        previousRole: null,
+      });
+    });
+
     const internalRes = await app.request(
       `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline/comments`,
       {
@@ -3236,6 +3280,51 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
     expect(downgradeRes.status).toBe(200);
     expect(((await downgradeRes.json()) as { id: string }).id).toBe(memberPermId);
+
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      const audits = await tx
+        .selectFrom('audit_logs')
+        .select(['operation_id', 'actor_id', 'target_type', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('target_id', '=', folderId)
+        .where('action', '=', 'permission.updated')
+        .execute();
+      expect(audits).toHaveLength(1);
+      const audit = audits[0]!;
+      expect(audit.actor_id).toBe(adminId);
+      expect(audit.target_type).toBe('folder');
+      expect(audit.status).toBe('allowed');
+      expect(audit.operation_id).toBeTruthy();
+      expect(audit.metadata_json).toMatchObject({
+        permissionId: memberPermId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'viewer',
+        previousRole: 'co_owner',
+      });
+      const outbox = await tx
+        .selectFrom('outbox_events')
+        .select(['event_type', 'payload_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('operation_id', '=', audit.operation_id!)
+        .where('sink', '=', 'retraced')
+        .execute();
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]!.event_type).toBe('permission.updated');
+      expect(outbox[0]!.payload_json).toMatchObject({
+        operationId: audit.operation_id,
+        action: 'permission.updated',
+        status: 'allowed',
+        actorId: adminId,
+        targetType: 'folder',
+        targetId: folderId,
+        permissionId: memberPermId,
+        granteeType: 'user',
+        granteeId: memberId,
+        role: 'viewer',
+        previousRole: 'co_owner',
+      });
+    });
 
     const staleCursorRes = await app.request(
       `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=1&eventType=comment.created&cursor=${encodeURIComponent(page1.nextCursor!)}`,
@@ -3302,6 +3391,49 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       }
     );
     expect(revokeRes.status).toBe(200);
+
+    await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
+      const audits = await tx
+        .selectFrom('audit_logs')
+        .select(['operation_id', 'actor_id', 'target_type', 'target_id', 'status', 'metadata_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('target_id', '=', folderId)
+        .where('action', '=', 'permission.revoked')
+        .execute();
+      expect(audits).toHaveLength(1);
+      const audit = audits[0]!;
+      expect(audit.actor_id).toBe(adminId);
+      expect(audit.target_type).toBe('folder');
+      expect(audit.status).toBe('allowed');
+      expect(audit.operation_id).toBeTruthy();
+      expect(audit.metadata_json).toMatchObject({
+        permissionId: memberPermId,
+        granteeType: 'user',
+        granteeId: memberId,
+        revokedRole: 'viewer',
+      });
+      const outbox = await tx
+        .selectFrom('outbox_events')
+        .select(['event_type', 'payload_json'])
+        .where('tenant_id', '=', tenantId)
+        .where('operation_id', '=', audit.operation_id!)
+        .where('sink', '=', 'retraced')
+        .execute();
+      expect(outbox).toHaveLength(1);
+      expect(outbox[0]!.event_type).toBe('permission.revoked');
+      expect(outbox[0]!.payload_json).toMatchObject({
+        operationId: audit.operation_id,
+        action: 'permission.revoked',
+        status: 'allowed',
+        actorId: adminId,
+        targetType: 'folder',
+        targetId: folderId,
+        permissionId: memberPermId,
+        granteeType: 'user',
+        granteeId: memberId,
+        revokedRole: 'viewer',
+      });
+    });
 
     const afterRevokeRead = await app.request(
       `${API_ORIGIN}/api/items/file/${encodeURIComponent(fileId)}/timeline?limit=10`,

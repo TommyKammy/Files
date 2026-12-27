@@ -1796,4 +1796,226 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     expect(trashJobStatus.completed_at).not.toBeNull();
     expect(trashJobStatus.attempts).toBe(0);
   });
+
+  it('Scenario 10 (Issue #51 / C-12d): covers all terminal/defer/lease-lost worker guards in processAiClassificationJob', async () => {
+    const regFolder = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA,
+        actorEmail: 'admin@fai.test',
+        parentId: null,
+        name: `Reg-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'unset',
+      })
+    );
+    const regFolderId = regFolder.folderId;
+
+    // 1. Missing job -> stale_discarded / job_not_found (line 1426)
+    const missingRes = await processAiClassificationJob(
+      dbHandle.db,
+      { aiRuntime },
+      { tenantId: tenantA, jobId: crypto.randomUUID() }
+    );
+    expect(missingRes.status).toBe('stale_discarded');
+    expect(missingRes.decisionReason).toBe('job_not_found');
+
+    const insertQueuedJob = async (opts: {
+      folderId?: string | null;
+      classification?: 'unset' | 'internal';
+      attempts?: number;
+      maxAttempts?: number;
+      quarantined?: boolean;
+      fileName?: string;
+    }) => {
+      const fId = crypto.randomUUID();
+      const vId = crypto.randomUUID();
+      const jId = crypto.randomUUID();
+      const targetFolder = opts.folderId === undefined ? regFolderId : opts.folderId;
+      const fileFolderId = targetFolder ?? regFolderId;
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await tx
+          .insertInto('files')
+          .values({
+            id: fId,
+            tenant_id: tenantA,
+            folder_id: fileFolderId,
+            name: opts.fileName ?? `${fId}.txt`,
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '4',
+            upload_state: 'active',
+            classification: opts.classification ?? 'unset',
+            current_version_id: vId,
+            version: '1',
+            created_by: adminA,
+            updated_by: adminA,
+            deleted_at: null,
+          })
+          .execute();
+        if (opts.quarantined) {
+          await tx
+            .insertInto('file_tags')
+            .values({
+              tenant_id: tenantA,
+              file_id: fId,
+              tag: 'quarantined',
+              applied_by: adminA,
+            })
+            .execute();
+        }
+        await tx
+          .insertInto('ai_classification_jobs')
+          .values({
+            id: jId,
+            tenant_id: tenantA,
+            file_id: fId,
+            file_version: '1',
+            version_id: vId,
+            folder_id: targetFolder,
+            operation_id: `ai-job-${fId}-v1`,
+            policy_version: '1',
+            policy_fingerprint: 'fp',
+            effective_ai_mode: 'metadata_only',
+            allowed_route_ids: ['local-ollama'],
+            status: 'queued',
+            decision_reason: 'unset_queued_for_ai',
+            attempts: opts.attempts ?? 0,
+            max_attempts: opts.maxAttempts ?? 3,
+            requested_by: adminA,
+          })
+          .execute();
+      });
+      return { fId, vId, jId };
+    };
+
+    // 2. attempts >= max_attempts (line 1525)
+    const maxJob = await insertQueuedJob({ attempts: 3, maxAttempts: 3 });
+    const maxRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: maxJob.jId });
+    expect(maxRes.status).toBe('failed');
+    expect(maxRes.decisionReason).toBe('max_attempts_exceeded');
+
+    // 3. !job.folder_id (line 1535)
+    const noFolderJob = await insertQueuedJob({ folderId: null });
+    const noFolderRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: noFolderJob.jId });
+    expect(noFolderRes.status).toBe('stale_discarded');
+    expect(noFolderRes.decisionReason).toBe('origin_folder_deleted');
+
+    // 4. quarantined file (line 1588)
+    const qJob = await insertQueuedJob({ quarantined: true });
+    const qRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: qJob.jId });
+    expect(qRes.status).toBe('stale_discarded');
+    expect(qRes.decisionReason).toBe('file_quarantined');
+
+    // 5. already classified file (line 1597)
+    const clsJob = await insertQueuedJob({ classification: 'internal' });
+    const clsRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: clsJob.jId });
+    expect(clsRes.status).toBe('skipped_classified');
+    expect(clsRes.decisionReason).toBe('already_classified');
+
+    // 5b. Re-invoking terminal job hits !claimable early return (line 1447) without recording a duplicate audit log
+    const nonClaimableRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: clsJob.jId });
+    expect(nonClaimableRes.status).toBe('skipped_classified');
+    const clsAudits = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .selectFrom('audit_logs')
+        .select('id')
+        .where('tenant_id', '=', tenantA)
+        .where('target_id', '=', clsJob.fId)
+        .where('action', '=', 'ai.classification_job_skipped')
+        .execute()
+    );
+    expect(clsAudits).toHaveLength(1);
+
+    // 6. ancestor classification floor present (line 1621)
+    const floorFolder = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      createFolder(tx, {
+        tenantId: tenantA,
+        actorId: adminA,
+        actorEmail: 'admin@fai.test',
+        parentId: null,
+        name: `Floor-${crypto.randomUUID().slice(0, 6)}`,
+        classification: 'confidential',
+      })
+    );
+    const floorFolderId = floorFolder.folderId;
+    const floorJob = await insertQueuedJob({ folderId: floorFolderId });
+    const floorRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: floorJob.jId });
+    expect(floorRes.status).toBe('skipped_policy');
+    expect(floorRes.decisionReason).toBe('ancestor_floor_present');
+
+    // 7. !deps.aiRuntime (line 1638)
+    const noRtJob = await insertQueuedJob({});
+    const noRtRes = await processAiClassificationJob(dbHandle.db, {}, { tenantId: tenantA, jobId: noRtJob.jId });
+    expect(noRtRes.status).toBe('deferred_policy_unavailable');
+    expect(noRtRes.decisionReason).toBe('ai_runtime_unconfigured');
+
+    // 8. plan.allowedRoutes.length === 0 (line 1664)
+    const emptyRtJob = await insertQueuedJob({});
+    const emptyRtRes = await processAiClassificationJob(
+      dbHandle.db,
+      { aiRuntime: createAiModelRuntime({ routes: [] }) },
+      { tenantId: tenantA, jobId: emptyRtJob.jId }
+    );
+    expect(emptyRtRes.status).toBe('cancelled_revoked');
+    expect(emptyRtRes.decisionReason).toBe('no_permitted_route');
+
+    // 9. dailyRequestBudget exceeded (line 1686) — seed an explicit ledger row so test passes standalone
+    const budgetJob = await insertQueuedJob({});
+    await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+      await tx
+        .insertInto('ai_usage_ledger')
+        .values({
+          id: crypto.randomUUID(),
+          tenant_id: tenantA,
+          operation_id: `budget-seed-${budgetJob.jId}`,
+          actor_id: adminA,
+          file_id: budgetJob.fId,
+          data_scope: 'confidential_local_only',
+          destination_zone: 'local_closed',
+          route_id: 'local-ollama',
+          outcome: 'allowed',
+        })
+        .execute();
+      await tx
+        .updateTable('tenant_policies')
+        .set({ ai_daily_request_budget: 1 })
+        .where('tenant_id', '=', tenantA)
+        .execute();
+    });
+    try {
+      const budgetRes = await processAiClassificationJob(dbHandle.db, { aiRuntime }, { tenantId: tenantA, jobId: budgetJob.jId });
+      expect(budgetRes.status).toBe('deferred_policy_unavailable');
+      expect(budgetRes.decisionReason).toBe('daily_budget_exceeded');
+    } finally {
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        await tx
+          .updateTable('tenant_policies')
+          .set({ ai_daily_request_budget: 100 })
+          .where('tenant_id', '=', tenantA)
+          .execute();
+      });
+    }
+
+    // 10. Phase 3 lease_lost (line 1943)
+    const leaseLostJob = await insertQueuedJob({});
+    const leaseLostRes = await processAiClassificationJob(
+      dbHandle.db,
+      {
+        aiRuntime,
+        onBeforeFinalCommit: async () => {
+          await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+            await tx
+              .updateTable('ai_classification_jobs')
+              .set({ lease_token: 'stolen-lease-token' })
+              .where('tenant_id', '=', tenantA)
+              .where('id', '=', leaseLostJob.jId)
+              .execute();
+          });
+        },
+      },
+      { tenantId: tenantA, jobId: leaseLostJob.jId }
+    );
+    expect(leaseLostRes.status).toBe('stale_discarded');
+    expect(leaseLostRes.decisionReason).toBe('lease_lost');
+  });
 });

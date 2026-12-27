@@ -28,6 +28,7 @@
 - 原則 `1 Issue = 1 delta`。無関係な整形、rename、依存更新、契約変更を混ぜない。
 - **入口追加・変更時の台帳同期（`C-02a`）**: `apps/api-oltp` の HTTP ルート（`/api/*`・`/v1/oltp/*`・`/auth/*`・`/scim/v2/*`・内部 API）、MCP ツール、バックグラウンドジョブ／定時処理、Webhook、即時反映（WebSocket/SSE）、管理画面、または運用者コマンド／CLI を新設・変更・廃止する際は、同一の変更単位で [Project_Profile.md](docs/Project_Profile.md) の入口一覧（認証方式・操作範囲・確認版）を更新する。API トークン許可ルートを変更する場合は [oltp-api-tokens-contract.md](docs/runbooks/oltp-api-tokens-contract.md) および `API_TOKEN_ROUTE_SCOPE_MATRIX` とも一致させる。
 - **テーブル追加・変更時の正本台帳同期（`C-01a`）**: `apps/api-oltp` の DB マイグレーションでテーブルを新設・変更・廃止する際は、同一の変更単位で [Project_Profile.md](docs/Project_Profile.md) の正本一覧および DB 全テーブル 3 分類（業務データの正本／正本から作り直せるもの／それ以外・確認版）を更新する。
+- **ミューテーション検証の実行時期（`C-12d`）**: `apps/api-oltp` の認可チェック・監査記録・ワーカー／CLI 起動ガードを変更する PR およびリリース前検証時は `pnpm oltp:verify:mutations`（または `--category audit|authz|worker_cli_guard`）を隔離環境で実行し、見逃し 0 件を確認する（CI ではアップロード／共有監査・起動ガード等の単体／PG 回帰試験を毎 PR 実行する）。
 - 新規依存（npm / Cargo クレート）は採否 ADR または Issue 記録、固定版 / lockfile、license、SBOM、security review を伴う。
 - 承認済みの隔離環境・合成データ（ローカル PostgreSQL / Colima コンテナ / synthetic tenant）で検証する。実資格情報・本番データ・外部公開・承認外の `git push` を行わない。
 - 変更に応じて単体・property / 負の試験・実 DB / 実配布物 / Browser / 競合・障害試験を行う。テスト期待値を変更して不具合を覆い隠さない。

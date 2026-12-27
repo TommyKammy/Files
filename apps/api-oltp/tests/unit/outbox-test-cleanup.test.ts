@@ -6,7 +6,12 @@ import { PgBoss } from 'pg-boss';
 import { describe, expect, it, vi } from 'vitest';
 import { withTenantTransaction } from '../../src/db/connection.js';
 import type { OltpDatabase } from '../../src/db/types.js';
-import { OLTP_OUTBOX_QUEUE } from '../../src/outbox/outbox-service.js';
+import {
+  claimOutboxEvent,
+  failOutboxEvent,
+  OLTP_OUTBOX_QUEUE,
+  redriveDeadLetterEvent,
+} from '../../src/outbox/outbox-service.js';
 import { OutboxWorker } from '../../src/outbox/outbox-worker.js';
 import {
   createCancellableOltpTestDb,
@@ -849,5 +854,72 @@ describe('outbox-test-cleanup helpers (Round-2..Round-5 P2/P3 regressions)', () 
     expect(abortCaught).toBeInstanceOf(Error);
     expect(abortCaught).not.toBeInstanceOf(AggregateError);
     expect((abortCaught as Error).message).toBe('OutboxWorker.stop() timed out after 40ms');
+  });
+
+  it('failOutboxEvent refuses update when row is missing or lease/status mismatches (outbox-service.ts:413)', async () => {
+    const makeTx = (row: unknown) => ({
+      selectFrom: () => ({
+        select: () => ({
+          where: function () { return this; },
+          forUpdate: function () { return this; },
+          executeTakeFirst: async () => row,
+        }),
+      }),
+    });
+
+    await expect(
+      failOutboxEvent(makeTx(undefined) as never, {
+        tenantId: 't1',
+        eventId: 'e1',
+        leaseToken: 'stale-lease',
+        errorMessage: 'err',
+      })
+    ).resolves.toEqual({ applied: false, deadLettered: false });
+
+    await expect(
+      failOutboxEvent(
+        makeTx({
+          id: 'e1',
+          attempts: 1,
+          max_attempts: 3,
+          status: 'processing',
+          lease_token: 'other-lease',
+        }) as never,
+        {
+          tenantId: 't1',
+          eventId: 'e1',
+          leaseToken: 'stale-lease',
+          errorMessage: 'err',
+        }
+      )
+    ).resolves.toEqual({ applied: false, deadLettered: false });
+  });
+
+  it('claimOutboxEvent returns null when no candidate row exists (outbox-service.ts:338) and redriveDeadLetterEvent returns false when no row updated (L493)', async () => {
+    const emptyTx = {
+      transformQuery: (node: unknown) => node,
+      compileQuery: () => ({ sql: '', parameters: [], query: {} }),
+      executeQuery: async () => ({ rows: [] }),
+    };
+    const fakeTx = {
+      getExecutor: () => emptyTx,
+      updateTable: () => ({
+        set: function () { return this; },
+        where: function () { return this; },
+        returning: function () { return this; },
+        executeTakeFirst: async () => undefined,
+      }),
+    };
+    await expect(
+      claimOutboxEvent(fakeTx as never, { tenantId: 't1' })
+    ).resolves.toBeNull();
+
+    await expect(
+      redriveDeadLetterEvent(fakeTx as never, {
+        tenantId: 't1',
+        eventId: 'e-missing',
+        actorId: 'u1',
+      })
+    ).resolves.toBe(false);
   });
 });

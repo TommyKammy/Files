@@ -1,15 +1,82 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { describe, expect, it, vi } from 'vitest';
+
+let forceMcpListPresenterDeny = false;
+let forceMcpListPresenterProhibitedKey = false;
+let forceEnforceReadStaleRefresh = false;
+let lastEnforceReadResult: { status: string; stage?: string; reasonCode?: string } | null = null;
+vi.mock('@accesskit/enforcement', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@accesskit/enforcement')>();
+  return {
+    ...actual,
+    enforceRead: async (...args: Parameters<typeof actual.enforceRead>) => {
+      let result: Awaited<ReturnType<typeof actual.enforceRead>>;
+      if (forceEnforceReadStaleRefresh) {
+        forceEnforceReadStaleRefresh = false;
+        const [plan, ...rest] = args;
+        const origFinalCheck = plan.finalCheck;
+        result = await actual.enforceRead(
+          {
+            ...plan,
+            finalCheck: async (ctx) => {
+              await plan.refreshPrincipal?.(ctx);
+              return origFinalCheck ? origFinalCheck(ctx) : true;
+            },
+          },
+          ...rest
+        );
+      } else {
+        result = await actual.enforceRead(...args);
+      }
+      lastEnforceReadResult = {
+        status: result.status,
+        stage: 'stage' in result ? result.stage : undefined,
+        reasonCode: 'reasonCode' in result ? result.reasonCode : undefined,
+      };
+      return result;
+    },
+    listPresenterOf: (...args: Parameters<typeof actual.listPresenterOf>) => {
+      if (forceMcpListPresenterDeny) {
+        forceMcpListPresenterDeny = false;
+        return {
+          present: async () => ({ status: 'deny', reasonCode: 'SIMULATED_PRESENT_DENY' }),
+        } as unknown as ReturnType<typeof actual.listPresenterOf>;
+      }
+      if (forceMcpListPresenterProhibitedKey) {
+        forceMcpListPresenterProhibitedKey = false;
+        return {
+          present: async () => ({
+            status: 'deliver',
+            item: {
+              copyBytes: () =>
+                Buffer.from(JSON.stringify({ fileId: 'f1', updatedAt: '2026-12-25T00:00:00.000Z', objectKey: 'leak-key' })),
+            },
+          }),
+        } as unknown as ReturnType<typeof actual.listPresenterOf>;
+      }
+      return actual.listPresenterOf(...args);
+    },
+  };
+});
+import { MODULE_LOAD_ERROR_RE } from '../../scripts/lib/security-mutation-targets.mjs';
 import {
   loadFilesMcpConfigFromEnv,
   validateFilesMcpConfig,
   type FilesMcpConfig,
   type McpAuditLogEntry,
 } from '../../src/mcp/config.js';
-import { hasProhibitedKeyRecursive, parseStrictRfc3339 } from '../../src/mcp/protocol.js';
+import {
+  hasProhibitedKeyRecursive,
+  parseStrictRfc3339,
+  validateFindFilesArgs,
+  validateGetFileVersionArgs,
+  validateListFileVersionsArgs,
+} from '../../src/mcp/protocol.js';
+import { OltpMcpHttpClient } from '../../src/mcp/http-client.js';
 import {
   Kysely,
   PostgresAdapter,
@@ -94,8 +161,38 @@ function auditOkResponse(accessEpoch = '3:5') {
 }
 
 function parseToolError(res: unknown): { category: string; message: string; retryable: boolean; retryAfterSeconds?: number } {
-  const r = res as { result: { content: Array<{ text: string }> } };
-  return (JSON.parse(r.result.content[0]!.text) as { error: { category: string; message: string; retryable: boolean; retryAfterSeconds?: number } }).error;
+  const r = res as { result?: { content?: Array<{ text: string }> } };
+  const text = r.result?.content?.[0]?.text;
+  expect(text).toBeDefined();
+  const parsed = JSON.parse(text!) as {
+    error?: { category: string; message: string; retryable: boolean; retryAfterSeconds?: number };
+  };
+  expect(parsed.error).toBeDefined();
+  return parsed.error!;
+}
+
+function assertSpawnOk(res: ReturnType<typeof spawnSync>, label: string): void {
+  const stderr = typeof res.stderr === 'string' ? res.stderr.trim() : '';
+  if (res.error) {
+    const code = (res.error as NodeJS.ErrnoException).code;
+    if (code === 'ETIMEDOUT') {
+      throw new Error(`Test timed out in child process (${label}): ${res.error.message}`);
+    }
+    throw new Error(`ChildProcessInfraError: spawn error (${label}): ${res.error.message}`);
+  }
+  if (res.signal !== null) {
+    throw new Error(`ChildProcessSignalError: ${label} exited via signal ${res.signal}${stderr ? `: ${stderr.slice(0, 300)}` : ''}`);
+  }
+  if (res.status === null) {
+    throw new Error(`ChildProcessInfraError: ${label} exited with null status${stderr ? `: ${stderr.slice(0, 300)}` : ''}`);
+  }
+  if (res.status !== 0 && MODULE_LOAD_ERROR_RE.test(stderr)) {
+    throw new Error(`ChildProcessInfraError: ${label} exited with status ${res.status}: ${stderr.slice(0, 400)}`);
+  }
+  expect(
+    res.status,
+    `${label} exit status${stderr ? ` (stderr: ${stderr.slice(0, 300)})` : ''}`
+  ).toBe(0);
 }
 
 describe('Issue #5: read-only MCP adapter (unit)', () => {
@@ -731,7 +828,7 @@ describe('Issue #5: read-only MCP adapter (unit)', () => {
         ],
         { env: { ...process.env, OLTP_CURSOR_SIGNING_SECRET: secretA }, encoding: 'utf8' }
       );
-      expect(enc.status).toBe(0);
+      assertSpawnOk(enc, 'cursor-encode');
       const token = enc.stdout.trim();
       const decOk = spawnSync(
         process.execPath,
@@ -742,7 +839,7 @@ describe('Issue #5: read-only MCP adapter (unit)', () => {
         ],
         { env: { ...process.env, OLTP_CURSOR_SIGNING_SECRET: secretA }, encoding: 'utf8' }
       );
-      expect(decOk.status).toBe(0);
+      assertSpawnOk(decOk, 'cursor-decode-ok');
       expect(JSON.parse(decOk.stdout.trim())?.id).toBe('f1');
       const decBad = spawnSync(
         process.execPath,
@@ -753,7 +850,7 @@ describe('Issue #5: read-only MCP adapter (unit)', () => {
         ],
         { env: { ...process.env, OLTP_CURSOR_SIGNING_SECRET: secretB }, encoding: 'utf8' }
       );
-      expect(decBad.status).toBe(0);
+      assertSpawnOk(decBad, 'cursor-decode-bad');
       expect(JSON.parse(decBad.stdout.trim())).toBeNull();
     }
 
@@ -795,7 +892,7 @@ describe('Issue #5: read-only MCP adapter (unit)', () => {
           timeout: 5_000,
         }
       );
-      expect(eofRes.status).toBe(0);
+      assertSpawnOk(eofRes, 'stdio EOF flush');
       const outLines = eofRes.stdout.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result?: { content: Array<{ text: string }> } });
       expect(outLines.map((o) => o.id)).toEqual([1, 77]);
       expect(JSON.parse(outLines[1]!.result!.content[0]!.text).error.category).toBe('TRANSIENT_UNAVAILABLE');
@@ -1128,5 +1225,890 @@ describe('Issue #5: read-only MCP adapter (unit)', () => {
     if (!writeExp.res.ok) expect(writeExp.res.code).toBe('FORBIDDEN');
     expect(writeExp.rolledBackToSavepoint).toBe(true);
     expect(writeExp.recordedAuditMetadata.join('\n')).toContain('TOKEN_EXPIRED_BEFORE_COMMIT');
+  });
+
+  it('worker_cli_guard coverage (Issue #51 / C-12d): enforces config, HTTP byte bounds, protocol validators, server guards, and stdio framing limits', async () => {
+    // mcp/config.ts: parsePositiveInt & parseFolderAliases & validateFilesMcpConfig
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_TIMEOUT_MS: 'abc' })
+    ).toThrow(/Invalid integer/);
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_TIMEOUT_MS: '50' })
+    ).toThrow(/out of range/);
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_FOLDER_ALIASES: '[]' })
+    ).toThrow(/JSON object/);
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_FOLDER_ALIASES: JSON.stringify({ 'bad alias!': 'f1' }) })
+    ).toThrow(/alias name/);
+    expect(
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_FOLDER_ALIASES: JSON.stringify({ docs: 'fld-docs' }) }).folderAliases.docs
+    ).toEqual({ folderId: 'fld-docs', includeSubfolders: true });
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_FOLDER_ALIASES: JSON.stringify({ docs: '   ' }) })
+    ).toThrow(/empty folderId/);
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_FOLDER_ALIASES: JSON.stringify({ docs: { folderId: '' } }) })
+    ).toThrow(/non-empty string folderId/);
+    expect(() =>
+      loadFilesMcpConfigFromEnv({ OLTP_MCP_FOLDER_ALIASES: JSON.stringify({ docs: { folderId: 'f1', includeSubfolders: 'yes' } }) })
+    ).toThrow(/boolean/);
+
+    expect(() => makeConfig({ baseUrl: 'ftp://example.com' })).toThrow(/https/);
+    expect(() => makeConfig({ apiToken: 'bad_token' })).toThrow(/fls_/);
+    expect(() => makeConfig({ folderAliases: { ok: { folderId: '   ', includeSubfolders: true } } })).toThrow(/alias entry/);
+    expect(() => makeConfig({ requestTimeoutMs: 10 })).toThrow(/requestTimeoutMs/);
+    expect(() => makeConfig({ maxOutputBytes: 100 })).toThrow(/maxOutputBytes/);
+    expect(() => makeConfig({ maxRetries: 5 })).toThrow(/maxRetries/);
+    expect(() => makeConfig({ rateLimitPerMinute: 0 })).toThrow(/rateLimitPerMinute/);
+    expect(() => makeConfig({ defaultPageLimit: 20, maxPageLimit: 10 })).toThrow(/defaultPageLimit/);
+
+    // mcp/http-client.ts: readBoundedText (both null-body and ReadableStream paths)
+    {
+      const oversized = JSON.stringify({ pad: 'x'.repeat(260 * 1024) });
+      const clientNoBody = new OltpMcpHttpClient(
+        makeConfig({ maxOutputBytes: 1_024, maxRetries: 0 }),
+        async () =>
+          ({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            body: null,
+            text: async () => oversized,
+          }) as unknown as Response
+      );
+      await expect(clientNoBody.getPrincipal('c-1', Date.now() + 2_000)).rejects.toThrow(/byte limit/);
+
+      const clientStream = new OltpMcpHttpClient(
+        makeConfig({ maxOutputBytes: 1_024, maxRetries: 0 }),
+        async () =>
+          new Response(oversized, { status: 200, headers: { 'content-type': 'application/json' } })
+      );
+      await expect(clientStream.getPrincipal('c-2', Date.now() + 2_000)).rejects.toThrow(/byte limit/);
+    }
+
+    // mcp/protocol.ts: validateGetFileVersionArgs, validateListFileVersionsArgs, validateFindFilesArgs
+    const cfg = makeConfig();
+    expect(validateGetFileVersionArgs(null).ok).toBe(false);
+    expect(validateGetFileVersionArgs({ fileId: 'f1', versionId: 'bad id!' }).ok).toBe(false);
+
+    expect(validateListFileVersionsArgs(null, cfg).ok).toBe(false);
+    expect(validateListFileVersionsArgs({ fileId: 'f1', extra: 1 }, cfg).ok).toBe(false);
+    expect(validateListFileVersionsArgs({ fileId: 'bad!' }, cfg).ok).toBe(false);
+    expect(validateListFileVersionsArgs({ fileId: 'f1', limit: 999 }, cfg).ok).toBe(false);
+    expect(validateListFileVersionsArgs({ fileId: 'f1', cursor: '   ' }, cfg).ok).toBe(false);
+
+    expect(validateFindFilesArgs(null, cfg).ok).toBe(false);
+    expect(validateFindFilesArgs({ folderAlias: '' }, cfg)).toEqual({
+      ok: false,
+      message: 'folderAlias must be a non-empty string',
+    });
+    expect(validateFindFilesArgs({ folderAlias: 'unknown' }, cfg).ok).toBe(false);
+    expect(validateFindFilesArgs({ folderAlias: 'reports', nameQuery: '   ' }, cfg).ok).toBe(false);
+    expect(validateFindFilesArgs({ folderAlias: 'reports', updatedFrom: 'not-a-date' }, cfg).ok).toBe(false);
+    expect(validateFindFilesArgs({ folderAlias: 'reports', updatedTo: 'not-a-date' }, cfg).ok).toBe(false);
+    expect(validateFindFilesArgs({ folderAlias: 'reports', limit: 0 }, cfg).ok).toBe(false);
+    expect(validateFindFilesArgs({ folderAlias: 'reports', cursor: '' }, cfg).ok).toBe(false);
+
+    // mcp/server.ts: disabled, syntheticOnly, discovery disabled, invalid list_file_versions args,
+    // rateLimit, resolveLivePrincipal (no apiToken / expectedActorId mismatch), secret leak guards,
+    // presenter rejection (invalid value) & maxOutputBytes overflow in list_file_versions and find_files.
+    {
+      const disabledServer = createFilesMcpServer({ ...cfg, enabled: false }, { fetchImpl: async () => meResponse() });
+      await handshake(disabledServer);
+      expect(
+        parseToolError(
+          await disabledServer.handleMessage({
+            jsonrpc: '2.0', id: 1, method: 'tools/call',
+            params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+          })
+        ).category
+      ).toBe('MCP_DISABLED');
+
+      const nonSynthServer = createFilesMcpServer({ ...cfg, syntheticOnly: false }, { fetchImpl: async () => meResponse() });
+      await handshake(nonSynthServer);
+      expect(
+        parseToolError(
+          await nonSynthServer.handleMessage({
+            jsonrpc: '2.0', id: 2, method: 'tools/call',
+            params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+          })
+        ).category
+      ).toBe('FORBIDDEN');
+
+      const noDiscServer = createFilesMcpServer(makeConfig({ enableDiscoveryTools: false }), { fetchImpl: async () => meResponse() });
+      await handshake(noDiscServer);
+      expect(
+        parseToolError(
+          await noDiscServer.handleMessage({
+            jsonrpc: '2.0', id: 3, method: 'tools/call',
+            params: { name: 'list_file_versions', arguments: { fileId: 'f1' } },
+          })
+        ).category
+      ).toBe('INVALID_PARAMS');
+
+      const badListArgsServer = createFilesMcpServer(makeConfig(), { fetchImpl: async () => meResponse() });
+      await handshake(badListArgsServer);
+      expect(
+        parseToolError(
+          await badListArgsServer.handleMessage({
+            jsonrpc: '2.0', id: 4, method: 'tools/call',
+            params: { name: 'list_file_versions', arguments: { fileId: 'bad!' } },
+          })
+        ).category
+      ).toBe('INVALID_PARAMS');
+
+      // rateLimitPerMinute === 1
+      let t = 1_000_000;
+      const rlServer = createFilesMcpServer(makeConfig({ rateLimitPerMinute: 1 }), {
+        now: () => t,
+        fetchImpl: async () => new Response(JSON.stringify({ user: { id: 'u1', tenantId: 't1', role: 'member', userType: 'member', status: 'active' }, accessEpoch: '1:1', mcpSyntheticEligible: true }), { status: 200, headers: { 'content-type': 'application/json' } }),
+      });
+      await handshake(rlServer);
+      // 1st call fails due to missing apiToken (proves !me.user.apiToken?.id)
+      expect(
+        parseToolError(
+          await rlServer.handleMessage({
+            jsonrpc: '2.0', id: 5, method: 'tools/call',
+            params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+          })
+        ).message
+      ).toMatch(/API token principal/);
+      // 2nd call hits rateLimitPerMinute === 1
+      expect(
+        parseToolError(
+          await rlServer.handleMessage({
+            jsonrpc: '2.0', id: 6, method: 'tools/call',
+            params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+          })
+        ).category
+      ).toBe('RATE_LIMITED');
+
+      // expectedActorId mismatch
+      const actorServer = createFilesMcpServer(makeConfig({ expectedActorId: 'expected-u' }), {
+        fetchImpl: async () => meResponse({ id: 'other-u' }),
+      });
+      await handshake(actorServer);
+      expect(
+        parseToolError(
+          await actorServer.handleMessage({
+            jsonrpc: '2.0', id: 7, method: 'tools/call',
+            params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+          })
+        ).message
+      ).toMatch(/expectedActorId/);
+
+      // Secret leak in get_file_version response triggers assertNoSecretLeaks / assertNoSecretLeaksInValue
+      let leakAuditCalls = 0;
+      const leakServer = createFilesMcpServer(makeConfig({ allowDisplayName: true }), {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            leakAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              fileId: 'f1',
+              displayName: `leak-${FAKE_TOKEN}`,
+              classification: 'internal',
+              currentVersion: 1,
+              currentVersionId: 'v1',
+              evaluatedAt: '2026-12-25T00:00:00.000Z',
+              accessEpoch: '3:5',
+              version: {
+                versionId: 'v1',
+                versionNum: 1,
+                sizeBytes: 12,
+                mimeType: 'text/plain',
+                sha256Status: 'verified',
+                verifiedSha256: 'a'.repeat(64),
+                restoredFromVersionId: null,
+                createdAt: '2026-12-25T00:00:00.000Z',
+                isCurrent: true,
+                retention: {
+                  status: 'no_guarantee',
+                  policySource: null,
+                  retainUntil: null,
+                },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      });
+      await handshake(leakServer);
+      expect(
+        parseToolError(
+          await leakServer.handleMessage({
+            jsonrpc: '2.0', id: 8, method: 'tools/call',
+            params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+          })
+        ).category
+      ).toBe('OUTPUT_POLICY_BLOCKED');
+      expect(leakAuditCalls).toBe(0);
+
+      // maxOutputBytes exceeded in list_file_versions & find_files (must fail BEFORE audit-and-verify)
+      let overflowListAuditCalls = 0;
+      const overflowListServer = createFilesMcpServer(makeConfig({ maxOutputBytes: 1_024 }), {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            overflowListAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              fileId: 'f1',
+              currentVersion: 12,
+              currentVersionId: 'ver-0',
+              evaluatedAt: '2026-12-25T00:00:00.000Z',
+              accessEpoch: '3:5',
+              versions: Array.from({ length: 12 }, (_, i) => ({
+                versionId: `ver-${'x'.repeat(40)}-${i}`,
+                versionNum: i + 1,
+                sizeBytes: 100,
+                createdAt: '2026-12-25T00:00:00.000Z',
+                isCurrent: i === 0,
+              })),
+              nextCursor: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      });
+      await handshake(overflowListServer);
+      expect(
+        parseToolError(
+          await overflowListServer.handleMessage({
+            jsonrpc: '2.0', id: 9, method: 'tools/call',
+            params: { name: 'list_file_versions', arguments: { fileId: 'f1', limit: 12 } },
+          })
+        ).category
+      ).toBe('OUTPUT_POLICY_BLOCKED');
+      expect(overflowListAuditCalls).toBe(0);
+
+      let badListAuditCalls = 0;
+      const badListPresentServer = createFilesMcpServer(makeConfig(), {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            badListAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              fileId: 'f1',
+              currentVersion: 1,
+              currentVersionId: 'v1',
+              evaluatedAt: '2026-12-25T00:00:00.000Z',
+              accessEpoch: '3:5',
+              versions: [{
+                versionId: 'v1',
+                versionNum: 1,
+                sizeBytes: 10,
+                createdAt: '2026-12-25T00:00:00.000Z',
+                isCurrent: true,
+              }],
+              nextCursor: null,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      });
+      await handshake(badListPresentServer);
+      forceMcpListPresenterDeny = true;
+      try {
+        expect(
+          parseToolError(
+            await badListPresentServer.handleMessage({
+              jsonrpc: '2.0', id: 10, method: 'tools/call',
+              params: { name: 'list_file_versions', arguments: { fileId: 'f1' } },
+            })
+          ).category
+        ).toBe('OUTPUT_POLICY_BLOCKED');
+      } finally {
+        forceMcpListPresenterDeny = false;
+      }
+      expect(badListAuditCalls).toBe(0);
+
+      let overflowFindAuditCalls = 0;
+      const overflowFindServer = createFilesMcpServer(makeConfig({ maxOutputBytes: 1_024, allowDisplayName: true }), {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            overflowFindAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              items: Array.from({ length: 12 }, (_, i) => ({
+                id: `file-${i}`,
+                name: `n-${'y'.repeat(90)}-${i}.txt`,
+                updatedAt: '2026-12-25T00:00:00.000Z',
+                currentVersionId: `v-${i}`,
+              })),
+              totalCount: 12,
+              nextCursor: null,
+              accessEpoch: '3:5',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      });
+      await handshake(overflowFindServer);
+      expect(
+        parseToolError(
+          await overflowFindServer.handleMessage({
+            jsonrpc: '2.0', id: 11, method: 'tools/call',
+            params: { name: 'find_files', arguments: { folderAlias: 'reports', limit: 12 } },
+          })
+        ).category
+      ).toBe('OUTPUT_POLICY_BLOCKED');
+      expect(overflowFindAuditCalls).toBe(0);
+
+      let badFindAuditCalls = 0;
+      const badFindPresentServer = createFilesMcpServer(makeConfig({ allowDisplayName: true }), {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            badFindAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              items: [{
+                id: 'f1',
+                name: 'ok.txt',
+                updatedAt: '2026-12-25T00:00:00.000Z',
+                currentVersionId: 'v1',
+              }],
+              totalCount: 1,
+              nextCursor: null,
+              accessEpoch: '3:5',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      });
+      await handshake(badFindPresentServer);
+      forceMcpListPresenterDeny = true;
+      try {
+        const fpRes = await badFindPresentServer.handleMessage({
+          jsonrpc: '2.0', id: 12, method: 'tools/call',
+          params: { name: 'find_files', arguments: { folderAlias: 'reports' } },
+        });
+        expect(parseToolError(fpRes).category).toBe('OUTPUT_POLICY_BLOCKED');
+      } finally {
+        forceMcpListPresenterDeny = false;
+      }
+      expect(badFindAuditCalls).toBe(0);
+
+      // mcp/server.ts:718 — unknown tool name must be rejected BEFORE calling runTool/fetch even when discovery is enabled
+      let unknownToolFetchCalls = 0;
+      const unknownToolServer = createFilesMcpServer(makeConfig({ enableDiscoveryTools: true }), {
+        fetchImpl: async () => {
+          unknownToolFetchCalls += 1;
+          return meResponse();
+        },
+      });
+      await handshake(unknownToolServer);
+      const unknownRes = await unknownToolServer.handleMessage({
+        jsonrpc: '2.0', id: 13, method: 'tools/call',
+        params: { name: 'delete_everything', arguments: { folderAlias: 'reports' } },
+      });
+      expect(parseToolError(unknownRes)).toMatchObject({
+        category: 'INVALID_PARAMS',
+        message: 'Unknown or disabled tool',
+      });
+      expect(unknownToolFetchCalls).toBe(0);
+
+      // mcp/server.ts:730 — prohibited key in assembled payload must fail schema guard BEFORE audit-and-verify
+      let schemaGuardAuditCalls = 0;
+      const schemaGuardServer = createFilesMcpServer(makeConfig({ allowDisplayName: true }), {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            schemaGuardAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              items: [{
+                id: 'f1',
+                name: 'ok.txt',
+                updatedAt: '2026-12-25T00:00:00.000Z',
+                currentVersionId: 'v1',
+              }],
+              totalCount: 1,
+              nextCursor: null,
+              accessEpoch: '3:5',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      });
+      await handshake(schemaGuardServer);
+      forceMcpListPresenterProhibitedKey = true;
+      try {
+        const sgRes = await schemaGuardServer.handleMessage({
+          jsonrpc: '2.0', id: 14, method: 'tools/call',
+          params: { name: 'find_files', arguments: { folderAlias: 'reports' } },
+        });
+        expect(parseToolError(sgRes).category).toBe('OUTPUT_POLICY_BLOCKED');
+      } finally {
+        forceMcpListPresenterProhibitedKey = false;
+      }
+      expect(schemaGuardAuditCalls).toBe(0);
+
+      // mcp/server.ts:602, 624, 682, 706 — handleMessage framing/envelope/discovery budget guards
+      expect(
+        ((await unknownToolServer.handleMessage(null)) as { error?: { code: number } })?.error?.code
+      ).toBe(-32600);
+      expect(
+        ((await unknownToolServer.handleMessage([])) as { error?: { code: number } })?.error?.code
+      ).toBe(-32600);
+      expect(
+        ((await unknownToolServer.handleMessage({ jsonrpc: '1.0', id: 99, method: 'ping' })) as { error?: { code: number } })?.error?.code
+      ).toBe(-32600);
+      expect(
+        ((await unknownToolServer.handleMessage({ jsonrpc: '2.0', id: 98, method: 'tools/call', params: { name: 123 } })) as { error?: { code: number } })?.error?.code
+      ).toBe(-32602);
+
+      const manyAliases: Record<string, { folderId: string; includeSubfolders: boolean }> = {};
+      for (let i = 0; i < 400; i += 1) {
+        manyAliases[`alias_${String(i).padStart(3, '0')}_${'a'.repeat(35)}`] = {
+          folderId: `fld-${i}`,
+          includeSubfolders: true,
+        };
+      }
+      const oversizedListServer = createFilesMcpServer(
+        makeConfig({ enableDiscoveryTools: true, folderAliases: manyAliases }),
+        { fetchImpl: async () => meResponse() }
+      );
+      await handshake(oversizedListServer);
+      expect(
+        ((await oversizedListServer.handleMessage({ jsonrpc: '2.0', id: 97, method: 'tools/list' })) as { error?: { code: number } })?.error?.code
+      ).toBe(-32003);
+    }
+
+    // mcp/stdio-server.ts: oversized stdin frame exceeding MAX_STDIN_LINE_BYTES (64 KiB)
+    // Test both multi-chunk oversized frame (L107) and single-line oversized frame with trailing newline (L112)
+    {
+      const stdioDist = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        '../../dist/mcp/stdio-server.js'
+      );
+      const hugeLine = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', pad: 'z'.repeat(200 * 1024) });
+      const medOversizedLine = JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'ping', pad: 'w'.repeat(66 * 1024) });
+      const followUp = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
+      const res = spawnSync(
+        process.execPath,
+        [stdioDist],
+        {
+          input: `${hugeLine}\n${followUp}\n`,
+          env: {
+            ...process.env,
+            OLTP_MCP_ENABLED: 'true',
+            OLTP_MCP_SYNTHETIC_ONLY: 'true',
+            OLTP_MCP_BASE_URL: 'http://127.0.0.1:4100',
+            OLTP_MCP_API_TOKEN: FAKE_TOKEN,
+          },
+          encoding: 'utf8',
+          timeout: 5_000,
+        }
+      );
+      assertSpawnOk(res, 'stdio multi-chunk oversized frame');
+      const msgs = res.stdout.toString().trim().split('\n').map((l) => JSON.parse(l) as { id: number | null; error?: { code: number } });
+      expect(msgs[0]?.error?.code).toBe(-32600);
+      expect(msgs[1]?.id).toBe(2);
+
+      // Single-line 66 KiB frame sent via a single Buffer chunk triggers nlIdx !== -1 path (L112)
+      const res2 = spawnSync(
+        process.execPath,
+        [stdioDist],
+        {
+          input: Buffer.from(`${medOversizedLine}\n`, 'utf8'),
+          env: {
+            ...process.env,
+            OLTP_MCP_ENABLED: 'true',
+            OLTP_MCP_SYNTHETIC_ONLY: 'true',
+            OLTP_MCP_BASE_URL: 'http://127.0.0.1:4100',
+            OLTP_MCP_API_TOKEN: FAKE_TOKEN,
+          },
+          encoding: 'utf8',
+          timeout: 5_000,
+        }
+      );
+      assertSpawnOk(res2, 'stdio single-chunk oversized frame');
+      const msgs2 = res2.stdout.toString().trim().split('\n').map((l) => JSON.parse(l) as { id: number | null; error?: { code: number } });
+      expect(msgs2).toHaveLength(1);
+      expect(msgs2[0]?.error?.code).toBe(-32600);
+    }
+  });
+
+  it('MCP guard: rejects tools/call when disabled', async () => {
+    const disabledServer = createFilesMcpServer(makeConfig({ enabled: false }), {
+      fetchImpl: async () => meResponse(),
+    });
+    await handshake(disabledServer);
+    expect(
+      parseToolError(
+        await disabledServer.handleMessage({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+        })
+      ).category
+    ).toBe('MCP_DISABLED');
+  });
+
+  it('MCP guard: blocks secret leaks pre-audit', async () => {
+    let leakAuditCalls = 0;
+    const leakServer = createFilesMcpServer(makeConfig({ allowDisplayName: true }), {
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/auth/me')) return meResponse();
+        if (url.includes('/mcp/audit-and-verify')) {
+          leakAuditCalls += 1;
+          return auditOkResponse();
+        }
+        return new Response(
+          JSON.stringify({
+            fileId: 'f1',
+            displayName: `leak-${FAKE_TOKEN}`,
+            classification: 'internal',
+            currentVersion: 1,
+            currentVersionId: 'v1',
+            evaluatedAt: '2026-12-25T00:00:00.000Z',
+            accessEpoch: '3:5',
+            version: {
+              versionId: 'v1',
+              versionNum: 1,
+              sizeBytes: 12,
+              mimeType: 'text/plain',
+              sha256Status: 'verified',
+              verifiedSha256: 'a'.repeat(64),
+              restoredFromVersionId: null,
+              createdAt: '2026-12-25T00:00:00.000Z',
+              isCurrent: true,
+              retention: {
+                status: 'no_guarantee',
+                policySource: null,
+                retainUntil: null,
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+    await handshake(leakServer);
+    expect(
+      parseToolError(
+        await leakServer.handleMessage({
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+        })
+      ).category
+    ).toBe('OUTPUT_POLICY_BLOCKED');
+    expect(leakAuditCalls).toBe(0);
+  });
+
+  it('MCP guard: enforces list_file_versions maxOutputBytes pre-audit', async () => {
+    let overflowListAuditCalls = 0;
+    const overflowListServer = createFilesMcpServer(makeConfig({ maxOutputBytes: 1_024 }), {
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/auth/me')) return meResponse();
+        if (url.includes('/mcp/audit-and-verify')) {
+          overflowListAuditCalls += 1;
+          return auditOkResponse();
+        }
+        return new Response(
+          JSON.stringify({
+            fileId: 'f1',
+            currentVersion: 12,
+            currentVersionId: 'ver-0',
+            evaluatedAt: '2026-12-25T00:00:00.000Z',
+            accessEpoch: '3:5',
+            versions: Array.from({ length: 12 }, (_, i) => ({
+              versionId: `ver-${'x'.repeat(40)}-${i}`,
+              versionNum: i + 1,
+              sizeBytes: 100,
+              createdAt: '2026-12-25T00:00:00.000Z',
+              isCurrent: i === 0,
+            })),
+            nextCursor: null,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      },
+    });
+    await handshake(overflowListServer);
+    expect(
+      parseToolError(
+        await overflowListServer.handleMessage({
+          jsonrpc: '2.0',
+          id: 9,
+          method: 'tools/call',
+          params: { name: 'list_file_versions', arguments: { fileId: 'f1', limit: 12 } },
+        })
+      ).category
+    ).toBe('OUTPUT_POLICY_BLOCKED');
+    expect(overflowListAuditCalls).toBe(0);
+  });
+
+  it('MCP guard: enforces find_files maxOutputBytes pre-audit', async () => {
+    let overflowFindAuditCalls = 0;
+    const overflowFindServer = createFilesMcpServer(
+      makeConfig({ maxOutputBytes: 1_024, allowDisplayName: true }),
+      {
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/auth/me')) return meResponse();
+          if (url.includes('/mcp/audit-and-verify')) {
+            overflowFindAuditCalls += 1;
+            return auditOkResponse();
+          }
+          return new Response(
+            JSON.stringify({
+              items: Array.from({ length: 12 }, (_, i) => ({
+                id: `file-${i}`,
+                name: `n-${'y'.repeat(90)}-${i}.txt`,
+                updatedAt: '2026-12-25T00:00:00.000Z',
+                currentVersionId: `v-${i}`,
+              })),
+              totalCount: 12,
+              nextCursor: null,
+              accessEpoch: '3:5',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        },
+      }
+    );
+    await handshake(overflowFindServer);
+    expect(
+      parseToolError(
+        await overflowFindServer.handleMessage({
+          jsonrpc: '2.0',
+          id: 11,
+          method: 'tools/call',
+          params: { name: 'find_files', arguments: { folderAlias: 'reports', limit: 12 } },
+        })
+      ).category
+    ).toBe('OUTPUT_POLICY_BLOCKED');
+    expect(overflowFindAuditCalls).toBe(0);
+  });
+
+  it('MCP HTTP client & server loader guards (Issue #51 / C-12d)', async () => {
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+    const baseUser = {
+      id: 'u-reader',
+      tenantId: 't1',
+      role: 'member',
+      userType: 'member',
+      status: 'active',
+    };
+    const validVersionDto = (overrides?: Record<string, unknown>, vOverrides?: Record<string, unknown>) => ({
+      fileId: 'f1',
+      classification: 'internal',
+      currentVersion: 1,
+      currentVersionId: 'v1',
+      evaluatedAt: '2026-12-25T00:00:00.000Z',
+      accessEpoch: '3:5',
+      ...overrides,
+      version: {
+        versionId: 'v1',
+        versionNum: 1,
+        sizeBytes: 12,
+        mimeType: 'text/plain',
+        sha256Status: 'verified',
+        verifiedSha256: 'a'.repeat(64),
+        restoredFromVersionId: null,
+        createdAt: '2026-12-25T00:00:00.000Z',
+        isCurrent: true,
+        retention: { status: 'no_guarantee', policySource: null, retainUntil: null },
+        ...vOverrides,
+      },
+    });
+    const makeClient = (bodyOrFn: unknown, maxRetries = 0) =>
+      new OltpMcpHttpClient(
+        makeConfig({ maxRetries }),
+        typeof bodyOrFn === 'function'
+          ? (bodyOrFn as typeof fetch)
+          : async () => jsonRes(bodyOrFn)
+      );
+
+    // validatePrincipalDto guards (L138, L159, L161)
+    await expect(makeClient({ objectKey: 'leak' }).getPrincipal('c1')).rejects.toThrow(/Malformed upstream/);
+    await expect(
+      makeClient({ user: { ...baseUser, apiToken: 'bad' }, accessEpoch: '1:1', mcpSyntheticEligible: true }).getPrincipal('c2')
+    ).rejects.toThrow(/Malformed upstream/);
+    await expect(
+      makeClient({ user: { ...baseUser, apiToken: null }, accessEpoch: '1:1', mcpSyntheticEligible: true }).getPrincipal('c2b')
+    ).rejects.toThrow(/Malformed upstream/);
+    await expect(
+      makeClient({
+        user: { ...baseUser, apiToken: { id: 'tok-1', scopes: [123], folderIds: [], includeSubfolders: true, expiresAt: '2027-01-01T00:00:00.000Z' } },
+        accessEpoch: '1:1',
+        mcpSyntheticEligible: true,
+      }).getPrincipal('c3')
+    ).rejects.toThrow(/Malformed upstream/);
+
+    // validateSingleVersionDto guards (L195, L196, L241, L244)
+    await expect(makeClient(validVersionDto({ objectKey: 'leak' })).getFileVersion('f1', 'v1', 'c4')).rejects.toThrow(/Malformed upstream/);
+    await expect(makeClient({ fileId: '' }).getFileVersion('f1', 'v1', 'c5')).rejects.toThrow(/Malformed upstream/);
+    await expect(
+      makeClient(validVersionDto({}, { sha256Status: 'unknown', verifiedSha256: 'a'.repeat(64) })).getFileVersion('f1', 'v1', 'c6')
+    ).rejects.toThrow(/Malformed upstream/);
+    await expect(
+      makeClient(validVersionDto({ displayName: 123 })).getFileVersion('f1', 'v1', 'c7')
+    ).rejects.toThrow(/Malformed upstream/);
+
+    // validateVersionListDto guards (L275, L276)
+    const validVersionListDto = (overrides?: Record<string, unknown>) => ({
+      fileId: 'f1',
+      currentVersion: 1,
+      currentVersionId: 'v1',
+      evaluatedAt: '2026-12-25T00:00:00.000Z',
+      accessEpoch: '3:5',
+      nextCursor: null,
+      versions: [],
+      ...overrides,
+    });
+    await expect(makeClient(validVersionListDto({ objectKey: 'leak' })).listFileVersions({ fileId: 'f1', limit: 5 }, 'c8')).rejects.toThrow(/Malformed upstream/);
+    await expect(makeClient({ fileId: '', currentVersion: -1 }).listFileVersions({ fileId: 'f1', limit: 5 }, 'c9')).rejects.toThrow(/Malformed upstream/);
+
+    // validateSearchFilesDto guards (L327, L337)
+    await expect(
+      makeClient({ items: [], totalCount: -1, nextCursor: null, accessEpoch: '1:1' }).findFiles(
+        { folderId: 'fld-1', includeSubfolders: true, limit: 5 },
+        'c10'
+      )
+    ).rejects.toThrow(/Malformed upstream/);
+    await expect(
+      makeClient({
+        items: [{ id: '', name: 'a.txt', updatedAt: '2026-12-25T00:00:00.000Z', currentVersionId: 'v1' }],
+        totalCount: 1,
+        nextCursor: null,
+        accessEpoch: '1:1',
+      }).findFiles({ folderId: 'fld-1', includeSubfolders: true, limit: 5 }, 'c11')
+    ).rejects.toThrow(/Malformed upstream/);
+
+    // deadline expired (L475), pre-aborted signal (L487), non-retryable abort mid-flight with maxRetries=2 (L549)
+    await expect(makeClient({}).getPrincipal('c12', Date.now() - 50)).rejects.toThrow(/deadline exceeded/);
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(makeClient({}).getPrincipal('c13', Date.now() + 2_000, aborted.signal)).rejects.toThrow(/Request aborted/);
+    const abortMidFlight = new AbortController();
+    let netCalls = 0;
+    await expect(
+      makeClient(async () => {
+        netCalls += 1;
+        abortMidFlight.abort();
+        throw new TypeError('fetch failed');
+      }, 2).getPrincipal('c14', Date.now() + 2_000, abortMidFlight.signal)
+    ).rejects.toThrow(/Upstream network failure/);
+    expect(netCalls).toBe(1);
+
+    // auditAndVerifyDelivery validator guard (L672)
+    await expect(
+      makeClient({ ok: false, accessEpoch: '1:1' }).auditAndVerifyDelivery(
+        {
+          toolName: 'get_file_version',
+          expectedAccessEpoch: '1:1',
+          syntheticOnly: true,
+          fileId: 'f1',
+          versionId: 'v1',
+          resultCount: 1,
+        },
+        'c15'
+      )
+    ).rejects.toThrow(/Malformed upstream/);
+
+    // mcp/server.ts loader & finalCheck guards (L288, L292, L298, L355)
+    const runGetVersion = async (fetchImpl: typeof fetch) => {
+      const s = createFilesMcpServer(makeConfig(), { fetchImpl });
+      await handshake(s);
+      return parseToolError(
+        await s.handleMessage({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'get_file_version', arguments: { fileId: 'f1', versionId: 'v1' } },
+        })
+      );
+    };
+
+    lastEnforceReadResult = null;
+    expect(
+      (await runGetVersion(async (input) => (String(input).endsWith('/auth/me') ? meResponse() : jsonRes({ error: 'not found' }, 404)))).category
+    ).toBe('NOT_FOUND');
+    expect(lastEnforceReadResult).toMatchObject({ status: 'refused', stage: 'load', reasonCode: 'NOT_FOUND' });
+
+    expect(
+      (await runGetVersion(async (input) => (String(input).endsWith('/auth/me') ? meResponse() : jsonRes(validVersionDto({ fileId: 'other-file' }))))).category
+    ).toBe('TRANSIENT_UNAVAILABLE');
+
+    lastEnforceReadResult = null;
+    expect(
+      (await runGetVersion(async (input) => (String(input).endsWith('/auth/me') ? meResponse() : jsonRes(validVersionDto({ accessEpoch: '9:9' }))))).category
+    ).toBe('STALE_CONTEXT');
+    expect(lastEnforceReadResult).toMatchObject({ status: 'refused', stage: 'load', reasonCode: 'NOT_FOUND' });
+
+    let meCalls = 0;
+    forceEnforceReadStaleRefresh = true;
+    let driftErr: unknown;
+    try {
+      driftErr = await runGetVersion(async (input) => {
+        const url = String(input);
+        if (url.endsWith('/auth/me')) {
+          meCalls += 1;
+          return meResponse({ accessEpoch: meCalls === 1 ? '3:5' : '3:6' });
+        }
+        if (url.includes('/mcp/audit-and-verify')) return auditOkResponse('3:5');
+        return jsonRes(validVersionDto({ accessEpoch: '3:5' }));
+      });
+    } finally {
+      forceEnforceReadStaleRefresh = false;
+    }
+    expect(driftErr).toMatchObject({ category: 'STALE_CONTEXT' });
+  });
+
+  it('classifies real Node.js module load failures via assertSpawnOk as ChildProcessInfraError (R7-P2-02 / R8-P3-01)', () => {
+    const pkgDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'files-mcp-md-'));
+    const tmpMdPath = path.join(tmpDir, 'fixture.md');
+    fs.writeFileSync(tmpMdPath, '# fixture\n', 'utf8');
+    try {
+      const cases: Array<[string, string]> = [
+        ['./package.json', 'ERR_IMPORT_ATTRIBUTE_MISSING'],
+        ['#missing-alias', 'ERR_PACKAGE_IMPORT_NOT_DEFINED'],
+        [pathToFileURL(tmpMdPath).href, 'ERR_UNKNOWN_FILE_EXTENSION'],
+      ];
+      for (const [spec, expectedCode] of cases) {
+        const res = spawnSync(
+          process.execPath,
+          ['--input-type=module', '-e', `await import(${JSON.stringify(spec)})`],
+          { cwd: pkgDir, encoding: 'utf8' }
+        );
+        expect(() => assertSpawnOk(res, `import:${spec}`)).toThrow(/^ChildProcessInfraError:/);
+        expect(() => assertSpawnOk(res, `import:${spec}`)).toThrow(new RegExp(expectedCode));
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

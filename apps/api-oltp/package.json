@@ -17,7 +17,8 @@
     "bench:1m": "node scripts/bench-pg-1m.mjs",
     "bench:sync": "node scripts/bench-files-sync.mjs",
     "drill:pitr": "node scripts/drill-pg-pitr.mjs",
-    "verify:idp": "node scripts/verify-mock-idp.mjs"
+    "verify:idp": "node scripts/verify-mock-idp.mjs",
+    "verify:mutations": "node scripts/verify-security-mutations.mjs"
   },
   "dependencies": {
     "@accesskit/core": "file:../../vendor/accesskit/accesskit-core-0.1.0.tgz",
