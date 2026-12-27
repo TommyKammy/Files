@@ -415,11 +415,48 @@ describe.skipIf(!ADMIN_URL)(
           .execute();
         const audits = await tx
           .selectFrom('audit_logs')
-          .select('id')
+          .select(['id', 'operation_id', 'actor_id', 'target_type', 'target_id', 'status', 'metadata_json'])
           .where('tenant_id', '=', tenantA)
           .where('target_id', '=', c1Json.file.id)
           .where('action', '=', 'sync.upload.committed')
           .execute();
+        expect(audits).toHaveLength(1);
+        const audit = audits[0]!;
+        expect(audit.actor_id).toBe(userEditorA.id);
+        expect(audit.target_type).toBe('file');
+        expect(audit.target_id).toBe(c1Json.file.id);
+        expect(audit.status).toBe('allowed');
+        expect(audit.operation_id).toBeTruthy();
+        expect(audit.metadata_json).toMatchObject({
+          uploadOperationId: opId,
+          version: '1',
+          versionId: c1Json.operation.result.versionId,
+        });
+        const outbox = await tx
+          .selectFrom('outbox_events')
+          .select(['id', 'operation_id', 'sink', 'event_type', 'payload_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('operation_id', '=', audit.operation_id!)
+          .where('sink', '=', 'retraced')
+          .execute();
+        expect(outbox).toHaveLength(1);
+        expect(outbox[0]!.event_type).toBe('sync.file.uploaded');
+        expect(outbox[0]!.payload_json).toMatchObject({
+          actorId: userEditorA.id,
+          fileId: c1Json.file.id,
+          uploadOperationId: opId,
+          version: '1',
+          versionId: c1Json.operation.result.versionId,
+        });
+        const fileOutboxAll = await tx
+          .selectFrom('outbox_events')
+          .select('id')
+          .where('tenant_id', '=', tenantA)
+          .where('sink', '=', 'retraced')
+          .where('event_type', '=', 'sync.file.uploaded')
+          .where(sql<string>`payload_json->>'fileId'`, '=', c1Json.file.id)
+          .execute();
+        expect(fileOutboxAll).toHaveLength(1);
         const changes = await tx
           .selectFrom('sync_changes')
           .select('seq')
@@ -435,6 +472,8 @@ describe.skipIf(!ADMIN_URL)(
         return {
           objects: objects.length,
           audits: audits.length,
+          auditOperationId: audit.operation_id,
+          outbox: outbox.length,
           changes: changes.length,
           activeBytes: tenantStats?.active_bytes,
           activeFileCount: tenantStats?.active_file_count,
@@ -466,11 +505,30 @@ describe.skipIf(!ADMIN_URL)(
           .execute();
         const audits = await tx
           .selectFrom('audit_logs')
-          .select('id')
+          .select(['id', 'operation_id'])
           .where('tenant_id', '=', tenantA)
           .where('target_id', '=', c1Json.file.id)
           .where('action', '=', 'sync.upload.committed')
           .execute();
+        expect(audits).toHaveLength(1);
+        expect(audits[0]!.operation_id).toBe(statsBefore.auditOperationId);
+        const outbox = await tx
+          .selectFrom('outbox_events')
+          .select('id')
+          .where('tenant_id', '=', tenantA)
+          .where('operation_id', '=', statsBefore.auditOperationId!)
+          .where('sink', '=', 'retraced')
+          .execute();
+        expect(outbox).toHaveLength(1);
+        const fileOutboxAll = await tx
+          .selectFrom('outbox_events')
+          .select('id')
+          .where('tenant_id', '=', tenantA)
+          .where('sink', '=', 'retraced')
+          .where('event_type', '=', 'sync.file.uploaded')
+          .where(sql<string>`payload_json->>'fileId'`, '=', c1Json.file.id)
+          .execute();
+        expect(fileOutboxAll).toHaveLength(1);
         const changes = await tx
           .selectFrom('sync_changes')
           .select('seq')
@@ -486,12 +544,95 @@ describe.skipIf(!ADMIN_URL)(
         return {
           objects: objects.length,
           audits: audits.length,
+          auditOperationId: audits[0]!.operation_id,
+          outbox: outbox.length,
           changes: changes.length,
           activeBytes: tenantStats?.active_bytes,
           activeFileCount: tenantStats?.active_file_count,
         };
       });
       expect(statsAfter).toEqual(statsBefore);
+
+      // Verify v2 (new_version) upload also records exactly one commit audit + matching Retraced outbox event
+      const v2Payload = Buffer.from('idempotent-upload-payload-v2');
+      const v2OpId = crypto.randomUUID();
+      const v2Init = await app.request('/api/files/upload-init', {
+        method: 'POST',
+        headers: sessionHeaders(userEditorA),
+        body: JSON.stringify({
+          folderId,
+          targetFileId: c1Json.file.id,
+          fileName: 'idempotent.txt',
+          mimeType: 'text/plain',
+          sizeBytes: v2Payload.byteLength,
+          expectedSha256: sha256Hex(v2Payload),
+          expectedBaseVersionId: c1Json.operation.result.versionId,
+          conflictPolicy: 'new_version',
+          operationId: v2OpId,
+        }),
+      });
+      expect(v2Init.status).toBe(200);
+      const v2InitJson = (await v2Init.json()) as { uploadUrl: string };
+      expect(
+        (
+          await app.request(v2InitJson.uploadUrl, {
+            method: 'PUT',
+            headers: sessionHeaders(userEditorA, 'text/plain'),
+            body: v2Payload,
+          })
+        ).status
+      ).toBe(200);
+      const v2Complete = await app.request('/api/files/upload-complete', {
+        method: 'POST',
+        headers: sessionHeaders(userEditorA),
+        body: JSON.stringify({ operationId: v2OpId }),
+      });
+      expect(v2Complete.status).toBe(201);
+      const v2Json = (await v2Complete.json()) as {
+        operation: { result: { versionId: string } };
+      };
+      await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
+        const audits = await tx
+          .selectFrom('audit_logs')
+          .select(['operation_id', 'actor_id', 'target_type', 'target_id', 'status', 'metadata_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('target_id', '=', c1Json.file.id)
+          .where('action', '=', 'sync.upload.committed')
+          .orderBy('created_at', 'asc')
+          .execute();
+        expect(audits).toHaveLength(2);
+        const v2Audit = audits.find(
+          (a) =>
+            (a.metadata_json as Record<string, unknown> | null)?.versionId ===
+            v2Json.operation.result.versionId
+        );
+        expect(v2Audit).toBeDefined();
+        expect(v2Audit!.actor_id).toBe(userEditorA.id);
+        expect(v2Audit!.target_type).toBe('file');
+        expect(v2Audit!.target_id).toBe(c1Json.file.id);
+        expect(v2Audit!.status).toBe('allowed');
+        expect(v2Audit!.metadata_json).toMatchObject({
+          uploadOperationId: v2OpId,
+          version: '2',
+          versionId: v2Json.operation.result.versionId,
+        });
+        const v2Outbox = await tx
+          .selectFrom('outbox_events')
+          .select(['event_type', 'payload_json'])
+          .where('tenant_id', '=', tenantA)
+          .where('operation_id', '=', v2Audit!.operation_id!)
+          .where('sink', '=', 'retraced')
+          .execute();
+        expect(v2Outbox).toHaveLength(1);
+        expect(v2Outbox[0]!.event_type).toBe('sync.file.uploaded');
+        expect(v2Outbox[0]!.payload_json).toMatchObject({
+          actorId: userEditorA.id,
+          fileId: c1Json.file.id,
+          uploadOperationId: v2OpId,
+          version: '2',
+          versionId: v2Json.operation.result.versionId,
+        });
+      });
     });
 
     it('Scenario 3: rejects same-size wrong-content bytes (422 FILE_HASH_MISMATCH) and stale expectedBaseVersionId (409 BASE_VERSION_CONFLICT)', async () => {

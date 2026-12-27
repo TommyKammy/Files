@@ -27,7 +27,8 @@
     "oltp:bench:1m": "pnpm --filter @files/api-oltp bench:1m",
     "oltp:bench:sync": "pnpm --filter @files/api-oltp bench:sync",
     "oltp:drill:pitr": "pnpm --filter @files/api-oltp drill:pitr",
-    "oltp:verify:idp": "pnpm --filter @files/api-oltp verify:idp"
+    "oltp:verify:idp": "pnpm --filter @files/api-oltp verify:idp",
+    "oltp:verify:mutations": "pnpm --filter @files/api-oltp verify:mutations"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

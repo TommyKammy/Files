@@ -19,6 +19,7 @@ import { buildRetracedEventPayload } from '../../src/observability/retraced-publ
 import { authorize } from '@accesskit/core';
 import { compileTenantAccessKitBundle, toPrincipalSnapshot } from '../../src/security/accesskit-policy.js';
 import { normalizeHttpRoute, sanitizeTelemetryAttributes } from '../../src/observability/telemetry-sanitizer.js';
+import { listFileVersions } from '../../src/repositories/api-token-repository.js';
 
 describe('Issue #1: Scoped API tokens domain contract, route matrix, capability ceiling, and observability', () => {
   it('validates create inputs strictly (rejects empty scope/folders, legacy scopes, unknown fields, and out-of-range expiry)', () => {
@@ -342,5 +343,62 @@ describe('Issue #1: Scoped API tokens domain contract, route matrix, capability 
     // Owner can rotate active token, denied on revoked token
     expect(authorize(bundle.compiled, { principal: memberA, resource: tokenOfAActive, action: 'api_token_rotate', expectedAccessEpoch: '1:1' }).outcome).toBe('allow');
     expect(authorize(bundle.compiled, { principal: memberA, resource: tokenOfARevoked, action: 'api_token_rotate', expectedAccessEpoch: '1:1' }).outcome).toBe('deny');
+  });
+
+  it('listFileVersions fails closed with FILE_NOT_FOUND when file row is missing (api-token-repository.ts:1251)', async () => {
+    const executedQueries: unknown[] = [];
+    const fakeExec = {
+      transformQuery: (n: unknown) => n,
+      compileQuery: () => ({ sql: '', parameters: [], query: {} }),
+      executeQuery: async (q: unknown) => {
+        executedQueries.push(q);
+        return { rows: [] };
+      },
+    };
+    const fakeTx = {
+      getExecutor: () => fakeExec,
+      executeQuery: async (q: unknown) => {
+        executedQueries.push(q);
+        return { rows: [] };
+      },
+      selectFrom: () => ({
+        select: () => ({
+          where: function () { return this; },
+          executeTakeFirst: async () => undefined,
+        }),
+      }),
+    };
+    const fakeDb = {
+      transaction: () => ({
+        execute: async (fn: (tx: unknown) => Promise<unknown>) => fn(fakeTx),
+      }),
+    };
+    await expect(
+      listFileVersions(
+        {
+          ...fakeDb,
+          executeQuery: async () => ({ rows: [] }),
+        } as never,
+        {
+          id: 'u1',
+          tenantId: 't1',
+          email: 'u1@example.test',
+          role: 'member',
+          userType: 'member',
+          status: 'active',
+          apiToken: {
+            id: 'tok-1',
+            tokenPrefix: 'fls_test',
+            scopes: ['files:versions:read'],
+            folderIds: ['fld-1'],
+            includeSubfolders: false,
+            expiresAt: '2027-01-01T00:00:00.000Z',
+          },
+        },
+        'missing-file'
+      )
+    ).rejects.toThrow(/File not found/);
+    // withTenantTransaction issues set_config once; verify no follow-up query runs for resolveTargetAccess/token checks.
+    expect(executedQueries.length).toBeLessThanOrEqual(1);
   });
 });
