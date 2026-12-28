@@ -714,6 +714,205 @@ describe.skipIf(!ADMIN_URL)(
       });
       expect(await getAuditsByCorr('c06c-oltp-tok-miss')).toHaveLength(0);
 
+      // 8a-2. PR #83 Codex P2: admin rotating another user's API token is owner-only hidden 404 -> MUST audit.
+      const viewerMintRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/api-tokens`, {
+          method: 'POST',
+          headers: webHeaders(viewerCookie),
+          body: JSON.stringify({
+            name: 'Viewer token for rotate check',
+            purpose: 'Testing owner-only rotate denial audit',
+            scopes: ['files:metadata:read'],
+            folderIds: [sharedFolder.folderId],
+            includeSubfolders: true,
+            expiresInDays: 7,
+          }),
+        })
+      );
+      expect(viewerMintRes.status).toBe(201);
+      const viewerTokenId = ((await viewerMintRes.json()) as { apiToken: { id: string } })
+        .apiToken.id;
+
+      const adminRotateWebRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/api-tokens/${viewerTokenId}/rotate`, {
+          method: 'POST',
+          headers: webHeaders(ownerCookie, 'c06c-admin-rotate-web'),
+        })
+      );
+      expect(adminRotateWebRes.status).toBe(404);
+      const adminRotateWebAudits = await getAuditsByCorr('c06c-admin-rotate-web');
+      expect(adminRotateWebAudits).toHaveLength(1);
+      expect(adminRotateWebAudits[0]).toMatchObject({
+        actor_id: ownerId,
+        action: 'api_token.write_denied',
+        target_type: 'api_token',
+        target_id: viewerTokenId,
+        metadata_json: expect.objectContaining({ reason: 'other_user_token' }),
+      });
+
+      const adminRotateOltpRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/api-tokens/${viewerTokenId}/rotate`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, ownerId, 'c06c-admin-rotate-oltp'),
+        })
+      );
+      expect(adminRotateOltpRes.status).toBe(404);
+      const adminRotateOltpAudits = await getAuditsByCorr('c06c-admin-rotate-oltp');
+      expect(adminRotateOltpAudits).toHaveLength(1);
+      expect(adminRotateOltpAudits[0]).toMatchObject({
+        actor_id: ownerId,
+        action: 'api_token.write_denied',
+        target_type: 'api_token',
+        target_id: viewerTokenId,
+        metadata_json: expect.objectContaining({ reason: 'other_user_token' }),
+      });
+
+      // 8a-3. PR #83 Codex P2: ancestor-deleted file/folder returns 404 without spurious blocked audit.
+      const ancFolder = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@example.test',
+          name: 'AncestorDelParent',
+          parentId: null,
+          classification: 'internal',
+        })
+      );
+      const descFolder = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        createFolder(tx, {
+          tenantId,
+          actorId: ownerId,
+          actorEmail: 'owner@example.test',
+          name: 'AncestorDelChild',
+          parentId: ancFolder.folderId,
+          classification: 'internal',
+        })
+      );
+      const descFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: ancFolder.folderId,
+            grantee_type: 'user',
+            grantee_id: viewerId,
+            role: 'viewer',
+            granted_by: ownerId,
+          })
+          .execute();
+        await tx
+          .insertInto('files')
+          .values({
+            id: descFileId,
+            tenant_id: tenantId,
+            folder_id: descFolder.folderId,
+            name: 'under-deleted-parent.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '5',
+            classification: 'internal',
+            upload_state: 'active',
+            created_by: ownerId,
+            updated_by: ownerId,
+          })
+          .execute();
+        await tx
+          .updateTable('folders')
+          .set({ deleted_at: new Date() })
+          .where('tenant_id', '=', tenantId)
+          .where('id', '=', ancFolder.folderId)
+          .execute();
+      });
+
+      const ancDelFileRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${descFileId}`, {
+          headers: webHeaders(viewerCookie, 'c06c-anc-del-file'),
+        })
+      );
+      expect(ancDelFileRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-anc-del-file')).toHaveLength(0);
+
+      const ancDelFolderRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/folders/${descFolder.folderId}/children`, {
+          headers: webHeaders(viewerCookie, 'c06c-anc-del-folder'),
+        })
+      );
+      expect(ancDelFolderRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-anc-del-folder')).toHaveLength(0);
+
+      // P2 (local Codex fix1): moving an ancestor-deleted source into an unauthorized destination
+      // on /v1/oltp/folders/:folderId/move returns source-not-found 404 with ZERO blocked audits
+      // (no false destination denial).
+      const moveDelSrcRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/folders/${descFolder.folderId}/move`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, viewerId, 'c06c-move-anc-del-src'),
+          body: JSON.stringify({ targetParentId: privateFolder.folderId }),
+        })
+      );
+      expect(moveDelSrcRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-move-anc-del-src')).toHaveLength(0);
+
+      // P3 (local Codex fix1): bearer API-token requests with sufficient route scope must NOT
+      // emit false token_folder_out_of_scope for ancestor-deleted file/folder, while an active
+      // out-of-scope file MUST emit 1 blocked audit.
+      const metaTokRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/api-tokens`, {
+          method: 'POST',
+          headers: webHeaders(ownerCookie),
+          body: JSON.stringify({
+            name: 'AncestorDelTokenCheck',
+            purpose: 'Verify deleted ancestor precedes token scope check',
+            scopes: ['files:metadata:read', 'folders:read'],
+            folderIds: [sharedFolder.folderId],
+            includeSubfolders: true,
+            expiresInDays: 7,
+          }),
+        })
+      );
+      expect(metaTokRes.status).toBe(201);
+      const metaToken = ((await metaTokRes.json()) as { token: string }).token;
+
+      const tokDelFileRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${descFileId}`, {
+          headers: {
+            Authorization: `Bearer ${metaToken}`,
+            'X-Request-Id': 'c06c-tok-anc-del-file',
+          },
+        })
+      );
+      expect(tokDelFileRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-tok-anc-del-file')).toHaveLength(0);
+
+      const tokDelFolderRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/folders/${descFolder.folderId}/children`, {
+          headers: {
+            Authorization: `Bearer ${metaToken}`,
+            'X-Request-Id': 'c06c-tok-anc-del-folder',
+          },
+        })
+      );
+      expect(tokDelFolderRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-tok-anc-del-folder')).toHaveLength(0);
+
+      const tokActiveOutOfScopeRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${privateFileId}`, {
+          headers: {
+            Authorization: `Bearer ${metaToken}`,
+            'X-Request-Id': 'c06c-tok-active-oos-file',
+          },
+        })
+      );
+      expect(tokActiveOutOfScopeRes.status).toBe(404);
+      const tokOosAudits = await getAuditsByCorr('c06c-tok-active-oos-file');
+      expect(tokOosAudits).toHaveLength(1);
+      expect(tokOosAudits[0]!.metadata_json).toMatchObject({
+        reason: 'token_folder_out_of_scope',
+      });
+
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(
         new Request(`${APP_ORIGIN}/v1/oltp/files/${sharedFileId}/versions/${crypto.randomUUID()}`, {

@@ -35,6 +35,28 @@ function collectNonEmptyIds(...ids: Array<string | null | undefined>): string[] 
   return out;
 }
 
+async function hasDeletedAncestor(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string | null
+): Promise<boolean> {
+  if (!folderId) return false;
+  const deletedAnc = await tx
+    .selectFrom('folder_closures as fc')
+    .innerJoin('folders as anc', (join) =>
+      join
+        .onRef('anc.tenant_id', '=', 'fc.tenant_id')
+        .onRef('anc.id', '=', 'fc.ancestor_id')
+    )
+    .select('anc.id')
+    .where('fc.tenant_id', '=', tenantId)
+    .where('fc.descendant_id', '=', folderId)
+    .where('anc.deleted_at', 'is not', null)
+    .limit(1)
+    .executeTakeFirst();
+  return Boolean(deletedAnc);
+}
+
 async function checkFileExistsAndUnauthorized(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
@@ -50,6 +72,9 @@ async function checkFileExistsAndUnauthorized(
   if (!fileRow) return null;
   if (!opts?.allowDeleted && fileRow.deleted_at !== null) return null;
   if (!opts?.allowDeleted && fileRow.upload_state !== 'active') return null;
+  if (!opts?.allowDeleted && (await hasDeletedAncestor(tx, user.tenantId, fileRow.folder_id))) {
+    return null;
+  }
 
   if (user.apiToken && fileRow.folder_id) {
     const inScope = await isFolderInTokenScopeInTx(
@@ -115,6 +140,9 @@ async function checkFolderExistsAndUnauthorized(
     .executeTakeFirst();
   if (!folderRow) return null;
   if (!opts?.allowDeleted && folderRow.deleted_at !== null) return null;
+  if (!opts?.allowDeleted && (await hasDeletedAncestor(tx, user.tenantId, folderRow.id))) {
+    return null;
+  }
 
   if (user.apiToken) {
     const inScope = await isFolderInTokenScopeInTx(
@@ -281,6 +309,19 @@ export async function resolveHidden404AuthzDenial(
         const dstId = b.targetParentId;
         const ids = collectNonEmptyIds(srcId, dstId);
         if (srcId) {
+          const srcRow = await tx
+            .selectFrom('folders')
+            .select(['id', 'deleted_at'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', srcId)
+            .executeTakeFirst();
+          if (
+            !srcRow ||
+            srcRow.deleted_at !== null ||
+            (await hasDeletedAncestor(tx, user.tenantId, srcRow.id))
+          ) {
+            return null;
+          }
           const srcDeny = await checkFolderExistsAndUnauthorized(tx, user, srcId, {
             requiredCap: 'folder.move',
           });
@@ -483,7 +524,10 @@ export async function resolveHidden404AuthzDenial(
           .where('id', '=', tokenId)
           .executeTakeFirst();
         if (!row) return null;
-        if (row.user_id !== user.id && !isTenantAdmin(user)) {
+        const isRotate =
+          input.routeTemplate === '/api/api-tokens/:tokenId/rotate' ||
+          input.routeTemplate === '/v1/oltp/api-tokens/:tokenId/rotate';
+        if (row.user_id !== user.id && (isRotate || !isTenantAdmin(user))) {
           return {
             targetType: 'api_token',
             targetId: row.id,
