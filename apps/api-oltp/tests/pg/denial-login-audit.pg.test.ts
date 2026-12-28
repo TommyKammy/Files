@@ -17,7 +17,9 @@ import {
   LOCAL_DEV_OIDC_STATE_COOKIE,
   LOCAL_DEV_SESSION_COOKIE,
 } from '../../src/domain/oidc.js';
+import { resolveHidden404AuthzDenial } from '../../src/repositories/denial-audit-repository.js';
 import { createFolder } from '../../src/repositories/folder-repository.js';
+import { extractRequestTargetContext } from '../../src/security/denial-audit.js';
 import {
   createFsSyncObjectStore,
   type SyncObjectStore,
@@ -1527,6 +1529,225 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(dupPermRes.status).toBe(404);
       expect(await getAuditsByCorr('c06c-dup-perm-query')).toHaveLength(0);
+
+      // PR #83 Codex P2 (5069793390): version prune accepts trashed active files, so
+      // hidden-404 classification MUST audit soft-deleted and ancestor-deleted active files
+      // on both /api and /v1/oltp namespaces while excluding missing, non-active, and visible targets.
+      const trashedPrivateFileId = crypto.randomUUID();
+      const trashedPendingFileId = crypto.randomUUID();
+      const trashedGrantFolder = await withTenantTransaction(appDbHandle.db, tenantId, (tx) =>
+        createFolder(tx, {
+          tenantId,
+          parentId: null,
+          name: 'TrashedPruneGrantFolder',
+          actorId: ownerId,
+        })
+      );
+      const trashedGrantFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('permissions')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantId,
+            target_type: 'folder',
+            target_id: trashedGrantFolder.folderId,
+            grantee_type: 'user',
+            grantee_id: viewerId,
+            role: 'co_owner',
+            granted_by: ownerId,
+          })
+          .execute();
+        await tx
+          .insertInto('files')
+          .values([
+            {
+              id: trashedPrivateFileId,
+              tenant_id: tenantId,
+              folder_id: privateFolder.folderId,
+              name: 'trashed-private-prune.txt',
+              extension: 'txt',
+              mime_type: 'text/plain',
+              size_bytes: '5',
+              classification: 'internal',
+              upload_state: 'active',
+              deleted_at: new Date(),
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
+            {
+              id: trashedPendingFileId,
+              tenant_id: tenantId,
+              folder_id: privateFolder.folderId,
+              name: 'trashed-pending-prune.txt',
+              extension: 'txt',
+              mime_type: 'text/plain',
+              size_bytes: '5',
+              classification: 'internal',
+              upload_state: 'pending',
+              deleted_at: new Date(),
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
+            {
+              id: trashedGrantFileId,
+              tenant_id: tenantId,
+              folder_id: trashedGrantFolder.folderId,
+              name: 'trashed-granted-prune.txt',
+              extension: 'txt',
+              mime_type: 'text/plain',
+              size_bytes: '5',
+              classification: 'internal',
+              upload_state: 'active',
+              deleted_at: new Date(),
+              created_by: ownerId,
+              updated_by: ownerId,
+            },
+          ])
+          .execute();
+      });
+
+      const pruneWebTrashedRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${trashedPrivateFileId}/versions/prune`, {
+          method: 'POST',
+          headers: webHeaders(outsiderCookie, 'c06c-prune-trashed-web'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(pruneWebTrashedRes.status).toBe(404);
+      const pruneWebTrashedAudits = await getAuditsByCorr('c06c-prune-trashed-web');
+      expect(pruneWebTrashedAudits).toHaveLength(1);
+      expect(pruneWebTrashedAudits[0]!.action).toBe('file.delete_denied');
+      expect(pruneWebTrashedAudits[0]!.target_id).toBe(trashedPrivateFileId);
+      expect(pruneWebTrashedAudits[0]!.metadata_json).toMatchObject({
+        reason: 'not_authorized_hidden',
+      });
+
+      const pruneOltpTrashedRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/files/${trashedPrivateFileId}/versions/prune`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, outsiderId, 'c06c-prune-trashed-oltp'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(pruneOltpTrashedRes.status).toBe(404);
+      const pruneOltpTrashedAudits = await getAuditsByCorr('c06c-prune-trashed-oltp');
+      expect(pruneOltpTrashedAudits).toHaveLength(1);
+      expect(pruneOltpTrashedAudits[0]!.action).toBe('file.delete_denied');
+      expect(pruneOltpTrashedAudits[0]!.target_id).toBe(trashedPrivateFileId);
+
+      const pruneWebAncRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${descFileId}/versions/prune`, {
+          method: 'POST',
+          headers: webHeaders(outsiderCookie, 'c06c-prune-anc-web'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(pruneWebAncRes.status).toBe(404);
+      const pruneWebAncAudits = await getAuditsByCorr('c06c-prune-anc-web');
+      expect(pruneWebAncAudits).toHaveLength(1);
+      expect(pruneWebAncAudits[0]!.action).toBe('file.delete_denied');
+      expect(pruneWebAncAudits[0]!.target_id).toBe(descFileId);
+
+      const pruneOltpAncRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/files/${descFileId}/versions/prune`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, outsiderId, 'c06c-prune-anc-oltp'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(pruneOltpAncRes.status).toBe(404);
+      const pruneOltpAncAudits = await getAuditsByCorr('c06c-prune-anc-oltp');
+      expect(pruneOltpAncAudits).toHaveLength(1);
+      expect(pruneOltpAncAudits[0]!.action).toBe('file.delete_denied');
+      expect(pruneOltpAncAudits[0]!.target_id).toBe(descFileId);
+
+      const pruneMissingRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${crypto.randomUUID()}/versions/prune`, {
+          method: 'POST',
+          headers: webHeaders(outsiderCookie, 'c06c-prune-missing'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(pruneMissingRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-prune-missing')).toHaveLength(0);
+
+      const prunePendingRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/files/${trashedPendingFileId}/versions/prune`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, outsiderId, 'c06c-prune-pending'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(prunePendingRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-prune-pending')).toHaveLength(0);
+
+      const pruneGrantRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/${trashedGrantFileId}/versions/prune`, {
+          method: 'POST',
+          headers: webHeaders(viewerCookie, 'c06c-prune-grant'),
+          body: JSON.stringify({ dryRun: true }),
+        })
+      );
+      expect(pruneGrantRes.status).toBe(200);
+      expect(await getAuditsByCorr('c06c-prune-grant')).toHaveLength(0);
+
+      // Direct classifier checks for API-token exclusion and trashed-folder purge grant visibility.
+      const prunePrivCtx = extractRequestTargetContext({
+        routeTemplate: '/api/files/:fileId/versions/prune',
+        url: `${APP_ORIGIN}/api/files/${trashedPrivateFileId}/versions/prune`,
+      }).context;
+      expect(
+        await resolveHidden404AuthzDenial(
+          appDbHandle.db,
+          {
+            id: outsiderId,
+            tenantId,
+            email: 'outsider@example.com',
+            role: 'member',
+            userType: 'member',
+            status: 'active',
+            apiToken: {
+              id: 'tok-prune-guard',
+              tokenPrefix: 'fls_test',
+              scopes: ['files:metadata:read'],
+              folderIds: [sharedFolder.folderId],
+              includeSubfolders: false,
+              expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            },
+          },
+          {
+            kind: 'file_version_prune',
+            method: 'POST',
+            routeTemplate: '/api/files/:fileId/versions/prune',
+            context: prunePrivCtx,
+          }
+        )
+      ).toBeNull();
+
+      const pruneGrantCtx = extractRequestTargetContext({
+        routeTemplate: '/api/files/:fileId/versions/prune',
+        url: `${APP_ORIGIN}/api/files/${trashedGrantFileId}/versions/prune`,
+      }).context;
+      expect(
+        await resolveHidden404AuthzDenial(
+          appDbHandle.db,
+          {
+            id: viewerId,
+            tenantId,
+            email: 'viewer@example.com',
+            role: 'member',
+            userType: 'member',
+            status: 'active',
+          },
+          {
+            kind: 'file_version_prune',
+            method: 'POST',
+            routeTemplate: '/api/files/:fileId/versions/prune',
+            context: pruneGrantCtx,
+          }
+        )
+      ).toBeNull();
 
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(

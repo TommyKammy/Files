@@ -181,7 +181,7 @@ async function isFileQuarantinedInTx(
   return Boolean(row);
 }
 
-async function hasTrashedFolderPurgeGrantInTx(
+export async function hasTrashedFolderPurgeGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,

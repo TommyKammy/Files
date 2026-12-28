@@ -508,4 +508,13 @@ describe('C-06c denial-audit (Issue #45)', () => {
     });
     expect(emptyKeyWrapper.targetIds).toEqual([]);
   });
+
+  it('uses file_version_prune hidden-404 classifier on both version prune routes (PR #83 Codex P2 5069793390)', () => {
+    expect(
+      resolveRouteDenialOperation('POST', '/api/files/:fileId/versions/prune').hidden404Kind
+    ).toBe('file_version_prune');
+    expect(
+      resolveRouteDenialOperation('POST', '/v1/oltp/files/:fileId/versions/prune').hidden404Kind
+    ).toBe('file_version_prune');
+  });
 });

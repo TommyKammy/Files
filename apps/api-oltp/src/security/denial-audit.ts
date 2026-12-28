@@ -8,6 +8,7 @@ export type DenialOperationKind = 'read' | 'write';
 export type Hidden404Kind =
   | 'file'
   | 'file_version'
+  | 'file_version_prune'
   | 'folder'
   | 'folder_move'
   | 'upload_init'
@@ -688,7 +689,7 @@ export const ROUTE_DENIAL_OPERATIONS: ReadonlyMap<string, RouteDenialOperation> 
   ['GET /api/files/:fileId/versions/:versionId/content', op('file.download_denied', 'read', 'file', 'file_version')],
   ['GET /api/files/:fileId/versions/:versionId/restore-preview', op('file.read_denied', 'read', 'file', 'file_version')],
   ['POST /api/files/:fileId/versions/:versionId/restore', op('file.write_denied', 'write', 'file', 'file_version')],
-  ['POST /api/files/:fileId/versions/prune', op('file.delete_denied', 'write', 'file', 'file')],
+  ['POST /api/files/:fileId/versions/prune', op('file.delete_denied', 'write', 'file', 'file_version_prune')],
   ['GET /v1/oltp/files/search', op('file.read_denied', 'read', 'file')],
   ['GET /v1/oltp/files/:fileId/governance', op('file.read_denied', 'read', 'file', 'file')],
   ['DELETE /v1/oltp/files/:fileId/purge', op('file.delete_denied', 'write', 'file', 'file_or_folder_deleted')],
@@ -699,7 +700,7 @@ export const ROUTE_DENIAL_OPERATIONS: ReadonlyMap<string, RouteDenialOperation> 
   ['GET /v1/oltp/files/:fileId/versions/:versionId', op('file.read_denied', 'read', 'file', 'file_version')],
   ['GET /v1/oltp/files/:fileId/versions/:versionId/restore-preview', op('file.read_denied', 'read', 'file', 'file_version')],
   ['POST /v1/oltp/files/:fileId/versions/:versionId/restore', op('file.write_denied', 'write', 'file', 'file_version')],
-  ['POST /v1/oltp/files/:fileId/versions/prune', op('file.delete_denied', 'write', 'file', 'file')],
+  ['POST /v1/oltp/files/:fileId/versions/prune', op('file.delete_denied', 'write', 'file', 'file_version_prune')],
   ['POST /v1/oltp/files/:fileId/delivery-ticket', op('file.download_denied', 'read', 'file', 'file')],
 
   // Trash

@@ -15,7 +15,10 @@ import {
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
-import { hasTrashedTrashRestoreGrantInTx } from './version-retention-repository.js';
+import {
+  hasTrashedFolderPurgeGrantInTx,
+  hasTrashedTrashRestoreGrantInTx,
+} from './version-retention-repository.js';
 
 export interface Hidden404DenialMatch {
   readonly targetType: string;
@@ -354,6 +357,35 @@ export async function resolveHidden404AuthzDenial(
           checkVersionId: p.versionId ?? null,
           isDownload,
         });
+      }
+      case 'file_version_prune': {
+        if (user.apiToken) return null;
+        const fileId = p.fileId ?? b.fileId;
+        if (!fileId) return null;
+        const fileRow = await tx
+          .selectFrom('files')
+          .select(['id', 'folder_id', 'deleted_at', 'upload_state'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', fileId)
+          .executeTakeFirst();
+        if (!fileRow || fileRow.upload_state !== 'active') return null;
+        const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+        const isAdmin = isTenantAdmin(user);
+        const isTrashed = fileRow.deleted_at !== null || (access?.deletedAt ?? null) !== null;
+        const hasFolderTrashPurge =
+          isTrashed && !isAdmin && fileRow.folder_id !== null
+            ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id)
+            : false;
+        const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
+        if (!hasVisibility) {
+          return {
+            targetType: 'file',
+            targetId: fileRow.id,
+            targetIds: collectNonEmptyIds(fileRow.id, ...context.bodyTargetIds),
+            reason: 'not_authorized_hidden',
+          };
+        }
+        return null;
       }
       case 'folder': {
         const folderId = p.folderId ?? p.id ?? b.parentId ?? b.folderId;
