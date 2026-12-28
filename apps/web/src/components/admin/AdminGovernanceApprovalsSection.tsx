@@ -18,6 +18,8 @@ import {
   ApiClientError,
   cancelGovernanceOperation,
   decideGovernanceApproval,
+  formatGovernanceConflictNotice,
+  formatGovernanceDecideError,
   formatGovernanceDecisionSummary,
   getGovernanceOperation,
   GOVERNANCE_APPROVAL_STATUS_LABELS,
@@ -28,6 +30,7 @@ import {
   listGovernanceRules,
   listGovernanceWorkflows,
   registerAuthPurgeHook,
+  runGovernanceConflictReload,
   type GovernanceApprovalDto,
   type GovernanceApprovalStatus,
   type GovernanceOperationBundleDto,
@@ -92,6 +95,9 @@ export function AdminGovernanceApprovalsSection({
   onAuthRevokedRef.current = onAuthRevoked;
 
   const [approvals, setApprovals] = useState<GovernanceApprovalDto[]>([]);
+  const [approvalsLoadedFilter, setApprovalsLoadedFilter] =
+    useState<StatusFilter | null>(null);
+  const approvalsLoadedFilterRef = useRef<StatusFilter | null>(null);
   const [approvalsLoading, setApprovalsLoading] = useState(false);
   const [approvalsError, setApprovalsError] = useState<string | null>(null);
   const approvalsReqIdRef = useRef(0);
@@ -106,6 +112,43 @@ export function AdminGovernanceApprovalsSection({
     () => new Set()
   );
   const busyOperationIdsRef = useRef<Set<string>>(new Set());
+  const [staleConflictOpIds, setStaleConflictOpIds] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const staleConflictOpIdsRef = useRef<Set<string>>(new Set());
+  const [staleDetailOpIds, setStaleDetailOpIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
+  const staleDetailOpIdsRef = useRef<Set<string>>(new Set());
+  const clearStaleDetailOp = useCallback((operationId: string) => {
+    if (!staleDetailOpIdsRef.current.has(operationId)) return;
+    staleDetailOpIdsRef.current.delete(operationId);
+    setStaleDetailOpIds(new Set(staleDetailOpIdsRef.current));
+  }, []);
+  const clearAllStaleDetailOps = useCallback(() => {
+    if (staleDetailOpIdsRef.current.size === 0) return;
+    staleDetailOpIdsRef.current.clear();
+    setStaleDetailOpIds(new Set());
+  }, []);
+  const markStaleConflictOp = useCallback((operationId: string) => {
+    staleConflictOpIdsRef.current.add(operationId);
+    setStaleConflictOpIds(new Set(staleConflictOpIdsRef.current));
+    staleDetailOpIdsRef.current.add(operationId);
+    setStaleDetailOpIds(new Set(staleDetailOpIdsRef.current));
+    // Invalidate any pre-decision list or detail GETs so they cannot overwrite
+    // the conflict/terminal lock with stale pending rows.
+    approvalsReqIdRef.current += 1;
+    setApprovalsLoading(false);
+    if (detailOpenRef.current && detailOperationIdRef.current === operationId) {
+      detailReqIdRef.current += 1;
+      setDetailLoading(false);
+    }
+  }, []);
+  const clearStaleConflictOps = useCallback(() => {
+    if (staleConflictOpIdsRef.current.size === 0) return;
+    staleConflictOpIdsRef.current.clear();
+    setStaleConflictOpIds(new Set());
+  }, []);
   const addBusyOperation = useCallback((operationId: string) => {
     busyOperationIdsRef.current.add(operationId);
     setBusyOperationIds(new Set(busyOperationIdsRef.current));
@@ -118,6 +161,125 @@ export function AdminGovernanceApprovalsSection({
     tone: 'success' | 'warning' | 'error';
     text: string;
   } | null>(null);
+  const [refusedNotices, setRefusedNotices] = useState<
+    Array<{
+      operationId: string;
+      targetLabel: string;
+      failureCode: string;
+      text: string;
+    }>
+  >([]);
+  const [conflictNotices, setConflictNotices] = useState<
+    Array<{
+      operationId: string;
+      targetLabel: string;
+      conflictCode: string;
+      tone: 'warning' | 'error';
+      text: string;
+      reloading: boolean;
+    }>
+  >([]);
+  const upsertConflictNotice = useCallback(
+    (nextItem: {
+      operationId: string;
+      targetLabel: string;
+      conflictCode: string;
+      tone: 'warning' | 'error';
+      text: string;
+      reloading: boolean;
+    }) => {
+      setConflictNotices((prev) => [
+        nextItem,
+        ...prev.filter((entry) => entry.operationId !== nextItem.operationId),
+      ]);
+    },
+    []
+  );
+  const removeConflictNotice = useCallback((operationId: string) => {
+    setConflictNotices((prev) =>
+      prev.some((entry) => entry.operationId === operationId)
+        ? prev.filter((entry) => entry.operationId !== operationId)
+        : prev
+    );
+  }, []);
+  const ensureFinalizedAbortedConflictNotice = useCallback(
+    (params: {
+      operationId: string;
+      targetLabel: string;
+      conflictCode: string;
+      createIfMissing: boolean;
+    }) => {
+      const finalizedText = `対象ファイルまたは承認状態が他で更新されたため実行しませんでした。最新の承認状態を確認してから再度判断してください。 (${params.conflictCode})`;
+      setConflictNotices((prev) => {
+        const existing = prev.find(
+          (entry) => entry.operationId === params.operationId
+        );
+        if (existing) {
+          if (!existing.reloading) return prev;
+          return prev.map((entry) =>
+            entry.operationId === params.operationId
+              ? {
+                  ...entry,
+                  reloading: false,
+                  tone: 'warning',
+                  text: finalizedText,
+                }
+              : entry
+          );
+        }
+        if (!params.createIfMissing) return prev;
+        return [
+          {
+            operationId: params.operationId,
+            targetLabel: params.targetLabel,
+            conflictCode: params.conflictCode,
+            tone: 'warning',
+            text: finalizedText,
+            reloading: false,
+          },
+          ...prev,
+        ];
+      });
+    },
+    []
+  );
+  const decisionNoticeGenRef = useRef(0);
+  const mutationSeqRef = useRef(0);
+  const reloadingNoticeGenRef = useRef<number | null>(null);
+  const setManagedDecisionNotice = useCallback(
+    (
+      next: { tone: 'success' | 'warning' | 'error'; text: string } | null,
+      options?: { isConflictReloading?: boolean; noticeGen?: number }
+    ) => {
+      if (options?.isConflictReloading && options.noticeGen !== undefined) {
+        reloadingNoticeGenRef.current = options.noticeGen;
+      } else {
+        reloadingNoticeGenRef.current = null;
+      }
+      setDecisionNotice(next);
+    },
+    []
+  );
+  const clearStaleConflictReloadingNotice = useCallback(() => {
+    if (
+      reloadingNoticeGenRef.current !== null &&
+      reloadingNoticeGenRef.current === decisionNoticeGenRef.current
+    ) {
+      decisionNoticeGenRef.current += 1;
+      setManagedDecisionNotice(null);
+    }
+  }, [setManagedDecisionNotice]);
+  const clearOwnedReloadingNotice = useCallback(
+    (ownerNoticeGen: number) => {
+      if (
+        reloadingNoticeGenRef.current === ownerNoticeGen &&
+        decisionNoticeGenRef.current === ownerNoticeGen
+      ) {
+        setManagedDecisionNotice(null);
+      }
+    },
+    [setManagedDecisionNotice]
+  );
 
   const [detailBundle, setDetailBundle] =
     useState<GovernanceOperationBundleDto | null>(null);
@@ -132,29 +294,55 @@ export function AdminGovernanceApprovalsSection({
     detailOpenRef.current = false;
     detailOperationIdRef.current = null;
     detailReqIdRef.current += 1;
+    clearAllStaleDetailOps();
     setDetailOpen(false);
     setDetailLoading(false);
     setDetailError(null);
     setDetailBundle(null);
-  }, []);
+  }, [clearAllStaleDetailOps]);
 
   const userScopeKey = user
     ? `${user.tenantId}:${user.id}:${user.role}:${user.userType}`
     : null;
   const prevUserScopeRef = useRef<string | null>(userScopeKey);
   const scopeGenRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeGenRef.current += 1;
+      decisionNoticeGenRef.current += 1;
+      mutationSeqRef.current += 1;
+      reloadingNoticeGenRef.current = null;
+      approvalsReqIdRef.current += 1;
+      defsReqIdRef.current += 1;
+      detailReqIdRef.current += 1;
+      busyOperationIdsRef.current.clear();
+      staleConflictOpIdsRef.current.clear();
+      staleDetailOpIdsRef.current.clear();
+    };
+  }, []);
 
   const purgeGovernanceState = useCallback(
     (reason: 'unauthenticated' | 'forbidden') => {
+      if (!mountedRef.current) return;
       scopeGenRef.current += 1;
+      decisionNoticeGenRef.current += 1;
+      mutationSeqRef.current += 1;
       approvalsReqIdRef.current += 1;
       defsReqIdRef.current += 1;
       detailReqIdRef.current += 1;
       detailOpenRef.current = false;
       detailOperationIdRef.current = null;
       busyOperationIdsRef.current.clear();
+      clearStaleConflictOps();
+      clearAllStaleDetailOps();
       authRevokedRef.current = true;
       setApprovals([]);
+      approvalsLoadedFilterRef.current = null;
+      setApprovalsLoadedFilter(null);
       setApprovalsError(null);
       setApprovalsLoading(false);
       setRules([]);
@@ -165,7 +353,9 @@ export function AdminGovernanceApprovalsSection({
       setDetailBundle(null);
       setDetailError(null);
       setDetailLoading(false);
-      setDecisionNotice(null);
+      setManagedDecisionNotice(null);
+      setRefusedNotices([]);
+      setConflictNotices([]);
       setBusyOperationIds(new Set());
       setAuthRevokedReason(
         reason === 'unauthenticated'
@@ -174,22 +364,29 @@ export function AdminGovernanceApprovalsSection({
       );
       onAuthRevokedRef.current?.(reason);
     },
-    []
+    [clearAllStaleDetailOps, clearStaleConflictOps, setManagedDecisionNotice]
   );
 
   useEffect(() => {
     if (prevUserScopeRef.current === userScopeKey) return;
     prevUserScopeRef.current = userScopeKey;
     scopeGenRef.current += 1;
+    decisionNoticeGenRef.current += 1;
+    mutationSeqRef.current += 1;
+    reloadingNoticeGenRef.current = null;
     approvalsReqIdRef.current += 1;
     defsReqIdRef.current += 1;
     detailReqIdRef.current += 1;
     detailOpenRef.current = false;
     detailOperationIdRef.current = null;
     busyOperationIdsRef.current.clear();
+    clearStaleConflictOps();
+    clearAllStaleDetailOps();
     authRevokedRef.current = false;
     setAuthRevokedReason(null);
     setApprovals([]);
+    approvalsLoadedFilterRef.current = null;
+    setApprovalsLoadedFilter(null);
     setApprovalsError(null);
     setApprovalsLoading(false);
     setRules([]);
@@ -200,9 +397,11 @@ export function AdminGovernanceApprovalsSection({
     setDetailBundle(null);
     setDetailError(null);
     setDetailLoading(false);
-    setDecisionNotice(null);
+    setManagedDecisionNotice(null);
+    setRefusedNotices([]);
+    setConflictNotices([]);
     setBusyOperationIds(new Set());
-  }, [userScopeKey]);
+  }, [clearAllStaleDetailOps, clearStaleConflictOps, setManagedDecisionNotice, userScopeKey]);
 
   useEffect(() => {
     return registerAuthPurgeHook(() => {
@@ -210,9 +409,13 @@ export function AdminGovernanceApprovalsSection({
     });
   }, [purgeGovernanceState]);
 
-  const loadApprovals = useCallback(
-    async (explicitFilter?: StatusFilter) => {
-      if (!allowed || authRevokedRef.current) return;
+  const loadApprovalsDetailed = useCallback(
+    async (
+      explicitFilter?: StatusFilter
+    ): Promise<'reloaded' | 'superseded' | 'failed'> => {
+      if (!mountedRef.current || !allowed || authRevokedRef.current) {
+        return 'superseded';
+      }
       const scopeGen = scopeGenRef.current;
       const targetFilter = explicitFilter ?? statusFilterRef.current;
       const reqId = approvalsReqIdRef.current + 1;
@@ -224,35 +427,44 @@ export function AdminGovernanceApprovalsSection({
           limit: 50,
         });
         if (
+          !mountedRef.current ||
           authRevokedRef.current ||
           scopeGenRef.current !== scopeGen ||
           approvalsReqIdRef.current !== reqId ||
           statusFilterRef.current !== targetFilter
         ) {
-          return;
+          return 'superseded';
         }
         setApprovals(res.approvals);
+        approvalsLoadedFilterRef.current = targetFilter;
+        setApprovalsLoadedFilter(targetFilter);
+        clearStaleConflictOps();
         setApprovalsError(null);
+        return 'reloaded';
       } catch (err) {
         if (
+          !mountedRef.current ||
           authRevokedRef.current ||
           scopeGenRef.current !== scopeGen ||
-          approvalsReqIdRef.current !== reqId
+          approvalsReqIdRef.current !== reqId ||
+          statusFilterRef.current !== targetFilter
         ) {
-          return;
+          return 'superseded';
         }
         const revoked = isAuthRevocationError(err);
         if (revoked) {
           purgeGovernanceState(revoked);
-          return;
+          return 'superseded';
         }
         setApprovalsError(
           err instanceof ApiClientError
             ? err.message
             : '承認キューの取得に失敗しました。'
         );
+        return 'failed';
       } finally {
         if (
+          mountedRef.current &&
           !authRevokedRef.current &&
           scopeGenRef.current === scopeGen &&
           approvalsReqIdRef.current === reqId
@@ -261,11 +473,17 @@ export function AdminGovernanceApprovalsSection({
         }
       }
     },
-    [allowed, purgeGovernanceState]
+    [allowed, clearStaleConflictOps, purgeGovernanceState]
+  );
+
+  const loadApprovals = useCallback(
+    async (explicitFilter?: StatusFilter): Promise<boolean> =>
+      (await loadApprovalsDetailed(explicitFilter)) === 'reloaded',
+    [loadApprovalsDetailed]
   );
 
   const loadDefinitions = useCallback(async () => {
-    if (!allowed || authRevokedRef.current) return;
+    if (!mountedRef.current || !allowed || authRevokedRef.current) return;
     const scopeGen = scopeGenRef.current;
     const reqId = defsReqIdRef.current + 1;
     defsReqIdRef.current = reqId;
@@ -276,6 +494,7 @@ export function AdminGovernanceApprovalsSection({
         listGovernanceWorkflows({ limit: 50 }),
       ]);
       if (
+        !mountedRef.current ||
         authRevokedRef.current ||
         scopeGenRef.current !== scopeGen ||
         defsReqIdRef.current !== reqId
@@ -287,6 +506,7 @@ export function AdminGovernanceApprovalsSection({
       setDefsError(null);
     } catch (err) {
       if (
+        !mountedRef.current ||
         authRevokedRef.current ||
         scopeGenRef.current !== scopeGen ||
         defsReqIdRef.current !== reqId
@@ -305,6 +525,7 @@ export function AdminGovernanceApprovalsSection({
       );
     } finally {
       if (
+        mountedRef.current &&
         !authRevokedRef.current &&
         scopeGenRef.current === scopeGen &&
         defsReqIdRef.current === reqId
@@ -337,53 +558,237 @@ export function AdminGovernanceApprovalsSection({
     );
   }
 
+  async function reloadDetailForOperation(
+    opId: string,
+    scopeGen: number
+  ): Promise<'reloaded' | 'superseded' | 'failed'> {
+    if (!mountedRef.current || authRevokedRef.current || scopeGenRef.current !== scopeGen) {
+      return 'superseded';
+    }
+    const reqId = detailReqIdRef.current + 1;
+    detailReqIdRef.current = reqId;
+    setDetailLoading(true);
+    try {
+      const refreshed = await getGovernanceOperation(opId);
+      if (
+        !mountedRef.current ||
+        authRevokedRef.current ||
+        scopeGenRef.current !== scopeGen ||
+        detailReqIdRef.current !== reqId
+      ) {
+        return 'superseded';
+      }
+      setDetailBundle(refreshed);
+      setDetailError(null);
+      clearStaleDetailOp(opId);
+      return 'reloaded';
+    } catch (detailErr) {
+      if (
+        !mountedRef.current ||
+        authRevokedRef.current ||
+        scopeGenRef.current !== scopeGen ||
+        detailReqIdRef.current !== reqId
+      ) {
+        return 'superseded';
+      }
+      const detailRevoked = isAuthRevocationError(detailErr);
+      if (detailRevoked) {
+        purgeGovernanceState(detailRevoked);
+        return 'superseded';
+      }
+      setDetailError(
+        detailErr instanceof ApiClientError
+          ? detailErr.message
+          : '操作詳細の取得に失敗しました。'
+      );
+      return 'failed';
+    } finally {
+      if (
+        mountedRef.current &&
+        !authRevokedRef.current &&
+        scopeGenRef.current === scopeGen &&
+        detailReqIdRef.current === reqId
+      ) {
+        setDetailLoading(false);
+      }
+    }
+  }
+
   async function handleDecide(
     approval: GovernanceApprovalDto,
     decision: 'approved' | 'rejected',
     reason?: 'returned'
   ) {
     const opId = approval.operationId;
-    if (authRevokedRef.current || busyOperationIdsRef.current.has(opId)) return;
+    const targetLabel = approval.targetName ?? approval.targetId;
+    if (
+      !mountedRef.current ||
+      authRevokedRef.current ||
+      approvalsLoadedFilterRef.current !== statusFilterRef.current ||
+      staleConflictOpIdsRef.current.has(opId) ||
+      busyOperationIdsRef.current.has(opId)
+    ) {
+      return;
+    }
     const scopeGen = scopeGenRef.current;
+    const myNoticeGen = decisionNoticeGenRef.current + 1;
+    decisionNoticeGenRef.current = myNoticeGen;
+    mutationSeqRef.current += 1;
     addBusyOperation(opId);
-    setDecisionNotice(null);
+    setManagedDecisionNotice(null);
     try {
       const bundle = await decideGovernanceApproval(approval.id, {
         decision,
         expectedTargetVersion: approval.targetVersion,
         ...(reason ? { reason } : {}),
       });
-      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
-      setDecisionNotice(formatGovernanceDecisionSummary(bundle));
+      if (!mountedRef.current || authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
+      if (bundle.operation.status !== 'pending_approval') {
+        markStaleConflictOp(opId);
+      }
+      const summary = formatGovernanceDecisionSummary(bundle);
+      if (bundle.operation.status === 'refused') {
+        mutationSeqRef.current += 1;
+        const nextItem = {
+          operationId: bundle.operation.id,
+          targetLabel:
+            bundle.operation.targetName ?? bundle.operation.targetId,
+          failureCode: bundle.operation.failureCode ?? 'HOST_REFUSED',
+          text: summary.text,
+        };
+        setRefusedNotices((prev) => [
+          nextItem,
+          ...prev.filter((item) => item.operationId !== nextItem.operationId),
+        ]);
+        removeConflictNotice(opId);
+        if (decisionNoticeGenRef.current === myNoticeGen) {
+          setManagedDecisionNotice(null);
+        }
+      } else {
+        mutationSeqRef.current += 1;
+        removeConflictNotice(opId);
+        setRefusedNotices((prev) =>
+          prev.some((item) => item.operationId === opId)
+            ? prev.filter((item) => item.operationId !== opId)
+            : prev
+        );
+        if (
+          decisionNoticeGenRef.current === myNoticeGen ||
+          reloadingNoticeGenRef.current !== null
+        ) {
+          if (decisionNoticeGenRef.current !== myNoticeGen) {
+            decisionNoticeGenRef.current += 1;
+          }
+          setManagedDecisionNotice(summary);
+        }
+      }
       if (detailOpenRef.current && detailOperationIdRef.current === bundle.operation.id) {
+        detailReqIdRef.current += 1;
+        setDetailLoading(false);
+        setDetailError(null);
         setDetailBundle(bundle);
+        clearStaleDetailOp(bundle.operation.id);
       }
       if (activeTabRef.current === 'approvals') {
         await loadApprovals(statusFilterRef.current);
       }
     } catch (err) {
-      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
+      if (!mountedRef.current || authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
       const revoked = isAuthRevocationError(err);
       if (revoked) {
         purgeGovernanceState(revoked);
         return;
       }
-      setDecisionNotice({
-        tone: 'error',
-        text:
-          err instanceof ApiClientError
-            ? `${err.message}${err.code ? ` (${err.code})` : ''}`
-            : '承認処理の実行に失敗しました。',
-      });
+      const formatted = formatGovernanceDecideError(err);
+      if (formatted.shouldReload && formatted.conflictCode) {
+        const conflictCode = formatted.conflictCode;
+        mutationSeqRef.current += 1;
+        const conflictMutationSeq = mutationSeqRef.current;
+        if (decisionNoticeGenRef.current === myNoticeGen) {
+          setManagedDecisionNotice(
+            {
+              tone: formatted.tone,
+              text: formatted.text,
+            },
+            { isConflictReloading: true, noticeGen: myNoticeGen }
+          );
+          removeConflictNotice(opId);
+        } else {
+          upsertConflictNotice({
+            operationId: opId,
+            targetLabel,
+            conflictCode,
+            tone: formatted.tone,
+            text: formatted.text,
+            reloading: true,
+          });
+        }
+        markStaleConflictOp(opId);
+        const reloadOutcome = await runGovernanceConflictReload({
+          conflictCode,
+          isApprovalsTabActive: () => activeTabRef.current === 'approvals',
+          reloadApprovals: () => loadApprovalsDetailed(statusFilterRef.current),
+          isDetailOpenForOperation: () =>
+            detailOpenRef.current && detailOperationIdRef.current === opId,
+          reloadDetail: () => reloadDetailForOperation(opId, scopeGen),
+          // Keep reload liveness decoupled from notice generation so an older
+          // conflict that invalidated a newer GET still refreshes the current filter.
+          isStillActive: () =>
+            mountedRef.current &&
+            !authRevokedRef.current &&
+            scopeGenRef.current === scopeGen,
+          onNotice: (notice) => {
+            if (decisionNoticeGenRef.current === myNoticeGen) {
+              setManagedDecisionNotice(notice);
+              removeConflictNotice(opId);
+            } else {
+              upsertConflictNotice({
+                operationId: opId,
+                targetLabel,
+                conflictCode,
+                tone: notice.tone,
+                text: notice.text,
+                reloading: false,
+              });
+            }
+          },
+        });
+        if (reloadOutcome === 'aborted') {
+          clearOwnedReloadingNotice(myNoticeGen);
+          if (
+            mountedRef.current &&
+            !authRevokedRef.current &&
+            scopeGenRef.current === scopeGen
+          ) {
+            const supersededByOtherMutation =
+              mutationSeqRef.current !== conflictMutationSeq;
+            ensureFinalizedAbortedConflictNotice({
+              operationId: opId,
+              targetLabel,
+              conflictCode,
+              createIfMissing: supersededByOtherMutation,
+            });
+          }
+        }
+      } else if (decisionNoticeGenRef.current === myNoticeGen) {
+        setManagedDecisionNotice({
+          tone: formatted.tone,
+          text: formatted.text,
+        });
+      }
     } finally {
-      if (!authRevokedRef.current && scopeGenRef.current === scopeGen) {
+      if (
+        mountedRef.current &&
+        !authRevokedRef.current &&
+        scopeGenRef.current === scopeGen
+      ) {
         removeBusyOperation(opId);
       }
     }
   }
 
   async function handleInspect(operationId: string) {
-    if (authRevokedRef.current) return;
+    if (!mountedRef.current || authRevokedRef.current) return;
     const scopeGen = scopeGenRef.current;
     const reqId = detailReqIdRef.current + 1;
     detailReqIdRef.current = reqId;
@@ -396,6 +801,7 @@ export function AdminGovernanceApprovalsSection({
     try {
       const bundle = await getGovernanceOperation(operationId);
       if (
+        !mountedRef.current ||
         authRevokedRef.current ||
         scopeGenRef.current !== scopeGen ||
         detailReqIdRef.current !== reqId
@@ -403,8 +809,10 @@ export function AdminGovernanceApprovalsSection({
         return;
       }
       setDetailBundle(bundle);
+      clearStaleDetailOp(operationId);
     } catch (err) {
       if (
+        !mountedRef.current ||
         authRevokedRef.current ||
         scopeGenRef.current !== scopeGen ||
         detailReqIdRef.current !== reqId
@@ -423,6 +831,7 @@ export function AdminGovernanceApprovalsSection({
       );
     } finally {
       if (
+        mountedRef.current &&
         !authRevokedRef.current &&
         scopeGenRef.current === scopeGen &&
         detailReqIdRef.current === reqId
@@ -433,25 +842,155 @@ export function AdminGovernanceApprovalsSection({
   }
 
   async function handleCancelOperation(operationId: string) {
-    if (authRevokedRef.current || busyOperationIdsRef.current.has(operationId)) return;
+    const targetLabel =
+      detailBundle?.operation.id === operationId
+        ? (detailBundle.operation.targetName ?? detailBundle.operation.targetId)
+        : (approvals.find((item) => item.operationId === operationId)
+            ?.targetName ?? operationId);
+    if (
+      !mountedRef.current ||
+      authRevokedRef.current ||
+      !detailOpenRef.current ||
+      detailOperationIdRef.current !== operationId ||
+      staleDetailOpIdsRef.current.has(operationId) ||
+      busyOperationIdsRef.current.has(operationId)
+    ) {
+      return;
+    }
     const scopeGen = scopeGenRef.current;
+    const myNoticeGen = decisionNoticeGenRef.current + 1;
+    decisionNoticeGenRef.current = myNoticeGen;
+    mutationSeqRef.current += 1;
     addBusyOperation(operationId);
-    setDecisionNotice(null);
+    setManagedDecisionNotice(null);
     try {
       const bundle = await cancelGovernanceOperation(operationId);
-      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
-      setDecisionNotice(formatGovernanceDecisionSummary(bundle));
+      if (!mountedRef.current || authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
+      markStaleConflictOp(operationId);
+      const summary = formatGovernanceDecisionSummary(bundle);
+      if (bundle.operation.status === 'refused') {
+        mutationSeqRef.current += 1;
+        const nextItem = {
+          operationId: bundle.operation.id,
+          targetLabel:
+            bundle.operation.targetName ?? bundle.operation.targetId,
+          failureCode: bundle.operation.failureCode ?? 'HOST_REFUSED',
+          text: summary.text,
+        };
+        setRefusedNotices((prev) => [
+          nextItem,
+          ...prev.filter((item) => item.operationId !== nextItem.operationId),
+        ]);
+        removeConflictNotice(operationId);
+        if (decisionNoticeGenRef.current === myNoticeGen) {
+          setManagedDecisionNotice(null);
+        }
+      } else {
+        mutationSeqRef.current += 1;
+        removeConflictNotice(operationId);
+        setRefusedNotices((prev) =>
+          prev.some((item) => item.operationId === operationId)
+            ? prev.filter((item) => item.operationId !== operationId)
+            : prev
+        );
+        if (
+          decisionNoticeGenRef.current === myNoticeGen ||
+          reloadingNoticeGenRef.current !== null
+        ) {
+          if (decisionNoticeGenRef.current !== myNoticeGen) {
+            decisionNoticeGenRef.current += 1;
+          }
+          setManagedDecisionNotice(summary);
+        }
+      }
       if (detailOpenRef.current && detailOperationIdRef.current === bundle.operation.id) {
+        detailReqIdRef.current += 1;
+        setDetailLoading(false);
+        setDetailError(null);
         setDetailBundle(bundle);
+        clearStaleDetailOp(bundle.operation.id);
       }
       if (activeTabRef.current === 'approvals') {
         await loadApprovals(statusFilterRef.current);
       }
     } catch (err) {
-      if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
+      if (!mountedRef.current || authRevokedRef.current || scopeGenRef.current !== scopeGen) return;
       const revoked = isAuthRevocationError(err);
       if (revoked) {
         purgeGovernanceState(revoked);
+        return;
+      }
+      const formatted = formatGovernanceDecideError(err);
+      if (formatted.shouldReload && formatted.conflictCode) {
+        const conflictCode = formatted.conflictCode;
+        mutationSeqRef.current += 1;
+        const conflictMutationSeq = mutationSeqRef.current;
+        markStaleConflictOp(operationId);
+        if (decisionNoticeGenRef.current === myNoticeGen) {
+          setManagedDecisionNotice(
+            {
+              tone: formatted.tone,
+              text: formatted.text,
+            },
+            { isConflictReloading: true, noticeGen: myNoticeGen }
+          );
+          removeConflictNotice(operationId);
+        } else {
+          upsertConflictNotice({
+            operationId,
+            targetLabel,
+            conflictCode,
+            tone: formatted.tone,
+            text: formatted.text,
+            reloading: true,
+          });
+        }
+        const reloadOutcome = await runGovernanceConflictReload({
+          conflictCode,
+          isApprovalsTabActive: () => activeTabRef.current === 'approvals',
+          reloadApprovals: () => loadApprovalsDetailed(statusFilterRef.current),
+          isDetailOpenForOperation: () =>
+            detailOpenRef.current && detailOperationIdRef.current === operationId,
+          reloadDetail: () => reloadDetailForOperation(operationId, scopeGen),
+          // Keep reload liveness decoupled from notice generation so an older
+          // conflict that invalidated a newer GET still refreshes the current filter.
+          isStillActive: () =>
+            mountedRef.current &&
+            !authRevokedRef.current &&
+            scopeGenRef.current === scopeGen,
+          onNotice: (notice) => {
+            if (decisionNoticeGenRef.current === myNoticeGen) {
+              setManagedDecisionNotice(notice);
+              removeConflictNotice(operationId);
+            } else {
+              upsertConflictNotice({
+                operationId,
+                targetLabel,
+                conflictCode,
+                tone: notice.tone,
+                text: notice.text,
+                reloading: false,
+              });
+            }
+          },
+        });
+        if (reloadOutcome === 'aborted') {
+          clearOwnedReloadingNotice(myNoticeGen);
+          if (
+            mountedRef.current &&
+            !authRevokedRef.current &&
+            scopeGenRef.current === scopeGen
+          ) {
+            const supersededByOtherMutation =
+              mutationSeqRef.current !== conflictMutationSeq;
+            ensureFinalizedAbortedConflictNotice({
+              operationId,
+              targetLabel,
+              conflictCode,
+              createIfMissing: supersededByOtherMutation,
+            });
+          }
+        }
         return;
       }
       const message =
@@ -460,11 +999,15 @@ export function AdminGovernanceApprovalsSection({
           : '申請のキャンセルに失敗しました。';
       if (detailOpenRef.current && detailOperationIdRef.current === operationId) {
         setDetailError(message);
-      } else {
-        setDecisionNotice({ tone: 'error', text: message });
+      } else if (decisionNoticeGenRef.current === myNoticeGen) {
+        setManagedDecisionNotice({ tone: 'error', text: message });
       }
     } finally {
-      if (!authRevokedRef.current && scopeGenRef.current === scopeGen) {
+      if (
+        mountedRef.current &&
+        !authRevokedRef.current &&
+        scopeGenRef.current === scopeGen
+      ) {
         removeBusyOperation(operationId);
       }
     }
@@ -498,11 +1041,14 @@ export function AdminGovernanceApprovalsSection({
 
         <button
           type="button"
-          onClick={() =>
-            void (activeTab === 'approvals'
-              ? loadApprovals(statusFilterRef.current)
-              : loadDefinitions())
-          }
+          onClick={() => {
+            if (activeTab === 'approvals') {
+              clearStaleConflictReloadingNotice();
+              void loadApprovals(statusFilterRef.current);
+            } else {
+              void loadDefinitions();
+            }
+          }}
           disabled={activeTab === 'approvals' ? approvalsLoading : defsLoading}
           className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#d7d7dc] bg-white px-2.5 text-[0.75rem] font-medium text-[#111214] hover:bg-[#f2f2f4] disabled:opacity-50"
         >
@@ -576,13 +1122,75 @@ export function AdminGovernanceApprovalsSection({
           <button
             type="button"
             aria-label="通知を閉じる"
-            onClick={() => setDecisionNotice(null)}
+            onClick={() => setManagedDecisionNotice(null)}
             className="rounded p-0.5 hover:bg-black/5"
           >
             <X className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         </div>
       )}
+
+      {refusedNotices.map((item) => (
+        <div
+          key={item.operationId}
+          role="alert"
+          data-testid={`governance-refused-notice-${item.operationId}`}
+          className="flex items-start justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+        >
+          <span className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              <strong className="mr-1.5 font-semibold">
+                {item.targetLabel} (op: {item.operationId.slice(0, 8)} / {item.failureCode}):
+              </strong>
+              {item.text}
+            </span>
+          </span>
+          <button
+            type="button"
+            aria-label="拒否通知を閉じる"
+            onClick={() =>
+              setRefusedNotices((prev) =>
+                prev.filter((entry) => entry.operationId !== item.operationId)
+              )
+            }
+            className="rounded p-0.5 hover:bg-black/5"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ))}
+
+      {conflictNotices.map((item) => (
+        <div
+          key={item.operationId}
+          role="alert"
+          data-testid={`governance-conflict-notice-${item.operationId}`}
+          className={`flex items-start justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+            item.tone === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-amber-200 bg-amber-50 text-amber-900'
+          }`}
+        >
+          <span className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>
+              <strong className="mr-1.5 font-semibold">
+                {item.targetLabel} (op: {item.operationId.slice(0, 8)} / {item.conflictCode}):
+              </strong>
+              {item.text}
+            </span>
+          </span>
+          <button
+            type="button"
+            aria-label="競合通知を閉じる"
+            onClick={() => removeConflictNotice(item.operationId)}
+            className="rounded p-0.5 hover:bg-black/5"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      ))}
 
       <div
         id={panelId(activeTab)}
@@ -601,7 +1209,17 @@ export function AdminGovernanceApprovalsSection({
                     type="button"
                     data-testid={`governance-filter-${opt.id}`}
                     aria-pressed={active}
-                    onClick={() => setStatusFilter(opt.id)}
+                    onClick={() => {
+                      if (opt.id !== statusFilter) {
+                        clearStaleConflictReloadingNotice();
+                        setApprovals([]);
+                        approvalsLoadedFilterRef.current = null;
+                        setApprovalsLoadedFilter(null);
+                        clearStaleConflictOps();
+                        setApprovalsError(null);
+                      }
+                      setStatusFilter(opt.id);
+                    }}
                     className={`h-7 rounded-full border px-3 text-[0.6875rem] font-medium transition ${
                       active
                         ? 'border-[#5e6ad2] bg-[#eef0fc] text-[#3f4a9e]'
@@ -672,6 +1290,9 @@ export function AdminGovernanceApprovalsSection({
                   ) : (
                     approvals.map((row) => {
                       const rowBusy = busyOperationIds.has(row.operationId);
+                      const rowStaleConflict = staleConflictOpIds.has(row.operationId);
+                      const filterMismatch = approvalsLoadedFilter !== statusFilter;
+                      const actionDisabled = rowBusy || filterMismatch || rowStaleConflict;
                       return (
                         <tr
                           key={row.id}
@@ -686,7 +1307,7 @@ export function AdminGovernanceApprovalsSection({
                               {row.targetName ?? row.targetId}
                             </div>
                             <div className="text-[0.625rem] font-normal text-[#676b72]">
-                              {row.definitionId}@r{row.definitionRevision}
+                              {row.definitionId}@r{row.definitionRevision}・対象版 v{row.targetVersion}
                             </div>
                           </th>
                           <td className="px-3 py-2.5 text-[#3c3f46]">
@@ -725,7 +1346,7 @@ export function AdminGovernanceApprovalsSection({
                                 <>
                                   <button
                                     type="button"
-                                    disabled={rowBusy}
+                                    disabled={actionDisabled}
                                     data-testid="governance-approve-btn"
                                     onClick={() => void handleDecide(row, 'approved')}
                                     className="inline-flex h-7 items-center gap-1 rounded-md bg-[#5e6ad2] px-2 text-[0.6875rem] font-medium text-white hover:bg-[#4f5ac2] disabled:opacity-50"
@@ -735,7 +1356,7 @@ export function AdminGovernanceApprovalsSection({
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={rowBusy}
+                                    disabled={actionDisabled}
                                     data-testid="governance-return-btn"
                                     onClick={() =>
                                       void handleDecide(row, 'rejected', 'returned')
@@ -747,7 +1368,7 @@ export function AdminGovernanceApprovalsSection({
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={rowBusy}
+                                    disabled={actionDisabled}
                                     data-testid="governance-reject-btn"
                                     onClick={() => void handleDecide(row, 'rejected')}
                                     className="inline-flex h-7 items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 text-[0.6875rem] font-medium text-rose-800 hover:bg-rose-100 disabled:opacity-50"
@@ -1019,7 +1640,10 @@ export function AdminGovernanceApprovalsSection({
                   <button
                     type="button"
                     data-testid="governance-detail-cancel-btn"
-                    disabled={busyOperationIds.has(detailBundle.operation.id)}
+                    disabled={
+                      busyOperationIds.has(detailBundle.operation.id) ||
+                      staleDetailOpIds.has(detailBundle.operation.id)
+                    }
                     onClick={() =>
                       void handleCancelOperation(detailBundle.operation.id)
                     }

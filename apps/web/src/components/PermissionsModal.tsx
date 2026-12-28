@@ -1,6 +1,6 @@
 'use client';
 
-import { Shield } from 'lucide-react';
+import { AlertTriangle, RefreshCw, Shield } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { ModalShell } from '@/components/ModalShell';
 import { FolderInvitePolicyForm } from '@/components/permissions/FolderInvitePolicyForm';
@@ -42,6 +42,9 @@ export function PermissionsModal({
     guestInvitations,
     guestPolicy,
     canInvite,
+    canViewPermissions: hookCanViewPermissions,
+    reloadFailed,
+    accessRevoked,
     policySaving,
     policyNotice,
     setPolicyNotice,
@@ -49,6 +52,7 @@ export function PermissionsModal({
     effectiveRole: currentEffectiveRole,
     loading,
     error,
+    conflictNotice,
     query,
     setQuery,
     candidates,
@@ -60,6 +64,7 @@ export function PermissionsModal({
     role,
     setRole,
     submitting,
+    revokingIds,
     canManage,
     handleGrant,
     handleRevoke,
@@ -68,10 +73,13 @@ export function PermissionsModal({
   } = usePermissionsModal({ targetType, targetId, effectiveRole });
 
   const effectiveCapabilities = targetCapabilities ?? capabilities;
-  const canViewPermissions = canAccess(
-    { capabilities: effectiveCapabilities, effectiveRole: currentEffectiveRole },
-    'permission.view'
-  );
+  const canViewPermissions =
+    !accessRevoked &&
+    hookCanViewPermissions &&
+    canAccess(
+      { capabilities: effectiveCapabilities, effectiveRole: currentEffectiveRole },
+      'permission.view'
+    );
 
   const guestSelected =
     selectedPrincipal?.type === 'user' && selectedPrincipal.userType === 'guest';
@@ -159,9 +167,24 @@ export function PermissionsModal({
     null
   );
 
+  const canEditFolderPolicy =
+    targetType === 'folder' &&
+    !reloadFailed &&
+    !accessRevoked &&
+    Boolean(invitePolicy?.canEditFolderPolicy);
+
   useEffect(() => {
     setFolderPolicyChoice(invitePolicy?.folderOwnPolicy ?? null);
-  }, [invitePolicy?.folderOwnPolicy, targetId]);
+  }, [
+    invitePolicy?.folderOwnPolicy,
+    canEditFolderPolicy,
+    targetType,
+    targetId,
+  ]);
+
+  useEffect(() => {
+    setGuestDetailUserId(null);
+  }, [targetType, targetId, accessRevoked]);
 
   const folderPolicyDirty =
     (invitePolicy?.folderOwnPolicy ?? null) !== folderPolicyChoice;
@@ -175,12 +198,56 @@ export function PermissionsModal({
       <ModalHeader
         icon={<Shield className="h-4 w-4 shrink-0 text-blue-600" />}
         title={`アクセス権限: ${targetName}`}
-        subtitle={`あなたの実効ロール: ${ROLE_META[currentEffectiveRole]?.label ?? currentEffectiveRole}`}
+        subtitle={
+          currentEffectiveRole
+            ? `あなたの実効ロール: ${ROLE_META[currentEffectiveRole]?.label ?? currentEffectiveRole}`
+            : '権限が確認できません'
+        }
         onClose={onClose}
       />
 
       <div className="max-h-[75vh] space-y-5 overflow-y-auto p-5">
-        <ModalError message={error} />
+        {conflictNotice && (
+          <div
+            role="alert"
+            aria-live="assertive"
+            data-testid="permissions-conflict-notice"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+          >
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <span>{conflictNotice}</span>
+            </span>
+            <button
+              type="button"
+              data-testid="permissions-conflict-reload-button"
+              disabled={loading}
+              onClick={() => void reloadPermissions({ clearPendingConflict: true })}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 text-[0.6875rem] font-medium text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              最新の権限を再読み込み
+            </button>
+          </div>
+        )}
+
+        {error && (
+          <div className="space-y-2">
+            <ModalError message={error} />
+            <div className="flex justify-end">
+              <button
+                type="button"
+                data-testid="permissions-error-reload-button"
+                disabled={loading}
+                onClick={() => void reloadPermissions({ clearPendingConflict: true })}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-[0.6875rem] font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+                最新の権限を再読み込み
+              </button>
+            </div>
+          </div>
+        )}
 
         {invitePolicy && (
           <InvitePolicyBanner
@@ -253,16 +320,24 @@ export function PermissionsModal({
             )}
 
             <GuestCollaborationSection
+              key={`${targetType}:${targetId}`}
               targetType={targetType}
               targetId={targetId}
               targetName={targetName}
               canInvite={canInvite}
+              disabled={reloadFailed || accessRevoked}
               advancedRolesEnabled={advancedRolesEnabled}
               grantableRoles={grantableRoles}
               guestPolicy={guestPolicy}
               guestInvitations={guestInvitations}
-              onReload={reloadPermissions}
-              onOpenGuestDetail={setGuestDetailUserId}
+              onReload={async () => {
+                await reloadPermissions();
+              }}
+              onOpenGuestDetail={(userId) => {
+                if (!reloadFailed && !accessRevoked) {
+                  setGuestDetailUserId(userId);
+                }
+              }}
             />
 
             {targetType === 'folder' && invitePolicy?.canEditFolderPolicy && (
@@ -274,6 +349,7 @@ export function PermissionsModal({
                 policySaving={policySaving}
                 policyNotice={policyNotice}
                 setPolicyNotice={setPolicyNotice}
+                disabled={reloadFailed || accessRevoked}
                 onSave={handleUpdateFolderInvitePolicy}
               />
             )}
@@ -289,17 +365,22 @@ export function PermissionsModal({
               loading={loading}
               canManage={canManage}
               permissionInheritanceMode={permissionInheritanceMode}
+              revokingIds={revokingIds}
               onRevoke={handleRevoke}
-              onOpenGuestDetail={setGuestDetailUserId}
+              onOpenGuestDetail={(userId) => {
+                if (!reloadFailed && !accessRevoked) {
+                  setGuestDetailUserId(userId);
+                }
+              }}
             />
-          </>
-        )}
 
-        {guestDetailUserId && (
-          <GuestSummaryCard
-            userId={guestDetailUserId}
-            onClose={() => setGuestDetailUserId(null)}
-          />
+            {guestDetailUserId && !accessRevoked && canViewPermissions && (
+              <GuestSummaryCard
+                userId={guestDetailUserId}
+                onClose={() => setGuestDetailUserId(null)}
+              />
+            )}
+          </>
         )}
       </div>
     </ModalShell>

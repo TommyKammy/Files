@@ -1,4 +1,4 @@
-import { apiFetch } from './core';
+import { ApiClientError, apiFetch } from './core';
 
 export type GovernanceApprovalStatus =
   | 'pending'
@@ -164,6 +164,12 @@ export function formatGovernanceDecisionSummary(
   }
   if (status === 'refused') {
     const code = bundle.operation.failureCode ?? 'HOST_REFUSED';
+    if (code === 'TARGET_VERSION_MISMATCH') {
+      return {
+        tone: 'warning',
+        text: '承認は記録されましたが、申請後に対象ファイルが新しい版へ更新されたためホストが実行を拒否しました (refused / TARGET_VERSION_MISMATCH)。最新版を確認の上、必要に応じて再申請してください。',
+      };
+    }
     return {
       tone: 'warning',
       text: `承認は記録されましたが、ホスト最終認可で実行が拒否されました (refused / ${code})。`,
@@ -194,6 +200,131 @@ export function formatGovernanceDecisionSummary(
     tone: 'error',
     text: `処理結果: ${GOVERNANCE_OPERATION_STATUS_LABELS[status] ?? status}`,
   };
+}
+
+export const GOVERNANCE_RELOAD_CONFLICT_CODES = [
+  'VERSION_CONFLICT',
+  'OPERATION_ALREADY_TERMINAL',
+  'OPERATION_ALREADY_COMMITTED',
+  'APPROVAL_EXPIRED',
+] as const;
+
+export function getGovernanceReloadConflictCode(err: unknown): string | null {
+  if (!(err instanceof ApiClientError)) return null;
+  const code = err.code?.toUpperCase();
+  if (!code) return null;
+  if (err.status === 400 && code === 'EXPECTED_VERSION_REQUIRED') {
+    return 'EXPECTED_VERSION_REQUIRED';
+  }
+  if (err.status !== 409) return null;
+  return (GOVERNANCE_RELOAD_CONFLICT_CODES as readonly string[]).includes(code)
+    ? code
+    : null;
+}
+
+export function isGovernanceVersionConflictError(err: unknown): boolean {
+  if (!(err instanceof ApiClientError)) return false;
+  const code = err.code?.toUpperCase();
+  return (
+    (err.status === 409 && code === 'VERSION_CONFLICT') ||
+    (err.status === 400 && code === 'EXPECTED_VERSION_REQUIRED')
+  );
+}
+
+export function formatGovernanceConflictNotice(
+  phase: 'reloading' | 'reloaded' | 'reload_skipped' | 'reload_failed',
+  code = 'VERSION_CONFLICT'
+): { tone: 'warning' | 'error'; text: string } {
+  switch (phase) {
+    case 'reloading':
+      return {
+        tone: 'warning',
+        text: `対象ファイルまたは承認状態が他で更新されたため実行しませんでした。最新の承認一覧を再読み込みしています... (${code})`,
+      };
+    case 'reloaded':
+      return {
+        tone: 'warning',
+        text: `対象ファイルまたは承認状態が他で更新されたため実行しませんでした。最新の承認一覧を再読み込みしました。内容を確認してから再度判断してください。 (${code})`,
+      };
+    case 'reload_skipped':
+      return {
+        tone: 'warning',
+        text: `対象ファイルまたは承認状態が他で更新されたため実行しませんでした。承認キュータブへ戻り最新の承認一覧を確認してから再度判断してください。 (${code})`,
+      };
+    case 'reload_failed':
+      return {
+        tone: 'error',
+        text: `対象ファイルまたは承認状態が他で更新されたため実行しませんでした。最新状態の再読み込みに失敗したため、右上の「再読み込み」から最新状態を確認してください。 (${code})`,
+      };
+  }
+}
+
+export function formatGovernanceDecideError(err: unknown): {
+  tone: 'warning' | 'error';
+  text: string;
+  shouldReload: boolean;
+  conflictCode: string | null;
+} {
+  const conflictCode = getGovernanceReloadConflictCode(err);
+  if (conflictCode) {
+    return {
+      ...formatGovernanceConflictNotice('reloading', conflictCode),
+      shouldReload: true,
+      conflictCode,
+    };
+  }
+  return {
+    tone: 'error',
+    shouldReload: false,
+    conflictCode: null,
+    text:
+      err instanceof ApiClientError
+        ? `${err.message}${err.code ? ` (${err.code})` : ''}`
+        : '承認処理の実行に失敗しました。',
+  };
+}
+
+export async function runGovernanceConflictReload(input: {
+  conflictCode: string;
+  isApprovalsTabActive: () => boolean;
+  reloadApprovals: () => Promise<boolean | 'reloaded' | 'superseded' | 'failed'>;
+  isDetailOpenForOperation: () => boolean;
+  reloadDetail: () => Promise<boolean | 'reloaded' | 'superseded' | 'failed'>;
+  isStillActive: () => boolean;
+  onNotice: (notice: { tone: 'warning' | 'error'; text: string }) => void;
+}): Promise<'reloaded' | 'reload_skipped' | 'reload_failed' | 'aborted'> {
+  if (!input.isStillActive()) return 'aborted';
+  const normalize = (res: boolean | 'reloaded' | 'superseded' | 'failed') =>
+    res === true || res === 'reloaded'
+      ? 'reloaded'
+      : res === 'superseded'
+        ? 'superseded'
+        : 'failed';
+  let listStatus: 'reloaded' | 'failed' | 'superseded' | 'skipped' = 'skipped';
+  if (input.isApprovalsTabActive()) {
+    listStatus = normalize(await input.reloadApprovals());
+  }
+  let detailStatus: 'reloaded' | 'failed' | 'superseded' | 'skipped' = 'skipped';
+  if (input.isStillActive() && input.isDetailOpenForOperation()) {
+    detailStatus = normalize(await input.reloadDetail());
+  }
+  if (
+    !input.isStillActive() ||
+    listStatus === 'superseded' ||
+    detailStatus === 'superseded'
+  ) {
+    return 'aborted';
+  }
+  if (detailStatus === 'failed' || listStatus === 'failed') {
+    input.onNotice(formatGovernanceConflictNotice('reload_failed', input.conflictCode));
+    return 'reload_failed';
+  }
+  if (listStatus === 'skipped') {
+    input.onNotice(formatGovernanceConflictNotice('reload_skipped', input.conflictCode));
+    return 'reload_skipped';
+  }
+  input.onNotice(formatGovernanceConflictNotice('reloaded', input.conflictCode));
+  return 'reloaded';
 }
 
 export function listGovernanceRules(options?: {

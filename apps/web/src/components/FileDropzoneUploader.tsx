@@ -5,13 +5,17 @@ import {
   CheckCircle2,
   FolderUp,
   Loader2,
+  RefreshCw,
   RotateCcw,
   UploadCloud,
   X,
 } from 'lucide-react';
 import { hasOsFilesDataTransfer } from '@/lib/drag-drop-controller';
-import { formatBytes } from '@/lib/formatters';
-import { useFileDropzoneUploader } from '@/lib/use-file-dropzone-uploader';
+import { formatBytes, formatDateTime } from '@/lib/formatters';
+import {
+  canRetryUploadItem,
+  useFileDropzoneUploader,
+} from '@/lib/use-file-dropzone-uploader';
 import type { FileItem } from '@/types/files';
 
 export function FileDropzoneUploader({
@@ -40,6 +44,8 @@ export function FileDropzoneUploader({
     enqueueDataTransfer,
     handleCancel,
     handleRetry,
+    handleInspectConflictLatest,
+    handleReapplyAfterConflict,
   } = useFileDropzoneUploader({
     folderId,
     disabled,
@@ -213,11 +219,100 @@ export function FileDropzoneUploader({
                   </div>
                 )}
 
-                {item.errorMessage && (
-                  <div className="mt-1 flex items-center gap-1 text-[#d9343f]">
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                    <span>{item.errorMessage}</span>
+                {item.status === 'conflict' &&
+                item.originFolderId === folderId &&
+                canUploadVersion ? (
+                  <div
+                    role="alert"
+                    data-testid="upload-conflict-box"
+                    className="mt-1.5 space-y-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-amber-900"
+                  >
+                    <div className="flex items-start gap-1.5">
+                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" />
+                      <span>{item.errorMessage}</span>
+                    </div>
+
+                    {item.conflictInfo?.loadError && (
+                      <div className="text-[#d9343f]">
+                        {item.conflictInfo.loadError}
+                      </div>
+                    )}
+
+                    {item.conflictInfo?.latestLoaded && (
+                      <div className="rounded border border-amber-200/80 bg-white/80 px-2 py-1 text-[0.6875rem] text-[#111214]">
+                        {item.conflictInfo.targetFileReplaced
+                          ? 'サーバー確認結果: 元の対象ファイルは削除または移動され、同名の別ファイルが作成されています。安全のため自動的な上書き再適用はできません。この行を消去し、最新のフォルダ表示から対象を確認してアップロードしてください。'
+                          : item.conflictInfo.fileNoLongerExists
+                            ? 'サーバー確認結果: 同名ファイルは削除または移動されています（新規ファイルとしてアップロードできます）。'
+                            : `${
+                                item.observedVersionNum !== undefined
+                                  ? `送信時の版: v${item.observedVersionNum} → `
+                                  : ''
+                              }サーバー最新版: v${item.conflictInfo.latestVersionNum ?? '?'}・${formatBytes(item.conflictInfo.latestSizeBytes ?? 0)}・更新 ${formatDateTime(item.conflictInfo.latestUpdatedAt)}`}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!item.conflictInfo?.latestLoaded ? (
+                        <button
+                          type="button"
+                          data-testid="upload-conflict-inspect-btn"
+                          disabled={disabled || item.conflictInfo?.loadingLatest}
+                          onClick={() => handleInspectConflictLatest(item)}
+                          className="inline-flex h-6 items-center gap-1 rounded border border-amber-300 bg-white px-2 text-[0.6875rem] font-medium text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+                        >
+                          {item.conflictInfo?.loadingLatest ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3 w-3" />
+                          )}
+                          最新版を確認
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            data-testid="upload-conflict-recheck-btn"
+                            disabled={disabled || item.conflictInfo?.loadingLatest}
+                            onClick={() => handleInspectConflictLatest(item)}
+                            className="inline-flex h-6 items-center gap-1 rounded border border-[#d7d7dc] bg-white px-2 text-[0.6875rem] font-medium text-[#111214] transition hover:bg-[#f4f4f5] disabled:opacity-50"
+                          >
+                            {item.conflictInfo?.loadingLatest ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <RefreshCw className="h-3 w-3" />
+                            )}
+                            再確認
+                          </button>
+                          {!item.conflictInfo.targetFileReplaced && (
+                            <button
+                              type="button"
+                              data-testid="upload-conflict-reapply-btn"
+                              disabled={
+                                disabled ||
+                                !canUploadVersion ||
+                                item.conflictInfo?.loadingLatest
+                              }
+                              onClick={() => handleReapplyAfterConflict(item)}
+                              className="inline-flex h-6 items-center gap-1 rounded bg-amber-600 px-2 text-[0.6875rem] font-medium text-white transition hover:bg-amber-700 disabled:opacity-50"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              {item.conflictInfo.fileNoLongerExists
+                                ? '新規ファイルとしてアップロード'
+                                : `最新版 (v${item.conflictInfo.latestVersionNum ?? '?'}) に重ねて再アップロード`}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
                   </div>
+                ) : (
+                  item.errorMessage && (
+                    <div className="mt-1 flex items-center gap-1 text-[#d9343f]">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                      <span>{item.errorMessage}</span>
+                    </div>
+                  )
                 )}
               </div>
 
@@ -228,7 +323,11 @@ export function FileDropzoneUploader({
                 {item.status === 'done' && (
                   <CheckCircle2 className="h-4 w-4 text-[#2f9e5f]" />
                 )}
-                {(item.status === 'error' || item.status === 'cancelled') && (
+                {canRetryUploadItem(item, {
+                  disabled,
+                  canUploadVersion,
+                  currentFolderId: folderId,
+                }) && (
                   <button
                     type="button"
                     disabled={disabled}

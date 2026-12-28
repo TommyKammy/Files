@@ -11,6 +11,7 @@ export function PermissionsList({
   loading,
   canManage,
   permissionInheritanceMode,
+  revokingIds,
   onRevoke,
   onOpenGuestDetail,
 }: {
@@ -18,6 +19,7 @@ export function PermissionsList({
   loading: boolean;
   canManage: boolean;
   permissionInheritanceMode: PermissionInheritanceMode;
+  revokingIds?: ReadonlySet<string>;
   onRevoke: (perm: PermissionEntry) => void;
   onOpenGuestDetail: (userId: string) => void;
 }) {
@@ -147,10 +149,11 @@ export function PermissionsList({
                 {canManage && !perm.inherited && (
                   <button
                     type="button"
+                    disabled={Boolean(revokingIds?.has(perm.id))}
                     onClick={() => onRevoke(perm)}
                     title="権限を削除"
                     aria-label={`${perm.granteeName ?? perm.granteeId} の権限を削除`}
-                    className="flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-red-50 hover:text-red-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                    className="flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>

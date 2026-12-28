@@ -420,7 +420,9 @@ test.describe('Phase 5 Item 1c-3: Draflow governance UI <-> apps/api-oltp E2E', 
       await expect(row).toBeVisible();
       await row.getByTestId('governance-approve-btn').click();
 
-      const notice = secAdmin.page.getByTestId('governance-decision-notice');
+      const notice = secAdmin.page.getByTestId(
+        `governance-refused-notice-${op.operation.id}`
+      );
       await expect(notice).toBeVisible();
       await expect(notice).toContainText('refused');
 

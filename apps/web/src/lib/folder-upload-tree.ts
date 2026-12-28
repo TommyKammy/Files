@@ -227,6 +227,8 @@ export interface EnsureFolderTreeOptions {
   createFolderFn?: typeof createFolder;
   listFolderChildrenFn?: typeof listFolderChildren;
   knownFolders?: readonly Pick<FolderSummary, 'id' | 'parent_id' | 'name'>[];
+  signal?: AbortSignal;
+  isActive?: () => boolean;
 }
 
 function findFolderIdInMap(
@@ -259,7 +261,15 @@ export async function ensureFolderTree(
     createFolderFn = createFolder,
     listFolderChildrenFn = listFolderChildren,
     knownFolders = [],
+    signal,
+    isActive,
   } = options;
+
+  const assertActive = () => {
+    if (signal?.aborted || (isActive && !isActive())) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+  };
 
   const folderIdByPath = new Map<string, string>([['', rootFolderId]]);
   const childrenByParentId = new Map<string, Map<string, string>>();
@@ -287,9 +297,12 @@ export async function ensureFolderTree(
 
     let cursor: string | null | undefined = null;
     do {
+      assertActive();
       const page = await listFolderChildrenFn(parentId, cursor, 200, {
         includeBreadcrumbs: false,
+        signal,
       });
+      assertActive();
       for (const child of page.folders) {
         childMap.set(child.name, child.id);
       }
@@ -324,10 +337,12 @@ export async function ensureFolderTree(
     }
 
     try {
+      assertActive();
       const created = await createFolderFn({
         parentId,
         name: folderName,
       });
+      assertActive();
       let childMap = childrenByParentId.get(parentId);
       if (!childMap) {
         childMap = new Map<string, string>();

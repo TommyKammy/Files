@@ -13,7 +13,7 @@ import {
   Send,
   UserPlus,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiClientError,
   createGuestInvitation,
@@ -54,6 +54,7 @@ export function GuestCollaborationSection({
   targetId,
   targetName,
   canInvite,
+  disabled = false,
   advancedRolesEnabled,
   grantableRoles,
   guestPolicy,
@@ -65,6 +66,7 @@ export function GuestCollaborationSection({
   targetId: string;
   targetName: string;
   canInvite: boolean;
+  disabled?: boolean;
   advancedRolesEnabled: boolean;
   grantableRoles: ResourceRole[];
   guestPolicy: GuestPolicyProjection | null;
@@ -83,19 +85,69 @@ export function GuestCollaborationSection({
       }),
     [targetType, advancedRolesEnabled, guestPolicy?.allowGuestElevatedRoles, grantableRoles]
   );
+  const allowedRoleList = useMemo(
+    () => roleOptions.map((option) => option.role),
+    [roleOptions]
+  );
+  const allowedRolesKey = allowedRoleList.join(',');
+  const prevAllowedRolesRef =
+    useRef<ReadonlyArray<ResourceRole>>(allowedRoleList);
+
+  const defaultRole = roleOptions[0]?.role ?? 'viewer';
+  const inviteActive =
+    !disabled && policyEnabled && canInvite && roleOptions.length > 0;
+  const targetKey = `${targetType}:${targetId}`;
+  const prevTargetKeyRef = useRef(targetKey);
+  const scopeGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const renderScopeGen = scopeGenRef.current;
+  const submitTokenRef = useRef<symbol | null>(null);
+  const invitationActionTokenRef = useRef<symbol | null>(null);
 
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [externalOrg, setExternalOrg] = useState('');
-  const [role, setRole] = useState<ResourceRole>(
-    roleOptions[0]?.role ?? 'viewer'
-  );
+  const [role, setRole] = useState<ResourceRole>(defaultRole);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyInvitationId, setBusyInvitationId] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeGenRef.current += 1;
+      submitTokenRef.current = null;
+      invitationActionTokenRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const targetChanged = prevTargetKeyRef.current !== targetKey;
+    prevTargetKeyRef.current = targetKey;
+    const prevRoles = prevAllowedRolesRef.current;
+    const nextRoleSet = new Set(allowedRoleList);
+    const rolesShrunk = prevRoles.some((r) => !nextRoleSet.has(r));
+    prevAllowedRolesRef.current = allowedRoleList;
+    if (!inviteActive || targetChanged || rolesShrunk) {
+      scopeGenRef.current += 1;
+      submitTokenRef.current = null;
+      invitationActionTokenRef.current = null;
+      setEmail('');
+      setDisplayName('');
+      setExternalOrg('');
+      setRole(defaultRole);
+      setPreviewOpen(false);
+      setConfirmAction(null);
+      setNotice(null);
+      setError(null);
+      setSubmitting(false);
+      setBusyInvitationId(null);
+    }
+  }, [inviteActive, targetKey, allowedRolesKey, allowedRoleList, defaultRole]);
 
   const safeRole = roleOptions.some((option) => option.role === role)
     ? role
@@ -130,7 +182,16 @@ export function GuestCollaborationSection({
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (submitting || !policyEnabled || !canInvite || roleOptions.length === 0) {
+    if (
+      !mountedRef.current ||
+      renderScopeGen !== scopeGenRef.current ||
+      disabled ||
+      submitting ||
+      submitTokenRef.current !== null ||
+      !policyEnabled ||
+      !canInvite ||
+      roleOptions.length === 0
+    ) {
       return;
     }
     setError(null);
@@ -140,6 +201,9 @@ export function GuestCollaborationSection({
       setError('有効なメールアドレスを入力してください。');
       return;
     }
+    const startGen = scopeGenRef.current;
+    const submitToken = Symbol('guest-submit');
+    submitTokenRef.current = submitToken;
     setSubmitting(true);
     try {
       const response = await createGuestInvitation({
@@ -150,6 +214,13 @@ export function GuestCollaborationSection({
         targetId,
         role: safeRole,
       });
+      if (
+        !mountedRef.current ||
+        scopeGenRef.current !== startGen ||
+        submitTokenRef.current !== submitToken
+      ) {
+        return;
+      }
       setNotice(
         response.notice ??
           `外部ゲスト「${displayName.trim() || normalizedEmail}」へ招待メールを送信しました。`
@@ -161,11 +232,23 @@ export function GuestCollaborationSection({
       setConfirmAction(null);
       await onReload();
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        scopeGenRef.current !== startGen ||
+        submitTokenRef.current !== submitToken
+      ) {
+        return;
+      }
       setError(
         invitationActionError(err, '外部ゲスト招待の作成に失敗しました。')
       );
     } finally {
-      setSubmitting(false);
+      if (submitTokenRef.current === submitToken) {
+        submitTokenRef.current = null;
+        if (mountedRef.current && scopeGenRef.current === startGen) {
+          setSubmitting(false);
+        }
+      }
     }
   }
 
@@ -173,6 +256,17 @@ export function GuestCollaborationSection({
     invitation: GuestInvitationSummary,
     kind: 'resend' | 'revoke'
   ) {
+    if (disabled) return;
+    if (
+      !mountedRef.current ||
+      renderScopeGen !== scopeGenRef.current ||
+      invitationActionTokenRef.current !== null
+    ) {
+      return;
+    }
+    const startGen = scopeGenRef.current;
+    const actionToken = Symbol('guest-invitation-action');
+    invitationActionTokenRef.current = actionToken;
     setBusyInvitationId(invitation.id);
     setError(null);
     setNotice(null);
@@ -181,6 +275,13 @@ export function GuestCollaborationSection({
         kind === 'resend'
           ? await resendGuestInvitation(invitation.id)
           : await revokeGuestInvitation(invitation.id);
+      if (
+        !mountedRef.current ||
+        scopeGenRef.current !== startGen ||
+        invitationActionTokenRef.current !== actionToken
+      ) {
+        return;
+      }
       setNotice(
         response.notice ??
           (kind === 'resend'
@@ -190,6 +291,13 @@ export function GuestCollaborationSection({
       setConfirmAction(null);
       await onReload();
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        scopeGenRef.current !== startGen ||
+        invitationActionTokenRef.current !== actionToken
+      ) {
+        return;
+      }
       setError(
         invitationActionError(
           err,
@@ -199,7 +307,12 @@ export function GuestCollaborationSection({
         )
       );
     } finally {
-      setBusyInvitationId(null);
+      if (invitationActionTokenRef.current === actionToken) {
+        invitationActionTokenRef.current = null;
+        if (mountedRef.current && scopeGenRef.current === startGen) {
+          setBusyInvitationId(null);
+        }
+      }
     }
   }
 
@@ -569,7 +682,7 @@ export function GuestCollaborationSection({
                       <button
                         type="button"
                         onClick={() => void runInvitationAction(invitation, confirming)}
-                        disabled={busy}
+                        disabled={disabled || busy}
                         className="inline-flex min-h-7 items-center gap-1 rounded-md bg-amber-700 px-2 py-1 text-[0.625rem] font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
                       >
                         {busy && <Loader2 className="h-3 w-3 animate-spin" />}
@@ -590,10 +703,13 @@ export function GuestCollaborationSection({
                         <button
                           type="button"
                           data-testid={`guest-invitation-detail-${invitation.id}`}
-                          onClick={() =>
-                            onOpenGuestDetail(invitation.userId as string)
-                          }
-                          className="inline-flex min-h-7 items-center gap-1 rounded-md border border-sky-300 bg-white px-2 py-1 text-[0.625rem] font-medium text-sky-800 hover:bg-sky-50"
+                          disabled={disabled}
+                          onClick={() => {
+                            if (!disabled) {
+                              onOpenGuestDetail(invitation.userId as string);
+                            }
+                          }}
+                          className="inline-flex min-h-7 items-center gap-1 rounded-md border border-sky-300 bg-white px-2 py-1 text-[0.625rem] font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50"
                         >
                           ゲスト詳細
                         </button>
@@ -608,7 +724,7 @@ export function GuestCollaborationSection({
                               invitationId: invitation.id,
                             })
                           }
-                          disabled={Boolean(busyInvitationId)}
+                          disabled={disabled || Boolean(busyInvitationId)}
                           className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.625rem] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" />
@@ -626,7 +742,7 @@ export function GuestCollaborationSection({
                               invitationId: invitation.id,
                             })
                           }
-                          disabled={Boolean(busyInvitationId)}
+                          disabled={disabled || Boolean(busyInvitationId)}
                           className="inline-flex min-h-7 items-center gap-1 rounded-md border border-red-200 bg-white px-2 py-1 text-[0.625rem] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
                         >
                           <Ban className="h-3 w-3" />
