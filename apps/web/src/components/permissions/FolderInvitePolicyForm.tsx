@@ -16,6 +16,7 @@ export function FolderInvitePolicyForm({
   policySaving,
   policyNotice,
   setPolicyNotice,
+  disabled = false,
   onSave,
 }: {
   inheritedInviteFloor: InvitePolicy;
@@ -25,6 +26,7 @@ export function FolderInvitePolicyForm({
   policySaving: boolean;
   policyNotice: string | null;
   setPolicyNotice: (notice: string | null) => void;
+  disabled?: boolean;
   onSave: (policy: InvitePolicy | null) => Promise<unknown> | void;
 }) {
   const folderPolicyOptions: Array<{
@@ -49,6 +51,7 @@ export function FolderInvitePolicyForm({
     <form
       onSubmit={(event) => {
         event.preventDefault();
+        if (disabled || !folderPolicyDirty || policySaving) return;
         void onSave(folderPolicyChoice);
       }}
       aria-labelledby="folder-invite-policy-heading"
@@ -68,7 +71,7 @@ export function FolderInvitePolicyForm({
         </p>
       </div>
 
-      <fieldset className="space-y-2">
+      <fieldset disabled={disabled || policySaving} className="space-y-2">
         <legend className="sr-only">フォルダ招待ポリシーを選択</legend>
         {folderPolicyOptions.map((option) => {
           const optionKey = option.value ?? 'inherit';
@@ -76,6 +79,7 @@ export function FolderInvitePolicyForm({
             option.value !== null &&
             invitePolicyStrictness(option.value) <
               invitePolicyStrictness(inheritedInviteFloor);
+          const optionDisabled = disabled || tooWeak || policySaving;
           return (
             <label
               key={optionKey}
@@ -84,16 +88,17 @@ export function FolderInvitePolicyForm({
                 folderPolicyChoice === option.value
                   ? 'border-violet-400 bg-violet-50'
                   : 'border-slate-200 bg-slate-50 hover:bg-slate-100'
-              } ${tooWeak ? 'cursor-not-allowed opacity-60' : ''}`}
+              } ${disabled || tooWeak ? 'cursor-not-allowed opacity-60' : ''}`}
             >
               <input
                 type="radio"
                 name="folderInvitePolicy"
                 value={optionKey}
                 checked={folderPolicyChoice === option.value}
-                disabled={tooWeak || policySaving}
+                disabled={optionDisabled}
                 aria-describedby={`folder-invite-policy-${optionKey}-description`}
                 onChange={() => {
+                  if (disabled) return;
                   setPolicyNotice(null);
                   setFolderPolicyChoice(option.value);
                 }}
@@ -131,7 +136,7 @@ export function FolderInvitePolicyForm({
         </div>
         <button
           type="submit"
-          disabled={!folderPolicyDirty || policySaving}
+          disabled={disabled || !folderPolicyDirty || policySaving}
           className="inline-flex items-center gap-1.5 rounded-md bg-violet-600 px-3 py-1.5 text-[0.75rem] font-medium text-white transition hover:bg-violet-700 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-600"
         >
           {policySaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
