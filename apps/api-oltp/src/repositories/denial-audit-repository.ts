@@ -490,16 +490,10 @@ export async function resolveHidden404AuthzDenial(
           .select(['id', 'item_type', 'item_id', 'actor_id'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', entryId)
+          .where('family', '=', 'comment')
+          .where('content_state', '=', 'visible')
           .executeTakeFirst();
         if (!row) return null;
-        if (row.actor_id !== user.id) {
-          return {
-            targetType: 'comment',
-            targetId: row.id,
-            targetIds: collectNonEmptyIds(row.id, row.item_id),
-            reason: 'not_authorized_hidden',
-          };
-        }
         const targetDeny =
           row.item_type === 'folder'
             ? await checkFolderExistsAndUnauthorized(tx, user, row.item_id)
@@ -510,6 +504,14 @@ export async function resolveHidden404AuthzDenial(
             targetId: row.id,
             targetIds: collectNonEmptyIds(row.id, row.item_id),
             reason: targetDeny.reason,
+          };
+        }
+        if (row.actor_id !== user.id && !isTenantAdmin(user)) {
+          return {
+            targetType: 'comment',
+            targetId: row.id,
+            targetIds: collectNonEmptyIds(row.id, row.item_id),
+            reason: 'not_authorized_hidden',
           };
         }
         return null;

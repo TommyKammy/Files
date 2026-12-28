@@ -913,6 +913,112 @@ describe.skipIf(!ADMIN_URL)(
         reason: 'token_folder_out_of_scope',
       });
 
+      // PR #83 Codex P2 (5069345867): deleted comments and non-comment activity entries
+      // MUST return 404 with ZERO blocked audits when retried by an admin (or PATCHed).
+      const deletedCmtId = crypto.randomUUID();
+      const activityEntryId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('timeline_entries')
+          .values([
+            {
+              id: deletedCmtId,
+              tenant_id: tenantId,
+              item_type: 'file',
+              item_id: sharedFileId,
+              seq: '9001',
+              family: 'comment',
+              event_type: 'comment.created',
+              audience: 'participants',
+              actor_kind: 'user',
+              actor_id: viewerId,
+              actor_label: 'Viewer',
+              summary: '削除されたコメント',
+              content_state: 'deleted',
+              projection_version: 2,
+              source_name: 'files-oltp',
+              source_event_id: `cmt-del-${deletedCmtId}`,
+            },
+            {
+              id: activityEntryId,
+              tenant_id: tenantId,
+              item_type: 'file',
+              item_id: sharedFileId,
+              seq: '9002',
+              family: 'activity',
+              event_type: 'file.viewed',
+              audience: 'participants',
+              actor_kind: 'user',
+              actor_id: viewerId,
+              actor_label: 'Viewer',
+              summary: 'Viewed',
+              content_state: 'visible',
+              projection_version: 1,
+              source_name: 'files-oltp',
+              source_event_id: `act-${activityEntryId}`,
+            },
+          ])
+          .execute();
+      });
+
+      const delCmt2Res = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${deletedCmtId}`, {
+          method: 'DELETE',
+          headers: webHeaders(ownerCookie, 'c06c-cmt-deleted-retry'),
+        })
+      );
+      expect(delCmt2Res.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-deleted-retry')).toHaveLength(0);
+
+      const patchDeletedCmtRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${deletedCmtId}`, {
+          method: 'PATCH',
+          headers: webHeaders(ownerCookie, 'c06c-cmt-deleted-patch'),
+          body: JSON.stringify({ body: 'edited' }),
+        })
+      );
+      expect(patchDeletedCmtRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-deleted-patch')).toHaveLength(0);
+
+      const delActivityRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${activityEntryId}`, {
+          method: 'DELETE',
+          headers: webHeaders(ownerCookie, 'c06c-cmt-activity-del'),
+        })
+      );
+      expect(delActivityRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-activity-del')).toHaveLength(0);
+
+      const patchActivityRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${activityEntryId}`, {
+          method: 'PATCH',
+          headers: webHeaders(ownerCookie, 'c06c-cmt-activity-patch'),
+          body: JSON.stringify({ body: 'edited' }),
+        })
+      );
+      expect(patchActivityRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-activity-patch')).toHaveLength(0);
+
+      // Non-admin, non-author cases verify the SQL filters independently of !isTenantAdmin(user).
+      const nonAdminDelCmtRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${deletedCmtId}`, {
+          method: 'DELETE',
+          headers: webHeaders(uploaderCookie, 'c06c-cmt-deleted-nonadmin'),
+        })
+      );
+      expect(nonAdminDelCmtRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-deleted-nonadmin')).toHaveLength(0);
+
+      const nonAdminPatchActRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${activityEntryId}`, {
+          method: 'PATCH',
+          headers: webHeaders(uploaderCookie, 'c06c-cmt-activity-nonadmin'),
+          body: JSON.stringify({ body: 'edited' }),
+        })
+      );
+      expect(nonAdminPatchActRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-activity-nonadmin')).toHaveLength(0);
+
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(
         new Request(`${APP_ORIGIN}/v1/oltp/files/${sharedFileId}/versions/${crypto.randomUUID()}`, {
