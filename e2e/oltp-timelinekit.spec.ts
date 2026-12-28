@@ -90,20 +90,29 @@ async function grantPermissionViaApi(
     granteeType: 'user' | 'group';
     granteeId: string;
     role: string;
+    expectedPermissionId?: string;
+    expectedVersion?: number;
   }
-): Promise<{ id: string }> {
+): Promise<{ id: string; version: number }> {
   const res = await api.post('/api/permissions', {
     headers: { Origin: WEB_ORIGIN },
     data: input,
   });
   expect([200, 201], 'POST /api/permissions').toContain(res.status());
-  return (await res.json()) as { id: string };
+  return (await res.json()) as { id: string; version: number };
 }
 
-async function revokePermissionViaApi(api: APIRequestContext, permissionId: string): Promise<void> {
-  const res = await api.delete(`/api/permissions/${encodeURIComponent(permissionId)}`, {
-    headers: { Origin: WEB_ORIGIN },
-  });
+async function revokePermissionViaApi(
+  api: APIRequestContext,
+  permissionId: string,
+  expectedVersion: number
+): Promise<void> {
+  const res = await api.delete(
+    `/api/permissions/${encodeURIComponent(permissionId)}?expectedVersion=${encodeURIComponent(String(expectedVersion))}`,
+    {
+      headers: { Origin: WEB_ORIGIN },
+    }
+  );
   expect(res.status(), 'DELETE /api/permissions/:id').toBe(200);
 }
 
@@ -398,7 +407,7 @@ test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E'
       );
       expect(draftStateBefore?.hasDraft).toBe(true);
 
-      await revokePermissionViaApi(admin.api, memberPerm.id);
+      await revokePermissionViaApi(admin.api, memberPerm.id, memberPerm.version);
       await tlHost
         .evaluate((el) => {
           (el as unknown as { refresh?: () => void }).refresh?.();
@@ -608,6 +617,8 @@ test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E'
         granteeType: 'user',
         granteeId: DEV_MEMBER_ID,
         role: 'viewer',
+        expectedPermissionId: coOwnerPerm.id,
+        expectedVersion: coOwnerPerm.version,
       });
       expect(downgraded.id).toBe(coOwnerPerm.id);
 

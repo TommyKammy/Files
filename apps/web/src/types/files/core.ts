@@ -127,6 +127,7 @@ export interface FileItem {
   mime_type: string | null;
   size_bytes: number;
   current_version_num: number;
+  current_version_id?: string | null;
   meta_version?: number;
   classification: ClassificationLabel;
   ai_suggested_label: ClassificationLabel | null;

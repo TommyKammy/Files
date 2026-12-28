@@ -3510,3 +3510,40 @@ export async function listGovernanceWorkflows(
     })),
   };
 }
+
+export async function recordFileUpdatedSyncChangeInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    fileId: string;
+    folderId: string | null;
+    name: string;
+    extension: string | null;
+    classification: ClassificationLabel;
+    version: string;
+    currentVersionId: string | null;
+    updatedAt: Date;
+  }
+): Promise<void> {
+  const versionNum = Number(input.version);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: input.tenantId,
+      entity_type: 'file',
+      entity_id: input.fileId,
+      folder_id: input.folderId,
+      action: 'file.updated',
+      payload_json: {
+        folderId: input.folderId,
+        name: input.name,
+        extension: input.extension,
+        classification: input.classification,
+        currentVersionNum: versionNum,
+        ...(input.currentVersionId ? { currentVersionId: input.currentVersionId } : {}),
+        metaVersion: versionNum,
+        updatedAt: input.updatedAt.toISOString(),
+      },
+    })
+    .execute();
+}

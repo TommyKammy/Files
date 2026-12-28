@@ -99,22 +99,26 @@ async function grantPermissionViaApi(
     granteeId: string;
     role: string;
   }
-): Promise<{ id: string }> {
+): Promise<{ id: string; version: number }> {
   const res = await api.post('/api/permissions', {
     headers: { Origin: WEB_ORIGIN },
     data: input,
   });
   expect([200, 201], 'POST /api/permissions').toContain(res.status());
-  return (await res.json()) as { id: string };
+  return (await res.json()) as { id: string; version: number };
 }
 
 async function revokePermissionViaApi(
   api: APIRequestContext,
-  permissionId: string
+  permissionId: string,
+  expectedVersion: number
 ): Promise<void> {
-  const res = await api.delete(`/api/permissions/${encodeURIComponent(permissionId)}`, {
-    headers: { Origin: WEB_ORIGIN },
-  });
+  const res = await api.delete(
+    `/api/permissions/${encodeURIComponent(permissionId)}?expectedVersion=${encodeURIComponent(String(expectedVersion))}`,
+    {
+      headers: { Origin: WEB_ORIGIN },
+    }
+  );
   expect(res.status(), 'DELETE /api/permissions/:id').toBe(200);
 }
 
@@ -409,7 +413,7 @@ test.describe('Phase 5 Item 1c-3: Draflow governance UI <-> apps/api-oltp E2E', 
       });
 
       // Revoke member's folder permission before sec_admin approves
-      await revokePermissionViaApi(admin.api, memberPerm.id);
+      await revokePermissionViaApi(admin.api, memberPerm.id, memberPerm.version);
 
       await secAdmin.page.goto('/admin/governance');
       const row = secAdmin.page.getByTestId(`governance-approval-row-${op.operation.id}`);

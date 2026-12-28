@@ -622,7 +622,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
     expect(hasAuthz('app.ts', 3605, 3620)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 2905, 2920)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 2915, 2930)).toBe(true);
     for (const line of [636, 779, 2485, 3414, 3442, 3477]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
@@ -1254,9 +1254,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
     expect(hasAuthz('repositories/sync-repository.ts', 1516)).toBe(true);
     expect(hasAuthz('repositories/sync-repository.ts', 1734)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4119)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4208)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4445)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4128)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4217)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4454)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([

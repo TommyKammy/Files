@@ -23,8 +23,38 @@ export interface FileVersionRestoreResponse {
   restoredFromVersionNum: number;
 }
 
+/**
+ * Normalizes both Edge/D1 (`{ id, versionNum }`) and Enterprise OLTP
+ * (`{ versionId, versionNum }`) version list responses into `FileVersionListResponse`.
+ */
+export function normalizeFileVersionListResponse(
+  raw: Record<string, unknown>
+): FileVersionListResponse {
+  const rawVersions = Array.isArray(raw.versions) ? raw.versions : [];
+  const versions: FileVersionItem[] = rawVersions.map((entry) => {
+    const r = (entry ?? {}) as Record<string, unknown>;
+    const id =
+      typeof r.id === 'string' && r.id.length > 0
+        ? r.id
+        : typeof r.versionId === 'string'
+          ? r.versionId
+          : '';
+    const versionNum = Number(r.versionNum ?? r.version_num ?? 0);
+    return {
+      ...(r as unknown as FileVersionItem),
+      id,
+      versionNum,
+    };
+  });
+  return {
+    versions,
+    nextCursor: typeof raw.nextCursor === 'string' ? raw.nextCursor : null,
+    hasMore: Boolean(raw.hasMore),
+  };
+}
+
 /** GET /api/files/:id/versions — newest first, keyset paginated. */
-export function listFileVersions(
+export async function listFileVersions(
   fileId: string,
   options: { limit?: number; cursor?: string | null; signal?: AbortSignal } = {}
 ): Promise<FileVersionListResponse> {
@@ -32,10 +62,11 @@ export function listFileVersions(
   if (options.limit !== undefined) params.set('limit', String(options.limit));
   if (options.cursor) params.set('cursor', options.cursor);
   const suffix = params.toString() ? `?${params.toString()}` : '';
-  return apiFetch(
+  const raw = await apiFetch<Record<string, unknown>>(
     `/api/files/${encodeURIComponent(fileId)}/versions${suffix}`,
     { signal: options.signal }
   );
+  return normalizeFileVersionListResponse(raw);
 }
 
 /** GET /api/files/:id/versions/:versionId/content-url — DLP-equivalent signed URL. */

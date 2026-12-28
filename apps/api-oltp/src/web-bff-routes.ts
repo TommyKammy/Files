@@ -114,6 +114,7 @@ import {
   listGovernanceWorkflows,
   publishGovernanceRule,
   publishGovernanceWorkflow,
+  recordFileUpdatedSyncChangeInTx,
   triggerGovernanceEvent,
 } from './repositories/draflow-governance-repository.js';
 import {
@@ -536,6 +537,7 @@ function toFileItem(
     mime_type: string;
     size_bytes: string;
     version: string;
+    current_version_id?: string | null;
     classification: ClassificationLabel;
     updated_at: Date;
     upload_state?: 'pending' | 'active' | 'failed';
@@ -550,6 +552,7 @@ function toFileItem(
     mime_type: row.mime_type,
     size_bytes: Number(row.size_bytes),
     current_version_num: Number(row.version),
+    ...(row.current_version_id ? { current_version_id: row.current_version_id } : {}),
     meta_version: Number(row.version),
     classification: row.classification,
     ai_suggested_label: null,
@@ -562,10 +565,8 @@ function toFileItem(
   };
 }
 
-function authorizedFileToItem(
-  row: AuthorizedFileItem,
-  meta?: { version: string; updatedAt: Date }
-): Record<string, unknown> {
+function authorizedFileToItem(row: AuthorizedFileItem): Record<string, unknown> {
+  const versionNum = Number(row.version ?? '1');
   return {
     id: row.id,
     folder_id: row.folderId,
@@ -573,13 +574,14 @@ function authorizedFileToItem(
     extension: row.extension,
     mime_type: row.mimeType,
     size_bytes: Number(row.sizeBytes),
-    current_version_num: Number(meta?.version ?? '1'),
-    meta_version: Number(meta?.version ?? '1'),
+    current_version_num: versionNum,
+    ...(row.currentVersionId ? { current_version_id: row.currentVersionId } : {}),
+    meta_version: versionNum,
     classification: row.classification,
     ai_suggested_label: null,
     ai_confidence: null,
     ai_reason: null,
-    updated_at: (meta?.updatedAt ?? new Date()).toISOString(),
+    updated_at: row.updatedAt,
     effectiveRole: row.effectiveRole,
     capabilities: row.capabilities,
   };
@@ -716,27 +718,11 @@ async function loadFolderUpdatedAtMap(
 }
 
 async function loadFileItemsForAuthorizedList(
-  tx: Transaction<OltpDatabase>,
-  tenantId: string,
+  _tx: Transaction<OltpDatabase>,
+  _tenantId: string,
   items: AuthorizedFileItem[]
 ): Promise<Array<Record<string, unknown>>> {
-  const fileMetaMap = new Map<string, { version: string; updatedAt: Date }>();
-  if (items.length > 0) {
-    const metaRows = await tx
-      .selectFrom('files')
-      .select(['id', 'version', 'updated_at'])
-      .where('tenant_id', '=', tenantId)
-      .where(
-        'id',
-        'in',
-        items.map((f) => f.id)
-      )
-      .execute();
-    for (const m of metaRows) {
-      fileMetaMap.set(m.id, { version: m.version, updatedAt: m.updated_at });
-    }
-  }
-  return items.map((f) => authorizedFileToItem(f, fileMetaMap.get(f.id)));
+  return items.map((f) => authorizedFileToItem(f));
 }
 
 async function loadFolderBreadcrumbs(
@@ -870,6 +856,7 @@ async function projectSyncDeltaEventForWeb(
           'mime_type',
           'size_bytes',
           'version',
+          'current_version_id',
           'classification',
           'upload_state',
           'deleted_at',
@@ -891,6 +878,9 @@ async function projectSyncDeltaEventForWeb(
           mimeType: fileRow?.mime_type ?? null,
           sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
           currentVersionNum: versionNum,
+          ...(fileRow.current_version_id
+            ? { currentVersionId: fileRow.current_version_id }
+            : {}),
           metaVersion: versionNum,
           classification: fileRow?.classification ?? p.classification ?? 'unset',
           updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
@@ -902,6 +892,9 @@ async function projectSyncDeltaEventForWeb(
           sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
           mimeType: fileRow?.mime_type ?? null,
           currentVersionNum: versionNum,
+          ...(fileRow.current_version_id
+            ? { currentVersionId: fileRow.current_version_id }
+            : {}),
           metaVersion: versionNum,
           updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
         };
@@ -914,6 +907,12 @@ async function projectSyncDeltaEventForWeb(
       action = row.action;
       const rawMetaVersion = p.metaVersion ?? p.version;
       const rawCurrentVersionNum = p.currentVersionNum;
+      const rawCurrentVersionId =
+        typeof p.currentVersionId === 'string'
+          ? p.currentVersionId
+          : typeof p.restoredVersionId === 'string'
+            ? p.restoredVersionId
+            : undefined;
       payload = {
         folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
         ...(typeof p.sizeBytes === 'number' && Number.isFinite(p.sizeBytes)
@@ -927,6 +926,7 @@ async function projectSyncDeltaEventForWeb(
         Number.isFinite(Number(rawCurrentVersionNum))
           ? { currentVersionNum: Number(rawCurrentVersionNum) }
           : {}),
+        ...(rawCurrentVersionId ? { currentVersionId: rawCurrentVersionId } : {}),
         ...(rawMetaVersion !== undefined &&
         rawMetaVersion !== null &&
         Number.isFinite(Number(rawMetaVersion))
@@ -937,11 +937,20 @@ async function projectSyncDeltaEventForWeb(
     } else if (row.action === 'file.updated' || row.action === 'file.update') {
       action = 'file.update';
       const rawMetaVersion = p.metaVersion ?? p.version;
+      const rawCurrentVersionNum = p.currentVersionNum ?? rawMetaVersion;
       payload = {
         folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
         ...(typeof p.name === 'string' ? { name: p.name } : {}),
         ...(p.extension !== undefined ? { extension: p.extension } : {}),
         ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
+        ...(rawCurrentVersionNum !== undefined &&
+        rawCurrentVersionNum !== null &&
+        Number.isFinite(Number(rawCurrentVersionNum))
+          ? { currentVersionNum: Number(rawCurrentVersionNum) }
+          : {}),
+        ...(typeof p.currentVersionId === 'string'
+          ? { currentVersionId: p.currentVersionId }
+          : {}),
         ...(rawMetaVersion !== undefined &&
         rawMetaVersion !== null &&
         Number.isFinite(Number(rawMetaVersion))
@@ -4843,6 +4852,7 @@ export function registerWebBffRoutes(
               'mime_type',
               'size_bytes',
               'version',
+              'current_version_id',
               'classification',
               'upload_state',
               'updated_at',
@@ -5026,6 +5036,7 @@ export function registerWebBffRoutes(
             'mime_type',
             'size_bytes',
             'version',
+            'current_version_id',
             'classification',
             'upload_state',
             'updated_at',
@@ -5816,6 +5827,7 @@ export function registerWebBffRoutes(
           'mime_type',
           'size_bytes',
           'version',
+          'current_version_id',
           'classification',
           'upload_state',
           'updated_at',
@@ -5986,26 +5998,25 @@ export function registerWebBffRoutes(
           String(row.version),
           user.id
         );
+        const latestVer = await tx
+          .selectFrom('files')
+          .select('current_version_id')
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', row.id)
+          .executeTakeFirst();
 
         await lockTenantSyncFeed(tx, user.tenantId);
-        await tx
-          .insertInto('sync_changes')
-          .values({
-            tenant_id: user.tenantId,
-            entity_type: 'file',
-            entity_id: row.id,
-            folder_id: row.folder_id,
-            action: 'file.updated',
-            payload_json: {
-              folderId: row.folder_id,
-              name: row.name,
-              extension: row.extension,
-              classification: row.classification,
-              metaVersion: Number(row.version),
-              updatedAt: row.updated_at.toISOString(),
-            },
-          })
-          .execute();
+        await recordFileUpdatedSyncChangeInTx(tx, {
+          tenantId: user.tenantId,
+          fileId: row.id,
+          folderId: row.folder_id,
+          name: row.name,
+          extension: row.extension,
+          classification: row.classification,
+          version: String(row.version),
+          currentVersionId: latestVer?.current_version_id ?? null,
+          updatedAt: row.updated_at,
+        });
         await recordWebBffAuditAndOutboxInTx(tx, deps, {
           tenantId: user.tenantId,
           actorId: user.id,
@@ -6034,10 +6045,13 @@ export function registerWebBffRoutes(
           sourceEventId: `file-rename:${row.id}:v${row.version}`,
         });
         return {
-          file: toFileItem(row, {
-            effectiveRole: access.effectiveRole,
-            capabilities: access.capabilities,
-          }),
+          file: toFileItem(
+            { ...row, current_version_id: latestVer?.current_version_id ?? null },
+            {
+              effectiveRole: access.effectiveRole,
+              capabilities: access.capabilities,
+            }
+          ),
         };
       });
       return c.json(res, 200);

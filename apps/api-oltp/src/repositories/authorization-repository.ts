@@ -65,6 +65,7 @@ export interface AuthorizedFileItem {
   sizeBytes: string;
   classification: ClassificationLabel;
   updatedAt: string;
+  version?: string;
   currentVersionId: string | null;
   effectiveRole: ResourceRole;
   capabilities: Capability[];
@@ -1341,6 +1342,7 @@ export async function listAndSearchAuthorizedFiles(
     size_bytes: string;
     classification: ClassificationLabel;
     updated_at: string;
+    version: string;
     current_version_id: string | null;
     direct_roles: string[] | string | null;
     inherited_roles: string[] | string | null;
@@ -1354,6 +1356,7 @@ export async function listAndSearchAuthorizedFiles(
            fl.size_bytes::text AS size_bytes,
            fl.classification,
            to_char(fl.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at,
+           fl.version::text AS version,
            fl.current_version_id,
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
@@ -1433,6 +1436,7 @@ export async function listAndSearchAuthorizedFiles(
       sizeBytes: row.size_bytes,
       classification: row.classification,
       updatedAt: row.updated_at,
+      version: row.version,
       currentVersionId: row.current_version_id ?? null,
       effectiveRole: access.effectiveRole,
       capabilities,
