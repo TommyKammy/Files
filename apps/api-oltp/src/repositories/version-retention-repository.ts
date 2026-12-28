@@ -3014,7 +3014,7 @@ export async function restoreFileVersion(
   });
 }
 
-async function hasTrashedTrashRestoreGrantInTx(
+export async function hasTrashedTrashRestoreGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,

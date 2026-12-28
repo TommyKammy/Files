@@ -14,6 +14,7 @@ import {
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
+import { hasTrashedTrashRestoreGrantInTx } from './version-retention-repository.js';
 
 export interface Hidden404DenialMatch {
   readonly targetType: string;
@@ -643,12 +644,50 @@ export async function resolveHidden404AuthzDenial(
         const targetId = b.targetId;
         if (!targetId) return null;
         if (d.targetType === 'folder') {
-          return checkFolderExistsAndUnauthorized(tx, user, targetId, {
-            allowDeleted: true,
-            requiredCap: 'folder.delete',
+          const folderRow = await tx
+            .selectFrom('folders')
+            .select(['id'])
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', targetId)
+            .executeTakeFirst();
+          if (!folderRow || isTenantAdmin(user)) return null;
+          const allowed = await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
+            targetType: 'folder',
+            targetId: folderRow.id,
+            folderId: folderRow.id,
           });
+          if (!allowed) {
+            return {
+              targetType: 'folder',
+              targetId: folderRow.id,
+              targetIds: [folderRow.id],
+              reason: 'not_authorized_hidden',
+            };
+          }
+          return null;
         }
-        return checkFileExistsAndUnauthorized(tx, user, targetId, { allowDeleted: true });
+        if (d.targetType !== 'file') return null;
+        const fileRow = await tx
+          .selectFrom('files')
+          .select(['id', 'folder_id'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', targetId)
+          .executeTakeFirst();
+        if (!fileRow || isTenantAdmin(user)) return null;
+        const allowed = await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
+          targetType: 'file',
+          targetId: fileRow.id,
+          folderId: fileRow.folder_id,
+        });
+        if (!allowed) {
+          return {
+            targetType: 'file',
+            targetId: fileRow.id,
+            targetIds: [fileRow.id],
+            reason: 'not_authorized_hidden',
+          };
+        }
+        return null;
       }
       case 'trash_bulk_purge': {
         if (!isTenantAdmin(user) && context.bodyTargetIds.length > 0) {

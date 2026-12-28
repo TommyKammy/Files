@@ -1019,6 +1019,75 @@ describe.skipIf(!ADMIN_URL)(
       expect(nonAdminPatchActRes.status).toBe(404);
       expect(await getAuditsByCorr('c06c-cmt-activity-nonadmin')).toHaveLength(0);
 
+      // PR #83 Codex P2 (5069394627): viewer/previewer lacks owner/co_owner/editor restore grant
+      // on a soft-deleted file with an active parent -> all 4 restore routes return hidden 404
+      // AND MUST record 1 blocked audit each.
+      const trashedFileId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('files')
+          .values({
+            id: trashedFileId,
+            tenant_id: tenantId,
+            folder_id: sharedFolder.folderId,
+            name: 'trashed-viewer-denied.txt',
+            extension: 'txt',
+            mime_type: 'text/plain',
+            size_bytes: '7',
+            classification: 'internal',
+            upload_state: 'active',
+            deleted_at: new Date(),
+            created_by: ownerId,
+            updated_by: ownerId,
+          })
+          .execute();
+      });
+
+      const restoreCases = [
+        {
+          url: `${APP_ORIGIN}/api/trash/restore-preview`,
+          headers: webHeaders(viewerCookie, 'c06c-restore-prev-web'),
+          body: { targetType: 'file', targetId: trashedFileId },
+          corr: 'c06c-restore-prev-web',
+        },
+        {
+          url: `${APP_ORIGIN}/api/trash/restore`,
+          headers: webHeaders(viewerCookie, 'c06c-restore-web'),
+          body: { targetType: 'file', targetId: trashedFileId },
+          corr: 'c06c-restore-web',
+        },
+        {
+          url: `${APP_ORIGIN}/v1/oltp/trash/restore-preview`,
+          headers: testHeaders(tenantId, viewerId, 'c06c-restore-prev-oltp'),
+          body: { targetType: 'file', targetId: trashedFileId },
+          corr: 'c06c-restore-prev-oltp',
+        },
+        {
+          url: `${APP_ORIGIN}/v1/oltp/trash/restore`,
+          headers: testHeaders(tenantId, viewerId, 'c06c-restore-oltp'),
+          body: { targetType: 'file', targetId: trashedFileId },
+          corr: 'c06c-restore-oltp',
+        },
+      ];
+      for (const tc of restoreCases) {
+        const res = await app.fetch(
+          new Request(tc.url, {
+            method: 'POST',
+            headers: tc.headers,
+            body: JSON.stringify(tc.body),
+          })
+        );
+        expect(res.status).toBe(404);
+        const audits = await getAuditsByCorr(tc.corr);
+        expect(audits).toHaveLength(1);
+        expect(audits[0]).toMatchObject({
+          actor_id: viewerId,
+          target_type: 'file',
+          target_id: trashedFileId,
+          metadata_json: expect.objectContaining({ reason: 'not_authorized_hidden' }),
+        });
+      }
+
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(
         new Request(`${APP_ORIGIN}/v1/oltp/files/${sharedFileId}/versions/${crypto.randomUUID()}`, {

@@ -2239,9 +2239,10 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     for (const t of discovered) {
       byCat[t.category] += 1;
     }
-    // Issue #45 (C-06c): +1 audit (recordAuthorizationDeniedAudit) and +1 authz
-    // (requireWebSession authenticated-CSRF denial audit guard); all prior 379 authz targets preserved.
-    expect(byCat).toEqual({ audit: 131, authz: 380, worker_cli_guard: 172 });
+    // Issue #45 (C-06c): +1 audit (recordAuthorizationDeniedAudit) and +3 authz
+    // (requireWebSession authenticated-CSRF denial audit guard + 2 trash_restore admin guards in
+    // denial-audit-repository.ts); all prior 379 authz targets preserved.
+    expect(byCat).toEqual({ audit: 131, authz: 382, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&
