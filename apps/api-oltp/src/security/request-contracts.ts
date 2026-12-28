@@ -5,6 +5,7 @@ import {
   MAX_GOVERNANCE_WORKFLOW_BYTES,
 } from '../domain/draflow-governance.js';
 import { MAX_NOTE_DOC_BYTES } from '../domain/nobita-note.js';
+import { extractRequestTargetContext } from './denial-audit.js';
 
 export interface ObjectFieldContract {
   readonly allowedKeys: ReadonlySet<string>;
@@ -1049,7 +1050,7 @@ async function readBoundedText(rawReq: Request, maxBytes: number): Promise<Bound
   return { kind: 'ok', text: Buffer.from(buf).toString('utf8') };
 }
 
-function resolveMatchedRouteKey(c: Context): string | null {
+export function resolveMatchedRoutePath(c: Context): string | null {
   try {
     const method = c.req.method.toUpperCase();
     const matches = matchedRoutes(c);
@@ -1057,7 +1058,7 @@ function resolveMatchedRouteKey(c: Context): string | null {
       const route = matches[i];
       if (!route) continue;
       if (route.method === method && !route.path.endsWith('/*')) {
-        return `${method} ${route.path}`;
+        return route.path;
       }
     }
   } catch {
@@ -1066,7 +1067,36 @@ function resolveMatchedRouteKey(c: Context): string | null {
   return null;
 }
 
+function resolveMatchedRouteKey(c: Context): string | null {
+  const path = resolveMatchedRoutePath(c);
+  return path ? `${c.req.method.toUpperCase()} ${path}` : null;
+}
+
 const METHODS_WITHOUT_BODY = new Set(['GET', 'HEAD']);
+
+/**
+ * Safely reads and parses a bounded JSON object body for pre-contract refusal
+ * audit target-ID extraction (`C-06c` / Issue #45). Reuses `readBoundedText`
+ * so `Content-Length` is checked before cloning and tee-stream cancellation is non-blocking.
+ */
+export async function readBoundedJsonForDenialAudit(
+  rawReq: Request,
+  maxBytes = DEFAULT_MAX_JSON_INSPECT_BYTES
+): Promise<unknown> {
+  const method = rawReq.method.toUpperCase();
+  if (METHODS_WITHOUT_BODY.has(method)) return undefined;
+  const ct = (rawReq.headers.get('content-type') ?? '').toLowerCase();
+  if (!ct.includes('application/json')) return undefined;
+  const readRes = await readBoundedText(rawReq, maxBytes);
+  if (readRes.kind !== 'ok') return undefined;
+  const trimmed = readRes.text.trim();
+  if (!trimmed) return undefined;
+  try {
+    return JSON.parse(trimmed) as unknown;
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * Validates query parameters and JSON body fields against the centralized
@@ -1074,10 +1104,30 @@ const METHODS_WITHOUT_BODY = new Set(['GET', 'HEAD']);
  * unknown fields/params (NEVER echoing submitted values), or `null` when valid.
  */
 export async function validateRequestAgainstContract(c: Context): Promise<Response | null> {
-  const routeKey = resolveMatchedRouteKey(c);
+  const matchedPath = resolveMatchedRoutePath(c);
+  if (matchedPath) {
+    c.set('matchedRouteTemplate', matchedPath);
+  }
+  const routeKey = matchedPath ? `${c.req.method.toUpperCase()} ${matchedPath}` : null;
   if (!routeKey) return null;
   const contract = REQUEST_CONTRACTS.get(routeKey);
   if (!contract) return null;
+
+  const storeTargetContext = (body?: unknown) => {
+    try {
+      const extracted = extractRequestTargetContext({
+        params: c.req.param(),
+        url: c.req.url,
+        routeTemplate: matchedPath ?? undefined,
+        body,
+      });
+      c.set('requestTargetIds', extracted.targetIds);
+      c.set('requestTargetContext', extracted.context);
+    } catch {
+      // Never break request handling during audit metadata extraction.
+    }
+  };
+  storeTargetContext();
 
   const unknownQueryParams = findUnknownQueryParams(c.req.url, contract.allowedQueryParams);
   if (unknownQueryParams.length > 0) {
@@ -1118,6 +1168,8 @@ export async function validateRequestAgainstContract(c: Context): Promise<Respon
   } catch {
     return null; // Malformed JSON -> let route handler emit 400 INVALID_REQUEST
   }
+
+  storeTargetContext(parsed);
 
   if (!isPlainObject(parsed)) return null;
 

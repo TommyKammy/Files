@@ -169,6 +169,8 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'preview':
     case 'previewed':
     case 'denied':
+    case 'read_denied':
+    case 'download_denied':
       return 'r';
     case 'update':
     case 'updated':
@@ -215,6 +217,17 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
     case 'email_unverified_blocked':
     case 'token_exchange_failed':
     case 'oidc_verification_failed':
+    case 'oidc_state_failed':
+    case 'oidc_idp_error':
+    case 'oidc_provider_blocked':
+    case 'oidc_discovery_failed':
+    case 'id_token_missing':
+    case 'dev_login_failed':
+    case 'write_denied':
+    case 'upload_denied':
+    case 'share_denied':
+    case 'move_denied':
+    case 'field_write_denied':
     case 'token_rotated':
     case 'rotated':
     case 'user_updated':
@@ -236,6 +249,7 @@ export function resolveRetracedCrud(eventType: string): RetracedCrud | undefined
       return 'r';
     case 'delete':
     case 'deleted':
+    case 'delete_denied':
     case 'purge':
     case 'purged':
     case 'versions_pruned':

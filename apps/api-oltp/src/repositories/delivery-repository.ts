@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { PgBoss } from 'pg-boss';
-import type { Transaction } from 'kysely';
+import { sql, type Transaction } from 'kysely';
 import type { OltpDatabase } from '../db/types.js';
 import { can, isTenantAdmin, type ClassificationLabel } from '../domain/capabilities.js';
 import {
@@ -9,12 +9,14 @@ import {
   signDeliveryTicket,
   type DeliveryIntent,
 } from '../domain/data-plane-ticket.js';
+import { AuditCapacityExceededError } from '../observability/audit-types.js';
 import {
   enqueueOutboxEvent,
   recordAuditLog,
   type AuditScopeSnapshot,
   type OutboxCapacityPolicy,
 } from '../outbox/outbox-service.js';
+import { validateTargetId } from '../security/denial-audit.js';
 import {
   resolveAuthzEpoch,
   resolveTargetAccess,
@@ -53,6 +55,7 @@ export interface DeliveryDeniedResult {
   status: 403 | 404 | 409;
   code: string;
   message: string;
+  auditRecorded?: true;
 }
 
 export interface ReauthzAllowedDecision {
@@ -171,6 +174,7 @@ export async function issueDeliveryTicket(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<IssuedDeliveryTicketResult | DeliveryDeniedResult> {
@@ -222,27 +226,49 @@ export async function issueDeliveryTicket(
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
   }
 
+  const ticketTargetIds = [
+    ...new Set(
+      [input.fileId, input.versionId, input.shareGrantId]
+        .map((v) => validateTargetId(v))
+        .filter((v): v is string => v !== null)
+    ),
+  ];
+  const safeShareGrantId = validateTargetId(input.shareGrantId);
+
   if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
     const scopeSnapshot = scopeForFile(user.tenantId, input.fileId, user.id, access.classification);
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId: crypto.randomUUID(),
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'delivery.ticket.denied',
-      targetType: 'file',
-      targetId: input.fileId,
-      status: 'blocked',
-      scopeSnapshot,
-      correlationId: input.correlationId ?? null,
-      metadata: { intent: input.intent, reason: `missing_${requiredCap}` },
-    });
+    await sql`SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: crypto.randomUUID(),
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'delivery.ticket.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        status: 'blocked',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          intent: input.intent,
+          reason: `missing_${requiredCap}`,
+          targetIds: ticketTargetIds,
+        },
+      });
+      await sql`RELEASE SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FORBIDDEN',
       message: `Forbidden: ${requiredCap} capability required`,
+      auditRecorded: true,
     };
   }
 
@@ -255,25 +281,38 @@ export async function issueDeliveryTicket(
       !isTenantAdmin(effectiveUser))
   ) {
     const scopeSnapshot = scopeForFile(user.tenantId, input.fileId, user.id, access.classification);
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId: crypto.randomUUID(),
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'delivery.ticket.denied',
-      targetType: 'file',
-      targetId: input.fileId,
-      status: 'blocked',
-      scopeSnapshot,
-      correlationId: input.correlationId ?? null,
-      metadata: { intent: input.intent, reason: 'file_quarantined' },
-    });
+    await sql`SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: crypto.randomUUID(),
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'delivery.ticket.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        status: 'blocked',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          intent: input.intent,
+          reason: 'file_quarantined',
+          targetIds: ticketTargetIds,
+        },
+      });
+      await sql`RELEASE SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FILE_QUARANTINED',
       message: 'File is quarantined and cannot be delivered',
+      auditRecorded: true,
     };
   }
 
@@ -287,25 +326,39 @@ export async function issueDeliveryTicket(
     );
     if (!validGrant) {
       const scopeSnapshot = scopeForFile(user.tenantId, input.fileId, user.id, access.classification);
-      await recordAuditLog(tx, {
-        tenantId: user.tenantId,
-        operationId: crypto.randomUUID(),
-        actorId: user.id,
-        actorEmail: user.email,
-        actorIp: input.actorIp,
-        action: 'delivery.ticket.denied',
-        targetType: 'file',
-        targetId: input.fileId,
-        status: 'blocked',
-        scopeSnapshot,
-        correlationId: input.correlationId ?? null,
-        metadata: { intent: input.intent, shareGrantId: input.shareGrantId, reason: 'share_grant_revoked' },
-      });
+      await sql`SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+      try {
+        await recordAuditLog(tx, {
+          tenantId: user.tenantId,
+          operationId: crypto.randomUUID(),
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: input.actorIp,
+          action: 'delivery.ticket.denied',
+          targetType: 'file',
+          targetId: input.fileId,
+          status: 'blocked',
+          scopeSnapshot,
+          correlationId: input.correlationId ?? null,
+          metadata: {
+            intent: input.intent,
+            ...(safeShareGrantId ? { shareGrantId: safeShareGrantId } : {}),
+            reason: 'share_grant_revoked',
+            targetIds: ticketTargetIds,
+          },
+        });
+        await sql`RELEASE SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+      } catch (err) {
+        await sql`ROLLBACK TO SAVEPOINT delivery_deny_audit`.execute(tx).catch(() => undefined);
+        if (err instanceof AuditCapacityExceededError) throw err;
+        input.onAuditFailure?.();
+      }
       return {
         denied: true,
         status: 403,
         code: 'SHARE_GRANT_REVOKED',
         message: 'Share grant is invalid, expired, or revoked',
+        auditRecorded: true,
       };
     }
   }
@@ -436,6 +489,7 @@ export async function reauthorizeDelivery(
     pinnedVersionId?: string | null;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<ReauthzAllowedDecision | ReauthzDeniedDecision> {

@@ -312,9 +312,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
 
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 528 && t.line <= 540)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 480 && t.line <= 495)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 435)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3196 && t.line <= 3207)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 490 && t.line <= 505)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 438)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3330 && t.line <= 3342)).toBe(true);
   });
 
   it('P2-01: produces audit-only mutations for multi-effect audit+outbox helpers without removing Outbox writes', () => {
@@ -579,7 +579,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(hasGuard('outbox/outbox-worker.ts', 289, 295)).toBe(true);
     expect(hasGuard('outbox/outbox-worker.ts', 363, 368)).toBe(true);
     expect(hasGuard('outbox/outbox-worker.ts', 405, 410)).toBe(true);
-    expect(hasGuard('outbox/outbox-service.ts', 495, 502)).toBe(true);
+    expect(hasGuard('outbox/outbox-service.ts', 578, 586)).toBe(true);
     expect(hasGuard('repositories/folder-ai-policy-repository.ts', 1459, 1465)).toBe(true);
     expect(hasGuard('mcp/server.ts', 666, 675)).toBe(true);
   });
@@ -621,9 +621,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
-    expect(hasAuthz('app.ts', 3025, 3035)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 2715, 2725)).toBe(true);
-    for (const line of [633, 756, 2373, 3253, 3281, 3316]) {
+    expect(hasAuthz('app.ts', 3595, 3605)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 2918, 2928)).toBe(true);
+    for (const line of [637, 780, 2483, 3391, 3419, 3454]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
   });
@@ -740,7 +740,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       );
 
     // R3-P1-02
-    expect(hasCatLine('worker_cli_guard', 'outbox/outbox-service.ts', 420, 426)).toBe(true);
+    expect(hasCatLine('worker_cli_guard', 'outbox/outbox-service.ts', 504, 510)).toBe(true);
     expect(hasCatLine('worker_cli_guard', 'outbox/cas-gc-worker.ts', 195, 199)).toBe(true);
     expect(hasCatLine('worker_cli_guard', 'outbox/outbox-worker.ts', 123, 127)).toBe(true);
     expect(hasCatLine('worker_cli_guard', 'mcp/server.ts', 291, 305)).toBe(true);
@@ -760,7 +760,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     }
 
     // R3-P1-04: governance authz gates
-    for (const line of [1149, 1156, 1166, 1202, 1781]) {
+    for (const line of [1192, 1199, 1209, 1245, 1867]) {
       expect(hasCatLine('authz', 'repositories/draflow-governance-repository.ts', line - 2, line + 2)).toBe(true);
     }
 
@@ -961,7 +961,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
         (t) =>
           t.category === 'worker_cli_guard' &&
           t.relPath === 'observability/retraced-publisher.ts' &&
-          t.line === 573
+          t.line === 587
       )
     ).toBe(true);
     expect(
@@ -1012,12 +1012,12 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(
       liveTargets.some(
-        (t) => t.category === 'authz' && t.relPath === 'repositories/api-token-repository.ts' && t.line === 976
+        (t) => t.category === 'authz' && t.relPath === 'repositories/api-token-repository.ts' && t.line === 1011
       )
     ).toBe(true);
     expect(
       liveTargets.some(
-        (t) => t.category === 'authz' && t.relPath === 'repositories/api-token-repository.ts' && t.line === 995
+        (t) => t.category === 'authz' && t.relPath === 'repositories/api-token-repository.ts' && t.line === 1030
       )
     ).toBe(true);
   });
@@ -1254,9 +1254,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
     expect(hasAuthz('repositories/sync-repository.ts', 1494)).toBe(true);
     expect(hasAuthz('repositories/sync-repository.ts', 1693)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 3890)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 3979)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4198)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4093)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4182)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4401)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -2239,15 +2239,15 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     for (const t of discovered) {
       byCat[t.category] += 1;
     }
-    // Issue #49 (C-05d): +1 audit (recordFieldWriteDeniedAudit); all 379 authz targets preserved
-    // including all 4 individual PATCH /api/folders/:folderId authorization checks.
-    expect(byCat).toEqual({ audit: 130, authz: 379, worker_cli_guard: 172 });
+    // Issue #45 (C-06c): +1 audit (recordAuthorizationDeniedAudit) and +1 authz
+    // (requireWebSession authenticated-CSRF denial audit guard); all prior 379 authz targets preserved.
+    expect(byCat).toEqual({ audit: 131, authz: 380, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&
         t.relPath === 'web-bff-routes.ts' &&
-        t.line >= 2245 &&
-        t.line <= 2320
+        t.line >= 2435 &&
+        t.line <= 2505
     );
     expect(folderPatchAuthz).toHaveLength(4);
     expect(folderPatchAuthz.filter((t) => t.snippet.includes("'folder.rename'"))).toHaveLength(2);

@@ -14,6 +14,8 @@ import type { RuleReference } from '@draflow/rule-node';
 import type { ResolvedRuleDefinition, RuleDefinition } from '@draflow/rules';
 import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
+import { AuditCapacityExceededError } from '../observability/audit-types.js';
+import { validateTargetId } from '../security/denial-audit.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
 import {
   checkDetachedClassificationRetentionInTx,
@@ -85,6 +87,7 @@ export interface GovernanceDeniedResult {
   status: 403;
   code: string;
   message: string;
+  auditRecorded?: true;
 }
 
 export interface GovernanceRuleRecord {
@@ -626,29 +629,49 @@ export async function publishGovernanceRule(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<GovernanceRuleRecord | GovernanceDeniedResult> {
   const admin = await checkGovernanceAdminInTx(tx, user.tenantId, user.id);
   if (!admin) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'governance.rule.publish_denied',
-      targetType: 'tenant',
-      targetId: user.tenantId,
-      status: 'blocked',
-      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_rule', 'publish', user.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { reason: 'requires_governance_admin' },
-    });
+    const rawRuleId =
+      input.rule && typeof input.rule === 'object' && !Array.isArray(input.rule)
+        ? (input.rule as { id?: unknown }).id
+        : undefined;
+    const ruleTargetIds = [validateTargetId(rawRuleId)].filter(
+      (v): v is string => v !== null
+    );
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'governance.rule.publish_denied',
+        targetType: 'tenant',
+        targetId: user.tenantId,
+        status: 'blocked',
+        scopeSnapshot: scopeForTenant(user.tenantId, 'governance_rule', 'publish', user.id),
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          reason: 'requires_governance_admin',
+          ...(ruleTargetIds.length > 0 ? { targetIds: ruleTargetIds } : {}),
+        },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FORBIDDEN',
       message: 'Active non-guest sec_admin or sys_admin required to publish governance rules',
+      auditRecorded: true,
     };
   }
 
@@ -749,29 +772,49 @@ export async function publishGovernanceWorkflow(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<GovernanceWorkflowRecord | GovernanceDeniedResult> {
   const admin = await checkGovernanceAdminInTx(tx, user.tenantId, user.id);
   if (!admin) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'governance.workflow.publish_denied',
-      targetType: 'tenant',
-      targetId: user.tenantId,
-      status: 'blocked',
-      scopeSnapshot: scopeForTenant(user.tenantId, 'governance_workflow', 'publish', user.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { reason: 'requires_governance_admin' },
-    });
+    const workflowTargetIds = [
+      ...new Set(
+        [input.definitionId, input.pinnedRuleId, input.approvalPolicyId]
+          .map((v) => validateTargetId(v))
+          .filter((v): v is string => v !== null)
+      ),
+    ];
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'governance.workflow.publish_denied',
+        targetType: 'tenant',
+        targetId: user.tenantId,
+        status: 'blocked',
+        scopeSnapshot: scopeForTenant(user.tenantId, 'governance_workflow', 'publish', user.id),
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          reason: 'requires_governance_admin',
+          ...(workflowTargetIds.length > 0 ? { targetIds: workflowTargetIds } : {}),
+        },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FORBIDDEN',
       message: 'Active non-guest sec_admin or sys_admin required to publish governance workflows',
+      auditRecorded: true,
     };
   }
 
@@ -1578,6 +1621,7 @@ export async function triggerGovernanceEvent(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<GovernanceOperationBundle | GovernanceDeniedResult> {
@@ -1724,25 +1768,53 @@ export async function triggerGovernanceEvent(
     };
   }
 
+  const safeTargetFileId = validateTargetId(targetFileId) ?? 'unknown';
+  const eventTargetIds = [
+    ...new Set(
+      [
+        targetFileId,
+        typeof input.definitionId === 'string' ? input.definitionId : null,
+        (actionPayload as Record<string, unknown> | undefined)?.targetFolderId,
+        (actionPayload as Record<string, unknown> | undefined)?.granteeId,
+      ]
+        .map((v) => validateTargetId(v))
+        .filter((v): v is string => v !== null)
+    ),
+  ];
+
   if (PRIVILEGED_TRIGGER_EVENTS.has(triggerEvent) && !GOVERNANCE_ADMIN_ROLES.has(requester.role)) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: requester.id,
-      actorEmail: requester.email,
-      actorIp: input.actorIp,
-      action: 'governance.operation.denied',
-      targetType: 'file',
-      targetId: targetFileId,
-      status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { triggerEvent, purpose, reason: 'privileged_trigger_event' },
-    });
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: requester.id,
+        actorEmail: requester.email,
+        actorIp: input.actorIp,
+        action: 'governance.operation.denied',
+        targetType: 'file',
+        targetId: safeTargetFileId,
+        status: 'blocked',
+        scopeSnapshot: scopeForFile(user.tenantId, safeTargetFileId, requester.id),
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          triggerEvent,
+          purpose,
+          reason: 'privileged_trigger_event',
+          targetIds: eventTargetIds,
+        },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'PRIVILEGED_TRIGGER_EVENT',
       message: 'Only sec_admin or sys_admin may trigger system governance events',
+      auditRecorded: true,
     };
   }
 
@@ -1750,24 +1822,38 @@ export async function triggerGovernanceEvent(
     !GOVERNANCE_ADMIN_ROLES.has(requester.role) &&
     Object.keys(eventFacts).some((k) => /^dlp/i.test(k))
   ) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: requester.id,
-      actorEmail: requester.email,
-      actorIp: input.actorIp,
-      action: 'governance.operation.denied',
-      targetType: 'file',
-      targetId: targetFileId,
-      status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { triggerEvent, purpose, reason: 'untrusted_dlp_event_facts' },
-    });
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: requester.id,
+        actorEmail: requester.email,
+        actorIp: input.actorIp,
+        action: 'governance.operation.denied',
+        targetType: 'file',
+        targetId: safeTargetFileId,
+        status: 'blocked',
+        scopeSnapshot: scopeForFile(user.tenantId, safeTargetFileId, requester.id),
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          triggerEvent,
+          purpose,
+          reason: 'untrusted_dlp_event_facts',
+          targetIds: eventTargetIds,
+        },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'UNTRUSTED_EVENT_FACTS',
       message: 'Only sec_admin or sys_admin may supply DLP scanner eventFacts',
+      auditRecorded: true,
     };
   }
 
@@ -1782,24 +1868,33 @@ export async function triggerGovernanceEvent(
     if (accessCheck.status === 404) {
       throw new OltpDomainError(accessCheck.code, 404, accessCheck.reason);
     }
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: requester.id,
-      actorEmail: requester.email,
-      actorIp: input.actorIp,
-      action: 'governance.operation.denied',
-      targetType: 'file',
-      targetId: targetFileId,
-      status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { purpose, reason: accessCheck.reason },
-    });
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: requester.id,
+        actorEmail: requester.email,
+        actorIp: input.actorIp,
+        action: 'governance.operation.denied',
+        targetType: 'file',
+        targetId: safeTargetFileId,
+        status: 'blocked',
+        scopeSnapshot: scopeForFile(user.tenantId, safeTargetFileId, requester.id),
+        correlationId: input.correlationId ?? null,
+        metadata: { purpose, reason: accessCheck.reason, targetIds: eventTargetIds },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: accessCheck.code,
       message: accessCheck.reason,
+      auditRecorded: true,
     };
   }
 
@@ -1847,24 +1942,38 @@ export async function triggerGovernanceEvent(
     purpose === 'share_allow' &&
     (await isFileQuarantinedInTx(tx, user.tenantId, targetFileId))
   ) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: requester.id,
-      actorEmail: requester.email,
-      actorIp: input.actorIp,
-      action: 'governance.operation.denied',
-      targetType: 'file',
-      targetId: targetFileId,
-      status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, targetFileId, requester.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { triggerEvent, purpose, reason: 'file_quarantined' },
-    });
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: requester.id,
+        actorEmail: requester.email,
+        actorIp: input.actorIp,
+        action: 'governance.operation.denied',
+        targetType: 'file',
+        targetId: safeTargetFileId,
+        status: 'blocked',
+        scopeSnapshot: scopeForFile(user.tenantId, safeTargetFileId, requester.id),
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          triggerEvent,
+          purpose,
+          reason: 'file_quarantined',
+          targetIds: eventTargetIds,
+        },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FILE_QUARANTINED',
       message: 'Cannot request sharing grant for a quarantined file',
+      auditRecorded: true,
     };
   }
 
@@ -2366,34 +2475,45 @@ export async function decideGovernanceApproval(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<GovernanceOperationBundle | GovernanceDeniedResult> {
   const admin = await checkGovernanceAdminInTx(tx, user.tenantId, user.id);
   if (!admin) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'governance.approval.denied',
-      targetType: 'governance_approval',
-      targetId: input.requestId,
-      status: 'blocked',
-      scopeSnapshot: scopeForTenant(
-        user.tenantId,
-        'governance_approval',
-        input.requestId,
-        user.id
-      ),
-      correlationId: input.correlationId ?? null,
-      metadata: { reason: 'requires_governance_admin' },
-    });
+    const safeRequestId = validateTargetId(input.requestId) ?? 'unknown';
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        actorId: user.id,
+        actorEmail: user.email,
+        actorIp: input.actorIp,
+        action: 'governance.approval.denied',
+        targetType: 'governance_approval',
+        targetId: safeRequestId,
+        status: 'blocked',
+        scopeSnapshot: scopeForTenant(
+          user.tenantId,
+          'governance_approval',
+          safeRequestId,
+          user.id
+        ),
+        correlationId: input.correlationId ?? null,
+        metadata: { reason: 'requires_governance_admin' },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FORBIDDEN',
       message: 'Active non-guest sec_admin or sys_admin required to decide governance approvals',
+      auditRecorded: true,
     };
   }
 
@@ -2435,25 +2555,34 @@ export async function decideGovernanceApproval(
 
   // Separation of duties: requester can never approve or reject their own request
   if (admin.id === operation.requested_by) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId: operation.id,
-      actorId: admin.id,
-      actorEmail: admin.email,
-      actorIp: input.actorIp,
-      action: 'governance.approval.denied',
-      targetType: 'file',
-      targetId: operation.target_id,
-      status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, operation.target_id, admin.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { approvalId: approval.id, reason: 'self_approval_forbidden' },
-    });
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: operation.id,
+        actorId: admin.id,
+        actorEmail: admin.email,
+        actorIp: input.actorIp,
+        action: 'governance.approval.denied',
+        targetType: 'file',
+        targetId: operation.target_id,
+        status: 'blocked',
+        scopeSnapshot: scopeForFile(user.tenantId, operation.target_id, admin.id),
+        correlationId: input.correlationId ?? null,
+        metadata: { approvalId: approval.id, reason: 'self_approval_forbidden' },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'SELF_APPROVAL_FORBIDDEN',
       message: 'Requester cannot decide their own governance approval request',
+      auditRecorded: true,
     };
   }
 
@@ -2944,6 +3073,7 @@ export async function cancelGovernanceOperation(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditFailure?: () => void;
   },
   boss?: PgBoss
 ): Promise<GovernanceOperationBundle | GovernanceDeniedResult> {
@@ -2969,25 +3099,34 @@ export async function cancelGovernanceOperation(
   }
 
   if (caller.id !== operation.requested_by && !GOVERNANCE_ADMIN_ROLES.has(caller.role)) {
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId: operation.id,
-      actorId: caller.id,
-      actorEmail: caller.email,
-      actorIp: input.actorIp,
-      action: 'governance.operation.cancel_denied',
-      targetType: 'file',
-      targetId: operation.target_id,
-      status: 'blocked',
-      scopeSnapshot: scopeForFile(user.tenantId, operation.target_id, caller.id),
-      correlationId: input.correlationId ?? null,
-      metadata: { reason: 'not_requester_or_admin' },
-    });
+    await sql`SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    try {
+      await recordAuditLog(tx, {
+        tenantId: user.tenantId,
+        operationId: operation.id,
+        actorId: caller.id,
+        actorEmail: caller.email,
+        actorIp: input.actorIp,
+        action: 'governance.operation.cancel_denied',
+        targetType: 'file',
+        targetId: operation.target_id,
+        status: 'blocked',
+        scopeSnapshot: scopeForFile(user.tenantId, operation.target_id, caller.id),
+        correlationId: input.correlationId ?? null,
+        metadata: { reason: 'not_requester_or_admin' },
+      });
+      await sql`RELEASE SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+    } catch (err) {
+      await sql`ROLLBACK TO SAVEPOINT draflow_deny_audit`.execute(tx).catch(() => undefined);
+      if (err instanceof AuditCapacityExceededError) throw err;
+      input.onAuditFailure?.();
+    }
     return {
       denied: true,
       status: 403,
       code: 'FORBIDDEN',
       message: 'Only the requester or a governance admin can cancel this operation',
+      auditRecorded: true,
     };
   }
 

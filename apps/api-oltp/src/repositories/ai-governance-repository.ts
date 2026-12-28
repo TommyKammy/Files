@@ -536,7 +536,8 @@ export async function classifyFileWithAiGuard(
         error: new OltpDomainError(
           'AI_CLASSIFICATION_DISABLED',
           403,
-          'AI classification is disabled for this destination'
+          'AI classification is disabled for this destination',
+          { auditRecorded: true }
         ),
       };
     }
@@ -656,7 +657,8 @@ export async function classifyFileWithAiGuard(
         error: new OltpDomainError(
           'AI_EXTERNAL_EGRESS_BLOCKED',
           403,
-          'External cloud AI egress is forbidden for this file classification'
+          'External cloud AI egress is forbidden for this file classification',
+          { auditRecorded: true }
         ),
       };
     }
@@ -734,7 +736,9 @@ export async function classifyFileWithAiGuard(
   } catch (err) {
     const mappedError =
       err instanceof AiExternalEgressBlockedError
-        ? new OltpDomainError('AI_EXTERNAL_EGRESS_BLOCKED', 403, err.message)
+        ? new OltpDomainError('AI_EXTERNAL_EGRESS_BLOCKED', 403, err.message, {
+            auditRecorded: true,
+          })
         : err instanceof AiLocalModelUnavailableError
           ? new OltpDomainError('AI_LOCAL_MODEL_UNAVAILABLE', 503, err.message)
           : err instanceof AiConcurrencyLimitError
@@ -986,7 +990,8 @@ export async function classifyFileWithAiGuard(
           authzRevoked ? 403 : 409,
           authzRevoked
             ? 'Permissions revoked during AI classification; suggestion discarded'
-            : 'File changed during AI classification; suggestion discarded'
+            : 'File changed during AI classification; suggestion discarded',
+          { auditRecorded: true }
         ),
       };
     }
