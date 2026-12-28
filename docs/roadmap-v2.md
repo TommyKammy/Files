@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `298486e`, `2026-12-27`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `821d8f6`, `2026-12-28`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#81 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#84 完了）
 
-### 完了済み（PR #24〜#81）
+### 完了済み（PR #24〜#84）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -258,9 +258,13 @@
   - `app.ts` / `web-bff-routes.ts` / `outbox-service.ts` / `retraced-publisher.ts` / 各 Repository へ独立トランザクションおよび `SAVEPOINT` 回復付きの拒否監査を統合し、通常監査書込失敗時は `403`/`404` を維持したまま `security.denial_audit_failed`／`security.auth_login_failed` 運用ログへ退避（`AuditCapacityExceededError` と MCP/期待主体検証の厳格 `503` は維持）。`docs/Project_Profile.md`（`C-02a`）を同期（19 ファイル変更・新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` 47 テーブル維持）。
   - **検証（PR #83 / `83ef148`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）最終確認 **`LGTM` / 差分内 P0/P1/P2: 0 件**、GitHub Codex レビュー **`"Codex Review: Didn't find any major issues."`**（`2c59051`、リトライ `7 / 10`・対応済みインライン 9 件）、`@files/api-oltp` 単体 **29 ファイル / 303 テスト**・PG 18 統合 **22 ファイル / 133 テスト**（`denial-login-audit.pg.test.ts` 含む）・`oltp:verify:entry-writes --summary --check-base` **68/68**・`C-12d` AST 発見 **693 件**（`audit: 131 / authz: 390 / worker_cli_guard: 172`、除外 9 件、診断 0；PR #83 差分後の隔離ミューテーション再実行は `NOT RUN`）。
   - **既存 HEAD 由来の後続送り項目（PR #83 外）**: API トークン作成の隠蔽 404 分類（`P2-11` / `P2-12`: トランザクション内原認可結果の捕捉設計）、MCP `persistDenied()` 検証済みリクエスト ID メタデータ、`MAX_AUDIT_TARGET_IDS = 2_000` と backfill/prune バッチ上限整合、`folder-ai-policy-repository.ts:1091` 退避保証対象外。
+- [x] **Issue #47 PR 1/2 — `C-06d` 楽観的並行制御・前提条件契約（95 ルート・Migration `0020_concurrency_versions`・`entry-writes 68→64`）（PR #84 / `821d8f6`、`Part of #47`・Wave 1 Step 3 PR 1/2 完了）**
+  - 一元並行制御契約台帳 `apps/api-oltp/src/security/concurrency-contracts.ts`（`REQUEST_CONTRACTS` 非免除更新 95 ルートを `version_required` 34 / `precondition_fixed` 26 / `tx_latest_only` 11 / `create_or_append` 24 に分類）および契約 Runbook [oltp-optimistic-concurrency-contract.md](runbooks/oltp-optimistic-concurrency-contract.md) を追加。
+  - `0020_concurrency_versions.ts`（`folders.ai_policy_generation`・`permissions.version` の非破壊追加、単一アトミック `DO` ブロックでの `folder_ai.policy_deleted` 監査ログ最大世代バックフィル・既存再作成行補正・未完了 Sync セッション `expected_sha256_required` 補正、`FORCE RLS` 47 テーブル維持）、無変更保証付き `400 EXPECTED_VERSION_REQUIRED` / `409 VERSION_CONFLICT` / `409 BASE_VERSION_CONFLICT`、権限削除→再付与 ABA 防止（`expectedPermissionId` + `expectedVersion`）、`upload-put`/チャンク再送の同一内容 `200` 冪等・異内容/部分チャンク `409` 競合意味論、`recordFileUpdatedSyncChangeInTx` 抽出による `entry-writes` 単調減少（**`68 → 64`**）、および `FileDropzoneUploader` `< 100 MiB` ドロップ時基準版取得・Edge `>= 100 MiB` multipart 共存を実装（新規依存 **0 件**）。
+  - **検証（PR #84 / `821d8f6`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e` 11/11）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）最終確認 **`LGTM`**、GitHub Codex レビュー承認（`"Codex Review: Didn't find any major issues."` on `b76b3e9`）、`@files/api-oltp` 単体 **30 ファイル / 310 テスト**・PG 18 統合 **23 ファイル / 134 テスト**（`optimistic-concurrency.pg.test.ts` 追加）・`@files/web` 単体 **366/366 PASS**・`oltp:verify:entry-writes --summary --check-base` **64/64**（`68 → 64` 単調減少、`regressions=0`）。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`68 → 0`）**: GitHub Issues にて管理（Wave 1: `#47` / `#46` / `#63`〜）。
+- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`64 → 0`）**: GitHub Issues にて管理（Wave 1: `#47 PR 2/2`（409 再読込・再適用 UI） / `#46` / `#63`〜）。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
