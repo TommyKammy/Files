@@ -66,19 +66,26 @@ async function grantPermissionViaApi(
     granteeId: string;
     role: string;
   }
-): Promise<{ id: string }> {
+): Promise<{ id: string; version: number }> {
   const res = await api.post('/api/permissions', {
     headers: { Origin: WEB_ORIGIN },
     data: input,
   });
   expect([200, 201], 'POST /api/permissions').toContain(res.status());
-  return (await res.json()) as { id: string };
+  return (await res.json()) as { id: string; version: number };
 }
 
-async function revokePermissionViaApi(api: APIRequestContext, permissionId: string): Promise<void> {
-  const res = await api.delete(`/api/permissions/${encodeURIComponent(permissionId)}`, {
-    headers: { Origin: WEB_ORIGIN },
-  });
+async function revokePermissionViaApi(
+  api: APIRequestContext,
+  permissionId: string,
+  expectedVersion: number
+): Promise<void> {
+  const res = await api.delete(
+    `/api/permissions/${encodeURIComponent(permissionId)}?expectedVersion=${encodeURIComponent(String(expectedVersion))}`,
+    {
+      headers: { Origin: WEB_ORIGIN },
+    }
+  );
   expect(res.status(), 'DELETE /api/permissions/:id').toBe(200);
 }
 
@@ -307,7 +314,7 @@ test.describe('Phase 5 Item 1c-2: <nobita-editor> apps/web <-> apps/api-oltp E2E
       await expect(badge).toContainText('保存済み (v3)');
 
       // AC-34: Revoking editor permission flips editor to revoked state on next save
-      await revokePermissionViaApi(admin.api, editorPerm.id);
+      await revokePermissionViaApi(admin.api, editorPerm.id, editorPerm.version);
       await editor.page.getByTestId('note-save-button').click();
       await expect(editor.page.getByTestId('note-revoked-banner')).toBeVisible();
       await expect(editor.page.getByTestId('note-save-button')).toBeHidden();
@@ -367,7 +374,7 @@ test.describe('Phase 5 Item 1c-2: <nobita-editor> apps/web <-> apps/api-oltp E2E
       const attGetOk = await viewer.api.get(att.url);
       expect(attGetOk.status()).toBe(200);
 
-      await revokePermissionViaApi(admin.api, viewerPerm.id);
+      await revokePermissionViaApi(admin.api, viewerPerm.id, viewerPerm.version);
       const attGetRevoked = await viewer.api.get(att.url);
       expect([403, 404]).toContain(attGetRevoked.status());
 

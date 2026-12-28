@@ -2388,6 +2388,7 @@ export async function restoreFileVersion(
     versionId: string;
     expectedVersion?: number;
     expectedCurrentVersionId?: string;
+    requireExpectedVersion?: boolean;
     reason?: string;
     actorIp?: string;
     correlationId?: string;
@@ -2463,22 +2464,6 @@ export async function restoreFileVersion(
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be restored');
     }
 
-    if (
-      input.expectedVersion !== undefined &&
-      Number(fileRow.version) !== input.expectedVersion
-    ) {
-      throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
-    }
-    if (
-      input.expectedCurrentVersionId !== undefined &&
-      fileRow.current_version_id !== input.expectedCurrentVersionId
-    ) {
-      throw new OltpDomainError('VERSION_CONFLICT', 409, 'File currentVersionId conflict');
-    }
-
-    // Fail fast before expensive storage reads if audit capacity is halted.
-    await assertAuditCapacityAvailable(tx, user.tenantId, deps.auditCapacityPolicy, 'retraced');
-
     const sourceObj = await tx
       .selectFrom('file_objects')
       .select([
@@ -2497,6 +2482,43 @@ export async function restoreFileVersion(
     if (!sourceObj) {
       throw new OltpDomainError('VERSION_NOT_FOUND', 404, 'Source version not found');
     }
+
+    if (
+      input.requireExpectedVersion &&
+      input.expectedVersion === undefined &&
+      input.expectedCurrentVersionId === undefined
+    ) {
+      throw new OltpDomainError(
+        'EXPECTED_VERSION_REQUIRED',
+        400,
+        'expectedVersion or expectedCurrentVersionId is required'
+      );
+    }
+    if (
+      input.expectedVersion !== undefined &&
+      Number(fileRow.version) !== input.expectedVersion
+    ) {
+      throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict', {
+        details: {
+          currentVersion: Number(fileRow.version),
+          currentVersionId: fileRow.current_version_id,
+        },
+      });
+    }
+    if (
+      input.expectedCurrentVersionId !== undefined &&
+      fileRow.current_version_id !== input.expectedCurrentVersionId
+    ) {
+      throw new OltpDomainError('VERSION_CONFLICT', 409, 'File currentVersionId conflict', {
+        details: {
+          currentVersion: Number(fileRow.version),
+          currentVersionId: fileRow.current_version_id,
+        },
+      });
+    }
+
+    // Fail fast before expensive storage reads if audit capacity is halted.
+    await assertAuditCapacityAvailable(tx, user.tenantId, deps.auditCapacityPolicy, 'retraced');
     return { user, fileRow, sourceObj };
   });
 
@@ -2744,7 +2766,13 @@ export async function restoreFileVersion(
       throw new OltpDomainError(
         'VERSION_CONFLICT',
         409,
-        'File was modified concurrently during restore verification'
+        'File was modified concurrently during restore verification',
+        {
+          details: {
+            currentVersion: Number(fileNow.version),
+            currentVersionId: fileNow.current_version_id,
+          },
+        }
       );
     }
 

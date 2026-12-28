@@ -102,6 +102,8 @@ export function formatPermissionError(
       return 'この招待は再送できない状態です（受諾済み・取消済み・期限切れ）。';
     case 'INVITATION_NOT_FOUND':
       return 'ゲスト招待が見つかりません。画面を再読み込みしてください。';
+    case 'VERSION_CONFLICT':
+      return '他のユーザーによって権限が変更されました。最新の状態を再読み込みしてから再度お試しください。';
     default:
       return err.message || fallback;
   }
@@ -283,12 +285,24 @@ export function usePermissionsModal({
     setSubmitting(true);
     setError(null);
     try {
+      const existingDirect = permissions.find(
+        (entry) =>
+          !entry.inherited &&
+          entry.granteeType === selectedPrincipal.type &&
+          entry.granteeId === selectedPrincipal.id
+      );
       await grantPermission({
         targetType,
         targetId,
         granteeType: selectedPrincipal.type,
         granteeId: selectedPrincipal.id,
         role,
+        ...(existingDirect
+          ? {
+              expectedPermissionId: existingDirect.id,
+              expectedVersion: existingDirect.version,
+            }
+          : { expectedVersion: 0 }),
       });
       setSelectedPrincipal(null);
       setQuery('');
@@ -305,7 +319,7 @@ export function usePermissionsModal({
     if (entry.inherited || !canManage) return;
     setError(null);
     try {
-      await revokePermission(entry.id);
+      await revokePermission(entry.id, { expectedVersion: entry.version });
       await reloadPermissions();
     } catch (err) {
       setError(formatPermissionError(err, '権限の削除に失敗しました'));

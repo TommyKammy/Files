@@ -487,7 +487,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/timeline/comments/${status1.receipt.entryId}`, {
           method: 'PATCH',
           headers: viewerHeaders,
-          body: JSON.stringify({ body: 'Updated by author' }),
+          body: JSON.stringify({ body: 'Updated by author', expectedVersion: 1 }),
         })
       );
       expect(patchRes.status).toBe(200);
@@ -550,10 +550,13 @@ describe.skipIf(!ADMIN_URL)(
       });
 
       const adminDeleteOk = await app.fetch(
-        new Request(`http://127.0.0.1/v1/oltp/timeline/comments/${status1.receipt.entryId}`, {
-          method: 'DELETE',
-          headers: adminHeaders,
-        })
+        new Request(
+          `http://127.0.0.1/v1/oltp/timeline/comments/${status1.receipt.entryId}?expectedVersion=2`,
+          {
+            method: 'DELETE',
+            headers: adminHeaders,
+          }
+        )
       );
       expect(adminDeleteOk.status).toBe(200);
 

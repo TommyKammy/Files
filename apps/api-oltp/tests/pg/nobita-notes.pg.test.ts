@@ -832,11 +832,20 @@ describe.skipIf(!ADMIN_URL)(
       expect(viewerDeleteRes.status).toBe(403);
 
       // Authorized editor soft-deletes note -> emits note.delete audit_logs row
-      const editorDeleteRes = await app.fetch(
+      const curNote = await app.fetch(
         new Request(`http://127.0.0.1/v1/oltp/notes/${fileId}`, {
-          method: 'DELETE',
           headers: headersFor(tenantA, editorId),
         })
+      );
+      const curNoteJson = (await curNote.json()) as { note: { currentVersionNum: number } };
+      const editorDeleteRes = await app.fetch(
+        new Request(
+          `http://127.0.0.1/v1/oltp/notes/${fileId}?expectedVersion=${curNoteJson.note.currentVersionNum}`,
+          {
+            method: 'DELETE',
+            headers: headersFor(tenantA, editorId),
+          }
+        )
       );
       expect(editorDeleteRes.status).toBe(200);
 

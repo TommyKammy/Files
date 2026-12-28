@@ -79,6 +79,7 @@ export interface PermissionEntry {
   granteeName: string | null;
   granteeEmail: string | null;
   role: ResourceRole;
+  version?: number;
   inherited: boolean;
   sourceName: string | null;
   grantedBy: string;

@@ -35,6 +35,12 @@ import {
   tokenHasScope,
 } from './domain/api-tokens.js';
 import {
+  parseOptionalExpectedTargetVersion,
+  parseOptionalExpectedVersion,
+  parseOptionalExpectedVersionFromQueryOrBody,
+  parseOptionalNonNegativeExpectedVersion,
+} from './security/concurrency-contracts.js';
+import {
   authenticateApiToken,
   createApiToken,
   getApiToken,
@@ -82,11 +88,14 @@ import {
 import {
   countEffectiveOwners,
   decodeKeysetCursor,
+  deletePermissionRowOptimisticallyInTx,
+  insertPermissionRowInTx,
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
   resolveAuthzEpoch,
   resolveTargetAccess,
   StaleCursorError,
+  updatePermissionRoleOptimisticallyInTx,
   type AuthorizedFileItem,
   type AuthorizedFolderItem,
   type DirectorySortBy,
@@ -105,6 +114,7 @@ import {
   listGovernanceWorkflows,
   publishGovernanceRule,
   publishGovernanceWorkflow,
+  recordFileUpdatedSyncChangeInTx,
   triggerGovernanceEvent,
 } from './repositories/draflow-governance-repository.js';
 import {
@@ -422,27 +432,6 @@ function decodeDirCursor(raw: string | undefined): {
   };
 }
 
-function parseOptionalExpectedVersion(raw: unknown): {
-  ok: true;
-  value?: number;
-} | {
-  ok: false;
-} {
-  if (raw === undefined || raw === null || raw === '') {
-    return { ok: true, value: undefined };
-  }
-  const num =
-    typeof raw === 'number'
-      ? raw
-      : typeof raw === 'string' && /^[1-9][0-9]*$/.test(raw.trim())
-        ? Number.parseInt(raw.trim(), 10)
-        : Number.NaN;
-  if (!Number.isSafeInteger(num) || num < 1) {
-    return { ok: false };
-  }
-  return { ok: true, value: num };
-}
-
 export function resolveAdminCapabilities(user: OltpAuthUser): string[] | undefined {
   if (!isTenantAdmin(user)) return undefined;
   return user.role === 'sys_admin'
@@ -548,6 +537,7 @@ function toFileItem(
     mime_type: string;
     size_bytes: string;
     version: string;
+    current_version_id?: string | null;
     classification: ClassificationLabel;
     updated_at: Date;
     upload_state?: 'pending' | 'active' | 'failed';
@@ -562,6 +552,7 @@ function toFileItem(
     mime_type: row.mime_type,
     size_bytes: Number(row.size_bytes),
     current_version_num: Number(row.version),
+    ...(row.current_version_id ? { current_version_id: row.current_version_id } : {}),
     meta_version: Number(row.version),
     classification: row.classification,
     ai_suggested_label: null,
@@ -574,10 +565,8 @@ function toFileItem(
   };
 }
 
-function authorizedFileToItem(
-  row: AuthorizedFileItem,
-  meta?: { version: string; updatedAt: Date }
-): Record<string, unknown> {
+function authorizedFileToItem(row: AuthorizedFileItem): Record<string, unknown> {
+  const versionNum = Number(row.version ?? '1');
   return {
     id: row.id,
     folder_id: row.folderId,
@@ -585,13 +574,14 @@ function authorizedFileToItem(
     extension: row.extension,
     mime_type: row.mimeType,
     size_bytes: Number(row.sizeBytes),
-    current_version_num: Number(meta?.version ?? '1'),
-    meta_version: Number(meta?.version ?? '1'),
+    current_version_num: versionNum,
+    ...(row.currentVersionId ? { current_version_id: row.currentVersionId } : {}),
+    meta_version: versionNum,
     classification: row.classification,
     ai_suggested_label: null,
     ai_confidence: null,
     ai_reason: null,
-    updated_at: (meta?.updatedAt ?? new Date()).toISOString(),
+    updated_at: row.updatedAt,
     effectiveRole: row.effectiveRole,
     capabilities: row.capabilities,
   };
@@ -728,27 +718,11 @@ async function loadFolderUpdatedAtMap(
 }
 
 async function loadFileItemsForAuthorizedList(
-  tx: Transaction<OltpDatabase>,
-  tenantId: string,
+  _tx: Transaction<OltpDatabase>,
+  _tenantId: string,
   items: AuthorizedFileItem[]
 ): Promise<Array<Record<string, unknown>>> {
-  const fileMetaMap = new Map<string, { version: string; updatedAt: Date }>();
-  if (items.length > 0) {
-    const metaRows = await tx
-      .selectFrom('files')
-      .select(['id', 'version', 'updated_at'])
-      .where('tenant_id', '=', tenantId)
-      .where(
-        'id',
-        'in',
-        items.map((f) => f.id)
-      )
-      .execute();
-    for (const m of metaRows) {
-      fileMetaMap.set(m.id, { version: m.version, updatedAt: m.updated_at });
-    }
-  }
-  return items.map((f) => authorizedFileToItem(f, fileMetaMap.get(f.id)));
+  return items.map((f) => authorizedFileToItem(f));
 }
 
 async function loadFolderBreadcrumbs(
@@ -882,6 +856,7 @@ async function projectSyncDeltaEventForWeb(
           'mime_type',
           'size_bytes',
           'version',
+          'current_version_id',
           'classification',
           'upload_state',
           'deleted_at',
@@ -903,6 +878,9 @@ async function projectSyncDeltaEventForWeb(
           mimeType: fileRow?.mime_type ?? null,
           sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
           currentVersionNum: versionNum,
+          ...(fileRow.current_version_id
+            ? { currentVersionId: fileRow.current_version_id }
+            : {}),
           metaVersion: versionNum,
           classification: fileRow?.classification ?? p.classification ?? 'unset',
           updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
@@ -914,6 +892,9 @@ async function projectSyncDeltaEventForWeb(
           sizeBytes: Number(fileRow?.size_bytes ?? p.sizeBytes ?? 0),
           mimeType: fileRow?.mime_type ?? null,
           currentVersionNum: versionNum,
+          ...(fileRow.current_version_id
+            ? { currentVersionId: fileRow.current_version_id }
+            : {}),
           metaVersion: versionNum,
           updatedAt: fileRow ? fileRow.updated_at.toISOString() : createdAtIso,
         };
@@ -926,6 +907,12 @@ async function projectSyncDeltaEventForWeb(
       action = row.action;
       const rawMetaVersion = p.metaVersion ?? p.version;
       const rawCurrentVersionNum = p.currentVersionNum;
+      const rawCurrentVersionId =
+        typeof p.currentVersionId === 'string'
+          ? p.currentVersionId
+          : typeof p.restoredVersionId === 'string'
+            ? p.restoredVersionId
+            : undefined;
       payload = {
         folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
         ...(typeof p.sizeBytes === 'number' && Number.isFinite(p.sizeBytes)
@@ -939,6 +926,7 @@ async function projectSyncDeltaEventForWeb(
         Number.isFinite(Number(rawCurrentVersionNum))
           ? { currentVersionNum: Number(rawCurrentVersionNum) }
           : {}),
+        ...(rawCurrentVersionId ? { currentVersionId: rawCurrentVersionId } : {}),
         ...(rawMetaVersion !== undefined &&
         rawMetaVersion !== null &&
         Number.isFinite(Number(rawMetaVersion))
@@ -949,11 +937,20 @@ async function projectSyncDeltaEventForWeb(
     } else if (row.action === 'file.updated' || row.action === 'file.update') {
       action = 'file.update';
       const rawMetaVersion = p.metaVersion ?? p.version;
+      const rawCurrentVersionNum = p.currentVersionNum ?? rawMetaVersion;
       payload = {
         folderId: p.folderId !== undefined ? p.folderId : row.folder_id,
         ...(typeof p.name === 'string' ? { name: p.name } : {}),
         ...(p.extension !== undefined ? { extension: p.extension } : {}),
         ...(typeof p.classification === 'string' ? { classification: p.classification } : {}),
+        ...(rawCurrentVersionNum !== undefined &&
+        rawCurrentVersionNum !== null &&
+        Number.isFinite(Number(rawCurrentVersionNum))
+          ? { currentVersionNum: Number(rawCurrentVersionNum) }
+          : {}),
+        ...(typeof p.currentVersionId === 'string'
+          ? { currentVersionId: p.currentVersionId }
+          : {}),
         ...(rawMetaVersion !== undefined &&
         rawMetaVersion !== null &&
         Number.isFinite(Number(rawMetaVersion))
@@ -1011,6 +1008,30 @@ async function parseOptionalJsonObject(
  * Mounts same-origin `apps/web` BFF routes backed directly by PostgreSQL (`FORCE RLS`),
  * Closure Table authorization, server sessions, and atomic audit/outbox writes.
  */
+function hasCompleteUploadedChunks(
+  chunks: Record<string, { chunkKey: string; sha256: string; sizeBytes: number }> | null | undefined,
+  chunkCount: number,
+  totalSizeBytes: number
+): boolean {
+  if (!chunks || typeof chunks !== 'object') return false;
+  if (Object.keys(chunks).length !== chunkCount) return false;
+  let total = 0;
+  for (let idx = 0; idx < chunkCount; idx += 1) {
+    const entry = chunks[String(idx)];
+    if (
+      !entry ||
+      typeof entry.chunkKey !== 'string' ||
+      typeof entry.sha256 !== 'string' ||
+      !Number.isSafeInteger(entry.sizeBytes) ||
+      entry.sizeBytes < 0
+    ) {
+      return false;
+    }
+    total += entry.sizeBytes;
+  }
+  return total === totalSizeBytes;
+}
+
 export function registerWebBffRoutes(
   app: Hono<{
     Variables: {
@@ -2395,7 +2416,7 @@ export function registerWebBffRoutes(
     }
     const parsedVersion = parseOptionalExpectedVersion(body.expectedVersion);
     if (!parsedVersion.ok) {
-      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
     if (body.isPinned !== undefined && typeof body.isPinned !== 'boolean') {
       return c.json({ error: 'Invalid isPinned', code: 'INVALID_REQUEST' }, 400);
@@ -2529,11 +2550,13 @@ export function registerWebBffRoutes(
           patchValues.is_pinned = body.isPinned;
         }
 
-        if (
-          parsedVersion.value !== undefined &&
-          Number(existing.version) !== parsedVersion.value
-        ) {
-          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        if (parsedVersion.value === undefined) {
+          throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+        }
+        if (Number(existing.version) !== parsedVersion.value) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict', {
+            details: { currentVersion: Number(existing.version) },
+          });
         }
 
         if (nextClassification !== undefined) {
@@ -2805,7 +2828,7 @@ export function registerWebBffRoutes(
       }
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 423
         );
       }
@@ -2833,7 +2856,7 @@ export function registerWebBffRoutes(
     }
     const parsedVersion = parseOptionalExpectedVersion(body?.expectedVersion);
     if (!parsedVersion.ok) {
-      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() || `web-mv-${crypto.randomUUID()}`;
@@ -2945,6 +2968,7 @@ export function registerWebBffRoutes(
             folderId,
             targetParentId,
             expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             idempotencyKey,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -3000,7 +3024,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 423
         );
       }
@@ -3016,11 +3040,12 @@ export function registerWebBffRoutes(
     const body = (await c.req.json().catch(() => null)) as {
       expectedVersion?: unknown;
     } | null;
-    const parsedVersion = parseOptionalExpectedVersion(
-      c.req.query('expectedVersion') ?? body?.expectedVersion
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      body?.expectedVersion
     );
     if (!parsedVersion.ok) {
-      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
 
     try {
@@ -3044,11 +3069,13 @@ export function registerWebBffRoutes(
         if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
           throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
         }
-        if (
-          parsedVersion.value !== undefined &&
-          Number(row.version) !== parsedVersion.value
-        ) {
-          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict');
+        if (parsedVersion.value === undefined) {
+          throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+        }
+        if (Number(row.version) !== parsedVersion.value) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Folder version conflict', {
+            details: { currentVersion: Number(row.version) },
+          });
         }
 
         const now = new Date();
@@ -3096,7 +3123,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409
         );
       }
@@ -3700,7 +3727,14 @@ export function registerWebBffRoutes(
             if (await isFileQuarantinedInTx(tx, effectiveUser.tenantId, existing.id)) {
               throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
             }
-            if (expectedBaseVersionId !== null) {
+            if (expectedBaseVersionId === null) {
+              throw new OltpDomainError(
+                'EXPECTED_VERSION_REQUIRED',
+                400,
+                'expectedBaseVersionId is required when conflictPolicy is new_version or overwrite'
+              );
+            }
+            {
               const currentVersionId =
                 existing.current_version_id ??
                 (
@@ -3717,7 +3751,8 @@ export function registerWebBffRoutes(
                 throw new OltpDomainError(
                   'BASE_VERSION_CONFLICT',
                   409,
-                  'Base version conflict'
+                  'Base version conflict',
+                  { details: { currentVersionId } }
                 );
               }
             }
@@ -4047,7 +4082,7 @@ export function registerWebBffRoutes(
       }
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409 | 422
         );
       }
@@ -4245,7 +4280,7 @@ export function registerWebBffRoutes(
       const fullSha256 = sha256Hex(bytes);
       if (prep.expectedSha256Required && !hexEqualConstantTime(fullSha256, prep.expectedSha256)) {
         const callerTokenId = user.apiToken?.id ?? null;
-        const cleanedSessionKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const mismatchOutcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
           // Global lock order (C-1): lock `upload_operations` BEFORE `sync_upload_sessions`.
           if (prep.operationId) {
             await lockUploadOperationInTx(tx, user.tenantId, user.id, prep.operationId);
@@ -4254,7 +4289,7 @@ export function registerWebBffRoutes(
           // only abort session / fail operation if this caller still owns the session credential.
           const currentSession = await tx
             .selectFrom('sync_upload_sessions')
-            .select(['id', 'api_token_id', 'status'])
+            .select(['id', 'api_token_id', 'status', 'uploaded_chunks_json'])
             .where('tenant_id', '=', user.tenantId)
             .where('id', '=', prep.sessionId)
             .where('actor_id', '=', user.id)
@@ -4265,7 +4300,15 @@ export function registerWebBffRoutes(
             currentSession.status !== 'open' ||
             currentSession.api_token_id !== callerTokenId
           ) {
-            return null;
+            return { conflict: false as const, cleanedSessionKey: null };
+          }
+          // Preserve already-adopted content: mismatched retry returns 409 instead of aborting!
+          if (
+            currentSession.uploaded_chunks_json &&
+            typeof currentSession.uploaded_chunks_json === 'object' &&
+            Object.keys(currentSession.uploaded_chunks_json).length > 0
+          ) {
+            return { conflict: true as const, cleanedSessionKey: null };
           }
           if (prep.operationId) {
             const markedFailed = await markUploadOperationFailedInTx(tx, {
@@ -4332,8 +4375,16 @@ export function registerWebBffRoutes(
             .where('actor_id', '=', user.id)
             .where('status', '=', 'open')
             .execute();
-          return `${user.tenantId}/${prep.sessionId}`;
-        }).catch(() => null);
+          return { conflict: false as const, cleanedSessionKey: `${user.tenantId}/${prep.sessionId}` };
+        }).catch(() => ({ conflict: false as const, cleanedSessionKey: null }));
+        if (mismatchOutcome.conflict) {
+          throw new OltpDomainError(
+            'UPLOAD_CONTENT_CONFLICT',
+            409,
+            'Upload session already received different content'
+          );
+        }
+        const cleanedSessionKey = mismatchOutcome.cleanedSessionKey;
         // Only delete session chunks if this caller still owned and aborted the session.
         if (cleanedSessionKey) {
           await syncObjectStore.deleteSessionChunks(cleanedSessionKey).catch(() => undefined);
@@ -4386,6 +4437,8 @@ export function registerWebBffRoutes(
             'folder_id',
             'file_id',
             'authz_epoch',
+            'chunk_count',
+            'total_size_bytes',
             'uploaded_chunks_json',
             'expected_sha256',
             'expected_sha256_required',
@@ -4456,6 +4509,37 @@ export function registerWebBffRoutes(
           }
         }
 
+        if (prevChunks && typeof prevChunks === 'object' && Object.keys(prevChunks).length > 0) {
+          const isComplete = hasCompleteUploadedChunks(
+            prevChunks,
+            session.chunk_count,
+            Number(session.total_size_bytes)
+          );
+          const allChunksMatch =
+            isComplete &&
+            hexEqualConstantTime(fullSha256, session.expected_sha256) &&
+            Object.entries(uploadedChunks).every(([idx, entry]) => {
+              const prev = prevChunks[idx];
+              return (
+                Boolean(prev) &&
+                prev.sizeBytes === entry.sizeBytes &&
+                hexEqualConstantTime(prev.sha256, entry.sha256)
+              );
+            });
+          if (allChunksMatch) {
+            return {
+              etag: fullSha256,
+              previousAttemptKey: attemptSessionKey,
+              cleanupCurrentAttempt: true,
+            };
+          }
+          throw new OltpDomainError(
+            'UPLOAD_CONTENT_CONFLICT',
+            409,
+            'Upload session already received different or partial chunk content'
+          );
+        }
+
         if (
           session.expected_sha256_required &&
           !hexEqualConstantTime(fullSha256, session.expected_sha256)
@@ -4486,10 +4570,13 @@ export function registerWebBffRoutes(
           });
         }
 
-        return { etag: fullSha256, previousAttemptKey };
+        return { etag: fullSha256, previousAttemptKey, cleanupCurrentAttempt: false };
       });
       sessionKeyForCleanup = null;
-      if (result.previousAttemptKey && result.previousAttemptKey !== attemptSessionKey) {
+      if (
+        result.previousAttemptKey &&
+        (result.cleanupCurrentAttempt || result.previousAttemptKey !== attemptSessionKey)
+      ) {
         await syncObjectStore.deleteSessionChunks(result.previousAttemptKey).catch(() => undefined);
       }
       return c.json({ etag: result.etag }, 200);
@@ -4765,6 +4852,7 @@ export function registerWebBffRoutes(
               'mime_type',
               'size_bytes',
               'version',
+              'current_version_id',
               'classification',
               'upload_state',
               'updated_at',
@@ -4948,6 +5036,7 @@ export function registerWebBffRoutes(
             'mime_type',
             'size_bytes',
             'version',
+            'current_version_id',
             'classification',
             'upload_state',
             'updated_at',
@@ -5738,6 +5827,7 @@ export function registerWebBffRoutes(
           'mime_type',
           'size_bytes',
           'version',
+          'current_version_id',
           'classification',
           'upload_state',
           'updated_at',
@@ -5790,7 +5880,7 @@ export function registerWebBffRoutes(
     }
     const parsedVersion = parseOptionalExpectedVersion(body?.expectedVersion);
     if (!parsedVersion.ok) {
-      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
 
     try {
@@ -5825,11 +5915,13 @@ export function registerWebBffRoutes(
         if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
           throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be renamed');
         }
-        if (
-          parsedVersion.value !== undefined &&
-          Number(existing.version) !== parsedVersion.value
-        ) {
-          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
+        if (parsedVersion.value === undefined) {
+          throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+        }
+        if (Number(existing.version) !== parsedVersion.value) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict', {
+            details: { currentVersion: Number(existing.version) },
+          });
         }
 
         const now = new Date();
@@ -5906,26 +5998,25 @@ export function registerWebBffRoutes(
           String(row.version),
           user.id
         );
+        const latestVer = await tx
+          .selectFrom('files')
+          .select('current_version_id')
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', row.id)
+          .executeTakeFirst();
 
         await lockTenantSyncFeed(tx, user.tenantId);
-        await tx
-          .insertInto('sync_changes')
-          .values({
-            tenant_id: user.tenantId,
-            entity_type: 'file',
-            entity_id: row.id,
-            folder_id: row.folder_id,
-            action: 'file.updated',
-            payload_json: {
-              folderId: row.folder_id,
-              name: row.name,
-              extension: row.extension,
-              classification: row.classification,
-              metaVersion: Number(row.version),
-              updatedAt: row.updated_at.toISOString(),
-            },
-          })
-          .execute();
+        await recordFileUpdatedSyncChangeInTx(tx, {
+          tenantId: user.tenantId,
+          fileId: row.id,
+          folderId: row.folder_id,
+          name: row.name,
+          extension: row.extension,
+          classification: row.classification,
+          version: String(row.version),
+          currentVersionId: latestVer?.current_version_id ?? null,
+          updatedAt: row.updated_at,
+        });
         await recordWebBffAuditAndOutboxInTx(tx, deps, {
           tenantId: user.tenantId,
           actorId: user.id,
@@ -5954,10 +6045,13 @@ export function registerWebBffRoutes(
           sourceEventId: `file-rename:${row.id}:v${row.version}`,
         });
         return {
-          file: toFileItem(row, {
-            effectiveRole: access.effectiveRole,
-            capabilities: access.capabilities,
-          }),
+          file: toFileItem(
+            { ...row, current_version_id: latestVer?.current_version_id ?? null },
+            {
+              effectiveRole: access.effectiveRole,
+              capabilities: access.capabilities,
+            }
+          ),
         };
       });
       return c.json(res, 200);
@@ -5996,7 +6090,7 @@ export function registerWebBffRoutes(
       }
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409
         );
       }
@@ -6012,11 +6106,12 @@ export function registerWebBffRoutes(
     const body = (await c.req.json().catch(() => null)) as {
       expectedVersion?: unknown;
     } | null;
-    const parsedVersion = parseOptionalExpectedVersion(
-      c.req.query('expectedVersion') ?? body?.expectedVersion
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      body?.expectedVersion
     );
     if (!parsedVersion.ok) {
-      return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
 
     try {
@@ -6042,11 +6137,13 @@ export function registerWebBffRoutes(
         if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
           throw new OltpDomainError('FILE_QUARANTINED', 403, 'Quarantined files cannot be deleted');
         }
-        if (
-          parsedVersion.value !== undefined &&
-          Number(row.version) !== parsedVersion.value
-        ) {
-          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict');
+        if (parsedVersion.value === undefined) {
+          throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+        }
+        if (Number(row.version) !== parsedVersion.value) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'File version conflict', {
+            details: { currentVersion: Number(row.version) },
+          });
         }
         const now = new Date();
         const prevVersion = String(row.version);
@@ -6101,7 +6198,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409
         );
       }
@@ -6599,7 +6696,7 @@ export function registerWebBffRoutes(
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
     }
     for (const key of Object.keys(rawBody)) {
-      if (!TIMELINE_COMMENT_EDIT_KEYS.has(key)) {
+      if (!TIMELINE_COMMENT_EDIT_KEYS.has(key) && key !== 'expectedVersion') {
         return c.json(
           { error: `Unknown property "${key}"`, code: 'UNKNOWN_PROPERTY' },
           422
@@ -6608,6 +6705,10 @@ export function registerWebBffRoutes(
     }
     if (typeof rawBody.body !== 'string') {
       return c.json({ error: 'body string is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(rawBody.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
 
     try {
@@ -6618,6 +6719,8 @@ export function registerWebBffRoutes(
           {
             entryId: commentId,
             bodyText: rawBody.body,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -6629,7 +6732,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 422 | 500
         );
       }
@@ -6643,6 +6746,17 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
     const commentId = c.req.param('commentId');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      parsedBody.body.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
 
     try {
       const deleted = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -6651,6 +6765,8 @@ export function registerWebBffRoutes(
           user,
           {
             entryId: commentId,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -6662,7 +6778,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 422 | 500
         );
       }
@@ -6804,6 +6920,7 @@ export function registerWebBffRoutes(
                 grantee_type: 'user' | 'group';
                 grantee_id: string;
                 role: ResourceRole;
+                version: string;
                 granted_by: string;
                 created_at: Date;
                 user_display_name: string | null;
@@ -6818,6 +6935,7 @@ export function registerWebBffRoutes(
                        p.grantee_type,
                        p.grantee_id,
                        p.role,
+                       p.version,
                        p.granted_by,
                        p.created_at,
                        u.display_name AS user_display_name,
@@ -6853,6 +6971,7 @@ export function registerWebBffRoutes(
                 grantee_type: 'user' | 'group';
                 grantee_id: string;
                 role: ResourceRole;
+                version: string;
                 granted_by: string;
                 created_at: Date;
                 user_display_name: string | null;
@@ -6867,6 +6986,7 @@ export function registerWebBffRoutes(
                        p.grantee_type,
                        p.grantee_id,
                        p.role,
+                       p.version,
                        p.granted_by,
                        p.created_at,
                        u.display_name AS user_display_name,
@@ -6944,6 +7064,7 @@ export function registerWebBffRoutes(
                   ? (row.user_email ?? null)
                   : null,
             role: row.role,
+            version: Number(row.version),
             inherited: Boolean(row.is_inherited),
             sourceName: row.source_name ?? null,
             grantedBy: row.granted_by,
@@ -6975,6 +7096,8 @@ export function registerWebBffRoutes(
       granteeType?: unknown;
       granteeId?: unknown;
       role?: unknown;
+      expectedVersion?: unknown;
+      expectedPermissionId?: unknown;
     } | null;
 
     if (
@@ -6988,6 +7111,30 @@ export function registerWebBffRoutes(
       !isResourceRole(body.role)
     ) {
       return c.json({ error: 'Invalid permission payload', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    const parsedVersion = parseOptionalNonNegativeExpectedVersion(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
+    let expectedPermissionId: string | undefined;
+    if (
+      body.expectedPermissionId !== undefined &&
+      body.expectedPermissionId !== null &&
+      body.expectedPermissionId !== ''
+    ) {
+      if (typeof body.expectedPermissionId !== 'string') {
+        return c.json({ error: 'expectedPermissionId must be a string', code: 'INVALID_REQUEST' }, 400);
+      }
+      const trimmedPermId = body.expectedPermissionId.trim();
+      if (
+        trimmedPermId.length === 0 ||
+        trimmedPermId.length > 128 ||
+        /[\u0000-\u001f\u007f]/.test(trimmedPermId)
+      ) {
+        return c.json({ error: 'expectedPermissionId must be 1..128 printable chars', code: 'INVALID_REQUEST' }, 400);
+      }
+      expectedPermissionId = trimmedPermId;
     }
 
     const targetType = body.targetType;
@@ -7071,7 +7218,7 @@ export function registerWebBffRoutes(
 
         const existing = await tx
           .selectFrom('permissions')
-          .select(['id', 'role'])
+          .select(['id', 'role', 'version'])
           .where('tenant_id', '=', user.tenantId)
           .where('target_type', '=', targetType)
           .where('target_id', '=', targetId)
@@ -7091,6 +7238,58 @@ export function registerWebBffRoutes(
             'Only owner can grant or modify owner permissions'
           );
         }
+
+        if (existing) {
+          if (parsedVersion.value === 0) {
+            throw new OltpDomainError(
+              'VERSION_CONFLICT',
+              409,
+              'Permission already exists (expectedVersion >= 1 and expectedPermissionId required to update)',
+              {
+                details: {
+                  currentVersion: Number(existing.version),
+                  currentRole: existing.role,
+                  currentPermissionId: existing.id,
+                },
+              }
+            );
+          }
+          if (parsedVersion.value === undefined || expectedPermissionId === undefined) {
+            throw new OltpDomainError(
+              'EXPECTED_VERSION_REQUIRED',
+              400,
+              'expectedVersion and expectedPermissionId are required when updating an existing permission'
+            );
+          }
+          if (
+            expectedPermissionId !== existing.id ||
+            parsedVersion.value !== Number(existing.version)
+          ) {
+            throw new OltpDomainError(
+              'VERSION_CONFLICT',
+              409,
+              'Permission version conflict',
+              {
+                details: {
+                  currentVersion: Number(existing.version),
+                  currentRole: existing.role,
+                  currentPermissionId: existing.id,
+                },
+              }
+            );
+          }
+        } else if (
+          (parsedVersion.value !== undefined && parsedVersion.value !== 0) ||
+          expectedPermissionId !== undefined
+        ) {
+          throw new OltpDomainError(
+            'VERSION_CONFLICT',
+            409,
+            'Permission does not exist yet (omit expectedPermissionId/expectedVersion or pass expectedVersion: 0 to create)',
+            { details: { currentVersion: 0, currentPermissionId: null } }
+          );
+        }
+
         if (existing?.role === 'owner' && requestedRole !== 'owner') {
           const remainingOwners = await countEffectiveOwners(
             tx,
@@ -7111,33 +7310,34 @@ export function registerWebBffRoutes(
 
         const now = new Date();
         const permissionId = existing?.id ?? crypto.randomUUID();
+        let nextVersion = 1;
         if (existing) {
-          await tx
-            .updateTable('permissions')
-            .set({
-              role: requestedRole,
-              granted_by: user.id,
-              updated_at: now,
-            })
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', '=', existing.id)
-            .execute();
+          const updatedPerm = await updatePermissionRoleOptimisticallyInTx(tx, {
+            tenantId: user.tenantId,
+            id: existing.id,
+            expectedVersion: existing.version,
+            role: requestedRole,
+            grantedBy: user.id,
+            updatedAt: now,
+          });
+          if (!updatedPerm) {
+            throw new OltpDomainError('VERSION_CONFLICT', 409, 'Permission version conflict');
+          }
+          nextVersion = Number(updatedPerm.version);
         } else {
-          await tx
-            .insertInto('permissions')
-            .values({
-              id: permissionId,
-              tenant_id: user.tenantId,
-              target_type: targetType,
-              target_id: targetId,
-              grantee_type: granteeType,
-              grantee_id: granteeId,
-              role: requestedRole,
-              granted_by: user.id,
-              created_at: now,
-              updated_at: now,
-            })
-            .execute();
+          await insertPermissionRowInTx(tx, {
+            id: permissionId,
+            tenant_id: user.tenantId,
+            target_type: targetType,
+            target_id: targetId,
+            grantee_type: granteeType,
+            grantee_id: granteeId,
+            role: requestedRole,
+            version: '1',
+            granted_by: user.id,
+            created_at: now,
+            updated_at: now,
+          });
         }
 
         await bumpAffectedPermissionEpochs(tx, user.tenantId, granteeType, granteeId, now);
@@ -7187,6 +7387,7 @@ export function registerWebBffRoutes(
         return {
           created: !existing,
           permissionId,
+          version: nextVersion,
         };
       });
 
@@ -7194,6 +7395,7 @@ export function registerWebBffRoutes(
         {
           ok: true,
           id: outcome.permissionId,
+          version: outcome.version,
           permission: {
             id: outcome.permissionId,
             targetType,
@@ -7201,6 +7403,7 @@ export function registerWebBffRoutes(
             granteeType,
             granteeId,
             role: requestedRole,
+            version: outcome.version,
           },
         },
         outcome.created ? 201 : 200
@@ -7208,7 +7411,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -7222,6 +7425,17 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, ipAddress } = auth.session;
     const permissionId = c.req.param('permissionId');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      parsedBody.body?.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
 
     try {
       await withTenantTransaction(db, user.tenantId, async (tx) => {
@@ -7229,7 +7443,7 @@ export function registerWebBffRoutes(
 
         const perm = await tx
           .selectFrom('permissions')
-          .select(['id', 'target_type', 'target_id', 'grantee_type', 'grantee_id', 'role'])
+          .select(['id', 'target_type', 'target_id', 'grantee_type', 'grantee_id', 'role', 'version'])
           .where('tenant_id', '=', user.tenantId)
           .where('id', '=', permissionId)
           .forUpdate()
@@ -7258,6 +7472,30 @@ export function registerWebBffRoutes(
               'Only owner can revoke an owner permission'
             );
           }
+        }
+
+        if (parsedVersion.value === undefined) {
+          throw new OltpDomainError(
+            'EXPECTED_VERSION_REQUIRED',
+            400,
+            'expectedVersion is required'
+          );
+        }
+        if (Number(perm.version) !== parsedVersion.value) {
+          throw new OltpDomainError(
+            'VERSION_CONFLICT',
+            409,
+            'Permission version conflict',
+            {
+              details: {
+                currentVersion: Number(perm.version),
+                currentRole: perm.role,
+              },
+            }
+          );
+        }
+
+        if (perm.role === 'owner') {
           const remainingOwners = await countEffectiveOwners(
             tx,
             user.tenantId,
@@ -7276,11 +7514,14 @@ export function registerWebBffRoutes(
         }
 
         const now = new Date();
-        await tx
-          .deleteFrom('permissions')
-          .where('tenant_id', '=', user.tenantId)
-          .where('id', '=', permissionId)
-          .execute();
+        const deletedPerm = await deletePermissionRowOptimisticallyInTx(tx, {
+          tenantId: user.tenantId,
+          id: permissionId,
+          expectedVersion: perm.version,
+        });
+        if (!deletedPerm) {
+          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Permission version conflict');
+        }
 
         await bumpAffectedPermissionEpochs(
           tx,
@@ -7335,7 +7576,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -7722,17 +7963,11 @@ export function registerWebBffRoutes(
     if (!body || typeof body !== 'object' || Array.isArray(body) || body.doc === undefined) {
       return c.json({ error: 'doc payload is required', code: 'INVALID_REQUEST' }, 400);
     }
-    let expectedVersion: number | undefined;
-    if (body.expectedVersion !== undefined) {
-      if (
-        typeof body.expectedVersion !== 'number' ||
-        !Number.isSafeInteger(body.expectedVersion) ||
-        body.expectedVersion < 1
-      ) {
-        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
-      }
-      expectedVersion = body.expectedVersion;
+    const parsedVersion = parseOptionalExpectedVersion(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
+    const expectedVersion = parsedVersion.value;
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() ||
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
@@ -7746,6 +7981,7 @@ export function registerWebBffRoutes(
             fileId,
             doc: body.doc,
             expectedVersion,
+            requireExpectedVersion: true,
             comment: typeof body.comment === 'string' ? body.comment : undefined,
             idempotencyKey,
             actorDisplayName: displayName,
@@ -7825,17 +8061,11 @@ export function registerWebBffRoutes(
       expectedVersion?: unknown;
       idempotencyKey?: unknown;
     } | null;
-    let expectedVersion: number | undefined;
-    if (rawBody && rawBody.expectedVersion !== undefined) {
-      if (
-        typeof rawBody.expectedVersion !== 'number' ||
-        !Number.isSafeInteger(rawBody.expectedVersion) ||
-        rawBody.expectedVersion < 1
-      ) {
-        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
-      }
-      expectedVersion = rawBody.expectedVersion;
+    const parsedVersion = parseOptionalExpectedVersion(rawBody?.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
+    const expectedVersion = parsedVersion.value;
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() ||
       (rawBody && typeof rawBody.idempotencyKey === 'string'
@@ -7851,6 +8081,7 @@ export function registerWebBffRoutes(
             fileId,
             targetVersionNum,
             expectedVersion,
+            requireExpectedVersion: true,
             idempotencyKey,
             actorDisplayName: displayName,
             actorIp: ipAddress,
@@ -7887,6 +8118,17 @@ export function registerWebBffRoutes(
     if (!auth.ok) return auth.response;
     const { user, displayName, ipAddress } = auth.session;
     const fileId = c.req.param('fileId');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      parsedBody.body.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
 
     try {
       const res = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -7895,6 +8137,8 @@ export function registerWebBffRoutes(
           user,
           {
             fileId,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             actorDisplayName: displayName,
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
@@ -7910,7 +8154,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -8543,6 +8787,7 @@ export function registerWebBffRoutes(
     const body = (await c.req.json().catch(() => null)) as {
       decision?: unknown;
       reason?: unknown;
+      expectedTargetVersion?: unknown;
     } | null;
     if (!body || (body.decision !== 'approved' && body.decision !== 'rejected')) {
       return c.json(
@@ -8557,6 +8802,13 @@ export function registerWebBffRoutes(
         400
       );
     }
+    const parsedTargetVersion = parseOptionalExpectedTargetVersion(body.expectedTargetVersion);
+    if (!parsedTargetVersion.ok) {
+      return c.json(
+        { error: parsedTargetVersion.message, code: parsedTargetVersion.code },
+        400
+      );
+    }
     const reason = body.reason === 'returned' ? 'returned' : undefined;
     try {
       const result = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -8566,6 +8818,8 @@ export function registerWebBffRoutes(
           {
             requestId,
             decision,
+            expectedTargetVersion: parsedTargetVersion.value,
+            requireExpectedVersion: true,
             reason,
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
@@ -8604,7 +8858,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -9042,6 +9296,7 @@ export function registerWebBffRoutes(
           versionId: c.req.param('versionId'),
           expectedVersion,
           expectedCurrentVersionId,
+          requireExpectedVersion: true,
           reason,
           actorIp: auth.session.ipAddress,
           correlationId: c.get('correlationId'),
@@ -9059,7 +9314,7 @@ export function registerWebBffRoutes(
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
@@ -9478,13 +9733,28 @@ export function registerWebBffRoutes(
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
     }
+    const { expectedVersion: rawExpectedVersion, ...policyBody } = body;
+    let expectedVersion: number | undefined;
+    if (
+      rawExpectedVersion !== undefined &&
+      rawExpectedVersion !== null &&
+      rawExpectedVersion !== ''
+    ) {
+      const parsedVer = parseOptionalNonNegativeExpectedVersion(rawExpectedVersion);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
     try {
       const res = await upsertFolderAiPolicy(
         db,
         auth.session.user,
         {
           folderId: c.req.param('folderId'),
-          rawBody: body,
+          rawBody: policyBody,
+          expectedVersion,
+          requireExpectedVersion: true,
           actorIp: auth.session.ipAddress,
           correlationId: c.get('correlationId'),
         },
@@ -9495,7 +9765,10 @@ export function registerWebBffRoutes(
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
         if (err.status === 403) c.set('denialAuditRecorded', true);
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }
@@ -9504,12 +9777,31 @@ export function registerWebBffRoutes(
   app.delete('/api/admin/folder-ai-policies/:folderId', async (c) => {
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const rawQueryVer = c.req.query('expectedVersion');
+    const rawBodyVer = parsedBody.body.expectedVersion;
+    const hasVer =
+      (rawQueryVer !== undefined && rawQueryVer !== '') ||
+      (rawBodyVer !== undefined && rawBodyVer !== null && rawBodyVer !== '');
+    let expectedVersion: number | undefined;
+    if (hasVer) {
+      const parsedVer = parseOptionalExpectedVersionFromQueryOrBody(rawQueryVer, rawBodyVer);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
     try {
       const res = await deleteFolderAiPolicy(
         db,
         auth.session.user,
         {
           folderId: c.req.param('folderId'),
+          expectedVersion,
+          requireExpectedVersion: true,
           actorIp: auth.session.ipAddress,
           correlationId: c.get('correlationId'),
         },
@@ -9519,7 +9811,10 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 401 | 403 | 404 | 409 | 500
+        );
       }
       throw err;
     }

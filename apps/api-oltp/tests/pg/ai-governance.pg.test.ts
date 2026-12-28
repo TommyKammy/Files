@@ -510,7 +510,7 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     const decideStaleRes = await app.request(`/v1/oltp/ai/suggestions/${s1.id}/decide`, {
       method: 'POST',
       headers: authHeaders(tenantA, ownerA),
-      body: JSON.stringify({ decision: 'accept' }),
+      body: JSON.stringify({ decision: 'accept', expectedVersion: '2' }),
     });
     expect(decideStaleRes.status).toBe(409);
 
@@ -523,7 +523,7 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     const floorViolation = await noAiApp.request(`/v1/oltp/files/${childOfConfId}/classification`, {
       method: 'PATCH',
       headers: authHeaders(tenantA, ownerA),
-      body: JSON.stringify({ classification: 'public' }),
+      body: JSON.stringify({ classification: 'public', expectedVersion: '1' }),
     });
     expect(floorViolation.status).toBe(409);
 
@@ -768,7 +768,7 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     const acceptHttp = await app.request(`/v1/oltp/ai/suggestions/${pendingRes.id}/decide`, {
       method: 'POST',
       headers: authHeaders(tenantA, ownerA),
-      body: JSON.stringify({ decision: 'accept' }),
+      body: JSON.stringify({ decision: 'accept', expectedVersion: '1' }),
     });
     expect(acceptHttp.status).toBe(200);
     const carriedAccept = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
@@ -852,21 +852,21 @@ describePg('Phase 5: AI-01 / AI-02 / AI-03 governance & egress guard (PG + FORCE
     const manualDelAncestor = await app.request(`/v1/oltp/files/${delParentFileId}/classification`, {
       method: 'PATCH',
       headers: authHeaders(tenantA, ownerA),
-      body: JSON.stringify({ classification: 'internal' }),
+      body: JSON.stringify({ classification: 'internal', expectedVersion: '1' }),
     });
     expect(manualDelAncestor.status).toBe(404);
 
     const decideDelAncestorAccept = await app.request(`/v1/oltp/ai/suggestions/${delPending.id}/decide`, {
       method: 'POST',
       headers: authHeaders(tenantA, ownerA),
-      body: JSON.stringify({ decision: 'accept' }),
+      body: JSON.stringify({ decision: 'accept', expectedVersion: '1' }),
     });
     expect(decideDelAncestorAccept.status).toBe(404);
 
     const decideDelAncestorReject = await app.request(`/v1/oltp/ai/suggestions/${delPending.id}/decide`, {
       method: 'POST',
       headers: authHeaders(tenantA, ownerA),
-      body: JSON.stringify({ decision: 'reject' }),
+      body: JSON.stringify({ decision: 'reject', expectedVersion: '1' }),
     });
     expect(decideDelAncestorReject.status).toBe(404);
 

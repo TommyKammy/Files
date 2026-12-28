@@ -95,9 +95,15 @@ const SCIM_TOKEN_CREATE_CONTRACT: RouteRequestContract = {
 const FOLDER_AI_POLICY_PUT_CONTRACT: RouteRequestContract = {
   allowedQueryParams: EMPTY_SET,
   bodyKind: 'json',
-  body: { allowedKeys: FOLDER_AI_POLICY_PUT_KEYS },
+  body: { allowedKeys: keys(...FOLDER_AI_POLICY_PUT_KEYS, 'expectedVersion') },
   unknownFieldStatus: 400,
   unknownFieldCode: 'INVALID_REQUEST',
+};
+
+const EXPECTED_VERSION_DELETE_CONTRACT: RouteRequestContract = {
+  allowedQueryParams: keys('expectedVersion'),
+  bodyKind: 'optional-json',
+  body: { allowedKeys: keys('expectedVersion') },
 };
 
 const VERSION_RETENTION_BACKFILL_CONTRACT: RouteRequestContract = {
@@ -212,7 +218,7 @@ const GOVERNANCE_EVENT_CONTRACT: RouteRequestContract = {
 const GOVERNANCE_APPROVAL_DECIDE_CONTRACT: RouteRequestContract = {
   allowedQueryParams: EMPTY_SET,
   bodyKind: 'json',
-  body: { allowedKeys: keys('decision', 'reason') },
+  body: { allowedKeys: keys('decision', 'reason', 'expectedTargetVersion') },
 };
 
 const GOVERNANCE_APPROVALS_LIST_CONTRACT: RouteRequestContract = {
@@ -233,7 +239,7 @@ const CONTENT_INTENT_CONTRACT: RouteRequestContract = {
 const TIMELINE_COMMENT_EDIT_CONTRACT: RouteRequestContract = {
   allowedQueryParams: EMPTY_SET,
   bodyKind: 'json',
-  body: { allowedKeys: TIMELINE_COMMENT_EDIT_KEYS },
+  body: { allowedKeys: keys(...TIMELINE_COMMENT_EDIT_KEYS, 'expectedVersion') },
   unknownFieldStatus: 422,
   unknownFieldCode: 'UNKNOWN_PROPERTY',
 };
@@ -432,7 +438,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
     },
   ],
   ['PATCH /v1/oltp/timeline/comments/:entryId', TIMELINE_COMMENT_EDIT_CONTRACT],
-  ['DELETE /v1/oltp/timeline/comments/:entryId', NO_PARAMS_NO_BODY],
+  ['DELETE /v1/oltp/timeline/comments/:entryId', EXPECTED_VERSION_DELETE_CONTRACT],
   ['GET /v1/oltp/governance/tenant-policy', NO_PARAMS_NO_BODY],
   [
     'PATCH /v1/oltp/governance/tenant-policy',
@@ -440,7 +446,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
       body: {
-        allowedKeys: TENANT_POLICY_WRITABLE_KEYS,
+        allowedKeys: keys(...TENANT_POLICY_WRITABLE_KEYS, 'expectedVersion'),
         deferredRestrictedKeys: TENANT_POLICY_RESTRICTED_KEYS,
       },
     },
@@ -452,7 +458,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
       body: {
-        allowedKeys: DLP_RULE_WRITABLE_KEYS,
+        allowedKeys: keys(...DLP_RULE_WRITABLE_KEYS, 'expectedVersion'),
         deferredRestrictedKeys: DLP_RULE_RESTRICTED_KEYS,
       },
     },
@@ -506,10 +512,10 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
     {
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
-      body: { allowedKeys: keys('name', 'retentionDays', 'enabled') },
+      body: { allowedKeys: keys('name', 'retentionDays', 'enabled', 'expectedVersion') },
     },
   ],
-  ['DELETE /v1/oltp/governance/retention-policies/:policyId', NO_PARAMS_NO_BODY],
+  ['DELETE /v1/oltp/governance/retention-policies/:policyId', EXPECTED_VERSION_DELETE_CONTRACT],
   [
     'GET /v1/oltp/audit/events',
     {
@@ -538,7 +544,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
   ['PUT /v1/oltp/notes/:fileId', NOTE_UPDATE_CONTRACT],
   ['GET /v1/oltp/notes/:fileId/versions', NO_PARAMS_NO_BODY],
   ['POST /v1/oltp/notes/:fileId/versions/:versionNum/restore', NOTE_RESTORE_CONTRACT],
-  ['DELETE /v1/oltp/notes/:fileId', NO_PARAMS_NO_BODY],
+  ['DELETE /v1/oltp/notes/:fileId', EXPECTED_VERSION_DELETE_CONTRACT],
   ['POST /v1/oltp/notes/:fileId/attachments', BINARY_NO_QUERY],
   ['GET /v1/oltp/notes/:fileId/attachments/:attachmentId', NO_PARAMS_NO_BODY],
   ['POST /v1/oltp/governance/rules', GOVERNANCE_RULE_CREATE_CONTRACT],
@@ -620,7 +626,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
     {
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
-      body: { allowedKeys: keys('decision') },
+      body: { allowedKeys: keys('decision', 'expectedVersion') },
     },
   ],
   [
@@ -635,7 +641,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
   ['GET /v1/oltp/governance/folder-ai-policies', NO_PARAMS_NO_BODY],
   ['GET /v1/oltp/governance/folder-ai-policies/:folderId', NO_PARAMS_NO_BODY],
   ['PUT /v1/oltp/governance/folder-ai-policies/:folderId', FOLDER_AI_POLICY_PUT_CONTRACT],
-  ['DELETE /v1/oltp/governance/folder-ai-policies/:folderId', NO_PARAMS_NO_BODY],
+  ['DELETE /v1/oltp/governance/folder-ai-policies/:folderId', EXPECTED_VERSION_DELETE_CONTRACT],
   [
     'POST /v1/oltp/governance/folder-ai-policies/:folderId/cancel-queued-jobs',
     NO_PARAMS_NO_BODY,
@@ -821,7 +827,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
   ],
   ['GET /api/items/:itemType/:itemId/timeline/submissions/:submissionId', NO_PARAMS_NO_BODY],
   ['PATCH /api/comments/:commentId', TIMELINE_COMMENT_EDIT_CONTRACT],
-  ['DELETE /api/comments/:commentId', NO_PARAMS_NO_BODY],
+  ['DELETE /api/comments/:commentId', EXPECTED_VERSION_DELETE_CONTRACT],
   [
     'GET /api/permissions',
     {
@@ -835,11 +841,11 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
       body: {
-        allowedKeys: keys('targetType', 'targetId', 'granteeType', 'granteeId', 'role'),
+        allowedKeys: keys('targetType', 'targetId', 'granteeType', 'granteeId', 'role', 'expectedVersion', 'expectedPermissionId'),
       },
     },
   ],
-  ['DELETE /api/permissions/:permissionId', NO_PARAMS_NO_BODY],
+  ['DELETE /api/permissions/:permissionId', EXPECTED_VERSION_DELETE_CONTRACT],
   [
     'GET /api/principals/search',
     {
@@ -852,7 +858,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
   ['PUT /api/notes/:fileId', NOTE_UPDATE_CONTRACT],
   ['GET /api/notes/:fileId/versions', NO_PARAMS_NO_BODY],
   ['POST /api/notes/:fileId/versions/:versionNum/restore', NOTE_RESTORE_CONTRACT],
-  ['DELETE /api/notes/:fileId', NO_PARAMS_NO_BODY],
+  ['DELETE /api/notes/:fileId', EXPECTED_VERSION_DELETE_CONTRACT],
   ['POST /api/notes/:fileId/attachments', BINARY_NO_QUERY],
   ['GET /api/notes/:fileId/attachments/:attachmentId', NO_PARAMS_NO_BODY],
   [
@@ -919,7 +925,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
   ['GET /api/admin/folder-ai-policies', NO_PARAMS_NO_BODY],
   ['GET /api/admin/folder-ai-policies/:folderId', NO_PARAMS_NO_BODY],
   ['PUT /api/admin/folder-ai-policies/:folderId', FOLDER_AI_POLICY_PUT_CONTRACT],
-  ['DELETE /api/admin/folder-ai-policies/:folderId', NO_PARAMS_NO_BODY],
+  ['DELETE /api/admin/folder-ai-policies/:folderId', EXPECTED_VERSION_DELETE_CONTRACT],
   [
     'POST /api/admin/folder-ai-policies/:folderId/cancel-queued-jobs',
     NO_PARAMS_NO_BODY,

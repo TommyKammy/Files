@@ -116,6 +116,8 @@ function applyFileVersionDelta(
         typeof p.currentVersionNum === 'number'
           ? p.currentVersionNum
           : existing.current_version_num + 1,
+      current_version_id:
+        typeof p.currentVersionId === 'string' ? p.currentVersionId : null,
       meta_version:
         typeof p.metaVersion === 'number'
           ? p.metaVersion
@@ -436,6 +438,8 @@ export function applyDeltaChangesToCache(
           mime_type: (p.mimeType as string | null) ?? null,
           size_bytes: Number(p.sizeBytes ?? 0),
           current_version_num: Number(p.currentVersionNum ?? 1),
+          current_version_id:
+            typeof p.currentVersionId === 'string' ? p.currentVersionId : null,
           meta_version: Number(p.metaVersion ?? 1),
           classification:
             (p.classification as ClassificationLabel) ?? 'unset',
@@ -486,6 +490,16 @@ export function applyDeltaChangesToCache(
             classification:
               (p.classification as ClassificationLabel | undefined) ??
               existing.classification,
+            current_version_num:
+              typeof p.currentVersionNum === 'number'
+                ? p.currentVersionNum
+                : existing.current_version_num,
+            current_version_id:
+              typeof p.currentVersionId === 'string'
+                ? p.currentVersionId
+                : typeof p.currentVersionNum === 'number'
+                  ? null
+                  : existing.current_version_id,
             meta_version:
               typeof p.metaVersion === 'number'
                 ? p.metaVersion

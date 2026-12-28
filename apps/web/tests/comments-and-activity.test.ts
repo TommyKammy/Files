@@ -91,8 +91,8 @@ test('comments and activity API client functions call expected endpoints', async
   try {
     await listItemComments('file', 'f-1', { limit: 20, offset: 10 });
     await createItemComment('folder', 'fld-2', 'Hello @alice');
-    await updateComment('c-1', 'Updated');
-    await deleteComment('c-1');
+    await updateComment('c-1', 'Updated', 3);
+    await deleteComment('c-1', 4);
     await listItemActivity('file', 'f-1');
 
     assert.equal(calls.length, 5);
@@ -109,10 +109,10 @@ test('comments and activity API client functions call expected endpoints', async
     assert.deepEqual(calls[2], {
       url: '/api/comments/c-1',
       method: 'PATCH',
-      body: JSON.stringify({ body: 'Updated' }),
+      body: JSON.stringify({ body: 'Updated', expectedVersion: 3 }),
     });
     assert.deepEqual(calls[3], {
-      url: '/api/comments/c-1',
+      url: '/api/comments/c-1?expectedVersion=4',
       method: 'DELETE',
       body: undefined,
     });

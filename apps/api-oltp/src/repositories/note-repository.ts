@@ -684,6 +684,7 @@ export async function saveFilesNote(
     fileId: string;
     doc: unknown;
     expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     comment?: string;
     idempotencyKey?: string;
     actorDisplayName?: string;
@@ -762,6 +763,9 @@ export async function saveFilesNote(
     );
   }
 
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
   if (
     input.expectedVersion !== undefined &&
     input.expectedVersion !== noteRow.current_version_num
@@ -1046,6 +1050,7 @@ export async function restoreNoteVersion(
     fileId: string;
     targetVersionNum: number;
     expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     idempotencyKey?: string;
     actorDisplayName?: string;
     actorIp?: string;
@@ -1108,6 +1113,7 @@ export async function restoreNoteVersion(
       fileId: input.fileId,
       doc: versionRow.doc_json,
       expectedVersion: input.expectedVersion,
+      requireExpectedVersion: input.requireExpectedVersion,
       comment: `Restored from v${input.targetVersionNum}`,
       idempotencyKey: input.idempotencyKey,
       actorDisplayName: input.actorDisplayName,
@@ -1124,6 +1130,8 @@ export async function softDeleteFilesNote(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
   input: {
     fileId: string;
+    expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     actorDisplayName?: string;
     actorIp?: string;
     correlationId?: string;
@@ -1141,7 +1149,7 @@ export async function softDeleteFilesNote(
 
   const noteDoc = await tx
     .selectFrom('note_documents')
-    .select('file_id')
+    .select(['file_id', 'current_version_num'])
     .where('tenant_id', '=', user.tenantId)
     .where('file_id', '=', input.fileId)
     .forUpdate()
@@ -1169,6 +1177,25 @@ export async function softDeleteFilesNote(
         message: 'Forbidden: item.delete capability required',
       },
     };
+  }
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
+  if (
+    input.expectedVersion !== undefined &&
+    noteDoc.current_version_num !== input.expectedVersion
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Note version conflict: expected v${input.expectedVersion}, current is v${noteDoc.current_version_num}`,
+      {
+        details: {
+          currentVersion: noteDoc.current_version_num,
+          currentVersionNum: noteDoc.current_version_num,
+        },
+      }
+    );
   }
 
   const now = new Date();

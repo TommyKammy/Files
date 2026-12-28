@@ -145,7 +145,11 @@ test('governance API client sends expected paths, methods, query params, and hea
     await cancelGovernanceOperation('op/1');
     await listGovernanceApprovals({ status: 'pending', limit: 50 });
     await listGovernanceApprovals({ status: 'all' });
-    await decideGovernanceApproval('req/1', { decision: 'rejected', reason: 'returned' });
+    await decideGovernanceApproval('req/1', {
+      decision: 'rejected',
+      reason: 'returned',
+      expectedTargetVersion: '2',
+    });
 
     assert.deepEqual(
       calls.map((c) => `${c.method} ${c.url}`),
@@ -167,6 +171,7 @@ test('governance API client sends expected paths, methods, query params, and hea
     assert.deepEqual(JSON.parse(calls[9]?.body ?? '{}'), {
       decision: 'rejected',
       reason: 'returned',
+      expectedTargetVersion: '2',
     });
   });
 });

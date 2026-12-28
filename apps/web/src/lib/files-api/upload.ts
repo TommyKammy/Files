@@ -188,6 +188,8 @@ export async function uploadWorkspaceFile(options: {
   folderId: string;
   file: File;
   conflictPolicy?: 'fail' | 'new_version';
+  expectedBaseVersionId?: string;
+  targetFileId?: string;
   comment?: string;
   signal?: AbortSignal;
   onProgress?: (progress: UploadTaskProgress) => void;
@@ -201,6 +203,8 @@ export async function uploadWorkspaceFile(options: {
     folderId,
     file,
     conflictPolicy = 'fail',
+    expectedBaseVersionId,
+    targetFileId,
     comment,
     signal,
     onProgress,
@@ -226,6 +230,8 @@ export async function uploadWorkspaceFile(options: {
         mimeType,
         sizeBytes: file.size,
         conflictPolicy,
+        ...(expectedBaseVersionId ? { expectedBaseVersionId } : {}),
+        ...(targetFileId ? { targetFileId } : {}),
         ...(trimmedComment ? { comment: trimmedComment } : {}),
       }),
       signal,
@@ -266,6 +272,11 @@ export async function uploadWorkspaceFile(options: {
   }
 
   // >= 100 MiB: S3 Multipart with dynamic part URLs & 4-parallel file.slice()
+  if (expectedBaseVersionId !== undefined || targetFileId !== undefined) {
+    throw new Error(
+      '100 MiB 以上のバージョン指定アップロード（expectedBaseVersionId / targetFileId）は未対応です。'
+    );
+  }
   const init = await apiFetchFn<{
     fileId: string;
     versionId: string;

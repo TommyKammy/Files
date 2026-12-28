@@ -26,12 +26,13 @@ export class OltpDomainError extends Error {
   readonly code: string;
   readonly status: number;
   readonly auditRecorded?: boolean;
+  readonly details?: Readonly<Record<string, unknown>>;
 
   constructor(
     code: string,
     status: number,
     message: string,
-    options?: { auditRecorded?: boolean }
+    options?: { auditRecorded?: boolean; details?: Readonly<Record<string, unknown>> }
   ) {
     super(message);
     this.name = 'OltpDomainError';
@@ -39,6 +40,9 @@ export class OltpDomainError extends Error {
     this.status = status;
     if (options?.auditRecorded) {
       this.auditRecorded = true;
+    }
+    if (options?.details) {
+      this.details = options.details;
     }
   }
 }
@@ -457,6 +461,7 @@ export interface MoveFolderInput {
   folderId: string;
   targetParentId: string | null;
   expectedVersion?: number;
+  requireExpectedVersion?: boolean;
   idempotencyKey?: string;
   correlationId?: string;
   auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -542,6 +547,9 @@ export async function moveFolderSubtree(
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
   }
 
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
   if (
     input.expectedVersion !== undefined &&
     Number(source.version) !== input.expectedVersion
@@ -549,7 +557,8 @@ export async function moveFolderSubtree(
     throw new OltpDomainError(
       'VERSION_CONFLICT',
       409,
-      `Folder version conflict: expected ${input.expectedVersion}, actual ${source.version}`
+      `Folder version conflict: expected ${input.expectedVersion}, actual ${source.version}`,
+      { details: { currentVersion: Number(source.version) } }
     );
   }
 
@@ -690,7 +699,13 @@ export async function moveFolderSubtree(
       INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
       VALUES (${crypto.randomUUID()}, ${input.tenantId}, 'folder', ${input.folderId}, 'user', ${input.actorId}, 'owner', ${input.actorId})
       ON CONFLICT (tenant_id, target_type, target_id, grantee_type, grantee_id)
-      DO UPDATE SET role = 'owner', updated_at = now()
+      DO UPDATE SET
+        role = 'owner',
+        version = CASE
+          WHEN permissions.role IS DISTINCT FROM 'owner' THEN permissions.version + 1
+          ELSE permissions.version
+        END,
+        updated_at = now()
     `.execute(tx);
   }
 

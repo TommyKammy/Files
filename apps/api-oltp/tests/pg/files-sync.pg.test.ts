@@ -1715,21 +1715,21 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       const longNameRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: secAdminHeaders,
-        body: JSON.stringify({ name: 'a'.repeat(129) }),
+        body: JSON.stringify({ expectedVersion: 1, name: 'a'.repeat(129) }),
       });
       expect(longNameRes.status).toBe(409);
 
       const longPatternRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: secAdminHeaders,
-        body: JSON.stringify({ pattern: 'a'.repeat(121) }),
+        body: JSON.stringify({ expectedVersion: 1, pattern: 'a'.repeat(121) }),
       });
       expect(longPatternRes.status).toBe(409);
 
       const namedCaptureRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: secAdminHeaders,
-        body: JSON.stringify({ pattern: '(?<s>secret)' }),
+        body: JSON.stringify({ expectedVersion: 1, pattern: '(?<s>secret)' }),
       });
       expect(namedCaptureRes.status).toBe(200);
 
@@ -1738,7 +1738,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         {
           method: 'PATCH',
           headers: secAdminHeaders,
-          body: JSON.stringify({ pattern: 'C:\\\\1' }),
+          body: JSON.stringify({ expectedVersion: 2, pattern: 'C:\\\\1' }),
         }
       );
       expect(escapedBackslashRes.status).toBe(200);
@@ -1746,7 +1746,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       const validUpdateRes = await fetch(`${serverUrl}/v1/oltp/governance/dlp-rules/${ruleId}`, {
         method: 'PATCH',
         headers: secAdminHeaders,
-        body: JSON.stringify({ name: 'Updated Rule', pattern: '(?i)secret' }),
+        body: JSON.stringify({ expectedVersion: 3, name: 'Updated Rule', pattern: '(?i)secret' }),
       });
       expect(validUpdateRes.status).toBe(200);
       const epochAfter = Number(

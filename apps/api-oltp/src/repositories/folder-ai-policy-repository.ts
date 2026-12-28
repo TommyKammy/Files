@@ -809,6 +809,8 @@ export async function upsertFolderAiPolicy(
   input: {
     folderId: string;
     rawBody: Record<string, unknown>;
+    expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
   },
@@ -831,6 +833,52 @@ export async function upsertFolderAiPolicy(
       false,
       '0'
     );
+
+    // Lock folder first (same order as deleteFolderAiPolicy) to serialize PUT vs DELETE.
+    const folderRow = await tx
+      .selectFrom('folders')
+      .select(['id', 'deleted_at', 'ai_policy_generation'])
+      .where('tenant_id', '=', liveUser.tenantId)
+      .where('id', '=', input.folderId)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!folderRow || folderRow.deleted_at !== null) {
+      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+    }
+
+    const lockedPolicy = await tx
+      .selectFrom('folder_ai_policies')
+      .select(['folder_id', 'policy_version'])
+      .where('tenant_id', '=', liveUser.tenantId)
+      .where('folder_id', '=', input.folderId)
+      .forUpdate()
+      .executeTakeFirst();
+
+    const resolvedBefore = await resolveEffectiveFolderAiPolicyInTx(
+      tx,
+      liveUser.tenantId,
+      input.folderId
+    );
+    if (!resolvedBefore.ok) {
+      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder or ancestor is deleted');
+    }
+
+    const { bundle, decision } = assertFolderAiPolicyAccess(
+      liveUser,
+      epoch,
+      'folder_ai_policy_upsert',
+      input.folderId,
+      Boolean(lockedPolicy),
+      lockedPolicy ? String(lockedPolicy.policy_version) : '0'
+    );
+
+    if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+      throw new OltpDomainError(
+        'EXPECTED_VERSION_REQUIRED',
+        400,
+        'expectedVersion is required (0 to create, >= 1 to update)'
+      );
+    }
 
     for (const key of Object.keys(input.rawBody)) {
       if (!FOLDER_AI_POLICY_PUT_KEYS.has(key)) {
@@ -858,34 +906,21 @@ export async function upsertFolderAiPolicy(
       }
     }
 
-    const folderRow = await tx
-      .selectFrom('folders')
-      .select(['id', 'deleted_at'])
-      .where('tenant_id', '=', liveUser.tenantId)
-      .where('id', '=', input.folderId)
-      .forUpdate()
-      .executeTakeFirst();
-    if (!folderRow || folderRow.deleted_at !== null) {
-      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+    if (input.expectedVersion !== undefined) {
+      const currentVersion = lockedPolicy
+        ? Number.parseInt(String(lockedPolicy.policy_version), 10)
+        : 0;
+      if (input.expectedVersion !== currentVersion) {
+        throw new OltpDomainError(
+          'VERSION_CONFLICT',
+          409,
+          currentVersion === 0
+            ? 'Folder AI policy does not exist yet (expectedVersion must be 0 to create)'
+            : `Folder AI policy version conflict: expected v${input.expectedVersion}, current is v${currentVersion}`,
+          { details: { currentVersion } }
+        );
+      }
     }
-
-    const resolvedBefore = await resolveEffectiveFolderAiPolicyInTx(
-      tx,
-      liveUser.tenantId,
-      input.folderId
-    );
-    if (!resolvedBefore.ok) {
-      throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder or ancestor is deleted');
-    }
-
-    const { bundle, decision } = assertFolderAiPolicyAccess(
-      liveUser,
-      epoch,
-      'folder_ai_policy_upsert',
-      input.folderId,
-      Boolean(resolvedBefore.ownPolicy),
-      resolvedBefore.ownPolicy?.policyVersion ?? '0'
-    );
 
     const rawReq =
       'classificationRequirement' in input.rawBody &&
@@ -1003,24 +1038,31 @@ export async function upsertFolderAiPolicy(
     }
 
     const now = new Date();
-    const upserted = await tx
-      .insertInto('folder_ai_policies')
-      .values({
-        tenant_id: liveUser.tenantId,
-        folder_id: input.folderId,
-        policy_version: '1',
-        classification_requirement: classificationRequirement,
-        unset_fallback_action: unsetFallbackAction,
-        ai_mode: aiMode,
-        allowed_route_ids: allowedRouteIds,
-        auto_enqueue_on_upload: rawAutoEnqueue,
-        updated_by: liveUser.id,
-        created_at: now,
-        updated_at: now,
-      })
-      .onConflict((oc) =>
-        oc.columns(['tenant_id', 'folder_id']).doUpdateSet({
-          policy_version: sql<string>`folder_ai_policies.policy_version + 1`,
+    let upserted;
+    if (!lockedPolicy) {
+      const nextPolicyVersion = (BigInt(folderRow.ai_policy_generation) + 1n).toString();
+      upserted = await tx
+        .insertInto('folder_ai_policies')
+        .values({
+          tenant_id: liveUser.tenantId,
+          folder_id: input.folderId,
+          policy_version: nextPolicyVersion,
+          classification_requirement: classificationRequirement,
+          unset_fallback_action: unsetFallbackAction,
+          ai_mode: aiMode,
+          allowed_route_ids: allowedRouteIds,
+          auto_enqueue_on_upload: rawAutoEnqueue,
+          updated_by: liveUser.id,
+          created_at: now,
+          updated_at: now,
+        })
+        .returningAll()
+        .executeTakeFirstOrThrow();
+    } else {
+      const updated = await tx
+        .updateTable('folder_ai_policies')
+        .set({
+          policy_version: sql<string>`policy_version + 1`,
           classification_requirement: classificationRequirement,
           unset_fallback_action: unsetFallbackAction,
           ai_mode: aiMode,
@@ -1029,9 +1071,20 @@ export async function upsertFolderAiPolicy(
           updated_by: liveUser.id,
           updated_at: now,
         })
-      )
-      .returningAll()
-      .executeTakeFirstOrThrow();
+        .where('tenant_id', '=', liveUser.tenantId)
+        .where('folder_id', '=', input.folderId)
+        .where('policy_version', '=', String(lockedPolicy.policy_version))
+        .returningAll()
+        .executeTakeFirst();
+      if (!updated) {
+        throw new OltpDomainError(
+          'VERSION_CONFLICT',
+          409,
+          'Folder AI policy version conflict'
+        );
+      }
+      upserted = updated;
+    }
 
     const resolvedAfter = await resolveEffectiveFolderAiPolicyInTx(
       tx,
@@ -1111,6 +1164,8 @@ export async function deleteFolderAiPolicy(
   caller: OltpAuthUser,
   input: {
     folderId: string;
+    expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
   },
@@ -1131,6 +1186,15 @@ export async function deleteFolderAiPolicy(
       false,
       '0'
     );
+
+    // Lock folder first (same order as upsertFolderAiPolicy) to serialize PUT vs DELETE.
+    await tx
+      .selectFrom('folders')
+      .select('id')
+      .where('tenant_id', '=', liveUser.tenantId)
+      .where('id', '=', input.folderId)
+      .forUpdate()
+      .executeTakeFirst();
 
     const existing = await tx
       .selectFrom('folder_ai_policies')
@@ -1172,10 +1236,48 @@ export async function deleteFolderAiPolicy(
       );
     }
 
-    await tx
+    if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+      throw new OltpDomainError(
+        'EXPECTED_VERSION_REQUIRED',
+        400,
+        'expectedVersion is required'
+      );
+    }
+
+    if (
+      input.expectedVersion !== undefined &&
+      Number.parseInt(String(existing.policy_version), 10) !== input.expectedVersion
+    ) {
+      throw new OltpDomainError(
+        'VERSION_CONFLICT',
+        409,
+        `Folder AI policy version conflict: expected v${input.expectedVersion}, current is v${existing.policy_version}`,
+        { details: { currentVersion: Number.parseInt(String(existing.policy_version), 10) } }
+      );
+    }
+
+    const deletedRow = await tx
       .deleteFrom('folder_ai_policies')
       .where('tenant_id', '=', liveUser.tenantId)
       .where('folder_id', '=', input.folderId)
+      .where('policy_version', '=', String(existing.policy_version))
+      .returning('folder_id')
+      .executeTakeFirst();
+    if (!deletedRow) {
+      throw new OltpDomainError(
+        'VERSION_CONFLICT',
+        409,
+        'Folder AI policy version conflict'
+      );
+    }
+
+    await tx
+      .updateTable('folders')
+      .set({
+        ai_policy_generation: sql<string>`GREATEST(ai_policy_generation, ${String(existing.policy_version)}::bigint)`,
+      })
+      .where('tenant_id', '=', liveUser.tenantId)
+      .where('id', '=', input.folderId)
       .execute();
 
     await recordFolderAiAuditAndOutboxInTx(tx, deps, {
@@ -1253,22 +1355,24 @@ export async function cancelQueuedAiJobsForFolder(
       RETURNING j.id
     `.execute(tx);
 
-    await recordFolderAiAuditAndOutboxInTx(tx, deps, {
-      tenantId: liveUser.tenantId,
-      operationId: `folder-ai-jobs-cancel-${crypto.randomUUID()}`,
-      targetType: 'folder_ai_policy',
-      targetId: input.folderId,
-      actorId: liveUser.id,
-      actorEmail: liveUser.email,
-      actorIp: input.actorIp,
-      correlationId: input.correlationId,
-      action: 'folder_ai.jobs_cancelled',
-      status: 'allowed',
-      metadata: {
-        folderId: input.folderId,
-        cancelledCount: res.rows.length,
-      },
-    });
+    if (res.rows.length > 0) {
+      await recordFolderAiAuditAndOutboxInTx(tx, deps, {
+        tenantId: liveUser.tenantId,
+        operationId: `folder-ai-jobs-cancel-${crypto.randomUUID()}`,
+        targetType: 'folder_ai_policy',
+        targetId: input.folderId,
+        actorId: liveUser.id,
+        actorEmail: liveUser.email,
+        actorIp: input.actorIp,
+        correlationId: input.correlationId,
+        action: 'folder_ai.jobs_cancelled',
+        status: 'allowed',
+        metadata: {
+          folderId: input.folderId,
+          cancelledCount: res.rows.length,
+        },
+      });
+    }
 
     return { folderId: input.folderId, cancelledCount: res.rows.length };
   });

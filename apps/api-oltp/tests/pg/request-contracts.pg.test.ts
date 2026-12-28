@@ -497,6 +497,7 @@ describe.skipIf(!ADMIN_URL)(
           method: 'PATCH',
           headers: { ...testHeaders(tenantId, sysAdminId), 'X-Request-Id': 'corr-pol-siem' },
           body: JSON.stringify({
+            expectedVersion: 1,
             advancedRolesEnabled: true,
             siemHmacKeyEncrypted: secretVal,
           }),
@@ -509,7 +510,11 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`${APP_ORIGIN}/v1/oltp/governance/tenant-policy`, {
           method: 'PATCH',
           headers: { ...testHeaders(tenantId, sysAdminId), 'X-Request-Id': 'corr-pol-tid' },
-          body: JSON.stringify({ advancedRolesEnabled: true, tenantId: 'other-tenant' }),
+          body: JSON.stringify({
+            expectedVersion: 1,
+            advancedRolesEnabled: true,
+            tenantId: 'other-tenant',
+          }),
         })
       );
       expect(mixedTenantIdRes.status).toBe(422);

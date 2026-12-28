@@ -487,7 +487,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenantB, sysAdminB),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -500,7 +500,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenantA, otherMemberA),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -513,7 +513,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenantA, secAdminA),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -633,7 +633,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${moveBundle.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, secAdminA),
-          body: JSON.stringify({ decision: 'approved' }),
+          body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
         })
       );
       expect(approveMove.status).toBe(200);
@@ -686,14 +686,19 @@ describe.skipIf(!ADMIN_URL)(
         })
       );
       expect(trigSameFolderMove.status).toBe(201);
-      const sameMoveBundle = (await trigSameFolderMove.json()) as { approval: { id: string } };
+      const sameMoveBundle = (await trigSameFolderMove.json()) as {
+        approval: { id: string; targetVersion: string };
+      };
       const approveSameMove = await app.fetch(
         new Request(
           `http://127.0.0.1/v1/oltp/governance/approvals/${sameMoveBundle.approval.id}/decide`,
           {
             method: 'POST',
             headers: headersFor(tenantA, secAdminA),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({
+              decision: 'approved',
+              expectedTargetVersion: sameMoveBundle.approval.targetVersion,
+            }),
           }
         )
       );
@@ -803,7 +808,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${quarBundle.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, sysAdminA),
-          body: JSON.stringify({ decision: 'approved' }),
+          body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
         })
       );
       expect(selfApprove.status).toBe(403);
@@ -825,7 +830,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${quarBundle.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, secAdminA),
-          body: JSON.stringify({ decision: 'approved' }),
+          body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
         })
       );
       expect(secApproveQuar.status).toBe(200);
@@ -917,7 +922,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${pinBundleR1.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, secAdminA),
-          body: JSON.stringify({ decision: 'approved' }),
+          body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
         })
       );
       expect(approveStaleVer.status).toBe(200);
@@ -958,7 +963,7 @@ describe.skipIf(!ADMIN_URL)(
           new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${raceBundle.approval.id}/decide`, {
             method: 'POST',
             headers: headersFor(tenantA, secAdminA),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           })
         ),
         app.fetch(
@@ -994,7 +999,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${rejectBundle.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, secAdminA),
-          body: JSON.stringify({ decision: 'rejected', reason: 'returned' }),
+          body: JSON.stringify({ decision: 'rejected', reason: 'returned', expectedTargetVersion: '1' }),
         })
       );
       expect(rejectRes.status).toBe(200);
@@ -1032,7 +1037,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${expireBundle.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, secAdminA),
-          body: JSON.stringify({ decision: 'approved' }),
+          body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
         })
       );
       expect(expiredDecide.status).toBe(409);
@@ -1087,7 +1092,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/approvals/${revokeBundle.approval.id}/decide`, {
           method: 'POST',
           headers: headersFor(tenantA, secAdminA),
-          body: JSON.stringify({ decision: 'approved' }),
+          body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
         })
       );
       expect(approveAfterRevoke.status).toBe(200);
@@ -1512,7 +1517,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenant, secAdmin),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -1584,7 +1589,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenant, secAdmin2),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -1615,7 +1620,9 @@ describe.skipIf(!ADMIN_URL)(
           })
         );
         expect(seedRes.status).toBe(201);
-        const seedBundle = (await seedRes.json()) as { approval: { id: string } };
+        const seedBundle = (await seedRes.json()) as {
+          approval: { id: string; targetVersion: string };
+        };
 
         const [approveRes, concurrentTrigRes] = await Promise.all([
           app.fetch(
@@ -1624,7 +1631,10 @@ describe.skipIf(!ADMIN_URL)(
               {
                 method: 'POST',
                 headers: headersFor(tenant, secAdmin),
-                body: JSON.stringify({ decision: 'approved' }),
+                body: JSON.stringify({
+                  decision: 'approved',
+                  expectedTargetVersion: seedBundle.approval.targetVersion,
+                }),
               }
             )
           ),
@@ -1716,7 +1726,7 @@ describe.skipIf(!ADMIN_URL)(
               {
                 method: 'POST',
                 headers: headersFor(tenant, secAdmin),
-                body: JSON.stringify({ decision: 'approved' }),
+                body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
               }
             )
           ),
@@ -1859,7 +1869,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenant, secAdmin),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -2046,7 +2056,7 @@ describe.skipIf(!ADMIN_URL)(
               {
                 method: 'POST',
                 headers: headersFor(tenant, secAdmin),
-                body: JSON.stringify({ decision: 'approved' }),
+                body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
               }
             )
           )
@@ -2075,7 +2085,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenant, secAdmin2),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -2163,7 +2173,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenant, secAdmin),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );
@@ -2225,7 +2235,7 @@ describe.skipIf(!ADMIN_URL)(
           {
             method: 'POST',
             headers: headersFor(tenant, editor),
-            body: JSON.stringify({ decision: 'approved' }),
+            body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
           }
         )
       );

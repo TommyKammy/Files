@@ -65,6 +65,7 @@ export interface AuthorizedFileItem {
   sizeBytes: string;
   classification: ClassificationLabel;
   updatedAt: string;
+  version?: string;
   currentVersionId: string | null;
   effectiveRole: ResourceRole;
   capabilities: Capability[];
@@ -1341,6 +1342,7 @@ export async function listAndSearchAuthorizedFiles(
     size_bytes: string;
     classification: ClassificationLabel;
     updated_at: string;
+    version: string;
     current_version_id: string | null;
     direct_roles: string[] | string | null;
     inherited_roles: string[] | string | null;
@@ -1354,6 +1356,7 @@ export async function listAndSearchAuthorizedFiles(
            fl.size_bytes::text AS size_bytes,
            fl.classification,
            to_char(fl.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS updated_at,
+           fl.version::text AS version,
            fl.current_version_id,
            COALESCE((
              SELECT array_agg(DISTINCT p.role)
@@ -1433,6 +1436,7 @@ export async function listAndSearchAuthorizedFiles(
       sizeBytes: row.size_bytes,
       classification: row.classification,
       updatedAt: row.updated_at,
+      version: row.version,
       currentVersionId: row.current_version_id ?? null,
       effectiveRole: access.effectiveRole,
       capabilities,
@@ -1530,4 +1534,66 @@ export async function countEffectiveOwners(
        )
   `.execute(tx);
   return Number.parseInt(res.rows[0]?.cnt ?? '0', 10);
+}
+
+export async function insertPermissionRowInTx(
+  tx: Transaction<OltpDatabase>,
+  values: {
+    id: string;
+    tenant_id: string;
+    target_type: 'folder' | 'file';
+    target_id: string;
+    grantee_type: 'user' | 'group';
+    grantee_id: string;
+    role: ResourceRole;
+    version: string;
+    granted_by: string;
+    created_at: Date;
+    updated_at: Date;
+  }
+): Promise<void> {
+  await tx.insertInto('permissions').values(values).execute();
+}
+
+export async function updatePermissionRoleOptimisticallyInTx(
+  tx: Transaction<OltpDatabase>,
+  params: {
+    tenantId: string;
+    id: string;
+    expectedVersion: string;
+    role: ResourceRole;
+    grantedBy: string;
+    updatedAt: Date;
+  }
+): Promise<{ id: string; version: string } | undefined> {
+  return tx
+    .updateTable('permissions')
+    .set({
+      role: params.role,
+      version: sql<string>`version + 1`,
+      granted_by: params.grantedBy,
+      updated_at: params.updatedAt,
+    })
+    .where('tenant_id', '=', params.tenantId)
+    .where('id', '=', params.id)
+    .where('version', '=', params.expectedVersion)
+    .returning(['id', 'version'])
+    .executeTakeFirst();
+}
+
+export async function deletePermissionRowOptimisticallyInTx(
+  tx: Transaction<OltpDatabase>,
+  params: {
+    tenantId: string;
+    id: string;
+    expectedVersion: string;
+  }
+): Promise<{ id: string } | undefined> {
+  return tx
+    .deleteFrom('permissions')
+    .where('tenant_id', '=', params.tenantId)
+    .where('id', '=', params.id)
+    .where('version', '=', params.expectedVersion)
+    .returning('id')
+    .executeTakeFirst();
 }

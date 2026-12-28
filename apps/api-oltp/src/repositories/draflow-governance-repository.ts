@@ -2472,6 +2472,8 @@ export async function decideGovernanceApproval(
   input: {
     requestId: string;
     decision: 'approved' | 'rejected';
+    expectedTargetVersion?: string;
+    requireExpectedVersion?: boolean;
     reason?: ApprovalReason;
     actorIp?: string;
     correlationId?: string;
@@ -2592,6 +2594,26 @@ export async function decideGovernanceApproval(
       'OPERATION_ALREADY_TERMINAL',
       409,
       `Approval request is already in terminal state (operation=${operation.status}, approval=${approval.status})`
+    );
+  }
+
+  if (input.requireExpectedVersion && input.expectedTargetVersion === undefined) {
+    throw new OltpDomainError(
+      'EXPECTED_VERSION_REQUIRED',
+      400,
+      'expectedTargetVersion is required'
+    );
+  }
+  if (
+    input.expectedTargetVersion !== undefined &&
+    (String(approval.target_version) !== input.expectedTargetVersion ||
+      String(operation.target_version) !== input.expectedTargetVersion)
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Approval target version conflict: expected v${input.expectedTargetVersion}, approval targets v${approval.target_version}`,
+      { details: { currentTargetVersion: String(approval.target_version) } }
     );
   }
 
@@ -3487,4 +3509,41 @@ export async function listGovernanceWorkflows(
       createdAt: toIso(row.created_at),
     })),
   };
+}
+
+export async function recordFileUpdatedSyncChangeInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    fileId: string;
+    folderId: string | null;
+    name: string;
+    extension: string | null;
+    classification: ClassificationLabel;
+    version: string;
+    currentVersionId: string | null;
+    updatedAt: Date;
+  }
+): Promise<void> {
+  const versionNum = Number(input.version);
+  await tx
+    .insertInto('sync_changes')
+    .values({
+      tenant_id: input.tenantId,
+      entity_type: 'file',
+      entity_id: input.fileId,
+      folder_id: input.folderId,
+      action: 'file.updated',
+      payload_json: {
+        folderId: input.folderId,
+        name: input.name,
+        extension: input.extension,
+        classification: input.classification,
+        currentVersionNum: versionNum,
+        ...(input.currentVersionId ? { currentVersionId: input.currentVersionId } : {}),
+        metaVersion: versionNum,
+        updatedAt: input.updatedAt.toISOString(),
+      },
+    })
+    .execute();
 }

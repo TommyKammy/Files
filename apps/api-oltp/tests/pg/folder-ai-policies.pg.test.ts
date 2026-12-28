@@ -393,6 +393,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
+          expectedVersion: 0,
           classificationRequirement: 'explicit_required',
           unsetFallbackAction: 'reject',
           aiMode: 'disabled',
@@ -502,6 +503,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
+          expectedVersion: 0,
           classificationRequirement: 'inherit_or_explicit',
           unsetFallbackAction: fallback,
           aiMode: 'disabled',
@@ -651,6 +653,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
+        expectedVersion: 0,
         classificationRequirement: 'optional',
         unsetFallbackAction: 'manual_review',
         aiMode: 'metadata_only',
@@ -702,6 +705,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
+          expectedVersion: 1,
           aiMode: 'disabled',
         }),
       }
@@ -783,6 +787,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
+        expectedVersion: 0,
         classificationRequirement: 'optional',
         unsetFallbackAction: 'manual_review',
         aiMode: 'metadata_only',
@@ -865,6 +870,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
+        expectedVersion: 0,
         classificationRequirement: 'optional',
         unsetFallbackAction: 'manual_review',
         aiMode: 'metadata_only',
@@ -896,7 +902,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ classification: 'confidential' }),
+      body: JSON.stringify({ classification: 'confidential', expectedVersion: '1' }),
     });
     expect(manualRes.status).toBe(200);
 
@@ -943,7 +949,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
           'X-Oltp-User-Id': adminA,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ allowedRouteIds: ['https://evil.example.com'] }),
+        body: JSON.stringify({ expectedVersion: 0, allowedRouteIds: ['https://evil.example.com'] }),
       }
     );
     expect(unknownRoute.status).toBe(400);
@@ -1175,7 +1181,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ aiMode: 'content_excerpt', autoEnqueueOnUpload: true }),
+      body: JSON.stringify({ expectedVersion: 0, aiMode: 'content_excerpt', autoEnqueueOnUpload: true }),
     });
     expect(p1.status).toBe(200);
     const p2 = await app.request(`/v1/oltp/governance/folder-ai-policies/${regFolderId}`, {
@@ -1185,7 +1191,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ aiMode: 'content_excerpt', autoEnqueueOnUpload: true }),
+      body: JSON.stringify({ expectedVersion: 1, aiMode: 'content_excerpt', autoEnqueueOnUpload: true }),
     });
     expect(p2.status).toBe(200);
     expect(((await p2.json()) as { ownPolicy: { policyVersion: string } }).ownPolicy.policyVersion).toBe('2');
@@ -1209,7 +1215,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ aiMode: null }),
+      body: JSON.stringify({ expectedVersion: 2, aiMode: null }),
     });
     expect(nullReject.status).toBe(400);
 
@@ -1259,6 +1265,11 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         .where('id', '=', floorParentId)
         .execute();
     });
+    const legacyBaseVer = (await (
+      await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(legacyUnsetFileId)}/versions`, {
+        headers: { cookie: memberSessionCookie },
+      })
+    ).json()) as { currentVersionId: string };
     const newVerRes = await bffUploadFlow(
       memberSessionCookie,
       {
@@ -1266,6 +1277,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         fileName: 'legacy-unset.txt',
         targetFileId: legacyUnsetFileId,
         conflictPolicy: 'new_version',
+        expectedBaseVersionId: legacyBaseVer.currentVersionId,
         mimeType: 'text/plain',
         sizeBytes: 4,
       },
@@ -1332,6 +1344,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         'content-type': 'application/json',
       },
       body: JSON.stringify({
+        expectedVersion: 0,
         classificationRequirement: 'explicit_required',
         unsetFallbackAction: 'reject',
         aiMode: 'disabled',
@@ -1670,7 +1683,27 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     );
     expect(conflictJobRow.suggestion_id).toBe('existing-sug-id');
 
-    // Trigger folder_ai.jobs_cancelled on an existing folder before deleting its policy
+    // Trigger folder_ai.jobs_cancelled on an existing folder with a queued job before deleting its policy
+    const cancelJobId = `job-cancel-${crypto.randomUUID()}`;
+    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
+      tx
+        .insertInto('ai_classification_jobs')
+        .values({
+          id: cancelJobId,
+          tenant_id: tenantA,
+          file_id: conflictFileId,
+          file_version: '99',
+          version_id: `ver-cancel-${crypto.randomUUID()}`,
+          folder_id: regFolderId,
+          operation_id: `op-cancel-${crypto.randomUUID()}`,
+          policy_fingerprint: 'fp-cancel-test',
+          effective_ai_mode: 'metadata_only',
+          decision_reason: 'test_cancel',
+          requested_by: adminA,
+          status: 'queued',
+        })
+        .execute()
+    );
     const cancelExistingRes = await app.request(
       `/v1/oltp/governance/folder-ai-policies/${regFolderId}/cancel-queued-jobs`,
       {
@@ -1679,12 +1712,16 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
       }
     );
     expect(cancelExistingRes.status).toBe(200);
+    expect(((await cancelExistingRes.json()) as { cancelledCount: number }).cancelledCount).toBe(1);
 
     // DELETE policy works with AccessKit validateWrite
-    const delRes = await app.request(`/v1/oltp/governance/folder-ai-policies/${regFolderId}`, {
-      method: 'DELETE',
-      headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
-    });
+    const delRes = await app.request(
+      `/v1/oltp/governance/folder-ai-policies/${regFolderId}?expectedVersion=2`,
+      {
+        method: 'DELETE',
+        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': adminA },
+      }
+    );
     expect(delRes.status).toBe(200);
 
     // Assert folder AI policy & async job audit_logs rows persisted
@@ -1843,6 +1880,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
+          expectedVersion: 0,
           classificationRequirement: 'explicit_required',
           unsetFallbackAction: 'reject',
           aiMode: 'disabled',
@@ -2203,6 +2241,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
           'content-type': 'application/json',
         },
         body: JSON.stringify({
+          expectedVersion: 0,
           classificationRequirement: 'explicit_required',
           unsetFallbackAction: 'reject',
           aiMode: 'disabled',
@@ -2400,6 +2439,11 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
     expect(origUp.completeRes?.status).toBe(201);
     const origFile = ((await origUp.completeRes!.json()) as { file: { id: string; version: string } }).file;
     const conflictOpId = crypto.randomUUID();
+    const origBaseVer = (await (
+      await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(origFile.id)}/versions`, {
+        headers: { cookie: memberSessionCookie },
+      })
+    ).json()) as { currentVersionId: string };
     const conflictInit = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
       method: 'POST',
       headers: { cookie: memberSessionCookie, 'content-type': 'application/json', origin: APP_ORIGIN },
@@ -2410,6 +2454,7 @@ describePg('Issue #3: folder AI policies, mandatory pre-transfer classification,
         mimeType: 'text/plain',
         sizeBytes: bytes.byteLength,
         expectedSha256: sha,
+        expectedBaseVersionId: origBaseVer.currentVersionId,
         conflictPolicy: 'new_version',
         operationId: conflictOpId,
       }),

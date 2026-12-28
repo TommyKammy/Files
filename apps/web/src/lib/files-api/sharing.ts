@@ -33,15 +33,24 @@ export function grantPermission(payload: {
   granteeType: 'user' | 'group';
   granteeId: string;
   role: ResourceRole;
-}): Promise<{ ok: boolean }> {
+  expectedVersion?: number;
+  expectedPermissionId?: string;
+}): Promise<{ ok: boolean; version?: number }> {
   return apiFetch('/api/permissions', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
-export function revokePermission(permissionId: string): Promise<{ ok: boolean }> {
-  return apiFetch(`/api/permissions/${encodeURIComponent(permissionId)}`, {
+export function revokePermission(
+  permissionId: string,
+  options?: { expectedVersion?: number }
+): Promise<{ ok: boolean }> {
+  const qs =
+    options?.expectedVersion !== undefined
+      ? `?expectedVersion=${encodeURIComponent(String(options.expectedVersion))}`
+      : '';
+  return apiFetch(`/api/permissions/${encodeURIComponent(permissionId)}${qs}`, {
     method: 'DELETE',
   });
 }
