@@ -30,6 +30,7 @@ import {
   DLP_RULE_WRITABLE_KEYS,
   TENANT_POLICY_WRITABLE_KEYS,
 } from '../security/request-contract-keys.js';
+import { validateTargetId } from '../security/denial-audit.js';
 import {
   compileTenantAccessKitBundle,
   formatAccessEpoch,
@@ -438,28 +439,40 @@ async function auditGovernanceFieldWriteRefusal(
     writableKeys: ReadonlySet<string>;
     reasonCode: string;
     correlationId?: string;
+    onAuditFailure?: () => void;
   }
-): Promise<void> {
-  if (!AUDITED_GOVERNANCE_AUTHZ_REFUSAL_REASONS.has(params.reasonCode)) return;
+): Promise<boolean> {
+  if (!AUDITED_GOVERNANCE_AUTHZ_REFUSAL_REASONS.has(params.reasonCode)) return false;
   const requestedFields =
     params.input && typeof params.input === 'object' && !Array.isArray(params.input)
       ? Object.keys(params.input as Record<string, unknown>)
       : [];
   const restricted = requestedFields.filter((k) => !params.writableKeys.has(k));
   const deniedFields = restricted.length > 0 ? restricted : requestedFields;
-  if (deniedFields.length === 0) return;
-  await recordFieldWriteDeniedAudit(db, {
-    tenantId: params.user.tenantId,
-    actorId: params.user.id,
-    actorEmail: params.user.email,
-    action: params.action,
-    targetType: params.targetType,
-    targetId: params.targetId,
-    deniedFields,
-    requestedFields,
-    reason: params.reasonCode,
-    correlationId: params.correlationId ?? null,
-  });
+  if (deniedFields.length === 0) return false;
+  const safeTargetId = validateTargetId(params.targetId) ?? 'unknown';
+  try {
+    await recordFieldWriteDeniedAudit(db, {
+      tenantId: params.user.tenantId,
+      actorId: params.user.id,
+      actorEmail: params.user.email,
+      action: params.action,
+      targetType: params.targetType,
+      targetId: safeTargetId,
+      deniedFields,
+      requestedFields,
+      reason: params.reasonCode,
+      correlationId: params.correlationId ?? null,
+    });
+    return true;
+  } catch (err) {
+    if (err instanceof AuditCapacityExceededError) throw err;
+    if (params.onAuditFailure) {
+      params.onAuditFailure();
+      return true;
+    }
+    return false;
+  }
 }
 
 export async function enforceTenantPolicyUpdate(
@@ -473,6 +486,8 @@ export async function enforceTenantPolicyUpdate(
     hooks?: GovernanceSubjectHook;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditHandled?: () => void;
+    onAuditFailure?: () => void;
   }
 ): Promise<WriteEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
@@ -485,7 +500,7 @@ export async function enforceTenantPolicyUpdate(
     callerExpectedEpoch: params.callerExpectedEpoch,
   });
   if (!preFlight.allowed) {
-    await auditGovernanceFieldWriteRefusal(db, {
+    const handled = await auditGovernanceFieldWriteRefusal(db, {
       user: params.user,
       action: 'governance.tenant_policy.field_write_denied',
       targetType: 'tenant_policy',
@@ -494,7 +509,9 @@ export async function enforceTenantPolicyUpdate(
       writableKeys: TENANT_POLICY_WRITABLE_KEYS,
       reasonCode: preFlight.reasonCode,
       correlationId: params.correlationId,
+      onAuditFailure: params.onAuditFailure,
     });
+    if (handled) params.onAuditHandled?.();
     return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
   }
 
@@ -714,7 +731,7 @@ export async function enforceTenantPolicyUpdate(
     throw capacityError;
   }
   if (result.status === 'refused') {
-    await auditGovernanceFieldWriteRefusal(db, {
+    const handled = await auditGovernanceFieldWriteRefusal(db, {
       user: params.user,
       action: 'governance.tenant_policy.field_write_denied',
       targetType: 'tenant_policy',
@@ -723,7 +740,9 @@ export async function enforceTenantPolicyUpdate(
       writableKeys: TENANT_POLICY_WRITABLE_KEYS,
       reasonCode: result.reasonCode,
       correlationId: params.correlationId,
+      onAuditFailure: params.onAuditFailure,
     });
+    if (handled) params.onAuditHandled?.();
   }
   return result;
 }
@@ -830,6 +849,8 @@ export async function enforceDlpRuleUpdate(
     hooks?: GovernanceSubjectHook;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    onAuditHandled?: () => void;
+    onAuditFailure?: () => void;
   }
 ): Promise<WriteEnforcement> {
   const bundle = compileTenantAccessKitBundle(params.user.tenantId);
@@ -847,7 +868,7 @@ export async function enforceDlpRuleUpdate(
     callerExpectedEpoch: params.callerExpectedEpoch,
   });
   if (!preFlight.allowed) {
-    await auditGovernanceFieldWriteRefusal(db, {
+    const handled = await auditGovernanceFieldWriteRefusal(db, {
       user: params.user,
       action: 'governance.dlp_rule.field_write_denied',
       targetType: 'dlp_rule',
@@ -856,7 +877,9 @@ export async function enforceDlpRuleUpdate(
       writableKeys: DLP_RULE_WRITABLE_KEYS,
       reasonCode: preFlight.reasonCode,
       correlationId: params.correlationId,
+      onAuditFailure: params.onAuditFailure,
     });
+    if (handled) params.onAuditHandled?.();
     return makePreFlightWriteRefusal(preFlight.reasonCode, preFlight.staleRetry);
   }
 
@@ -1108,7 +1131,7 @@ export async function enforceDlpRuleUpdate(
     throw capacityError;
   }
   if (result.status === 'refused') {
-    await auditGovernanceFieldWriteRefusal(db, {
+    const handled = await auditGovernanceFieldWriteRefusal(db, {
       user: params.user,
       action: 'governance.dlp_rule.field_write_denied',
       targetType: 'dlp_rule',
@@ -1117,14 +1140,16 @@ export async function enforceDlpRuleUpdate(
       writableKeys: DLP_RULE_WRITABLE_KEYS,
       reasonCode: result.reasonCode,
       correlationId: params.correlationId,
+      onAuditFailure: params.onAuditFailure,
     });
+    if (handled) params.onAuditHandled?.();
   }
   return result;
 }
 
 export type FileGovernanceReadResult =
   | { status: 'not_found' }
-  | { status: 'acl_denied'; reason: string }
+  | { status: 'acl_denied'; reason: string; auditRecorded?: true }
   | { status: 'accesskit'; enforcement: ReadEnforcement };
 
 /**
@@ -1139,6 +1164,8 @@ export async function enforceFileGovernanceRead(
     user: OltpAuthUser;
     fileId: string;
     callerExpectedEpoch?: string;
+    correlationId?: string;
+    onAuditFailure?: () => void;
     signal?: AbortSignal;
     hooks?: GovernanceSubjectHook;
   }
@@ -1154,16 +1181,6 @@ export async function enforceFileGovernanceRead(
       return { kind: 'not_found' as const };
     }
     if (access.accessMode !== 'full' || !can(access.capabilities, 'item.preview')) {
-      await recordAuditLog(tx, {
-        tenantId: params.user.tenantId,
-        actorId: params.user.id,
-        actorEmail: params.user.email,
-        action: 'file.governance.read',
-        targetType: 'file',
-        targetId: params.fileId,
-        status: 'blocked',
-        metadata: { reason: 'FILES_CLOSURE_ACL_DENIED' },
-      });
       return { kind: 'acl_denied' as const };
     }
     return { kind: 'allowed' as const };
@@ -1173,9 +1190,28 @@ export async function enforceFileGovernanceRead(
     return { status: 'not_found' };
   }
   if (preAcl.kind === 'acl_denied') {
+    try {
+      await withTenantTransaction(db, params.user.tenantId, (tx) =>
+        recordAuditLog(tx, {
+          tenantId: params.user.tenantId,
+          actorId: params.user.id,
+          actorEmail: params.user.email,
+          action: 'file.governance.read',
+          targetType: 'file',
+          targetId: params.fileId,
+          status: 'blocked',
+          correlationId: params.correlationId ?? null,
+          metadata: { reason: 'FILES_CLOSURE_ACL_DENIED' },
+        })
+      );
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) throw err;
+      params.onAuditFailure?.();
+    }
     return {
       status: 'acl_denied',
       reason: 'Files Closure ACL denied metadata access',
+      auditRecorded: true,
     };
   }
 

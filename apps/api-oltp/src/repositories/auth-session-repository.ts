@@ -670,7 +670,15 @@ export async function recordOidcFailureAudit(
   db: Kysely<OltpDatabase>,
   input: {
     tenantId: string;
-    action: 'auth.token_exchange_failed' | 'auth.oidc_verification_failed';
+    action:
+      | 'auth.token_exchange_failed'
+      | 'auth.oidc_verification_failed'
+      | 'auth.oidc_state_failed'
+      | 'auth.oidc_idp_error'
+      | 'auth.oidc_provider_blocked'
+      | 'auth.oidc_discovery_failed'
+      | 'auth.id_token_missing'
+      | 'auth.dev_login_failed';
     targetId: string;
     ipAddress?: string | null;
     correlationId?: string;

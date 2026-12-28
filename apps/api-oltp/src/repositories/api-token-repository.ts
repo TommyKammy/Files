@@ -33,6 +33,10 @@ import {
   toPrincipalSnapshot,
 } from '../security/accesskit-policy.js';
 import {
+  emitSecurityOperationalLog,
+  type SecurityOperationalLogSink,
+} from '../security/denial-audit.js';
+import {
   isFolderInTokenScopeInTx,
   resolveTargetAccess,
   type OltpAuthUser,
@@ -289,11 +293,17 @@ export async function recordApiTokenAccessDenied(
     correlationId?: string;
     actorIp?: string | null;
     targetId?: string | null;
+    targetIds?: readonly string[];
+    targetType?: string;
+    operationKind?: 'read' | 'write';
+    onSecurityOperationalLog?: SecurityOperationalLogSink;
   }
 ): Promise<void> {
   const token = input.user.apiToken;
   await withTenantTransaction(db, input.user.tenantId, async (tx) => {
+    const validatedTargetIds = input.targetIds ? [...new Set(input.targetIds)].slice(0, 2_000) : [];
     const targetId = input.targetId ?? token?.id ?? 'unknown';
+    const targetType = input.targetId ? (input.targetType ?? 'api_token') : 'api_token';
     await recordAuditLog(tx, {
       tenantId: input.user.tenantId,
       operationId: `apitok-deny-${crypto.randomUUID()}`,
@@ -301,13 +311,13 @@ export async function recordApiTokenAccessDenied(
       actorEmail: input.user.email,
       actorIp: input.actorIp ?? null,
       action: 'api_token.access.denied',
-      targetType: 'api_token',
+      targetType,
       targetId,
       status: 'blocked',
       correlationId: input.correlationId ?? null,
       scopeSnapshot: {
         tenantId: input.user.tenantId,
-        targetType: 'api_token',
+        targetType,
         targetId,
         actorId: input.user.id,
         classification: 'internal',
@@ -319,9 +329,24 @@ export async function recordApiTokenAccessDenied(
         routeTemplate: input.routeTemplate,
         requiredScope: input.requiredScope ?? null,
         reasonCode: input.reasonCode,
+        ...(input.operationKind ? { operationKind: input.operationKind } : {}),
+        ...(input.targetType && input.targetType !== targetType
+          ? { resourceTargetType: input.targetType }
+          : {}),
+        ...(validatedTargetIds.length > 0 ? { targetIds: validatedTargetIds } : {}),
       },
     });
-  }).catch(() => undefined);
+  }).catch(() => {
+    emitSecurityOperationalLog(
+      {
+        event: 'security.denial_audit_failed',
+        routeTemplate: input.routeTemplate,
+        reasonCode: input.reasonCode,
+        correlationId: input.correlationId,
+      },
+      input.onSecurityOperationalLog
+    );
+  });
 }
 
 /**
@@ -340,6 +365,9 @@ export async function recordApiTokenAccessDeniedStrict(
     correlationId?: string;
     actorIp?: string | null;
     targetId?: string | null;
+    targetIds?: readonly string[];
+    targetType?: string;
+    operationKind?: 'read' | 'write';
     boss?: PgBoss;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   }
@@ -352,11 +380,13 @@ export async function recordApiTokenAccessDeniedStrict(
       input.auditCapacityPolicy,
       'retraced'
     );
+    const validatedTargetIds = input.targetIds ? [...new Set(input.targetIds)].slice(0, 2_000) : [];
     const targetId = input.targetId ?? token?.id ?? 'unknown';
+    const targetType = input.targetId ? (input.targetType ?? 'api_token') : 'api_token';
     const operationId = `apitok-deny-${crypto.randomUUID()}`;
     const scopeSnapshot: AuditScopeSnapshot = {
       tenantId: input.user.tenantId,
-      targetType: 'api_token',
+      targetType,
       targetId,
       actorId: input.user.id,
       classification: 'internal',
@@ -369,7 +399,7 @@ export async function recordApiTokenAccessDeniedStrict(
       actorEmail: input.user.email,
       actorIp: input.actorIp ?? null,
       action: 'api_token.access.denied',
-      targetType: 'api_token',
+      targetType,
       targetId,
       status: 'blocked',
       correlationId: input.correlationId ?? null,
@@ -380,6 +410,11 @@ export async function recordApiTokenAccessDeniedStrict(
         routeTemplate: input.routeTemplate,
         requiredScope: input.requiredScope ?? null,
         reasonCode: input.reasonCode,
+        ...(input.operationKind ? { operationKind: input.operationKind } : {}),
+        ...(input.targetType && input.targetType !== targetType
+          ? { resourceTargetType: input.targetType }
+          : {}),
+        ...(validatedTargetIds.length > 0 ? { targetIds: validatedTargetIds } : {}),
       },
     });
     await enqueueOutboxEvent(

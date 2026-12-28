@@ -70,9 +70,23 @@ import {
 import {
   enqueueOutboxEvent,
   recordAuditLog,
+  recordAuthorizationDeniedAudit,
   type AuditScopeSnapshot,
 } from './outbox/outbox-service.js';
 import {
+  emitSecurityOperationalLog,
+  extractRequestTargetContext,
+  extractValidatedTargetIds,
+  resolveRouteDenialOperation,
+  sanitizeDenialReasonCode,
+  validateTargetId,
+  type RequestTargetContext,
+  type SecurityOperationalLogSink,
+} from './security/denial-audit.js';
+import { resolveHidden404AuthzDenial } from './repositories/denial-audit-repository.js';
+import {
+  readBoundedJsonForDenialAudit,
+  resolveMatchedRoutePath,
   TIMELINE_COMMENT_CREATE_OLTP_KEYS,
   TIMELINE_PLAIN_BODY_KEYS,
   validateRequestAgainstContract,
@@ -333,6 +347,11 @@ export interface OltpAppOptions {
   allowDevAuth?: boolean;
   devAuthTenantId?: string;
   /**
+   * Optional structured sink for unattributable authentication/CSRF rejection
+   * operational logs (e.g. external monitoring / Zabbix shippers or tests).
+   */
+  onSecurityOperationalLog?: SecurityOperationalLogSink;
+  /**
    * Host-owned allow-list of synthetic tenants permitted for read-only MCP delivery.
    * Default empty (deny all) unless explicitly passed or configured via `OLTP_MCP_SYNTHETIC_TENANT_IDS`.
    */
@@ -490,7 +509,16 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       ['ALLOW_DEV_AUTH']
     );
   }
-  const app = new Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>();
+  const app = new Hono<{
+    Variables: {
+      authUser: OltpAuthUser;
+      correlationId: string;
+      denialAuditRecorded?: boolean;
+      matchedRouteTemplate?: string;
+      requestTargetIds?: string[];
+      requestTargetContext?: RequestTargetContext;
+    };
+  }>();
   const {
     db,
     boss,
@@ -588,6 +616,115 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
     try {
       await next();
+      const statusCode = c.res?.status ?? 200;
+      const isTrackedNamespace =
+        (c.req.path.startsWith('/api/') || c.req.path.startsWith('/v1/oltp/')) &&
+        !c.req.path.startsWith('/v1/oltp/internal/');
+      const activeUser = c.get('authUser');
+      if (
+        isTrackedNamespace &&
+        activeUser &&
+        activeUser.status === 'active' &&
+        !c.get('denialAuditRecorded') &&
+        (statusCode === 403 || statusCode === 404)
+      ) {
+        const effectiveRouteTemplate =
+          c.get('matchedRouteTemplate') ?? resolveMatchedRoutePath(c) ?? routeTemplate;
+        const denialOp = resolveRouteDenialOperation(c.req.method, effectiveRouteTemplate);
+        const actorIp = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
+        if (statusCode === 403) {
+          const errPayload = (await c.res
+            .clone()
+            .json()
+            .catch(() => null)) as { code?: unknown } | null;
+          const reasonCode =
+            typeof errPayload?.code === 'string' && errPayload.code.trim()
+              ? errPayload.code.trim()
+              : 'FORBIDDEN';
+          const targetIds =
+            c.get('requestTargetIds') ??
+            extractValidatedTargetIds({
+              params: c.req.param(),
+              url: c.req.url,
+              routeTemplate: effectiveRouteTemplate,
+            });
+          try {
+            await recordAuthorizationDeniedAudit(db, {
+              tenantId: activeUser.tenantId,
+              actorId: activeUser.id,
+              actorEmail: activeUser.email,
+              actorIp,
+              action: denialOp.action,
+              operationKind: denialOp.operationKind,
+              targetType: denialOp.targetType,
+              targetIds,
+              reason: reasonCode,
+              routeTemplate: effectiveRouteTemplate,
+              correlationId,
+            });
+          } catch {
+            emitSecurityOperationalLog(
+              {
+                event: 'security.denial_audit_failed',
+                routeTemplate: effectiveRouteTemplate,
+                method: c.req.method,
+                reasonCode,
+                correlationId,
+              },
+              options.onSecurityOperationalLog
+            );
+          }
+        } else if (statusCode === 404 && denialOp.hidden404Kind) {
+          const ctx =
+            c.get('requestTargetContext') ??
+            extractRequestTargetContext({
+              params: c.req.param(),
+              url: c.req.url,
+              routeTemplate: effectiveRouteTemplate,
+            }).context;
+          try {
+            const hidden = await resolveHidden404AuthzDenial(db, activeUser, {
+              kind: denialOp.hidden404Kind,
+              method: c.req.method,
+              routeTemplate: effectiveRouteTemplate,
+              context: ctx,
+            });
+            if (hidden) {
+              const mergedHiddenTargetIds = [
+                ...new Set([
+                  ...hidden.targetIds,
+                  ...(c.get('requestTargetIds') ?? []),
+                ]),
+              ];
+              await recordAuthorizationDeniedAudit(db, {
+                tenantId: activeUser.tenantId,
+                actorId: activeUser.id,
+                actorEmail: activeUser.email,
+                actorIp,
+                action: denialOp.action,
+                operationKind: denialOp.operationKind,
+                targetType: hidden.targetType,
+                targetId: hidden.targetId,
+                targetIds: mergedHiddenTargetIds,
+                reason: hidden.reason,
+                routeTemplate: effectiveRouteTemplate,
+                correlationId,
+              });
+            }
+          } catch {
+            emitSecurityOperationalLog(
+              {
+                event: 'security.denial_audit_failed',
+                routeTemplate: effectiveRouteTemplate,
+                method: c.req.method,
+                reasonCode: 'hidden_404_check_failed',
+                correlationId,
+              },
+              options.onSecurityOperationalLog
+            );
+          }
+        }
+      }
     } catch (err) {
       if (spanHandle) {
         telemetry?.recordExceptionSafe(spanHandle.span, err);
@@ -671,6 +808,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       );
     }
     if (!verifyInternalBearerToken(c.req.header('authorization'))) {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.auth_credential_rejected',
+          routeTemplate: '/v1/oltp/internal/delivery/reauthorize',
+          method: c.req.method,
+          credentialKind: 'internal_bearer',
+          reasonCode: 'INVALID_INTERNAL_TOKEN',
+          correlationId: c.get('correlationId'),
+        },
+        options.onSecurityOperationalLog
+      );
       return c.json({ error: 'Invalid internal bearer token', code: 'UNAUTHORIZED' }, 401);
     }
     const invalidInternal = await validateRequestAgainstContract(c);
@@ -753,26 +901,123 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   // -------------------------------------------------------------------------
   // OIDC Authorization Code + PKCE S256 & Session Cookie Routes
   // -------------------------------------------------------------------------
+  const recordOidcFailureSafe = async (params: {
+    tenantId?: string | null;
+    tenantVerified?: boolean;
+    routeTemplate: '/auth/login' | '/auth/callback';
+    action:
+      | 'auth.oidc_state_failed'
+      | 'auth.oidc_idp_error'
+      | 'auth.oidc_provider_blocked'
+      | 'auth.oidc_discovery_failed'
+      | 'auth.token_exchange_failed'
+      | 'auth.id_token_missing'
+      | 'auth.oidc_verification_failed';
+    targetId: string;
+    ipAddress: string | null;
+    correlationId: string;
+    reasonCode?: string;
+    metadata: Record<string, unknown>;
+  }): Promise<void> => {
+    const safeTargetId = validateTargetId(params.targetId) ?? 'unknown';
+    const safeReasonCode = sanitizeDenialReasonCode(
+      params.reasonCode ?? params.metadata.reason ?? params.metadata.code ?? params.action,
+      'AUTH_FAILED'
+    );
+    const targetTenant = params.tenantId?.trim() ?? '';
+    if (targetTenant) {
+      try {
+        const exists = params.tenantVerified ? true : await tenantExists(db, targetTenant);
+        if (exists) {
+          await recordOidcFailureAudit(
+            db,
+            {
+              tenantId: targetTenant,
+              action: params.action,
+              targetId: safeTargetId,
+              ipAddress: params.ipAddress,
+              correlationId: params.correlationId,
+              metadata: params.metadata,
+            },
+            { boss, auditCapacityPolicy }
+          );
+          return;
+        }
+      } catch (err) {
+        if (err instanceof AuditCapacityExceededError) {
+          throw err;
+        }
+        // Fall back to structured operational log when tenant cannot be verified/written.
+      }
+    }
+    emitSecurityOperationalLog(
+      {
+        event: 'security.auth_login_failed',
+        routeTemplate: params.routeTemplate,
+        method: 'GET',
+        credentialKind: 'oidc',
+        reasonCode: safeReasonCode,
+        correlationId: params.correlationId,
+      },
+      options.onSecurityOperationalLog
+    );
+  };
+
   app.get('/auth/login', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     if (!oidc || oidc.providers.length === 0) {
       return c.json({ error: 'OIDC is not configured', code: 'OIDC_UNCONFIGURED' }, 503);
     }
+    const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
+    const correlationId = c.get('correlationId');
+    const rawTenant = c.req.query('tenant');
+    const requestedTenant =
+      rawTenant === undefined ? (oidc.defaultTenantId ?? '').trim() : rawTenant.trim();
     const requestedIdp = c.req.query('idp')?.trim();
     const provider = requestedIdp
       ? oidc.providers.find((p) => p.id === requestedIdp || p.provider === requestedIdp)
       : oidc.providers[0];
     if (!provider) {
+      await recordOidcFailureSafe({
+        tenantId: requestedTenant,
+        routeTemplate: '/auth/login',
+        action: 'auth.oidc_provider_blocked',
+        targetId: requestedIdp ?? 'provider_not_found',
+        ipAddress,
+        correlationId,
+        reasonCode: 'OIDC_PROVIDER_NOT_FOUND',
+        metadata: { reason: 'OIDC_PROVIDER_NOT_FOUND' },
+      });
       return c.json({ error: 'Requested OIDC provider is not configured', code: 'OIDC_PROVIDER_NOT_FOUND' }, 400);
     }
-    const tenantId = (c.req.query('tenant') ?? oidc.defaultTenantId ?? '').trim();
+    const tenantId = requestedTenant;
     if (!tenantId || !isOidcProviderAllowedForTenant(provider, tenantId, oidc.defaultTenantId)) {
+      await recordOidcFailureSafe({
+        tenantId,
+        routeTemplate: '/auth/login',
+        action: 'auth.oidc_provider_blocked',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'OIDC_TENANT_NOT_ALLOWED',
+        metadata: { reason: 'OIDC_TENANT_NOT_ALLOWED', provider: provider.provider },
+      });
       return c.json(
         { error: 'OIDC provider is not permitted for the requested tenant', code: 'OIDC_TENANT_NOT_ALLOWED' },
         403
       );
     }
     if (!(await tenantExists(db, tenantId))) {
+      await recordOidcFailureSafe({
+        tenantId: null,
+        routeTemplate: '/auth/login',
+        action: 'auth.oidc_provider_blocked',
+        targetId: 'unknown_tenant',
+        ipAddress,
+        correlationId,
+        reasonCode: 'UNKNOWN_TENANT',
+        metadata: { reason: 'UNKNOWN_TENANT' },
+      });
       return c.json({ error: 'Unknown tenant', code: 'UNKNOWN_TENANT' }, 400);
     }
 
@@ -780,9 +1025,31 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     try {
       discovery = await fetchOidcDiscovery(provider, oidcFetch);
     } catch {
+      await recordOidcFailureSafe({
+        tenantId,
+        tenantVerified: true,
+        routeTemplate: '/auth/login',
+        action: 'auth.oidc_discovery_failed',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'OIDC_DISCOVERY_ERROR',
+        metadata: { reason: 'OIDC_DISCOVERY_ERROR', provider: provider.provider },
+      });
       return c.json({ error: 'Failed to load OIDC discovery document', code: 'OIDC_DISCOVERY_ERROR' }, 502);
     }
     if (!discovery.authorization_endpoint) {
+      await recordOidcFailureSafe({
+        tenantId,
+        tenantVerified: true,
+        routeTemplate: '/auth/login',
+        action: 'auth.oidc_discovery_failed',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'MISSING_AUTHORIZATION_ENDPOINT',
+        metadata: { reason: 'MISSING_AUTHORIZATION_ENDPOINT', provider: provider.provider },
+      });
       return c.json({ error: 'OIDC authorization_endpoint missing', code: 'OIDC_DISCOVERY_ERROR' }, 502);
     }
 
@@ -845,52 +1112,127 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!oidc) {
       return jsonWithClear({ error: 'OIDC is not configured', code: 'OIDC_UNCONFIGURED' }, 503);
     }
+    const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
+    const correlationId = c.get('correlationId');
+    const cookieName = getOidcStateCookieName(c.req.url, oidc.allowInsecureLocalCookies);
+    const sealedState = parseCookieValue(c.req.header('cookie'), cookieName);
+    const statePayload = sealedState
+      ? await decryptCookiePayload<OidcStatePayload>(oidc.stateCookieKey, sealedState)
+      : null;
+
     const idpError = c.req.query('error');
     if (idpError) {
+      const safeErrCode = sanitizeDenialReasonCode(idpError, 'IDP_ERROR');
+      await recordOidcFailureSafe({
+        tenantId: statePayload?.tenantId ?? null,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_idp_error',
+        targetId: safeErrCode,
+        ipAddress,
+        correlationId,
+        reasonCode: safeErrCode,
+        metadata: { code: safeErrCode },
+      });
       return jsonWithClear({ error: 'OIDC authentication denied', code: idpError }, 401);
     }
 
     const code = c.req.query('code');
     const state = c.req.query('state');
-    const cookieName = getOidcStateCookieName(c.req.url, oidc.allowInsecureLocalCookies);
-    const sealedState = parseCookieValue(c.req.header('cookie'), cookieName);
     if (!code || !state || !sealedState) {
+      await recordOidcFailureSafe({
+        tenantId: statePayload?.tenantId ?? null,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_state_failed',
+        targetId: 'state_missing',
+        ipAddress,
+        correlationId,
+        reasonCode: 'MISSING_STATE_OR_CODE',
+        metadata: { reason: 'MISSING_STATE_OR_CODE' },
+      });
       return jsonWithClear({ error: 'Invalid OIDC callback state', code: 'INVALID_OIDC_STATE' }, 400);
     }
 
-    const statePayload = await decryptCookiePayload<OidcStatePayload>(
-      oidc.stateCookieKey,
-      sealedState
-    );
     if (
       !statePayload ||
       Date.now() > statePayload.exp ||
       !timingSafeEqualStrings(state, statePayload.state)
     ) {
+      const stateReason = !statePayload
+        ? 'STATE_DECRYPT_FAILED'
+        : Date.now() > statePayload.exp
+          ? 'STATE_EXPIRED'
+          : 'STATE_MISMATCH';
+      await recordOidcFailureSafe({
+        tenantId: statePayload?.tenantId ?? null,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_state_failed',
+        targetId: 'state_invalid',
+        ipAddress,
+        correlationId,
+        reasonCode: stateReason,
+        metadata: { reason: stateReason },
+      });
       return jsonWithClear({ error: 'Expired or mismatched OIDC state', code: 'INVALID_OIDC_STATE' }, 400);
     }
 
     const provider = oidc.providers.find((p) => p.id === statePayload.providerId);
     if (!provider) {
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_provider_blocked',
+        targetId: 'provider_not_found',
+        ipAddress,
+        correlationId,
+        reasonCode: 'OIDC_PROVIDER_NOT_FOUND',
+        metadata: { reason: 'OIDC_PROVIDER_NOT_FOUND' },
+      });
       return jsonWithClear({ error: 'OIDC provider configuration not found', code: 'OIDC_PROVIDER_NOT_FOUND' }, 400);
     }
     if (!isOidcProviderAllowedForTenant(provider, statePayload.tenantId, oidc.defaultTenantId)) {
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_provider_blocked',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'OIDC_TENANT_NOT_ALLOWED',
+        metadata: { reason: 'OIDC_TENANT_NOT_ALLOWED', provider: provider.provider },
+      });
       return jsonWithClear(
         { error: 'OIDC provider is not permitted for this tenant', code: 'OIDC_TENANT_NOT_ALLOWED' },
         403
       );
     }
 
-    const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
-    const correlationId = c.get('correlationId');
-
     let discovery;
     try {
       discovery = await fetchOidcDiscovery(provider, oidcFetch);
     } catch {
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_discovery_failed',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'OIDC_DISCOVERY_ERROR',
+        metadata: { reason: 'OIDC_DISCOVERY_ERROR', provider: provider.provider },
+      });
       return jsonWithClear({ error: 'Failed to load OIDC discovery document', code: 'OIDC_DISCOVERY_ERROR' }, 502);
     }
     if (!discovery.token_endpoint) {
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_discovery_failed',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'MISSING_TOKEN_ENDPOINT',
+        metadata: { reason: 'MISSING_TOKEN_ENDPOINT', provider: provider.provider },
+      });
       return jsonWithClear({ error: 'OIDC token_endpoint missing', code: 'OIDC_DISCOVERY_ERROR' }, 502);
     }
 
@@ -921,22 +1263,30 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         oidcFetch
       );
     } catch {
-      await recordOidcFailureAudit(
-        db,
-        {
-          tenantId: statePayload.tenantId,
-          action: 'auth.token_exchange_failed',
-          targetId: provider.id,
-          ipAddress,
-          correlationId,
-          metadata: { provider: provider.provider },
-        },
-        { boss, auditCapacityPolicy }
-      );
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.token_exchange_failed',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'TOKEN_EXCHANGE_FAILED',
+        metadata: { provider: provider.provider },
+      });
       return jsonWithClear({ error: 'Failed to exchange authorization code', code: 'TOKEN_EXCHANGE_FAILED' }, 401);
     }
 
     if (!tokenBody.id_token || typeof tokenBody.id_token !== 'string') {
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.id_token_missing',
+        targetId: provider.id,
+        ipAddress,
+        correlationId,
+        reasonCode: 'ID_TOKEN_MISSING',
+        metadata: { reason: 'ID_TOKEN_MISSING', provider: provider.provider },
+      });
       return jsonWithClear({ error: 'ID token missing in token response', code: 'ID_TOKEN_MISSING' }, 401);
     }
 
@@ -944,19 +1294,18 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     try {
       claims = await verifyOidcIdToken(tokenBody.id_token, provider, statePayload.nonce, oidcFetch);
     } catch (err) {
-      const codeVal = err instanceof Error && 'code' in err ? String((err as { code: unknown }).code) : 'OIDC_VERIFICATION_FAILED';
-      await recordOidcFailureAudit(
-        db,
-        {
-          tenantId: statePayload.tenantId,
-          action: 'auth.oidc_verification_failed',
-          targetId: codeVal,
-          ipAddress,
-          correlationId,
-          metadata: { code: codeVal, provider: provider.provider },
-        },
-        { boss, auditCapacityPolicy }
-      );
+      const rawCode = err instanceof Error && 'code' in err ? String((err as { code: unknown }).code) : 'OIDC_VERIFICATION_FAILED';
+      const codeVal = sanitizeDenialReasonCode(rawCode, 'OIDC_VERIFICATION_FAILED');
+      await recordOidcFailureSafe({
+        tenantId: statePayload.tenantId,
+        routeTemplate: '/auth/callback',
+        action: 'auth.oidc_verification_failed',
+        targetId: codeVal,
+        ipAddress,
+        correlationId,
+        reasonCode: codeVal,
+        metadata: { code: codeVal, provider: provider.provider },
+      });
       return jsonWithClear({ error: 'ID token verification failed', code: codeVal }, 401);
     }
 
@@ -1020,6 +1369,16 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         allowLoopbackAliases: Boolean(oidc.allowInsecureLocalCookies),
       });
       if (!csrf.ok) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.csrf_rejected',
+            routeTemplate: '/auth/logout',
+            method: 'POST',
+            reasonCode: csrf.code,
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
         return new Response(JSON.stringify({ error: csrf.error, code: csrf.code }), {
           status: csrf.status,
           headers,
@@ -1028,6 +1387,16 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } else if (rawToken) {
       const reqOrigin = c.req.header('origin');
       if (!reqOrigin || reqOrigin !== new URL(c.req.url).origin) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.csrf_rejected',
+            routeTemplate: '/auth/logout',
+            method: 'POST',
+            reasonCode: 'CSRF_ORIGIN_MISMATCH',
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
         return new Response(
           JSON.stringify({ error: 'Cross-site logout rejected', code: 'CSRF_ORIGIN_MISMATCH' }),
           { status: 403, headers }
@@ -1053,12 +1422,35 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (isApiTokenBearerAttempt(authHeader)) {
       const rawApiToken = extractApiTokenFromAuthHeader(authHeader);
       if (!rawApiToken) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_credential_rejected',
+            routeTemplate: '/api/auth/me',
+            method: 'GET',
+            credentialKind: 'api_token',
+            reasonCode: 'INVALID_API_TOKEN',
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
         return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
       }
       const apiAuth = await authenticateApiToken(db, rawApiToken);
       if (!apiAuth.ok) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_credential_rejected',
+            routeTemplate: '/api/auth/me',
+            method: 'GET',
+            credentialKind: 'api_token',
+            reasonCode: apiAuth.code,
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
         return c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status);
       }
+      c.set('authUser', apiAuth.user);
       const invalidReq = await validateRequestAgainstContract(c);
       if (invalidReq) return invalidReq;
       return c.json(
@@ -1077,6 +1469,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       );
     }
     if (authHeader && /^Bearer\s+/i.test(authHeader.trim())) {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.auth_credential_rejected',
+          routeTemplate: '/api/auth/me',
+          method: 'GET',
+          credentialKind: 'bearer',
+          reasonCode: 'INVALID_API_TOKEN',
+          correlationId: c.get('correlationId'),
+        },
+        options.onSecurityOperationalLog
+      );
       return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
     }
     const rawToken = readSessionCookie(c);
@@ -1085,8 +1488,20 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     const authRes = await authenticateSessionToken(db, rawToken);
     if (!authRes.ok) {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.auth_credential_rejected',
+          routeTemplate: '/api/auth/me',
+          method: 'GET',
+          credentialKind: 'session_cookie',
+          reasonCode: authRes.code,
+          correlationId: c.get('correlationId'),
+        },
+        options.onSecurityOperationalLog
+      );
       return c.json({ error: authRes.message, code: authRes.code }, authRes.status);
     }
+    c.set('authUser', authRes.user);
     const invalidReq = await validateRequestAgainstContract(c);
     if (invalidReq) return invalidReq;
     const ipAddress = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1';
@@ -1116,6 +1531,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     dataPlane,
     readSessionCookie,
     formatCookie,
+    onSecurityOperationalLog: options.onSecurityOperationalLog,
   });
 
   // -------------------------------------------------------------------------
@@ -1487,25 +1903,62 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return;
     }
     const authHeader = c.req.header('authorization');
+    const oltpRouteTemplate =
+      resolveMatchedRoutePath(c) ?? normalizeHttpRoute(c.req.method, c.req.path);
+    c.set('matchedRouteTemplate', oltpRouteTemplate);
     let user: OltpAuthUser | null = null;
     if (isApiTokenBearerAttempt(authHeader)) {
       const rawApiToken = extractApiTokenFromAuthHeader(authHeader);
       if (!rawApiToken) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_credential_rejected',
+            routeTemplate: oltpRouteTemplate,
+            method: c.req.method,
+            credentialKind: 'api_token',
+            reasonCode: 'INVALID_API_TOKEN',
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
         return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
       }
       const apiAuth = await authenticateApiToken(db, rawApiToken);
       if (!apiAuth.ok) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_credential_rejected',
+            routeTemplate: oltpRouteTemplate,
+            method: c.req.method,
+            credentialKind: 'api_token',
+            reasonCode: apiAuth.code,
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
         return c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status);
       }
+      c.set('authUser', apiAuth.user);
       const expectedActorId = c.req.header('x-oltp-expected-actor-id')?.trim();
       if (expectedActorId && (apiAuth.user.id !== expectedActorId || apiAuth.user.status !== 'active')) {
+        const denyBody = await readBoundedJsonForDenialAudit(c.req.raw);
+        const targetIds = extractValidatedTargetIds({
+          params: c.req.param(),
+          url: c.req.url,
+          routeTemplate: oltpRouteTemplate,
+          body: denyBody,
+        });
+        const denialOp = resolveRouteDenialOperation(c.req.method, oltpRouteTemplate);
         try {
           await recordApiTokenAccessDeniedStrict(db, {
             user: apiAuth.user,
-            routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
+            routeTemplate: oltpRouteTemplate,
             reasonCode: 'ACTOR_SCOPE_MISMATCH',
             correlationId: c.get('correlationId'),
             actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+            targetIds,
+            targetType: denialOp.targetType,
+            operationKind: denialOp.operationKind,
             boss,
             auditCapacityPolicy,
           });
@@ -1526,6 +1979,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             503
           );
         }
+        c.set('denialAuditRecorded', true);
         return c.json(
           {
             error: 'API token principal does not match expected acting user',
@@ -1546,6 +2000,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         c.req.header('x-oltp-user-id')?.trim()
       )
     ) {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.auth_credential_rejected',
+          routeTemplate: oltpRouteTemplate,
+          method: c.req.method,
+          credentialKind: 'bearer',
+          reasonCode: 'INVALID_API_TOKEN',
+          correlationId: c.get('correlationId'),
+        },
+        options.onSecurityOperationalLog
+      );
       return c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401);
     } else {
       const sessionToken = readSessionCookie(c);
@@ -1557,10 +2022,68 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           allowLoopbackAliases: Boolean(oidc?.allowInsecureLocalCookies),
         });
         if (!csrf.ok) {
+          const csrfUser = await authenticateSessionToken(db, sessionToken).catch(() => null);
+          if (csrfUser?.ok) {
+            const denyBody = await readBoundedJsonForDenialAudit(c.req.raw);
+            const targetIds = extractValidatedTargetIds({
+              params: c.req.param(),
+              url: c.req.url,
+              routeTemplate: oltpRouteTemplate,
+              body: denyBody,
+            });
+            const denialOp = resolveRouteDenialOperation(c.req.method, oltpRouteTemplate);
+            await recordAuthorizationDeniedAudit(db, {
+              tenantId: csrfUser.user.tenantId,
+              actorId: csrfUser.user.id,
+              actorEmail: csrfUser.user.email,
+              actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+              action: denialOp.action,
+              operationKind: denialOp.operationKind,
+              targetType: denialOp.targetType,
+              targetIds,
+              reason: csrf.code,
+              routeTemplate: oltpRouteTemplate,
+              correlationId: c.get('correlationId'),
+            }).catch(() => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: oltpRouteTemplate,
+                  method: c.req.method,
+                  reasonCode: csrf.code,
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            });
+            c.set('denialAuditRecorded', true);
+          } else {
+            emitSecurityOperationalLog(
+              {
+                event: 'security.csrf_rejected',
+                routeTemplate: oltpRouteTemplate,
+                method: c.req.method,
+                reasonCode: csrf.code,
+                correlationId: c.get('correlationId'),
+              },
+              options.onSecurityOperationalLog
+            );
+          }
           return c.json({ error: csrf.error, code: csrf.code }, csrf.status);
         }
         const sessionRes = await authenticateSessionToken(db, sessionToken);
         if (!sessionRes.ok) {
+          emitSecurityOperationalLog(
+            {
+              event: 'security.auth_credential_rejected',
+              routeTemplate: oltpRouteTemplate,
+              method: c.req.method,
+              credentialKind: 'session_cookie',
+              reasonCode: sessionRes.code,
+              correlationId: c.get('correlationId'),
+            },
+            options.onSecurityOperationalLog
+          );
           return c.json({ error: sessionRes.message, code: sessionRes.code }, sessionRes.status);
         }
         user = sessionRes.user;
@@ -1599,13 +2122,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         c.req.header('x-oltp-expected-actor-id') !== undefined ||
         /^\/v1\/oltp\/(auth\/me|files\/search|files\/[^/]+\/versions(\/[^/]+)?)$/.test(c.req.path);
       const persistMiddlewareDenial = async (reasonCode: string, requiredScope?: string | null) => {
+        const denyBody = await readBoundedJsonForDenialAudit(c.req.raw);
+        const targetIds = extractValidatedTargetIds({
+          params: c.req.param(),
+          url: c.req.url,
+          routeTemplate: oltpRouteTemplate,
+          body: denyBody,
+        });
+        const denialOp = resolveRouteDenialOperation(c.req.method, oltpRouteTemplate);
         const denyInput = {
           user,
-          routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
+          routeTemplate: oltpRouteTemplate,
           requiredScope: requiredScope ?? null,
           reasonCode,
           correlationId: c.get('correlationId'),
           actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+          targetIds,
+          targetType: denialOp.targetType,
+          operationKind: denialOp.operationKind,
         };
         if (isMandatoryStrictAudit) {
           await recordApiTokenAccessDeniedStrict(db, {
@@ -1614,8 +2148,12 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             auditCapacityPolicy,
           });
         } else {
-          await recordApiTokenAccessDenied(db, denyInput);
+          await recordApiTokenAccessDenied(db, {
+            ...denyInput,
+            onSecurityOperationalLog: options.onSecurityOperationalLog,
+          });
         }
+        c.set('denialAuditRecorded', true);
       };
 
       const reqRule = resolveApiTokenRouteRequirement(c.req.method, c.req.path);
@@ -1887,6 +2425,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         }
       );
       if (!res.ok) {
+        if (res.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json(
           { error: res.message, code: res.code, accessEpoch: res.accessEpoch },
           res.status
@@ -2902,19 +3441,36 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
       if ('denied' in outcome) {
         const denied = outcome.denied!;
-        await withTenantTransaction(db, user.tenantId, (tx) =>
-          recordAuditLog(tx, {
-            tenantId: user.tenantId,
-            actorId: user.id,
-            actorEmail: user.email,
-            action: denied.action,
-            targetType: denied.targetType,
-            targetId: denied.targetId,
-            status: 'blocked',
-            correlationId: c.get('correlationId'),
-            metadata: { reason: denied.reason },
-          })
-        );
+        const folderTargetIds = [
+          ...new Set([denied.targetId, ...(c.get('requestTargetIds') ?? [])].filter(Boolean)),
+        ];
+        try {
+          await withTenantTransaction(db, user.tenantId, (tx) =>
+            recordAuditLog(tx, {
+              tenantId: user.tenantId,
+              actorId: user.id,
+              actorEmail: user.email,
+              action: denied.action,
+              targetType: denied.targetType,
+              targetId: denied.targetId,
+              status: 'blocked',
+              correlationId: c.get('correlationId'),
+              metadata: { reason: denied.reason, targetIds: folderTargetIds },
+            })
+          );
+        } catch {
+          emitSecurityOperationalLog(
+            {
+              event: 'security.denial_audit_failed',
+              routeTemplate: c.get('matchedRouteTemplate') ?? '/v1/oltp/folders',
+              method: c.req.method,
+              reasonCode: denied.reason,
+              correlationId: c.get('correlationId'),
+            },
+            options.onSecurityOperationalLog
+          );
+        }
+        c.set('denialAuditRecorded', true);
         return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
       }
 
@@ -3072,19 +3628,36 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
       if ('denied' in outcome) {
         const denied = outcome.denied!;
-        await withTenantTransaction(db, user.tenantId, (tx) =>
-          recordAuditLog(tx, {
-            tenantId: user.tenantId,
-            actorId: user.id,
-            actorEmail: user.email,
-            action: denied.action,
-            targetType: denied.targetType,
-            targetId: denied.targetId,
-            status: 'blocked',
-            correlationId: c.get('correlationId'),
-            metadata: { reason: denied.reason },
-          })
-        );
+        const folderTargetIds = [
+          ...new Set([denied.targetId, ...(c.get('requestTargetIds') ?? [])].filter(Boolean)),
+        ];
+        try {
+          await withTenantTransaction(db, user.tenantId, (tx) =>
+            recordAuditLog(tx, {
+              tenantId: user.tenantId,
+              actorId: user.id,
+              actorEmail: user.email,
+              action: denied.action,
+              targetType: denied.targetType,
+              targetId: denied.targetId,
+              status: 'blocked',
+              correlationId: c.get('correlationId'),
+              metadata: { reason: denied.reason, targetIds: folderTargetIds },
+            })
+          );
+        } catch {
+          emitSecurityOperationalLog(
+            {
+              event: 'security.denial_audit_failed',
+              routeTemplate: c.get('matchedRouteTemplate') ?? '/v1/oltp/folders',
+              method: c.req.method,
+              reasonCode: denied.reason,
+              correlationId: c.get('correlationId'),
+            },
+            options.onSecurityOperationalLog
+          );
+        }
+        c.set('denialAuditRecorded', true);
         return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
       }
 
@@ -3517,6 +4090,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         400
       );
     }
+    let denialAuditHandled = false;
     const result = await enforceTenantPolicyUpdate(db, {
       user,
       input: rawBody,
@@ -3525,8 +4099,25 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       signal: c.req.raw.signal,
       correlationId: c.get('correlationId'),
       auditCapacityPolicy,
+      onAuditHandled: () => {
+        denialAuditHandled = true;
+      },
+      onAuditFailure: () => {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.denial_audit_failed',
+            routeTemplate: '/v1/oltp/governance/tenant-policy',
+            method: 'PATCH',
+            reasonCode: 'GOVERNANCE_FIELD_WRITE_AUDIT_FAILED',
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
+      },
     });
-    return sendWriteEnforcementResult(result);
+    const res = sendWriteEnforcementResult(result);
+    if (res.status === 403 && denialAuditHandled) c.set('denialAuditRecorded', true);
+    return res;
   });
 
   app.get('/v1/oltp/governance/dlp-rules/:ruleId', async (c) => {
@@ -3555,6 +4146,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         400
       );
     }
+    let denialAuditHandled = false;
     const result = await enforceDlpRuleUpdate(db, {
       user,
       ruleId,
@@ -3564,8 +4156,25 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       signal: c.req.raw.signal,
       correlationId: c.get('correlationId'),
       auditCapacityPolicy,
+      onAuditHandled: () => {
+        denialAuditHandled = true;
+      },
+      onAuditFailure: () => {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.denial_audit_failed',
+            routeTemplate: '/v1/oltp/governance/dlp-rules/:ruleId',
+            method: 'PATCH',
+            reasonCode: 'GOVERNANCE_FIELD_WRITE_AUDIT_FAILED',
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
+      },
     });
-    return sendWriteEnforcementResult(result);
+    const res = sendWriteEnforcementResult(result);
+    if (res.status === 403 && denialAuditHandled) c.set('denialAuditRecorded', true);
+    return res;
   });
 
   app.get('/v1/oltp/files/:fileId/governance', async (c) => {
@@ -3577,6 +4186,19 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       user,
       fileId,
       callerExpectedEpoch,
+      correlationId: c.get('correlationId'),
+      onAuditFailure: () => {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.denial_audit_failed',
+            routeTemplate: '/v1/oltp/files/:fileId/governance',
+            method: 'GET',
+            reasonCode: 'FILES_CLOSURE_ACL_DENIED',
+            correlationId: c.get('correlationId'),
+          },
+          options.onSecurityOperationalLog
+        );
+      },
       signal: c.req.raw.signal,
     });
     if (result.status === 'not_found') {
@@ -3584,6 +4206,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'File not found', code: 'NOT_FOUND' }, 404);
     }
     if (result.status === 'acl_denied') {
+      if (result.auditRecorded) c.set('denialAuditRecorded', true);
       c.header('Cache-Control', 'private, no-store');
       return c.json(
         { error: result.reason, code: 'FILES_ACL_DENIED' },
@@ -4204,8 +4827,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
 
   const recordNoteDenialAndRespond = async (
     c: {
-      req: { header: (name: string) => string | undefined };
-      get: (key: 'correlationId') => string;
+      req: { header: (name: string) => string | undefined; method: string };
+      get: {
+        (key: 'correlationId'): string;
+        (key: 'requestTargetIds'): string[] | undefined;
+        (key: 'matchedRouteTemplate'): string | undefined;
+      };
+      set: (key: 'denialAuditRecorded', value: boolean) => void;
       json: (data: unknown, status: 403) => Response;
     },
     user: { tenantId: string; id: string; email: string },
@@ -4224,28 +4852,45 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       message: string;
     }
   ) => {
-    await withTenantTransaction(db, user.tenantId, (tx) =>
-      recordAuditLog(tx, {
-        tenantId: user.tenantId,
-        operationId: crypto.randomUUID(),
-        actorId: user.id,
-        actorEmail: user.email,
-        actorIp: c.req.header('x-forwarded-for') ?? undefined,
-        action: denied.action,
-        targetType: denied.targetType,
-        targetId: denied.targetId,
-        status: 'blocked',
-        scopeSnapshot: {
+    const noteTargetIds = [
+      ...new Set([denied.targetId, ...(c.get('requestTargetIds') ?? [])].filter(Boolean)),
+    ];
+    try {
+      await withTenantTransaction(db, user.tenantId, (tx) =>
+        recordAuditLog(tx, {
           tenantId: user.tenantId,
+          operationId: crypto.randomUUID(),
+          actorId: user.id,
+          actorEmail: user.email,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          action: denied.action,
           targetType: denied.targetType,
           targetId: denied.targetId,
-          actorId: user.id,
-          capturedAt: new Date().toISOString(),
+          status: 'blocked',
+          scopeSnapshot: {
+            tenantId: user.tenantId,
+            targetType: denied.targetType,
+            targetId: denied.targetId,
+            actorId: user.id,
+            capturedAt: new Date().toISOString(),
+          },
+          correlationId: c.get('correlationId') ?? null,
+          metadata: { reason: denied.reason, targetIds: noteTargetIds },
+        })
+      );
+    } catch {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.denial_audit_failed',
+          routeTemplate: c.get('matchedRouteTemplate') ?? '/v1/oltp/notes',
+          method: c.req.method,
+          reasonCode: denied.reason,
+          correlationId: c.get('correlationId'),
         },
-        correlationId: c.get('correlationId') ?? null,
-        metadata: { reason: denied.reason },
-      })
-    );
+        options.onSecurityOperationalLog
+      );
+    }
+    c.set('denialAuditRecorded', true);
     return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
   };
 
@@ -4723,11 +5368,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/v1/oltp/governance/rules',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 201);
@@ -4783,11 +5441,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/v1/oltp/governance/workflows',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 201);
@@ -4830,11 +5501,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/v1/oltp/governance/events',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, result.replayed ? 200 : 201);
@@ -4858,6 +5542,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         getGovernanceOperation(tx, user, operationId)
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result);
@@ -4886,11 +5571,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/v1/oltp/governance/operations/:operationId/cancel',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 200);
@@ -4933,6 +5631,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         })
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result);
@@ -4981,11 +5680,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/v1/oltp/governance/approvals/:requestId/decide',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       if (result.expired) {
@@ -5074,11 +5786,24 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/v1/oltp/files/:fileId/delivery-ticket',
+                  method: 'POST',
+                  reasonCode: 'delivery_ticket_denied',
+                  correlationId: c.get('correlationId'),
+                },
+                options.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in outcome) {
+        if (outcome.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: outcome.message, code: outcome.code }, outcome.status);
       }
       return c.json(outcome, 201);
@@ -5771,6 +6496,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(suggestion, suggestion.replayed ? 200 : 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
+        if (err.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 403 | 404 | 409 | 429 | 500 | 503
@@ -5947,6 +6673,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
+        if (err.status === 403) c.set('denialAuditRecorded', true);
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 401 | 403 | 404 | 409 | 500

@@ -25,12 +25,21 @@ export const MAX_FOLDER_DEPTH = 20;
 export class OltpDomainError extends Error {
   readonly code: string;
   readonly status: number;
+  readonly auditRecorded?: boolean;
 
-  constructor(code: string, status: number, message: string) {
+  constructor(
+    code: string,
+    status: number,
+    message: string,
+    options?: { auditRecorded?: boolean }
+  ) {
     super(message);
     this.name = 'OltpDomainError';
     this.code = code;
     this.status = status;
+    if (options?.auditRecorded) {
+      this.auditRecorded = true;
+    }
   }
 }
 

@@ -181,7 +181,7 @@ async function isFileQuarantinedInTx(
   return Boolean(row);
 }
 
-async function hasTrashedFolderPurgeGrantInTx(
+export async function hasTrashedFolderPurgeGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,
@@ -1460,7 +1460,14 @@ export interface McpAuditAndVerifyInput {
 
 export type McpAuditAndVerifyResult =
   | { ok: true; accessEpoch: string }
-  | { ok: false; status: 403 | 404 | 409; code: string; message: string; accessEpoch: string };
+  | {
+      ok: false;
+      status: 403 | 404 | 409;
+      code: string;
+      message: string;
+      accessEpoch: string;
+      auditRecorded?: true;
+    };
 
 export function resolveSyntheticAllowedTenantIds(
   explicit?: readonly string[]
@@ -1597,6 +1604,7 @@ export async function verifyAndAuditMcpDelivery(
         code: publicCode,
         message: publicMessage,
         accessEpoch: epoch,
+        auditRecorded: true as const,
       };
     };
 
@@ -3006,7 +3014,7 @@ export async function restoreFileVersion(
   });
 }
 
-async function hasTrashedTrashRestoreGrantInTx(
+export async function hasTrashedTrashRestoreGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,

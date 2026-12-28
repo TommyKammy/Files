@@ -52,11 +52,22 @@ import {
   enqueueOutboxEvent,
   FieldWriteDeniedError,
   recordAuditLog,
+  recordAuthorizationDeniedAudit,
   recordFieldWriteDeniedAudit,
   type AuditScopeSnapshot,
   type OutboxCapacityPolicy,
 } from './outbox/outbox-service.js';
 import {
+  emitSecurityOperationalLog,
+  extractValidatedTargetIds,
+  resolveRouteDenialOperation,
+  validateTargetId,
+  type RequestTargetContext,
+  type SecurityOperationalLogSink,
+} from './security/denial-audit.js';
+import {
+  readBoundedJsonForDenialAudit,
+  resolveMatchedRoutePath,
   TIMELINE_COMMENT_CREATE_WEB_KEYS,
   TIMELINE_COMMENT_EDIT_KEYS,
   TIMELINE_PLAIN_BODY_KEYS,
@@ -66,6 +77,7 @@ import {
   authenticateSessionToken,
   createDevAuthSession,
   listDevAuthAccounts,
+  recordOidcFailureAudit,
 } from './repositories/auth-session-repository.js';
 import {
   countEffectiveOwners,
@@ -285,6 +297,7 @@ export interface WebBffDeps {
     value: string,
     opts: { maxAge: number; secure: boolean }
   ) => string;
+  onSecurityOperationalLog?: SecurityOperationalLogSink;
 }
 
 export interface WebAuthUserDto {
@@ -999,7 +1012,16 @@ async function parseOptionalJsonObject(
  * Closure Table authorization, server sessions, and atomic audit/outbox writes.
  */
 export function registerWebBffRoutes(
-  app: Hono<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+  app: Hono<{
+    Variables: {
+      authUser: OltpAuthUser;
+      correlationId: string;
+      denialAuditRecorded?: boolean;
+      matchedRouteTemplate?: string;
+      requestTargetIds?: string[];
+      requestTargetContext?: RequestTargetContext;
+    };
+  }>,
   deps: WebBffDeps
 ): void {
   const {
@@ -1092,15 +1114,39 @@ export function registerWebBffRoutes(
   };
 
   const requireWebSession = async (
-    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>
+    c: Context<{
+      Variables: {
+        authUser: OltpAuthUser;
+        correlationId: string;
+        denialAuditRecorded?: boolean;
+        matchedRouteTemplate?: string;
+        requestTargetIds?: string[];
+      };
+    }>
   ): Promise<
     { ok: true; session: WebSessionContext } | { ok: false; response: Response }
   > => {
     c.header('Cache-Control', 'private, no-store');
     const authHeader = c.req.header('authorization');
+    const routeTemplate =
+      c.get('matchedRouteTemplate') ??
+      resolveMatchedRoutePath(c) ??
+      normalizeHttpRoute(c.req.method, c.req.path);
+    const correlationId = c.get('correlationId');
     if (isApiTokenBearerAttempt(authHeader)) {
       const rawApiToken = extractApiTokenFromAuthHeader(authHeader);
       if (!rawApiToken) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_credential_rejected',
+            routeTemplate,
+            method: c.req.method,
+            credentialKind: 'api_token',
+            reasonCode: 'INVALID_API_TOKEN',
+            correlationId,
+          },
+          deps.onSecurityOperationalLog
+        );
         return {
           ok: false,
           response: c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401),
@@ -1108,6 +1154,17 @@ export function registerWebBffRoutes(
       }
       const apiAuth = await authenticateApiToken(db, rawApiToken);
       if (!apiAuth.ok) {
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_credential_rejected',
+            routeTemplate,
+            method: c.req.method,
+            credentialKind: 'api_token',
+            reasonCode: apiAuth.code,
+            correlationId,
+          },
+          deps.onSecurityOperationalLog
+        );
         return {
           ok: false,
           response: c.json({ error: apiAuth.message, code: apiAuth.code }, apiAuth.status),
@@ -1115,13 +1172,26 @@ export function registerWebBffRoutes(
       }
       const reqRule = resolveApiTokenRouteRequirement(c.req.method, c.req.path);
       if (!reqRule) {
+        const denyBody = await readBoundedJsonForDenialAudit(c.req.raw);
+        const targetIds = extractValidatedTargetIds({
+          params: c.req.param(),
+          url: c.req.url,
+          routeTemplate,
+          body: denyBody,
+        });
+        const denialOp = resolveRouteDenialOperation(c.req.method, routeTemplate);
         await recordApiTokenAccessDenied(db, {
           user: apiAuth.user,
-          routeTemplate: normalizeHttpRoute(c.req.method, c.req.path),
+          routeTemplate,
           reasonCode: 'TOKEN_OPERATION_NOT_ALLOWED',
-          correlationId: c.get('correlationId'),
+          correlationId,
           actorIp: getClientIp(c.req),
+          targetIds,
+          targetType: denialOp.targetType,
+          operationKind: denialOp.operationKind,
+          onSecurityOperationalLog: deps.onSecurityOperationalLog,
         });
+        c.set('denialAuditRecorded', true);
         return {
           ok: false,
           response: c.json(
@@ -1134,14 +1204,27 @@ export function registerWebBffRoutes(
         };
       }
       if (!tokenHasAnyScope(apiAuth.user.apiToken!.scopes, reqRule.anyOf)) {
+        const denyBody = await readBoundedJsonForDenialAudit(c.req.raw);
+        const targetIds = extractValidatedTargetIds({
+          params: c.req.param(),
+          url: c.req.url,
+          routeTemplate,
+          body: denyBody,
+        });
+        const denialOp = resolveRouteDenialOperation(c.req.method, routeTemplate);
         await recordApiTokenAccessDenied(db, {
           user: apiAuth.user,
           routeTemplate: reqRule.routeTemplate,
           requiredScope: reqRule.anyOf.join('|'),
           reasonCode: 'TOKEN_SCOPE_INSUFFICIENT',
-          correlationId: c.get('correlationId'),
+          correlationId,
           actorIp: getClientIp(c.req),
+          targetIds,
+          targetType: denialOp.targetType,
+          operationKind: denialOp.operationKind,
+          onSecurityOperationalLog: deps.onSecurityOperationalLog,
         });
+        c.set('denialAuditRecorded', true);
         return {
           ok: false,
           response: c.json(
@@ -1153,6 +1236,7 @@ export function registerWebBffRoutes(
           ),
         };
       }
+      c.set('authUser', apiAuth.user);
       const invalidContract = await validateRequestAgainstContract(c);
       if (invalidContract) {
         return { ok: false, response: invalidContract };
@@ -1169,12 +1253,24 @@ export function registerWebBffRoutes(
     }
 
     if (authHeader && /^Bearer\s+/i.test(authHeader.trim())) {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.auth_credential_rejected',
+          routeTemplate,
+          method: c.req.method,
+          credentialKind: 'bearer',
+          reasonCode: 'INVALID_API_TOKEN',
+          correlationId,
+        },
+        deps.onSecurityOperationalLog
+      );
       return {
         ok: false,
         response: c.json({ error: 'Invalid API token format', code: 'INVALID_API_TOKEN' }, 401),
       };
     }
 
+    const rawToken = deps.readSessionCookie(c);
     const csrf = verifyCsrfOrigin({
       method: c.req.method,
       origin: c.req.header('origin'),
@@ -1182,13 +1278,64 @@ export function registerWebBffRoutes(
       allowLoopbackAliases: Boolean(oidc?.allowInsecureLocalCookies),
     });
     if (!csrf.ok) {
+      if (rawToken) {
+        const csrfUser = await authenticateSessionToken(db, rawToken).catch(() => null);
+        if (csrfUser?.ok) {
+          const denyBody = await readBoundedJsonForDenialAudit(c.req.raw);
+          const targetIds = extractValidatedTargetIds({
+            params: c.req.param(),
+            url: c.req.url,
+            routeTemplate,
+            body: denyBody,
+          });
+          const denialOp = resolveRouteDenialOperation(c.req.method, routeTemplate);
+          await recordAuthorizationDeniedAudit(db, {
+            tenantId: csrfUser.user.tenantId,
+            actorId: csrfUser.user.id,
+            actorEmail: csrfUser.user.email,
+            actorIp: getClientIp(c.req),
+            action: denialOp.action,
+            operationKind: denialOp.operationKind,
+            targetType: denialOp.targetType,
+            targetIds,
+            reason: csrf.code,
+            routeTemplate,
+            correlationId,
+          }).catch(() => {
+            emitSecurityOperationalLog(
+              {
+                event: 'security.denial_audit_failed',
+                routeTemplate,
+                method: c.req.method,
+                reasonCode: csrf.code,
+                correlationId,
+              },
+              deps.onSecurityOperationalLog
+            );
+          });
+          c.set('denialAuditRecorded', true);
+          return {
+            ok: false,
+            response: c.json({ error: csrf.error, code: csrf.code }, csrf.status),
+          };
+        }
+      }
+      emitSecurityOperationalLog(
+        {
+          event: 'security.csrf_rejected',
+          routeTemplate,
+          method: c.req.method,
+          reasonCode: csrf.code,
+          correlationId,
+        },
+        deps.onSecurityOperationalLog
+      );
       return {
         ok: false,
         response: c.json({ error: csrf.error, code: csrf.code }, csrf.status),
       };
     }
 
-    const rawToken = deps.readSessionCookie(c);
     if (!rawToken) {
       return {
         ok: false,
@@ -1197,11 +1344,23 @@ export function registerWebBffRoutes(
     }
     const authRes = await authenticateSessionToken(db, rawToken);
     if (!authRes.ok) {
+      emitSecurityOperationalLog(
+        {
+          event: 'security.auth_credential_rejected',
+          routeTemplate,
+          method: c.req.method,
+          credentialKind: 'session_cookie',
+          reasonCode: authRes.code,
+          correlationId,
+        },
+        deps.onSecurityOperationalLog
+      );
       return {
         ok: false,
         response: c.json({ error: authRes.message, code: authRes.code }, authRes.status),
       };
     }
+    c.set('authUser', authRes.user);
     const invalidContract = await validateRequestAgainstContract(c);
     if (invalidContract) {
       return { ok: false, response: invalidContract };
@@ -1303,6 +1462,35 @@ export function registerWebBffRoutes(
       { boss, auditCapacityPolicy }
     );
     if (!issued) {
+      try {
+        await recordOidcFailureAudit(
+          db,
+          {
+            tenantId: deps.devAuthTenantId,
+            action: 'auth.dev_login_failed',
+            targetId: validateTargetId(userId) ?? role ?? 'unknown',
+            ipAddress,
+            correlationId: c.get('correlationId'),
+            metadata: { reason: 'DEV_ACCOUNT_NOT_FOUND' },
+          },
+          { boss, auditCapacityPolicy }
+        );
+      } catch (err) {
+        if (err instanceof AuditCapacityExceededError) {
+          throw err;
+        }
+        emitSecurityOperationalLog(
+          {
+            event: 'security.auth_login_failed',
+            routeTemplate: '/auth/dev-login',
+            method: 'POST',
+            credentialKind: 'dev_login',
+            reasonCode: 'DEV_ACCOUNT_NOT_FOUND',
+            correlationId: c.get('correlationId'),
+          },
+          deps.onSecurityOperationalLog
+        );
+      }
       return new Response(
         JSON.stringify({ error: 'Dev account not found', code: 'NOT_FOUND' }),
         { status: 404, headers }
@@ -2584,20 +2772,35 @@ export function registerWebBffRoutes(
       return c.json(updated, 200);
     } catch (err) {
       if (err instanceof FieldWriteDeniedError) {
-        await recordFieldWriteDeniedAudit(db, {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: ipAddress,
-          action: err.action,
-          targetType: err.targetType,
-          targetId: err.targetId,
-          deniedFields: err.deniedFields,
-          requestedFields: err.requestedFields,
-          requiredCapabilities: err.requiredCapabilities,
-          reason: err.reason,
-          correlationId: c.get('correlationId'),
-        });
+        try {
+          await recordFieldWriteDeniedAudit(db, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: ipAddress,
+            action: err.action,
+            targetType: err.targetType,
+            targetId: err.targetId,
+            deniedFields: err.deniedFields,
+            requestedFields: err.requestedFields,
+            requiredCapabilities: err.requiredCapabilities,
+            reason: err.reason,
+            correlationId: c.get('correlationId'),
+          });
+        } catch (auditErr) {
+          if (auditErr instanceof AuditCapacityExceededError) throw auditErr;
+          emitSecurityOperationalLog(
+            {
+              event: 'security.denial_audit_failed',
+              routeTemplate: '/api/folders/:folderId',
+              method: 'PATCH',
+              reasonCode: 'FIELD_WRITE_DENIAL_AUDIT_FAILED',
+              correlationId: c.get('correlationId'),
+            },
+            deps.onSecurityOperationalLog
+          );
+        }
+        c.set('denialAuditRecorded', true);
         return c.json({ error: err.message, code: err.code }, err.status);
       }
       if (err instanceof OltpDomainError) {
@@ -5138,7 +5341,14 @@ export function registerWebBffRoutes(
   };
 
   const handleFileContent = async (
-    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+    c: Context<{
+      Variables: {
+        authUser: OltpAuthUser;
+        correlationId: string;
+        denialAuditRecorded?: boolean;
+        matchedRouteTemplate?: string;
+      };
+    }>,
     fileId: string,
     pinnedVersionId?: string
   ) => {
@@ -5171,18 +5381,48 @@ export function registerWebBffRoutes(
               actorIp: ipAddress,
               correlationId: c.get('correlationId'),
               auditCapacityPolicy,
+              onAuditFailure: () => {
+                emitSecurityOperationalLog(
+                  {
+                    event: 'security.denial_audit_failed',
+                    routeTemplate:
+                      c.get('matchedRouteTemplate') ?? '/api/files/:fileId/content',
+                    method: c.req.method,
+                    reasonCode: 'delivery_ticket_denied',
+                    correlationId: c.get('correlationId'),
+                  },
+                  deps.onSecurityOperationalLog
+                );
+              },
             },
             boss
           );
           if ('denied' in issued) {
-            throw new OltpDomainError(issued.code, issued.status, issued.message);
+            // Return denial instead of throwing inside the tx so the `delivery.ticket.denied`
+            // audit written by `issueDeliveryTicket` commits durably (`C-06c` / Issue #45).
+            return {
+              denied: true as const,
+              status: issued.status,
+              code: issued.code,
+              message: issued.message,
+              auditRecorded: issued.auditRecorded,
+            };
           }
           return {
+            denied: false as const,
             issued,
             fileName: fileRow?.name ?? 'download',
             mimeType: fileRow?.mime_type || 'application/octet-stream',
           };
         });
+
+        if (ticketResult.denied) {
+          if (ticketResult.auditRecorded) c.set('denialAuditRecorded', true);
+          return c.json(
+            { error: ticketResult.message, code: ticketResult.code },
+            ticketResult.status
+          );
+        }
 
         const gatewayRes = await fetch(ticketResult.issued.gatewayUrl, {
           method: 'GET',
@@ -5723,20 +5963,35 @@ export function registerWebBffRoutes(
       return c.json(res, 200);
     } catch (err) {
       if (err instanceof FieldWriteDeniedError) {
-        await recordFieldWriteDeniedAudit(db, {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: ipAddress,
-          action: err.action,
-          targetType: err.targetType,
-          targetId: err.targetId,
-          deniedFields: err.deniedFields,
-          requestedFields: err.requestedFields,
-          requiredCapabilities: err.requiredCapabilities,
-          reason: err.reason,
-          correlationId: c.get('correlationId'),
-        });
+        try {
+          await recordFieldWriteDeniedAudit(db, {
+            tenantId: user.tenantId,
+            actorId: user.id,
+            actorEmail: user.email,
+            actorIp: ipAddress,
+            action: err.action,
+            targetType: err.targetType,
+            targetId: err.targetId,
+            deniedFields: err.deniedFields,
+            requestedFields: err.requestedFields,
+            requiredCapabilities: err.requiredCapabilities,
+            reason: err.reason,
+            correlationId: c.get('correlationId'),
+          });
+        } catch (auditErr) {
+          if (auditErr instanceof AuditCapacityExceededError) throw auditErr;
+          emitSecurityOperationalLog(
+            {
+              event: 'security.denial_audit_failed',
+              routeTemplate: '/api/files/:fileId',
+              method: 'PATCH',
+              reasonCode: 'FIELD_WRITE_DENIAL_AUDIT_FAILED',
+              correlationId: c.get('correlationId'),
+            },
+            deps.onSecurityOperationalLog
+          );
+        }
+        c.set('denialAuditRecorded', true);
         return c.json({ error: err.message, code: err.code }, err.status);
       }
       if (err instanceof OltpDomainError) {
@@ -7205,7 +7460,15 @@ export function registerWebBffRoutes(
   // Nobita Files Notes Web BFF Routes (`AC-34`, `AC-35`, `AC-40`)
   // -------------------------------------------------------------------------
   const recordWebNoteDenial = async (
-    c: Context<{ Variables: { authUser: OltpAuthUser; correlationId: string } }>,
+    c: Context<{
+      Variables: {
+        authUser: OltpAuthUser;
+        correlationId: string;
+        denialAuditRecorded?: boolean;
+        matchedRouteTemplate?: string;
+        requestTargetIds?: string[];
+      };
+    }>,
     user: OltpAuthUser,
     ipAddress: string,
     denied: {
@@ -7216,6 +7479,10 @@ export function registerWebBffRoutes(
       message: string;
     }
   ) => {
+    const noteTargetIds = [
+      ...new Set([denied.targetId, ...(c.get('requestTargetIds') ?? [])].filter(Boolean)),
+    ];
+    c.set('denialAuditRecorded', true);
     try {
       await withTenantTransaction(db, user.tenantId, (tx) =>
         recordAuditLog(tx, {
@@ -7228,11 +7495,20 @@ export function registerWebBffRoutes(
           targetId: denied.targetId,
           status: 'blocked',
           correlationId: c.get('correlationId'),
-          metadata: { reason: denied.reason },
+          metadata: { reason: denied.reason, targetIds: noteTargetIds },
         })
       );
     } catch {
-      // Never convert authorization denial into a 500
+      emitSecurityOperationalLog(
+        {
+          event: 'security.denial_audit_failed',
+          routeTemplate: c.get('matchedRouteTemplate') ?? '/api/notes',
+          method: c.req.method,
+          reasonCode: denied.reason,
+          correlationId: c.get('correlationId'),
+        },
+        deps.onSecurityOperationalLog
+      );
     }
     return c.json({ error: denied.message, code: 'FORBIDDEN' }, 403);
   };
@@ -7880,11 +8156,24 @@ export function registerWebBffRoutes(
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/api/governance/rules',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                deps.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 201);
@@ -7974,11 +8263,24 @@ export function registerWebBffRoutes(
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/api/governance/workflows',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                deps.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 201);
@@ -8023,11 +8325,24 @@ export function registerWebBffRoutes(
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/api/governance/events',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                deps.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, result.replayed ? 200 : 201);
@@ -8076,6 +8391,7 @@ export function registerWebBffRoutes(
         };
       });
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 200);
@@ -8106,11 +8422,24 @@ export function registerWebBffRoutes(
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/api/governance/operations/:operationId/cancel',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                deps.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 200);
@@ -8190,6 +8519,7 @@ export function registerWebBffRoutes(
         };
       });
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       return c.json(result, 200);
@@ -8240,11 +8570,24 @@ export function registerWebBffRoutes(
             actorIp: ipAddress,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
+            onAuditFailure: () => {
+              emitSecurityOperationalLog(
+                {
+                  event: 'security.denial_audit_failed',
+                  routeTemplate: '/api/governance/approvals/:requestId/decide',
+                  method: 'POST',
+                  reasonCode: 'DRAFLOW_DENIAL_AUDIT_FAILED',
+                  correlationId: c.get('correlationId'),
+                },
+                deps.onSecurityOperationalLog
+              );
+            },
           },
           boss
         )
       );
       if ('denied' in result) {
+        if (result.auditRecorded) c.set('denialAuditRecorded', true);
         return c.json({ error: result.message, code: result.code }, result.status);
       }
       if (result.expired) {
@@ -9151,6 +9494,7 @@ export function registerWebBffRoutes(
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
+        if (err.status === 403) c.set('denialAuditRecorded', true);
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 401 | 403 | 404 | 409 | 500);
       }
       throw err;

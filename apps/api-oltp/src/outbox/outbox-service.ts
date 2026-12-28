@@ -4,6 +4,12 @@ import { sql, type Kysely, type Transaction } from 'kysely';
 import { kyselyTxAsBossDb, withTenantTransaction } from '../db/connection.js';
 import type { AuditStatus, OltpDatabase, OutboxEventRow } from '../db/types.js';
 import {
+  MAX_AUDIT_TARGET_IDS,
+  sanitizeDenialReasonCode,
+  validateTargetId,
+  type DenialOperationKind,
+} from '../security/denial-audit.js';
+import {
   AuditCapacityExceededError,
   DEFAULT_OUTBOX_CAPACITY_POLICY,
   type AuditScopeSnapshot,
@@ -164,6 +170,84 @@ export async function recordFieldWriteDeniedAudit(
           : {}),
         reason: params.reason,
       },
+    })
+  );
+}
+
+/**
+ * Records a persistent `blocked` authorization/access denial audit entry in an
+ * INDEPENDENT tenant transaction so caller transaction rollback never erases the
+ * refusal record (`C-06c` / Issue #45). Validates target IDs strictly and never
+ * stores raw submitted values or secrets.
+ */
+export async function recordAuthorizationDeniedAudit(
+  db: Kysely<OltpDatabase>,
+  params: {
+    tenantId: string;
+    actorId: string | null;
+    actorEmail?: string | null;
+    actorIp?: string | null;
+    action: string;
+    operationKind: DenialOperationKind;
+    targetType: string;
+    targetId?: string | null;
+    targetIds?: readonly string[];
+    reason: string;
+    routeTemplate?: string;
+    correlationId?: string | null;
+    extraMetadata?: Record<string, unknown>;
+  }
+): Promise<string> {
+  const validatedIds: string[] = [];
+  const seen = new Set<string>();
+  const pushValid = (raw: unknown) => {
+    const valid = validateTargetId(raw);
+    if (valid && !seen.has(valid) && validatedIds.length < MAX_AUDIT_TARGET_IDS) {
+      seen.add(valid);
+      validatedIds.push(valid);
+    }
+  };
+  if (params.targetId) pushValid(params.targetId);
+  if (params.targetIds) {
+    for (const rawId of params.targetIds) {
+      pushValid(rawId);
+    }
+  }
+  const primaryTargetId = validatedIds[0] ?? null;
+  const safeReason = sanitizeDenialReasonCode(params.reason, 'FORBIDDEN');
+  const metadata: Record<string, unknown> = {
+    operationKind: params.operationKind,
+    reason: safeReason,
+  };
+  if (params.routeTemplate) {
+    metadata.routeTemplate = params.routeTemplate.slice(0, 160);
+  }
+  if (validatedIds.length > 0) {
+    metadata.targetIds = validatedIds;
+  }
+  if (params.extraMetadata) {
+    for (const [k, v] of Object.entries(params.extraMetadata)) {
+      if (k in metadata) continue;
+      if (typeof v === 'string') {
+        const clean = v.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 64);
+        metadata[k] = clean;
+      } else if (typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))) {
+        metadata[k] = v;
+      }
+    }
+  }
+  return withTenantTransaction(db, params.tenantId, (tx) =>
+    recordAuditLog(tx, {
+      tenantId: params.tenantId,
+      actorId: params.actorId,
+      actorEmail: params.actorEmail ?? null,
+      actorIp: params.actorIp ?? null,
+      action: params.action,
+      targetType: params.targetType,
+      targetId: primaryTargetId,
+      status: 'blocked',
+      correlationId: params.correlationId ?? null,
+      metadata,
     })
   );
 }
