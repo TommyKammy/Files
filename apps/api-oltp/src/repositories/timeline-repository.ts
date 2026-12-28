@@ -959,6 +959,8 @@ export async function editTimelineComment(
   input: {
     entryId: string;
     bodyText: unknown;
+    expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -993,6 +995,20 @@ export async function editTimelineComment(
   const isAdmin = isTenantAdmin(user);
   if (existing.actor_id !== user.id && !isAdmin) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: cannot edit another user comment');
+  }
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
+  if (
+    input.expectedVersion !== undefined &&
+    existing.projection_version !== input.expectedVersion
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Comment version conflict: expected v${input.expectedVersion}, current is v${existing.projection_version}`,
+      { details: { currentVersion: existing.projection_version } }
+    );
   }
 
   const normalizedBody = normalizePlainCommentBody(input.bodyText);
@@ -1081,6 +1097,8 @@ export async function deleteTimelineComment(
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'role' | 'status'> & { userType?: UserType },
   input: {
     entryId: string;
+    expectedVersion?: number;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -1115,6 +1133,20 @@ export async function deleteTimelineComment(
   const isAdmin = isTenantAdmin(user);
   if (existing.actor_id !== user.id && !isAdmin) {
     throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: cannot delete another user comment');
+  }
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
+  if (
+    input.expectedVersion !== undefined &&
+    existing.projection_version !== input.expectedVersion
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Comment version conflict: expected v${input.expectedVersion}, current is v${existing.projection_version}`,
+      { details: { currentVersion: existing.projection_version } }
+    );
   }
 
   const nextVersion = existing.projection_version + 1;

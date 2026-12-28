@@ -2472,6 +2472,8 @@ export async function decideGovernanceApproval(
   input: {
     requestId: string;
     decision: 'approved' | 'rejected';
+    expectedTargetVersion?: string;
+    requireExpectedVersion?: boolean;
     reason?: ApprovalReason;
     actorIp?: string;
     correlationId?: string;
@@ -2592,6 +2594,26 @@ export async function decideGovernanceApproval(
       'OPERATION_ALREADY_TERMINAL',
       409,
       `Approval request is already in terminal state (operation=${operation.status}, approval=${approval.status})`
+    );
+  }
+
+  if (input.requireExpectedVersion && input.expectedTargetVersion === undefined) {
+    throw new OltpDomainError(
+      'EXPECTED_VERSION_REQUIRED',
+      400,
+      'expectedTargetVersion is required'
+    );
+  }
+  if (
+    input.expectedTargetVersion !== undefined &&
+    (String(approval.target_version) !== input.expectedTargetVersion ||
+      String(operation.target_version) !== input.expectedTargetVersion)
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Approval target version conflict: expected v${input.expectedTargetVersion}, approval targets v${approval.target_version}`,
+      { details: { currentTargetVersion: String(approval.target_version) } }
     );
   }
 

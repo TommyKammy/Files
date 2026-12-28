@@ -1236,6 +1236,8 @@ export async function decideAiClassificationSuggestion(
   input: {
     suggestionId: string;
     decision: 'accept' | 'reject';
+    expectedVersion?: string;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
   },
@@ -1317,11 +1319,31 @@ export async function decideAiClassificationSuggestion(
     if (ancestor.deletedAncestor) {
       throw new OltpDomainError('NOT_FOUND', 404, 'Parent folder is deleted');
     }
+    if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+      throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+    }
+    if (
+      input.expectedVersion !== undefined &&
+      String(fileRow.version) !== input.expectedVersion
+    ) {
+      throw new OltpDomainError(
+        'VERSION_CONFLICT',
+        409,
+        `File version conflict: expected v${input.expectedVersion}, current is v${fileRow.version}`,
+        { details: { currentVersion: String(fileRow.version) } }
+      );
+    }
     if (fileRow.version !== suggestion.file_version) {
       throw new OltpDomainError(
         'STALE_SUGGESTION',
         409,
-        'File version changed since this AI suggestion was generated'
+        'File version changed since this AI suggestion was generated',
+        {
+          details: {
+            currentVersion: String(fileRow.version),
+            suggestionFileVersion: String(suggestion.file_version),
+          },
+        }
       );
     }
 
@@ -1458,6 +1480,7 @@ export async function manualClassifyFile(
     fileId: string;
     classification: ClassificationLabel;
     expectedVersion?: string;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
   },
@@ -1491,13 +1514,6 @@ export async function manualClassifyFile(
     if (!fileRow || fileRow.deleted_at !== null || access.deletedAt !== null || fileRow.upload_state !== 'active') {
       throw new OltpDomainError('NOT_FOUND', 404, 'Active file not found');
     }
-    if (input.expectedVersion !== undefined && fileRow.version !== input.expectedVersion) {
-      throw new OltpDomainError(
-        'VERSION_CONFLICT',
-        409,
-        'File version does not match expectedVersion'
-      );
-    }
     if (await isFileQuarantinedInTx(tx, activeUser.tenantId, fileRow.id)) {
       throw new OltpDomainError(
         'FILE_QUARANTINED',
@@ -1509,6 +1525,17 @@ export async function manualClassifyFile(
     const ancestor = await resolveAncestorFloorInTx(tx, activeUser.tenantId, fileRow.folder_id);
     if (ancestor.deletedAncestor) {
       throw new OltpDomainError('NOT_FOUND', 404, 'Parent folder is deleted');
+    }
+    if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+      throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+    }
+    if (input.expectedVersion !== undefined && fileRow.version !== input.expectedVersion) {
+      throw new OltpDomainError(
+        'VERSION_CONFLICT',
+        409,
+        'File version does not match expectedVersion',
+        { details: { currentVersion: String(fileRow.version) } }
+      );
     }
     if (CLASSIFICATION_RANK[input.classification] < CLASSIFICATION_RANK[ancestor.floor]) {
       throw new OltpDomainError(

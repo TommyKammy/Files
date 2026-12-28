@@ -722,7 +722,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const patchRet = await app.request(`/v1/oltp/governance/retention-policies/${retId}`, {
       method: 'PATCH',
       headers: authHeaders(adminA),
-      body: JSON.stringify({ enabled: false }),
+      body: JSON.stringify({ expectedVersion: 1, enabled: false }),
     });
     expect(patchRet.status).toBe(200);
 
@@ -732,7 +732,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     });
     expect(purgedOk.status).toBe(200);
 
-    await app.request(`/v1/oltp/governance/retention-policies/${retId}`, {
+    await app.request(`/v1/oltp/governance/retention-policies/${retId}?expectedVersion=2`, {
       method: 'DELETE',
       headers: authHeaders(adminA),
     });
@@ -1083,7 +1083,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const moveBlocked = await app.request(`/v1/oltp/folders/${heldChildId}/move`, {
       method: 'POST',
       headers: authHeaders(ownerA),
-      body: JSON.stringify({ targetParentId: folderA1 }),
+      body: JSON.stringify({ targetParentId: folderA1, expectedVersion: 1 }),
     });
     expect(moveBlocked.status).toBe(423);
     await app.request(`/v1/oltp/governance/legal-holds/${holdId}/release`, {
@@ -1633,7 +1633,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const elevateRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
       method: 'PATCH',
       headers: authHeaders(adminA),
-      body: JSON.stringify({ classification: 'internal' }),
+      body: JSON.stringify({ classification: 'internal', expectedVersion: testFile.version }),
     });
     expect(elevateRes.status).toBe(200);
     testFile.version = ((await elevateRes.json()) as { version: string }).version;
@@ -1657,7 +1657,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       const downRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
         method: 'PATCH',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ classification: 'public' }),
+        body: JSON.stringify({ classification: 'public', expectedVersion: testFile.version }),
       });
       expect(downRes.status).toBe(423);
       expect(((await downRes.json()) as { code: string }).code).toBe('RETENTION_POLICY_ACTIVE');
@@ -1666,7 +1666,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       const upBlockedRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
         method: 'PATCH',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ classification: 'confidential' }),
+        body: JSON.stringify({ classification: 'confidential', expectedVersion: testFile.version }),
       });
       expect(upBlockedRes.status).toBe(423);
       expect(((await upBlockedRes.json()) as { code: string }).code).toBe(
@@ -1699,7 +1699,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       const acceptRes = await app.request(`/v1/oltp/ai/suggestions/${suggestionId}/decide`, {
         method: 'POST',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ decision: 'accept' }),
+        body: JSON.stringify({ decision: 'accept', expectedVersion: testFile.version }),
       });
       expect(acceptRes.status).toBe(423);
       expect(((await acceptRes.json()) as { code: string }).code).toBe('RETENTION_POLICY_ACTIVE');
@@ -1708,7 +1708,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       const folderEscalateRes = await app.request(`/v1/oltp/folders/${internalDir}/move`, {
         method: 'POST',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ targetParentId: confidentialDir }),
+        body: JSON.stringify({ targetParentId: confidentialDir, expectedVersion: 1 }),
       });
       expect(folderEscalateRes.status).toBe(423);
       expect(((await folderEscalateRes.json()) as { code: string }).code).toBe(
@@ -1818,21 +1818,24 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
         const upAllowedRes = await app.request(`/v1/oltp/files/${testFile.fileId}/classification`, {
           method: 'PATCH',
           headers: authHeaders(adminA),
-          body: JSON.stringify({ classification: 'confidential' }),
+          body: JSON.stringify({
+            classification: 'confidential',
+            expectedVersion: testFile.version,
+          }),
         });
         expect(upAllowedRes.status).toBe(200);
       } finally {
         await app.request(`/v1/oltp/governance/retention-policies/${confPolicyId}`, {
           method: 'PATCH',
           headers: authHeaders(adminA),
-          body: JSON.stringify({ enabled: false }),
+          body: JSON.stringify({ expectedVersion: 1, enabled: false }),
         });
       }
     } finally {
       await app.request(`/v1/oltp/governance/retention-policies/${intPolicyId}`, {
         method: 'PATCH',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ expectedVersion: 1, enabled: false }),
       });
     }
   });
@@ -2054,7 +2057,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       const freshSubMove = await app.request(`/v1/oltp/folders/${freshSubdir}/move`, {
         method: 'POST',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ targetParentId: destRoot }),
+        body: JSON.stringify({ targetParentId: destRoot, expectedVersion: 1 }),
       });
       expect(freshSubMove.status).toBe(423);
 
@@ -2062,7 +2065,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       const expiredSubMove = await app.request(`/v1/oltp/folders/${expiredSubdir}/move`, {
         method: 'POST',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ targetParentId: destRoot }),
+        body: JSON.stringify({ targetParentId: destRoot, expectedVersion: 1 }),
       });
       expect(expiredSubMove.status).toBe(200);
 
@@ -2141,7 +2144,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       await app.request(`/v1/oltp/governance/retention-policies/${policyId}`, {
         method: 'PATCH',
         headers: authHeaders(adminA),
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ expectedVersion: 1, enabled: false }),
       });
     }
   });

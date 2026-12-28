@@ -475,11 +475,33 @@ async function auditGovernanceFieldWriteRefusal(
   }
 }
 
+export class GovernanceVersionConflictError extends Error {
+  readonly code = 'VERSION_CONFLICT';
+  readonly currentVersion: string;
+
+  constructor(message: string, currentVersion: string) {
+    super(message);
+    this.name = 'GovernanceVersionConflictError';
+    this.currentVersion = currentVersion;
+  }
+}
+
+export class GovernanceExpectedVersionRequiredError extends Error {
+  readonly code = 'EXPECTED_VERSION_REQUIRED';
+
+  constructor(message = 'expectedVersion is required') {
+    super(message);
+    this.name = 'GovernanceExpectedVersionRequiredError';
+  }
+}
+
 export async function enforceTenantPolicyUpdate(
   db: Kysely<OltpDatabase>,
   params: {
     user: OltpAuthUser;
     input: unknown;
+    expectedVersion?: string;
+    requireExpectedVersion?: boolean;
     callerExpectedEpoch?: string;
     boss?: PgBoss;
     signal?: AbortSignal;
@@ -516,6 +538,8 @@ export async function enforceTenantPolicyUpdate(
   }
 
   let capacityError: AuditCapacityExceededError | undefined;
+  let versionRequiredError: GovernanceExpectedVersionRequiredError | undefined;
+  let versionConflictError: GovernanceVersionConflictError | undefined;
   let committedAccessEpoch: string | undefined;
   const result = await enforceWrite({
     compiled: bundle.compiled,
@@ -581,10 +605,24 @@ export async function enforceTenantPolicyUpdate(
           tenantRow.authz_epoch,
           userRow.permission_epoch
         );
+        if (latestEpoch !== command.accessEpoch) {
+          return { status: 'rejected' } as const;
+        }
+        if (params.requireExpectedVersion && params.expectedVersion === undefined) {
+          versionRequiredError = new GovernanceExpectedVersionRequiredError();
+          return { status: 'rejected' } as const;
+        }
         if (
-          latestEpoch !== command.accessEpoch ||
-          String(policyRow.version) !== command.target.version
+          params.expectedVersion !== undefined &&
+          String(policyRow.version) !== params.expectedVersion
         ) {
+          versionConflictError = new GovernanceVersionConflictError(
+            `Tenant policy version conflict: expected v${params.expectedVersion}, current is v${policyRow.version}`,
+            String(policyRow.version)
+          );
+          return { status: 'rejected' } as const;
+        }
+        if (String(policyRow.version) !== command.target.version) {
           return { status: 'rejected' } as const;
         }
 
@@ -730,6 +768,12 @@ export async function enforceTenantPolicyUpdate(
   if (capacityError) {
     throw capacityError;
   }
+  if (versionRequiredError) {
+    throw versionRequiredError;
+  }
+  if (versionConflictError) {
+    throw versionConflictError;
+  }
   if (result.status === 'refused') {
     const handled = await auditGovernanceFieldWriteRefusal(db, {
       user: params.user,
@@ -843,6 +887,8 @@ export async function enforceDlpRuleUpdate(
     user: OltpAuthUser;
     ruleId: string;
     input: unknown;
+    expectedVersion?: string;
+    requireExpectedVersion?: boolean;
     callerExpectedEpoch?: string;
     boss?: PgBoss;
     signal?: AbortSignal;
@@ -884,6 +930,8 @@ export async function enforceDlpRuleUpdate(
   }
 
   let capacityError: AuditCapacityExceededError | undefined;
+  let versionRequiredError: GovernanceExpectedVersionRequiredError | undefined;
+  let versionConflictError: GovernanceVersionConflictError | undefined;
   let committedAccessEpoch: string | undefined;
   const result = await enforceWrite({
     compiled: bundle.compiled,
@@ -954,10 +1002,24 @@ export async function enforceDlpRuleUpdate(
           tenantRow.authz_epoch,
           userRow.permission_epoch
         );
+        if (latestEpoch !== command.accessEpoch) {
+          return { status: 'rejected' } as const;
+        }
+        if (params.requireExpectedVersion && params.expectedVersion === undefined) {
+          versionRequiredError = new GovernanceExpectedVersionRequiredError();
+          return { status: 'rejected' } as const;
+        }
         if (
-          latestEpoch !== command.accessEpoch ||
-          String(ruleRow.version) !== command.target.version
+          params.expectedVersion !== undefined &&
+          String(ruleRow.version) !== params.expectedVersion
         ) {
+          versionConflictError = new GovernanceVersionConflictError(
+            `DLP rule version conflict: expected v${params.expectedVersion}, current is v${ruleRow.version}`,
+            String(ruleRow.version)
+          );
+          return { status: 'rejected' } as const;
+        }
+        if (String(ruleRow.version) !== command.target.version) {
           return { status: 'rejected' } as const;
         }
 
@@ -1129,6 +1191,12 @@ export async function enforceDlpRuleUpdate(
   });
   if (capacityError) {
     throw capacityError;
+  }
+  if (versionRequiredError) {
+    throw versionRequiredError;
+  }
+  if (versionConflictError) {
+    throw versionConflictError;
   }
   if (result.status === 'refused') {
     const handled = await auditGovernanceFieldWriteRefusal(db, {

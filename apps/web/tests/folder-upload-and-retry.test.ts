@@ -413,3 +413,71 @@ test('uploadWorkspaceFile immediately aborts without retry on 4xx DLP error or A
   assert.equal(abortAttempts, 1);
   assert.equal(abortCleanupCalled, true);
 });
+
+test('uploadWorkspaceFile preserves expectedBaseVersionId/targetFileId below 100 MiB and fails closed at/above 100 MiB', async () => {
+  let singleInitBody: Record<string, unknown> = {};
+  const underThresholdFile = new File(['x'], 'under.bin', {
+    type: 'application/octet-stream',
+  });
+  Object.defineProperty(underThresholdFile, 'size', {
+    value: MULTIPART_THRESHOLD_BYTES - 1,
+  });
+
+  await uploadWorkspaceFile({
+    folderId: 'fld-1',
+    file: underThresholdFile,
+    conflictPolicy: 'new_version',
+    expectedBaseVersionId: 'ver-base-1',
+    targetFileId: 'file-target-1',
+    deps: {
+      apiFetchFn: (async (path: string, init?: RequestInit) => {
+        if (path === '/api/files/upload-init') {
+          singleInitBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return {
+            fileId: 'file-target-1',
+            versionId: 'ver-new-2',
+            uploadUrl: '/api/files/upload-put/sess-1',
+          };
+        }
+        if (path === '/api/files/upload-complete') {
+          return { file: { id: 'file-target-1', name: 'under.bin' } };
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      }) as typeof import('@/lib/files-api/core').apiFetch,
+      putBlobFn: async () => ({ etag: 'etag-1' }),
+    },
+  });
+
+  assert.equal(singleInitBody.expectedBaseVersionId, 'ver-base-1');
+  assert.equal(singleInitBody.targetFileId, 'file-target-1');
+
+  const atThresholdFile = new File(['x'], 'at-limit.bin', {
+    type: 'application/octet-stream',
+  });
+  Object.defineProperty(atThresholdFile, 'size', {
+    value: MULTIPART_THRESHOLD_BYTES,
+  });
+  let multipartCalled = false;
+
+  await assert.rejects(
+    () =>
+      uploadWorkspaceFile({
+        folderId: 'fld-1',
+        file: atThresholdFile,
+        conflictPolicy: 'new_version',
+        expectedBaseVersionId: 'ver-base-1',
+        targetFileId: 'file-target-1',
+        deps: {
+          apiFetchFn: (async (path: string) => {
+            if (path === '/api/files/multipart/init') {
+              multipartCalled = true;
+            }
+            throw new Error(`Should not call ${path}`);
+          }) as typeof import('@/lib/files-api/core').apiFetch,
+          putBlobFn: async () => ({ etag: 'etag-1' }),
+        },
+      }),
+    /expectedBaseVersionId/
+  );
+  assert.equal(multipartCalled, false);
+});

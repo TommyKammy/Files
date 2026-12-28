@@ -92,6 +92,14 @@ import {
   validateRequestAgainstContract,
 } from './security/request-contracts.js';
 import {
+  parseOptionalExpectedTargetVersion,
+  parseOptionalExpectedVersion,
+  parseOptionalExpectedVersionFromQueryOrBody,
+  parseOptionalExpectedVersionString,
+  parseOptionalExpectedVersionStringFromQueryOrBody,
+  parseOptionalNonNegativeExpectedVersion,
+} from './security/concurrency-contracts.js';
+import {
   authorizeAuditViewer,
   decodeAuditCursor,
   getAuthorizedAuditBacklog,
@@ -127,6 +135,8 @@ import {
   enforceFileGovernanceRead,
   enforceTenantPolicyRead,
   enforceTenantPolicyUpdate,
+  GovernanceExpectedVersionRequiredError,
+  GovernanceVersionConflictError,
 } from './repositories/governance-repository.js';
 import {
   cancelGovernanceOperation,
@@ -2737,6 +2747,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           versionId: c.req.param('versionId'),
           expectedVersion,
           expectedCurrentVersionId,
+          requireExpectedVersion: true,
           reason,
           actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
           correlationId: c.get('correlationId'),
@@ -2754,7 +2765,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
         );
       }
@@ -3504,15 +3515,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (targetParentId === undefined) {
       return c.json({ error: 'Invalid targetParentId', code: 'INVALID_REQUEST' }, 400);
     }
-    const expectedVersion =
-      body.expectedVersion === undefined
-        ? undefined
-        : typeof body.expectedVersion === 'number' && Number.isSafeInteger(body.expectedVersion)
-          ? body.expectedVersion
-          : Number.NaN;
-    if (expectedVersion !== undefined && !Number.isSafeInteger(expectedVersion)) {
-      return c.json({ error: 'expectedVersion must be an integer', code: 'INVALID_REQUEST' }, 400);
+    const parsedExpectedVersion = parseOptionalExpectedVersion(body.expectedVersion);
+    if (!parsedExpectedVersion.ok) {
+      return c.json(
+        { error: parsedExpectedVersion.message, code: parsedExpectedVersion.code },
+        400
+      );
     }
+    const expectedVersion = parsedExpectedVersion.value;
     if (targetParentId === folderId) {
       return c.json({ error: 'Cannot move a folder into itself', code: 'CYCLE_DETECTED' }, 400);
     }
@@ -3617,6 +3627,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             folderId,
             targetParentId,
             expectedVersion,
+            requireExpectedVersion: true,
             idempotencyKey,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -3664,7 +3675,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json(outcome.moved);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 423);
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 423
+        );
       }
       throw err;
     }
@@ -4006,9 +4020,16 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
     const entryId = c.req.param('entryId');
-    const rawBody = (await c.req.json().catch(() => null)) as { body?: unknown } | null;
+    const rawBody = (await c.req.json().catch(() => null)) as {
+      body?: unknown;
+      expectedVersion?: unknown;
+    } | null;
     if (!rawBody || typeof rawBody.body !== 'string') {
       return c.json({ error: 'body string is required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(rawBody.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
 
     try {
@@ -4019,6 +4040,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           {
             entryId,
             bodyText: rawBody.body,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
           },
@@ -4029,7 +4052,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -4041,6 +4064,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
     const entryId = c.req.param('entryId');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      parsedBody.body.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
 
     try {
       const deleted = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -4049,6 +4083,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           user,
           {
             entryId,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
           },
@@ -4059,7 +4095,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -4090,34 +4126,63 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         400
       );
     }
+    const { expectedVersion: rawExpectedVersion, ...sanitizedInput } =
+      rawBody as Record<string, unknown>;
+    let expectedVersion: string | undefined;
+    if (
+      rawExpectedVersion !== undefined &&
+      rawExpectedVersion !== null &&
+      rawExpectedVersion !== ''
+    ) {
+      const parsedVer = parseOptionalExpectedVersionString(rawExpectedVersion);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
     let denialAuditHandled = false;
-    const result = await enforceTenantPolicyUpdate(db, {
-      user,
-      input: rawBody,
-      callerExpectedEpoch,
-      boss,
-      signal: c.req.raw.signal,
-      correlationId: c.get('correlationId'),
-      auditCapacityPolicy,
-      onAuditHandled: () => {
-        denialAuditHandled = true;
-      },
-      onAuditFailure: () => {
-        emitSecurityOperationalLog(
-          {
-            event: 'security.denial_audit_failed',
-            routeTemplate: '/v1/oltp/governance/tenant-policy',
-            method: 'PATCH',
-            reasonCode: 'GOVERNANCE_FIELD_WRITE_AUDIT_FAILED',
-            correlationId: c.get('correlationId'),
-          },
-          options.onSecurityOperationalLog
+    try {
+      const result = await enforceTenantPolicyUpdate(db, {
+        user,
+        input: sanitizedInput,
+        expectedVersion,
+        requireExpectedVersion: true,
+        callerExpectedEpoch,
+        boss,
+        signal: c.req.raw.signal,
+        correlationId: c.get('correlationId'),
+        auditCapacityPolicy,
+        onAuditHandled: () => {
+          denialAuditHandled = true;
+        },
+        onAuditFailure: () => {
+          emitSecurityOperationalLog(
+            {
+              event: 'security.denial_audit_failed',
+              routeTemplate: '/v1/oltp/governance/tenant-policy',
+              method: 'PATCH',
+              reasonCode: 'GOVERNANCE_FIELD_WRITE_AUDIT_FAILED',
+              correlationId: c.get('correlationId'),
+            },
+            options.onSecurityOperationalLog
+          );
+        },
+      });
+      const res = sendWriteEnforcementResult(result);
+      if (res.status === 403 && denialAuditHandled) c.set('denialAuditRecorded', true);
+      return res;
+    } catch (err) {
+      if (err instanceof GovernanceExpectedVersionRequiredError) {
+        return c.json({ error: err.message, code: err.code }, 400);
+      }
+      if (err instanceof GovernanceVersionConflictError) {
+        return c.json(
+          { error: err.message, code: err.code, currentVersion: err.currentVersion },
+          409
         );
-      },
-    });
-    const res = sendWriteEnforcementResult(result);
-    if (res.status === 403 && denialAuditHandled) c.set('denialAuditRecorded', true);
-    return res;
+      }
+      throw err;
+    }
   });
 
   app.get('/v1/oltp/governance/dlp-rules/:ruleId', async (c) => {
@@ -4146,35 +4211,64 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         400
       );
     }
+    const { expectedVersion: rawExpectedVersion, ...sanitizedInput } =
+      rawBody as Record<string, unknown>;
+    let expectedVersion: string | undefined;
+    if (
+      rawExpectedVersion !== undefined &&
+      rawExpectedVersion !== null &&
+      rawExpectedVersion !== ''
+    ) {
+      const parsedVer = parseOptionalExpectedVersionString(rawExpectedVersion);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
     let denialAuditHandled = false;
-    const result = await enforceDlpRuleUpdate(db, {
-      user,
-      ruleId,
-      input: rawBody,
-      callerExpectedEpoch,
-      boss,
-      signal: c.req.raw.signal,
-      correlationId: c.get('correlationId'),
-      auditCapacityPolicy,
-      onAuditHandled: () => {
-        denialAuditHandled = true;
-      },
-      onAuditFailure: () => {
-        emitSecurityOperationalLog(
-          {
-            event: 'security.denial_audit_failed',
-            routeTemplate: '/v1/oltp/governance/dlp-rules/:ruleId',
-            method: 'PATCH',
-            reasonCode: 'GOVERNANCE_FIELD_WRITE_AUDIT_FAILED',
-            correlationId: c.get('correlationId'),
-          },
-          options.onSecurityOperationalLog
+    try {
+      const result = await enforceDlpRuleUpdate(db, {
+        user,
+        ruleId,
+        input: sanitizedInput,
+        expectedVersion,
+        requireExpectedVersion: true,
+        callerExpectedEpoch,
+        boss,
+        signal: c.req.raw.signal,
+        correlationId: c.get('correlationId'),
+        auditCapacityPolicy,
+        onAuditHandled: () => {
+          denialAuditHandled = true;
+        },
+        onAuditFailure: () => {
+          emitSecurityOperationalLog(
+            {
+              event: 'security.denial_audit_failed',
+              routeTemplate: '/v1/oltp/governance/dlp-rules/:ruleId',
+              method: 'PATCH',
+              reasonCode: 'GOVERNANCE_FIELD_WRITE_AUDIT_FAILED',
+              correlationId: c.get('correlationId'),
+            },
+            options.onSecurityOperationalLog
+          );
+        },
+      });
+      const res = sendWriteEnforcementResult(result);
+      if (res.status === 403 && denialAuditHandled) c.set('denialAuditRecorded', true);
+      return res;
+    } catch (err) {
+      if (err instanceof GovernanceExpectedVersionRequiredError) {
+        return c.json({ error: err.message, code: err.code }, 400);
+      }
+      if (err instanceof GovernanceVersionConflictError) {
+        return c.json(
+          { error: err.message, code: err.code, currentVersion: err.currentVersion },
+          409
         );
-      },
-    });
-    const res = sendWriteEnforcementResult(result);
-    if (res.status === 403 && denialAuditHandled) c.set('denialAuditRecorded', true);
-    return res;
+      }
+      throw err;
+    }
   });
 
   app.get('/v1/oltp/files/:fileId/governance', async (c) => {
@@ -4615,9 +4709,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       name?: unknown;
       retentionDays?: unknown;
       enabled?: unknown;
+      expectedVersion?: unknown;
     } | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionString(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
     try {
       const retentionPolicy = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -4629,6 +4728,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             name: body.name,
             retentionDays: body.retentionDays,
             enabled: body.enabled,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -4643,7 +4744,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -4655,6 +4756,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
     const policyId = c.req.param('policyId');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionStringFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      parsedBody.body.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
     try {
       const res = await withTenantTransaction(db, user.tenantId, (tx) =>
         deleteRetentionPolicyInTx(
@@ -4662,6 +4774,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           user,
           {
             policyId,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -4676,7 +4790,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -5029,17 +5143,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!body || typeof body !== 'object' || Array.isArray(body) || body.doc === undefined) {
       return c.json({ error: 'doc payload is required', code: 'INVALID_REQUEST' }, 400);
     }
-    let expectedVersion: number | undefined;
-    if (body.expectedVersion !== undefined) {
-      if (
-        typeof body.expectedVersion !== 'number' ||
-        !Number.isSafeInteger(body.expectedVersion) ||
-        body.expectedVersion < 1
-      ) {
-        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
-      }
-      expectedVersion = body.expectedVersion;
+    const parsedVersion = parseOptionalExpectedVersion(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
+    const expectedVersion = parsedVersion.value;
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() ||
       (typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : undefined);
@@ -5053,6 +5161,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             fileId,
             doc: body.doc,
             expectedVersion,
+            requireExpectedVersion: true,
             comment: typeof body.comment === 'string' ? body.comment : undefined,
             idempotencyKey,
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
@@ -5121,17 +5230,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       expectedVersion?: unknown;
       idempotencyKey?: unknown;
     } | null;
-    let expectedVersion: number | undefined;
-    if (rawBody && rawBody.expectedVersion !== undefined) {
-      if (
-        typeof rawBody.expectedVersion !== 'number' ||
-        !Number.isSafeInteger(rawBody.expectedVersion) ||
-        rawBody.expectedVersion < 1
-      ) {
-        return c.json({ error: 'Invalid expectedVersion', code: 'INVALID_REQUEST' }, 400);
-      }
-      expectedVersion = rawBody.expectedVersion;
+    const parsedVersion = parseOptionalExpectedVersion(rawBody?.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
+    const expectedVersion = parsedVersion.value;
     const idempotencyKey =
       c.req.header('idempotency-key')?.trim() ||
       (rawBody && typeof rawBody.idempotencyKey === 'string'
@@ -5147,6 +5250,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             fileId,
             targetVersionNum,
             expectedVersion,
+            requireExpectedVersion: true,
             idempotencyKey,
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
@@ -5180,6 +5284,17 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
     const fileId = c.req.param('fileId');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersionFromQueryOrBody(
+      c.req.query('expectedVersion'),
+      parsedBody.body.expectedVersion
+    );
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
     try {
       const res = await withTenantTransaction(db, user.tenantId, (tx) =>
         softDeleteFilesNote(
@@ -5187,6 +5302,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           user,
           {
             fileId,
+            expectedVersion: parsedVersion.value,
+            requireExpectedVersion: true,
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -5201,7 +5318,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -5653,6 +5770,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const body = (await c.req.json().catch(() => null)) as {
       decision?: unknown;
       reason?: unknown;
+      expectedTargetVersion?: unknown;
     } | null;
     if (!body || (body.decision !== 'approved' && body.decision !== 'rejected')) {
       return c.json(
@@ -5667,6 +5785,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         400
       );
     }
+    const parsedTargetVersion = parseOptionalExpectedTargetVersion(body.expectedTargetVersion);
+    if (!parsedTargetVersion.ok) {
+      return c.json(
+        { error: parsedTargetVersion.message, code: parsedTargetVersion.code },
+        400
+      );
+    }
     const reason = body.reason === 'returned' ? 'returned' : undefined;
     try {
       const result = await withTenantTransaction(db, user.tenantId, (tx) =>
@@ -5676,6 +5801,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           {
             requestId,
             decision,
+            expectedTargetVersion: parsedTargetVersion.value,
+            requireExpectedVersion: true,
             reason,
             actorIp: c.req.header('x-forwarded-for') ?? undefined,
             correlationId: c.get('correlationId'),
@@ -5714,7 +5841,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500
         );
       }
@@ -6510,12 +6637,19 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
     const suggestionId = c.req.param('suggestionId');
-    const body = (await c.req.json().catch(() => null)) as { decision?: unknown } | null;
+    const body = (await c.req.json().catch(() => null)) as {
+      decision?: unknown;
+      expectedVersion?: unknown;
+    } | null;
     if (!body || (body.decision !== 'accept' && body.decision !== 'reject')) {
       return c.json(
         { error: 'decision must be "accept" or "reject"', code: 'INVALID_REQUEST' },
         400
       );
+    }
+    const parsedVersion = parseOptionalExpectedVersionString(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
     try {
       const result = await decideAiClassificationSuggestion(
@@ -6524,6 +6658,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         {
           suggestionId,
           decision: body.decision,
+          expectedVersion: parsedVersion.value,
+          requireExpectedVersion: true,
           actorIp: c.req.header('x-forwarded-for') ?? undefined,
           correlationId: c.get('correlationId'),
         },
@@ -6533,7 +6669,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 423 | 500
         );
       }
@@ -6562,10 +6698,10 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         400
       );
     }
-    const expectedVersion =
-      typeof body.expectedVersion === 'string' && body.expectedVersion.trim().length > 0
-        ? body.expectedVersion.trim()
-        : undefined;
+    const parsedVersion = parseOptionalExpectedVersionString(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
     try {
       const updated = await manualClassifyFile(
         db,
@@ -6573,7 +6709,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         {
           fileId,
           classification: body.classification as ClassificationLabel,
-          expectedVersion,
+          expectedVersion: parsedVersion.value,
+          requireExpectedVersion: true,
           actorIp: c.req.header('x-forwarded-for') ?? undefined,
           correlationId: c.get('correlationId'),
         },
@@ -6583,7 +6720,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 423 | 500
         );
       }
@@ -6657,13 +6794,28 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'Invalid JSON body', code: 'INVALID_REQUEST' }, 400);
     }
+    const { expectedVersion: rawExpectedVersion, ...policyBody } = body;
+    let expectedVersion: number | undefined;
+    if (
+      rawExpectedVersion !== undefined &&
+      rawExpectedVersion !== null &&
+      rawExpectedVersion !== ''
+    ) {
+      const parsedVer = parseOptionalNonNegativeExpectedVersion(rawExpectedVersion);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
     try {
       const res = await upsertFolderAiPolicy(
         db,
         user,
         {
           folderId: c.req.param('folderId'),
-          rawBody: body,
+          rawBody: policyBody,
+          expectedVersion,
+          requireExpectedVersion: true,
           actorIp: c.req.header('x-forwarded-for') ?? undefined,
           correlationId: c.get('correlationId'),
         },
@@ -6675,7 +6827,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof OltpDomainError) {
         if (err.status === 403) c.set('denialAuditRecorded', true);
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409 | 500
         );
       }
@@ -6686,12 +6838,31 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   app.delete('/v1/oltp/governance/folder-ai-policies/:folderId', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
+    const parsedBody = await parseOptionalJsonObject(c.req.raw);
+    if (!parsedBody.ok) {
+      return c.json({ error: 'Malformed JSON request body', code: 'INVALID_REQUEST' }, 400);
+    }
+    const rawQueryVer = c.req.query('expectedVersion');
+    const rawBodyVer = parsedBody.body.expectedVersion;
+    const hasVer =
+      (rawQueryVer !== undefined && rawQueryVer !== '') ||
+      (rawBodyVer !== undefined && rawBodyVer !== null && rawBodyVer !== '');
+    let expectedVersion: number | undefined;
+    if (hasVer) {
+      const parsedVer = parseOptionalExpectedVersionFromQueryOrBody(rawQueryVer, rawBodyVer);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
     try {
       const res = await deleteFolderAiPolicy(
         db,
         user,
         {
           folderId: c.req.param('folderId'),
+          expectedVersion,
+          requireExpectedVersion: true,
           actorIp: c.req.header('x-forwarded-for') ?? undefined,
           correlationId: c.get('correlationId'),
         },
@@ -6702,7 +6873,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
         return c.json(
-          { error: err.message, code: err.code },
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 401 | 403 | 404 | 409 | 500
         );
       }

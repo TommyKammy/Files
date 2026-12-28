@@ -83,6 +83,7 @@ export interface FoldersTable {
   name: string;
   depth: number;
   version: Generated<string>;
+  ai_policy_generation: Generated<string>;
   is_pinned: Generated<boolean>;
   classification: Generated<ClassificationLabel>;
   created_by: string;
@@ -125,6 +126,7 @@ export interface PermissionsTable {
   grantee_type: 'user' | 'group';
   grantee_id: string;
   role: ResourceRole;
+  version: Generated<string>;
   granted_by: string;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;

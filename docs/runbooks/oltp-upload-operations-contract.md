@@ -4,8 +4,9 @@
 
 This document defines the HTTP contract, idempotency guarantees, TTL/retention policies, historical `versionId` retrieval rules, and AccessKit `protector-json` boundaries for `upload_operations` (`migration 0017_upload_operations`, 43rd `FORCE RLS` table).
 
+- **Related contract**: [oltp-optimistic-concurrency-contract.md](./oltp-optimistic-concurrency-contract.md) (C-06d optimistic concurrency & precondition matrix across all 95 mutating HTTP routes).
 - **Target endpoints (Web BFF / API token compatible)**:
-  - `POST /api/files/upload-init` (optional `operationId`, `expectedSha256`, `expectedBaseVersionId`, `targetFileId`, `classification`)
+  - `POST /api/files/upload-init` (optional `operationId`, `expectedSha256`, `targetFileId`, `classification`; `expectedBaseVersionId` required when overwriting an existing file via `new_version`/`overwrite` or specifying `targetFileId`)
   - `PUT /api/files/upload-put/:sessionId`
   - `POST /api/files/upload-complete` (accepts `{ versionId }`, `{ operationId }`, or both)
   - `GET /api/upload-operations/:operationId`
@@ -38,8 +39,9 @@ This document defines the HTTP contract, idempotency guarantees, TTL/retention p
   - `upload-init` and `upload-complete` acquire `pg_advisory_xact_lock(hashtextextended('upload_op:' || tenant_id || ':' || actor_id || ':' || operation_id, 0))`.
   - 10 concurrent identical `upload-init` requests converge to exactly **1** `upload_operations` row and **1** `sync_upload_sessions` reservation.
 - **Optimistic version concurrency**:
-  - `expectedBaseVersionId` is only allowed when `conflictPolicy: "new_version"` (otherwise returns `400 INVALID_REQUEST`).
-  - When supplied on `new_version`, it must match the target file's current `version_id` (`files.current_version_id`); otherwise `upload-init` fails with **`409 BASE_VERSION_CONFLICT`** (with uniform error wording to avoid filename-existence oracles).
+  - `expectedBaseVersionId` is only allowed when `conflictPolicy: "new_version"` (or legacy alias `"overwrite"`) or when `targetFileId` is specified (otherwise returns `400 INVALID_REQUEST`).
+  - When overwriting an existing file via `new_version`/`overwrite` (or when `targetFileId` is specified), `expectedBaseVersionId` is **required** — omitting it fails closed with **`400 EXPECTED_VERSION_REQUIRED`**. New file creation (`fail` / `rename` without `targetFileId`) continues to omit `expectedBaseVersionId`.
+  - When supplied, `expectedBaseVersionId` must match the target file's current `version_id` (`files.current_version_id`); otherwise `upload-init` fails with **`409 BASE_VERSION_CONFLICT`** including the `currentVersionId` reload hint (while preserving uniform wording to avoid filename-existence oracles on unauthorized paths).
   - Metadata-only version increments (rename / move / tag / quarantine / classification elevation) also mint a new `file_objects.version_id` and keep `files.current_version_id` synchronized.
 - **Classification floor & `new_version` immutability**:
   - On new file creation, `classification` on `upload-init` may elevate sensitivity above the parent folder's classification label, never silently downgrade below it.
@@ -70,10 +72,10 @@ pending ──(upload-put OK)──▶ verifying ──(upload-complete OK)─�
 
 ## 5. Server-Side Integrity Verification
 
-- If `expectedSha256` (64 hex chars) is provided in `upload-init`, `sync_upload_sessions.expected_sha256_required` is set to `true` and `upload-put` does **not** overwrite `expected_sha256`.
+- If `expectedSha256` (64 hex chars) is provided in `upload-init` (or on any Sync session initialized via `/v1/oltp/sync/uploads/init`), `sync_upload_sessions.expected_sha256_required` is set to `true` and `upload-put` does **not** overwrite `expected_sha256`.
 - `upload-put` verifies actual uploaded bytes in constant time (`hexEqualConstantTime`):
-  - On mismatch (including same byte length, different content): aborts session, sets `upload_operations` to `failed` (`failureCode: "FILE_HASH_MISMATCH"`, `retryable: true`), returns **`422 FILE_HASH_MISMATCH`**.
-  - Existing committed version remains latest.
+  - **First-attempt mismatch** (no chunks adopted on the session yet, including same byte length with different content): aborts session, sets `upload_operations` to `failed` (`failureCode: "FILE_HASH_MISMATCH"`, `retryable: true`), and returns **`422 FILE_HASH_MISMATCH`**. Existing committed version remains latest.
+  - **Post-adoption retry** (once complete chunks have already been recorded on the session, or partial chunks exist from the Sync chunk endpoint): retrying with identical chunk count, sizes, and per-chunk SHA-256 returns idempotent **`200 OK`** without re-mutating; retrying with different or partial content (including same byte length, even when `expectedSha256` was pinned at init) returns **`409 UPLOAD_CONTENT_CONFLICT`** while keeping the session `open`, preserving adopted chunks, and leaving `upload_operations` in `verifying` (no `upload_operation.failed` audit emitted).
 
 ## 6. Retry & Crash Recovery Examples
 

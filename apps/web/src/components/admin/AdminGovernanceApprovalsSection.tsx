@@ -350,6 +350,7 @@ export function AdminGovernanceApprovalsSection({
     try {
       const bundle = await decideGovernanceApproval(approval.id, {
         decision,
+        expectedTargetVersion: approval.targetVersion,
         ...(reason ? { reason } : {}),
       });
       if (authRevokedRef.current || scopeGenRef.current !== scopeGen) return;

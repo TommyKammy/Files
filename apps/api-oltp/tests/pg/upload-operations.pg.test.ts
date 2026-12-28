@@ -1239,7 +1239,7 @@ describe.skipIf(!ADMIN_URL)(
       const renameRes = await app.request(`/api/files/${pdfFileId}`, {
         method: 'PATCH',
         headers: sessionJsonHeaders(userEditorA),
-        body: JSON.stringify({ name: 'mime-hist-renamed.pdf' }),
+        body: JSON.stringify({ name: 'mime-hist-renamed.pdf', expectedVersion: 1 }),
       });
       expect(renameRes.status).toBe(200);
       const afterRenameVers = (await (

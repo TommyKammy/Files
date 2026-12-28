@@ -92,6 +92,7 @@ describe.skipIf(!ADMIN_URL)(
           '0017_upload_operations',
           '0018_folder_ai_policies',
           '0019_version_retention_restore',
+          '0020_concurrency_versions',
         ]);
       }
 
@@ -1243,7 +1244,7 @@ describe.skipIf(!ADMIN_URL)(
             'X-Oltp-Tenant-Id': tenantId,
             'X-Oltp-User-Id': memberEditor,
           },
-          body: JSON.stringify({ targetParentId: null }),
+          body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
         })
       );
       expect(memberPromoteRes.status).toBe(403);
@@ -1256,7 +1257,7 @@ describe.skipIf(!ADMIN_URL)(
             'X-Oltp-Tenant-Id': tenantId,
             'X-Oltp-User-Id': adminEditorOnly,
           },
-          body: JSON.stringify({ targetParentId: null }),
+          body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
         })
       );
       expect(adminEditorPromoteRes.status).toBe(403);
@@ -1269,7 +1270,7 @@ describe.skipIf(!ADMIN_URL)(
             'X-Oltp-Tenant-Id': tenantId,
             'X-Oltp-User-Id': adminA,
           },
-          body: JSON.stringify({ targetParentId: null }),
+          body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
         })
       );
       expect(ownerAdminPromoteRes.status).toBe(200);
@@ -1756,7 +1757,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/folders/${publicSubtree.pubRoot.folderId}/move`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ targetParentId: internalParent.folderId }),
+          body: JSON.stringify({ targetParentId: internalParent.folderId, expectedVersion: 1 }),
         })
       );
       expect(moveUnderInternalRes.status).toBe(200);
@@ -1804,7 +1805,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/folders/${inheritedChild.folderId}/move`, {
           method: 'POST',
           headers,
-          body: JSON.stringify({ targetParentId: null }),
+          body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
         })
       );
       expect(promoteRes.status).toBe(200);
@@ -2355,7 +2356,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/folders/${ownedSubFolderId}/move`, {
           method: 'POST',
           headers: headers(guestSecAdminId),
-          body: JSON.stringify({ targetParentId: null }),
+          body: JSON.stringify({ targetParentId: null, expectedVersion: 1 }),
         })
       );
       expect(guestPromoteRoot.status).toBe(403);

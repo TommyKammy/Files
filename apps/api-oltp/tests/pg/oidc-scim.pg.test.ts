@@ -930,7 +930,7 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
             Origin: APP_ORIGIN,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ maxLinkExpirationDays: 10 + i }),
+          body: JSON.stringify({ expectedVersion: 1 + i, maxLinkExpirationDays: 10 + i }),
         }),
       ]);
       expect(scimRes.status).toBe(200);

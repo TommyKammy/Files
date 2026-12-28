@@ -2532,7 +2532,7 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
         functionName: 'initSyncUpload',
         snippets: [
           'const sessionId = crypto.randomUUID();',
-          "await tx.insertInto('sync_upload_sessions').values({ id: sessionId, tenant_id: user.tenantId, actor_id: user.id, folder_id: targetFolderId, file_id: existingFile?.id ?? null, file_name: parsedPath.fileName, relative_path: parsedPath.normalized, mime_type: mimeType, expected_version: expectedVersion, expected_sha256: expectedSha256, requested_classification: requestedClassification, total_size_bytes: String(input.totalSizeBytes), chunk_size_bytes: input.chunkSizeBytes, chunk_count: input.chunkCount, uploaded_chunks_json: {}, status: 'open', authz_epoch: authzEpoch, api_token_id: user.apiToken?.id ?? null, expires_at: expiresAt, }).execute();",
+          "await tx.insertInto('sync_upload_sessions').values({ id: sessionId, tenant_id: user.tenantId, actor_id: user.id, folder_id: targetFolderId, file_id: existingFile?.id ?? null, file_name: parsedPath.fileName, relative_path: parsedPath.normalized, mime_type: mimeType, expected_version: expectedVersion, expected_sha256: expectedSha256, expected_sha256_required: true, requested_classification: requestedClassification, total_size_bytes: String(input.totalSizeBytes), chunk_size_bytes: input.chunkSizeBytes, chunk_count: input.chunkCount, uploaded_chunks_json: {}, status: 'open', authz_epoch: authzEpoch, api_token_id: user.apiToken?.id ?? null, expires_at: expiresAt, }).execute();",
         ],
       },
     ],

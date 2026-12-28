@@ -231,7 +231,11 @@ describe.skipIf(!ADMIN_URL)(
         new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
           method: 'PATCH',
           headers: headersFor(tenantA, sysAdminId),
-          body: JSON.stringify({ maxLinkExpirationDays: 14, enforceCompanyOnlyLinks: true }),
+          body: JSON.stringify({
+            expectedVersion: 1,
+            maxLinkExpirationDays: 14,
+            enforceCompanyOnlyLinks: true,
+          }),
         })
       );
       expect(sysPolicyPatch.status).toBe(200);
@@ -276,7 +280,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request('http://127.0.0.1/v1/oltp/governance/tenant-policy', {
           method: 'PATCH',
           headers: headersFor(tenantA, sysAdminId),
-          body: JSON.stringify({ maxLinkExpirationDays: 0 }),
+          body: JSON.stringify({ expectedVersion: 2, maxLinkExpirationDays: 0 }),
         })
       );
       expect(outOfRangePolicy.status).toBe(409);
@@ -309,7 +313,7 @@ describe.skipIf(!ADMIN_URL)(
         new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
           method: 'PATCH',
           headers: headersFor(tenantA, secAdminId),
-          body: JSON.stringify({ severity: 'medium', enabled: false }),
+          body: JSON.stringify({ expectedVersion: 1, severity: 'medium', enabled: false }),
         })
       );
       expect(secRulePatchOk.status).toBe(200);
@@ -339,7 +343,7 @@ describe.skipIf(!ADMIN_URL)(
           new Request(`http://127.0.0.1/v1/oltp/governance/dlp-rules/${customRuleId}`, {
             method: 'PATCH',
             headers: headersFor(tenantA, secAdminId),
-            body: JSON.stringify(invalidEnumBody),
+            body: JSON.stringify({ expectedVersion: 2, ...invalidEnumBody }),
           })
         );
         expect(invalidRuleRes.status).toBe(409);

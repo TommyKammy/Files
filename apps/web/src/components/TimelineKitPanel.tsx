@@ -44,6 +44,7 @@ export function TimelineKitPanel({
   const [editingEntry, setEditingEntry] = useState<{
     id: string;
     body: string;
+    projectionVersion: number;
   } | null>(null);
   const editingEntryIdRef = useRef<string | null>(null);
   editingEntryIdRef.current = editingEntry?.id ?? null;
@@ -96,7 +97,11 @@ export function TimelineKitPanel({
           label: '編集',
           onSelect: ({ entryId }: { entryId: string }) => {
             setActionError(null);
-            setEditingEntry({ id: entryId, body: currentBodyText });
+            setEditingEntry({
+              id: entryId,
+              body: currentBodyText,
+              projectionVersion: entry.projectionVersion,
+            });
           },
         },
         {
@@ -106,7 +111,7 @@ export function TimelineKitPanel({
             const mutationGen = generationRef.current;
             setActionError(null);
             try {
-              await deleteComment(entryId);
+              await deleteComment(entryId, entry.projectionVersion);
               if (mutationGen !== generationRef.current) return;
               if (editingEntryIdRef.current === entryId) {
                 setEditingEntry(null);
@@ -335,7 +340,11 @@ export function TimelineKitPanel({
     setSavingEdit(true);
     setActionError(null);
     try {
-      await updateComment(editingEntry.id, check.body);
+      await updateComment(
+        editingEntry.id,
+        check.body,
+        editingEntry.projectionVersion
+      );
       if (mutationGen !== generationRef.current) return;
       setEditingEntry(null);
       elementRef.current?.refresh();

@@ -269,7 +269,8 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       folderId: string,
       fileName: string,
       content: string,
-      conflictPolicy?: string
+      conflictPolicy?: string,
+      expectedBaseVersionId?: string
     ) => {
       const bytes = Buffer.from(content, 'utf8');
       const initRes = await app.request(`${API_ORIGIN}/api/files/upload-init`, {
@@ -285,6 +286,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
           mimeType: 'text/plain',
           sizeBytes: bytes.byteLength,
           ...(conflictPolicy ? { conflictPolicy } : {}),
+          ...(expectedBaseVersionId ? { expectedBaseVersionId } : {}),
         }),
       });
       expect(initRes.status).toBe(200);
@@ -387,12 +389,18 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     });
     expect(uplNewVerDenied.status).toBe(403);
 
+    const uplV1Vers = (await (
+      await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(uplV1.id)}/versions`, {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as { currentVersionId: string };
     const uplV2 = await uploadViaBff(
       adminCookie,
       uploaderFolderId,
       'drop.txt',
       'v2 payload',
-      'new_version'
+      'new_version',
+      uplV1Vers.currentVersionId
     );
     expect(uplV2.id).toBe(uplV1.id);
     expect(uplV2.current_version_num).toBe(2);
@@ -638,16 +646,19 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const pinRes = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(editorFolderId)}`, {
       method: 'PATCH',
       headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ isPinned: true }),
+      body: JSON.stringify({ isPinned: true, expectedVersion: 1 }),
     });
     expect(pinRes.status).toBe(200);
     expect(((await pinRes.json()) as { folder: { is_pinned: number } }).folder.is_pinned).toBe(1);
 
     // [4990282862] Deleting a root folder emits folder.soft_delete to admins & former root grantees.
-    const delRootRes = await app.request(`${API_ORIGIN}/api/folders/${encodeURIComponent(editorFolderId)}`, {
-      method: 'DELETE',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
-    });
+    const delRootRes = await app.request(
+      `${API_ORIGIN}/api/folders/${encodeURIComponent(editorFolderId)}?expectedVersion=2`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
     expect(delRootRes.status).toBe(200);
     const memberDeltaRes = await app.request(`${API_ORIGIN}/api/sync/delta?sinceSeq=0&limit=200`, {
       headers: { Cookie: memberCookie },
@@ -923,7 +934,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
           Origin: APP_ORIGIN,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ isPinned: true }),
+        body: JSON.stringify({ isPinned: true, expectedVersion: 1 }),
       }
     );
     expect(pinNestedRes.status).toBe(200);
@@ -1005,7 +1016,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetParentId: hidRootId }),
+        body: JSON.stringify({ targetParentId: hidRootId, expectedVersion: 1 }),
       }
     );
     expect(moveOutRes.status).toBe(200);
@@ -1076,7 +1087,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetParentId: null }),
+        body: JSON.stringify({ targetParentId: null, expectedVersion: 2 }),
       }
     );
     expect(moveToRootRes.status).toBe(200);
@@ -1229,7 +1240,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'PATCH',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ classification: 'public' }),
+        body: JSON.stringify({ classification: 'public', expectedVersion: 2 }),
       }
     );
     expect(downgradeRes.status).toBe(409);
@@ -1301,7 +1312,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'PATCH',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ classification: 'confidential' }),
+        body: JSON.stringify({ classification: 'confidential', expectedVersion: 1 }),
       }
     );
     expect(raiseRes.status).toBe(200);
@@ -1431,7 +1442,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: memberCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetParentId: null }),
+        body: JSON.stringify({ targetParentId: null, expectedVersion: 2 }),
       }
     );
     expect(memberPromoteRes.status).toBe(403);
@@ -1453,7 +1464,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: secondAdminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetParentId: null }),
+        body: JSON.stringify({ targetParentId: null, expectedVersion: 2 }),
       }
     );
     expect(adminNonOwnerPromote.status).toBe(403);
@@ -2262,7 +2273,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'PATCH',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: `R8Renamed-${suffix}` }),
+        body: JSON.stringify({ name: `R8Renamed-${suffix}`, expectedVersion: r8Folder.version }),
       }
     );
     expect(renameOkRes.status).toBe(200);
@@ -3040,7 +3051,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const renameRes = await app.request(`${API_ORIGIN}/api/files/${encodeURIComponent(fileId)}`, {
       method: 'PATCH',
       headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: renamedName }),
+      body: JSON.stringify({ name: renamedName, expectedVersion: 1 }),
     });
     expect(renameRes.status).toBe(200);
 
@@ -3172,7 +3183,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const patchOk = await app.request(`${API_ORIGIN}/api/comments/${encodeURIComponent(pubEntryId)}`, {
       method: 'PATCH',
       headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ body: '更新後の公開コメント' }),
+      body: JSON.stringify({ body: '更新後の公開コメント', expectedVersion: 1 }),
     });
     expect(patchOk.status).toBe(200);
     expect(((await patchOk.json()) as { ok: boolean }).ok).toBe(true);
@@ -3241,7 +3252,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(((await advDisabledRes.json()) as { code: string }).code).toBe('ADVANCED_ROLES_DISABLED');
 
     const lastOwnerDel = await app.request(
-      `${API_ORIGIN}/api/permissions/${encodeURIComponent(adminPermId)}`,
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(adminPermId)}?expectedVersion=1`,
       {
         method: 'DELETE',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
@@ -3345,6 +3356,8 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
         granteeType: 'user',
         granteeId: memberId,
         role: 'viewer',
+        expectedPermissionId: memberPermId,
+        expectedVersion: 1,
       }),
     });
     expect(downgradeRes.status).toBe(200);
@@ -3453,7 +3466,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // Revoke permission => 403/404 on timeline read and comment submit
     const revokeRes = await app.request(
-      `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}`,
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}?expectedVersion=2`,
       {
         method: 'DELETE',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
@@ -3526,7 +3539,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // Delete comment via BFF
     const delCommentRes = await app.request(
-      `${API_ORIGIN}/api/comments/${encodeURIComponent(pubEntryId)}`,
+      `${API_ORIGIN}/api/comments/${encodeURIComponent(pubEntryId)}?expectedVersion=2`,
       {
         method: 'DELETE',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
@@ -3920,10 +3933,18 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(noteDeniedAudits[0]?.status).toBe('blocked');
 
     // Soft delete note + verify 404 afterwards + sync_changes file.deleted
-    const delRes = await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
-      method: 'DELETE',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
-    });
+    const delNoteCur = (await (
+      await app.request(`${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}`, {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as { note: { currentVersionNum: number } };
+    const delRes = await app.request(
+      `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}?expectedVersion=${delNoteCur.note.currentVersionNum}`,
+      {
+        method: 'DELETE',
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+      }
+    );
     expect(delRes.status).toBe(200);
     expect(((await delRes.json()) as { ok: boolean }).ok).toBe(true);
 
@@ -4242,7 +4263,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision: 'approved' }),
+        body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
       }
     );
     expect(approveDecideRes.status).toBe(200);
@@ -4270,7 +4291,11 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision: 'rejected', reason: 'returned' }),
+        body: JSON.stringify({
+          decision: 'rejected',
+          reason: 'returned',
+          expectedTargetVersion: '1',
+        }),
       }
     );
     expect(returnRes.status).toBe(200);
@@ -4295,7 +4320,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // 9. AC-37 host final re-authorization: revoke member permission before approval -> refused & no grant
     const revokeRes = await app.request(
-      `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}`,
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}?expectedVersion=1`,
       {
         method: 'DELETE',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
@@ -4308,7 +4333,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       {
         method: 'POST',
         headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision: 'approved' }),
+        body: JSON.stringify({ decision: 'approved', expectedTargetVersion: '1' }),
       }
     );
     expect(revokedApproveRes.status).toBe(200);
@@ -4590,7 +4615,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     // Deleting or demoting sole group owner permission MUST fail with 409 LAST_OWNER_LOCKOUT
     const grpOwnerACookie = await loginAs(grpOwnerUserA);
     const delSoleGrpRes = await app.request(
-      `${API_ORIGIN}/api/permissions/${encodeURIComponent(groupOwnerPermId)}`,
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(groupOwnerPermId)}?expectedVersion=1`,
       { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN } }
     );
     expect(delSoleGrpRes.status).toBe(409);
@@ -4605,6 +4630,8 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
         granteeType: 'group',
         granteeId: ownerGroupId,
         role: 'editor',
+        expectedPermissionId: groupOwnerPermId,
+        expectedVersion: 1,
       }),
     });
     expect(demoteSoleGrpRes.status).toBe(409);
@@ -4612,7 +4639,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // Deleting redundant direct owner grant on child folder succeeds because user retains inherited ownership
     const delRedundantRes = await app.request(
-      `${API_ORIGIN}/api/permissions/${encodeURIComponent(redundantDirectPermId)}`,
+      `${API_ORIGIN}/api/permissions/${encodeURIComponent(redundantDirectPermId)}?expectedVersion=1`,
       { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN } }
     );
     expect(delRedundantRes.status).toBe(200);
@@ -4872,13 +4899,13 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // L2583 — POST /api/folders/:folderId/move replay with accessMode === 'path' -> 403 FORBIDDEN
     const mvKey = `c1-mv-${suf}`;
-    const mvOnce = await req(ownC, 'POST', `/api/folders/${mvRepF}/move`, { targetParentId: dstF }, { 'Idempotency-Key': mvKey });
+    const mvOnce = await req(ownC, 'POST', `/api/folders/${mvRepF}/move`, { targetParentId: dstF, expectedVersion: 1 }, { 'Idempotency-Key': mvKey });
     expect(mvOnce.status).toBe(200);
     await withTenantTransaction(dbHandle.db, tenantId, async (tx) => {
       await tx.deleteFrom('permissions').where('tenant_id', '=', tenantId).where('target_id', 'in', [mvRepF, dstF]).where('grantee_id', '=', ownId).execute();
       await tx.insertInto('permissions').values({ id: crypto.randomUUID(), tenant_id: tenantId, target_type: 'folder', target_id: mvRepChild, grantee_type: 'user', grantee_id: ownId, role: 'viewer', granted_by: adminId }).execute();
     });
-    const mvAgain = await req(ownC, 'POST', `/api/folders/${mvRepF}/move`, { targetParentId: dstF }, { 'Idempotency-Key': mvKey });
+    const mvAgain = await req(ownC, 'POST', `/api/folders/${mvRepF}/move`, { targetParentId: dstF, expectedVersion: 1 }, { 'Idempotency-Key': mvKey });
     expect(mvAgain.status).toBe(403);
     expect(await mvAgain.json()).toMatchObject({ code: 'FORBIDDEN' });
 
@@ -5230,6 +5257,10 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const seedComp = await apiReq({ cookie: ownC }, 'POST', '/api/files/upload-complete', { versionId: seedInitJ.versionId });
     expect(seedComp.status).toBe(201);
     const existingFileId = ((await seedComp.json()) as { file: { id: string } }).file.id;
+    const existingVersJ = (await (
+      await apiReq({ cookie: ownC }, 'GET', `/api/files/${encodeURIComponent(existingFileId)}/versions`)
+    ).json()) as { currentVersionId: string };
+    const existingBaseVersionId = existingVersJ.currentVersionId;
 
     // Helper: create a session with optional operationId and bytes
     const openUpload = async (
@@ -5297,7 +5328,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // Open new_version operation as edC
     const opVerId = crypto.randomUUID();
-    await openUpload({ cookie: edC }, { operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    await openUpload({ cookie: edC }, { operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId, expectedBaseVersionId: existingBaseVersionId });
 
     // L3061 — downgrade ownId on fMain and replay opNewId (no targetFileId) -> 403
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
@@ -5314,7 +5345,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       tx.insertInto('file_tags').values({ tenant_id: tenantId, file_id: existingFileId, tag: 'quarantined', applied_by: adminId, operation_id: null }).execute()
     );
-    const repQ = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: bytes.byteLength, operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    const repQ = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: bytes.byteLength, operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId, expectedBaseVersionId: existingBaseVersionId });
     expect(repQ.status).toBe(403);
     expect(await repQ.json()).toMatchObject({ code: 'FILE_QUARANTINED' });
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
@@ -5325,7 +5356,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       tx.updateTable('files').set({ folder_id: fOther }).where('tenant_id', '=', tenantId).where('id', '=', existingFileId).execute()
     );
-    const repMoved = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: bytes.byteLength, operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    const repMoved = await apiReq({ cookie: edC }, 'POST', '/api/files/upload-init', { folderId: fMain, fileName: 'x.txt', sizeBytes: bytes.byteLength, operationId: opVerId, conflictPolicy: 'new_version', targetFileId: existingFileId, expectedBaseVersionId: existingBaseVersionId });
     expect(repMoved.status).toBe(403);
     expect(await repMoved.json()).toMatchObject({ code: 'FORBIDDEN' });
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
@@ -5681,7 +5712,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // Open new_version op opOpenVer on existingFile with bothTok (skip PUT so bypassing L4613 hits 400 MISSING_CHUNK instead of commitSyncUpload 403 FILE_QUARANTINED)
     const opOpenVerId = crypto.randomUUID();
-    await openUpload({ token: bothTok.token }, { operationId: opOpenVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    await openUpload({ token: bothTok.token }, { operationId: opOpenVerId, conflictPolicy: 'new_version', targetFileId: existingFileId, expectedBaseVersionId: existingBaseVersionId });
 
     // L4602, L4613 — quarantined target file on upload-complete -> 403 FILE_QUARANTINED
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
@@ -5696,7 +5727,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     // L4604 — existingFile moved to fOther (edId is viewer there) with edC/verOnlyTok -> 403 FORBIDDEN
     const opEdVerId = crypto.randomUUID();
-    const sEdVer = await openUpload({ token: verOnlyTok.token }, { operationId: opEdVerId, conflictPolicy: 'new_version', targetFileId: existingFileId });
+    const sEdVer = await openUpload({ token: verOnlyTok.token }, { operationId: opEdVerId, conflictPolicy: 'new_version', targetFileId: existingFileId, expectedBaseVersionId: existingBaseVersionId });
     expect((await cApp.request(`${API_ORIGIN}${sEdVer.uploadUrl}`, { method: 'PUT', headers: { Authorization: `Bearer ${verOnlyTok.token}`, 'Content-Type': 'text/plain' }, body: bytes })).status).toBe(200);
     await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
       tx.updateTable('files').set({ folder_id: fOther }).where('tenant_id', '=', tenantId).where('id', '=', existingFileId).execute()

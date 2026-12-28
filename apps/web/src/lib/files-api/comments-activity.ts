@@ -159,18 +159,27 @@ export function createItemComment(
 
 export function updateComment(
   commentId: string,
-  body: string
+  body: string,
+  expectedVersion?: number
 ): Promise<CommentMutationResponse> {
   return apiFetch(`/api/comments/${encodeURIComponent(commentId)}`, {
     method: 'PATCH',
-    body: JSON.stringify({ body }),
+    body: JSON.stringify({
+      body,
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+    }),
   });
 }
 
 export function deleteComment(
-  commentId: string
+  commentId: string,
+  expectedVersion?: number
 ): Promise<{ ok: boolean; id: string }> {
-  return apiFetch(`/api/comments/${encodeURIComponent(commentId)}`, {
+  const qs =
+    expectedVersion !== undefined
+      ? `?expectedVersion=${encodeURIComponent(String(expectedVersion))}`
+      : '';
+  return apiFetch(`/api/comments/${encodeURIComponent(commentId)}${qs}`, {
     method: 'DELETE',
   });
 }

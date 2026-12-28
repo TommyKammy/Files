@@ -312,9 +312,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
 
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 528 && t.line <= 540)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 490 && t.line <= 505)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 522 && t.line <= 528)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 438)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3330 && t.line <= 3342)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3355 && t.line <= 3365)).toBe(true);
   });
 
   it('P2-01: produces audit-only mutations for multi-effect audit+outbox helpers without removing Outbox writes', () => {
@@ -580,7 +580,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(hasGuard('outbox/outbox-worker.ts', 363, 368)).toBe(true);
     expect(hasGuard('outbox/outbox-worker.ts', 405, 410)).toBe(true);
     expect(hasGuard('outbox/outbox-service.ts', 578, 586)).toBe(true);
-    expect(hasGuard('repositories/folder-ai-policy-repository.ts', 1459, 1465)).toBe(true);
+    expect(hasGuard('repositories/folder-ai-policy-repository.ts', 1562, 1570)).toBe(true);
     expect(hasGuard('mcp/server.ts', 666, 675)).toBe(true);
   });
 
@@ -621,9 +621,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
-    expect(hasAuthz('app.ts', 3595, 3605)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 2918, 2928)).toBe(true);
-    for (const line of [637, 780, 2484, 3393, 3421, 3456]) {
+    expect(hasAuthz('app.ts', 3605, 3620)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 2905, 2920)).toBe(true);
+    for (const line of [636, 779, 2485, 3414, 3442, 3477]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
   });
@@ -1252,11 +1252,11 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const live = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
     const hasAuthz = (rel: string, line: number) =>
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
-    expect(hasAuthz('repositories/sync-repository.ts', 1494)).toBe(true);
-    expect(hasAuthz('repositories/sync-repository.ts', 1693)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4093)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4182)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4401)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 1516)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 1734)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4119)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4208)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4445)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -2247,8 +2247,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       (t) =>
         t.category === 'authz' &&
         t.relPath === 'web-bff-routes.ts' &&
-        t.line >= 2435 &&
-        t.line <= 2505
+        t.line >= 2450 &&
+        t.line <= 2520
     );
     expect(folderPatchAuthz).toHaveLength(4);
     expect(folderPatchAuthz.filter((t) => t.snippet.includes("'folder.rename'"))).toHaveLength(2);

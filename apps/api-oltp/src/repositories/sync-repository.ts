@@ -1066,13 +1066,6 @@ export async function initSyncUpload(
     }
     expectedFileId = trimmed;
   }
-  if (expectedFileId !== null && expectedVersion === null) {
-    throw new OltpDomainError(
-      'INVALID_VERSION',
-      400,
-      'expectedVersion is required when expectedFileId is specified'
-    );
-  }
 
   // Serialize hierarchy/policy reads with concurrent subtree moves (M-8).
   await lockTenantFolderHierarchy(tx, user.tenantId);
@@ -1305,6 +1298,21 @@ export async function initSyncUpload(
       throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: item.upload_version capability required on file');
     }
 
+    if (expectedFileId !== null && expectedVersion === null) {
+      throw new OltpDomainError(
+        'EXPECTED_VERSION_REQUIRED',
+        400,
+        'expectedVersion is required when expectedFileId is specified'
+      );
+    }
+    if (expectedVersion !== null && expectedFileId === null) {
+      throw new OltpDomainError(
+        'EXPECTED_VERSION_REQUIRED',
+        400,
+        'expectedFileId is required when expectedVersion is specified'
+      );
+    }
+
     const existingObj = await tx
       .selectFrom('file_objects')
       .select(['content_sha256'])
@@ -1315,8 +1323,9 @@ export async function initSyncUpload(
 
     if (
       expectedVersion === null ||
+      expectedFileId === null ||
       String(existingFile.version) !== expectedVersion ||
-      (expectedFileId !== null && existingFile.id !== expectedFileId)
+      existingFile.id !== expectedFileId
     ) {
       return {
         status: 'conflict',
@@ -1333,6 +1342,18 @@ export async function initSyncUpload(
         sha256: expectedSha256,
       };
     }
+  } else if (expectedFileId !== null && expectedVersion === null) {
+    throw new OltpDomainError(
+      'EXPECTED_VERSION_REQUIRED',
+      400,
+      'expectedVersion is required when expectedFileId is specified'
+    );
+  } else if (expectedVersion !== null && expectedFileId === null) {
+    throw new OltpDomainError(
+      'EXPECTED_VERSION_REQUIRED',
+      400,
+      'expectedFileId is required when expectedVersion is specified'
+    );
   } else if (expectedVersion !== null || expectedFileId !== null) {
     // Caller expected to update an existing file/version that no longer exists at this path.
     throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file no longer exists at expected version');
@@ -1393,6 +1414,7 @@ export async function initSyncUpload(
       mime_type: mimeType,
       expected_version: expectedVersion,
       expected_sha256: expectedSha256,
+      expected_sha256_required: true,
       requested_classification: requestedClassification,
       total_size_bytes: String(input.totalSizeBytes),
       chunk_size_bytes: input.chunkSizeBytes,
@@ -1586,6 +1608,25 @@ export async function uploadSyncChunk(
   const actualHash = sha256Hex(input.bytes);
   if (!sha256EqualsConstantTime(actualHash, providedHash)) {
     throw new OltpDomainError('CHUNK_HASH_MISMATCH', 422, 'Chunk SHA-256 verification failed');
+  }
+
+  const existingChunk = session.uploaded_chunks_json?.[String(input.chunkIndex)];
+  if (existingChunk) {
+    if (
+      existingChunk.sizeBytes === input.bytes.byteLength &&
+      sha256EqualsConstantTime(actualHash, existingChunk.sha256)
+    ) {
+      return {
+        chunkIndex: input.chunkIndex,
+        sha256: actualHash,
+        sizeBytes: input.bytes.byteLength,
+      };
+    }
+    throw new OltpDomainError(
+      'CHUNK_CONFLICT',
+      409,
+      `Chunk ${input.chunkIndex} was already uploaded with different content`
+    );
   }
 
   const sessionKey = `${user.tenantId}/${session.id}`;

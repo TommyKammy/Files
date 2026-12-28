@@ -360,7 +360,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
           'X-Oltp-User-Id': memberA,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ reason: 'rollback to approved v1' }),
+        body: JSON.stringify({ reason: 'rollback to approved v1', expectedVersion: 2 }),
       }
     );
     expect(restoreRes.status).toBe(200);
@@ -492,7 +492,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ retentionDays: 1, enabled: false }),
+      body: JSON.stringify({ expectedVersion: 1, retentionDays: 1, enabled: false }),
     });
     expect(relaxRes.status).toBe(200);
 
@@ -784,7 +784,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
           'X-Oltp-User-Id': adminA,
           'content-type': 'application/json',
         },
-        body: JSON.stringify({ enabled: false }),
+        body: JSON.stringify({ expectedVersion: 1, enabled: false }),
       }
     );
     expect(disableMixedRes.status).toBe(200);
@@ -1218,7 +1218,12 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       `/v1/oltp/files/${extFile.fileId}/versions/${extFile.versionId}/restore`,
       {
         method: 'POST',
-        headers: { 'X-Oltp-Tenant-Id': tenantA, 'X-Oltp-User-Id': memberA },
+        headers: {
+          'X-Oltp-Tenant-Id': tenantA,
+          'X-Oltp-User-Id': memberA,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1 }),
       }
     );
     expect(extRestore.status).toBe(422);
@@ -1412,7 +1417,12 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       `/v1/oltp/files/${emptyFile.fileId}/versions/${emptyFile.versionId}/restore`,
       {
         method: 'POST',
-        headers: { 'X-Oltp-Tenant-Id': tenantC, 'X-Oltp-User-Id': adminC },
+        headers: {
+          'X-Oltp-Tenant-Id': tenantC,
+          'X-Oltp-User-Id': adminC,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1 }),
       }
     );
     expect(emptyRestore.status).toBe(422);
@@ -1471,7 +1481,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-User-Id': adminC,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ retentionDays: 90 }),
+      body: JSON.stringify({ expectedVersion: 1, retentionDays: 90 }),
     });
     expect(patchPolRes.status).toBe(200);
     const origSnapBefore = await withTenantTransaction(dbHandle.db, tenantC, (tx) =>
@@ -1756,7 +1766,12 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
     expect(Number(v2.version)).toBe(2);
     const restoreRes = await app.request(`/v1/oltp/files/${v1.fileId}/versions/${v1.versionId}/restore`, {
       method: 'POST',
-      headers: { 'X-Oltp-Tenant-Id': tenantD, 'X-Oltp-User-Id': adminD },
+      headers: {
+        'X-Oltp-Tenant-Id': tenantD,
+        'X-Oltp-User-Id': adminD,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ expectedVersion: 2 }),
     });
     expect(restoreRes.status).toBe(200);
     const restoredDelta = await withTenantTransaction(dbHandle.db, tenantD, (tx) =>
@@ -2084,7 +2099,12 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       `/v1/oltp/files/${tombFile.fileId}/versions/${tombFile.versionId}/restore`,
       {
         method: 'POST',
-        headers: { 'X-Oltp-Tenant-Id': tenantE, 'X-Oltp-User-Id': adminE },
+        headers: {
+          'X-Oltp-Tenant-Id': tenantE,
+          'X-Oltp-User-Id': adminE,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 1 }),
       }
     );
     expect(tombRes.status).toBe(409);
@@ -2836,7 +2856,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-User-Id': adminH,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ enabled: false }),
+      body: JSON.stringify({ expectedVersion: 1, enabled: false }),
     });
     expect(disableRes.status).toBe(200);
 
@@ -2955,20 +2975,26 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
       fileId: rc1.fileId,
       version: rc1.version,
     });
-    await app.request(`/v1/oltp/governance/retention-policies/${rcPolId}`, {
+    const disableRcPolRes = await app.request(`/v1/oltp/governance/retention-policies/${rcPolId}`, {
       method: 'PATCH',
       headers: {
         'X-Oltp-Tenant-Id': tenantH,
         'X-Oltp-User-Id': adminH,
         'content-type': 'application/json',
       },
-      body: JSON.stringify({ enabled: false }),
+      body: JSON.stringify({ expectedVersion: 1, enabled: false }),
     });
+    expect(disableRcPolRes.status).toBe(200);
     const rcRestoreRes = await app.request(
       `/v1/oltp/files/${rc1.fileId}/versions/${rc1.versionId}/restore`,
       {
         method: 'POST',
-        headers: { 'X-Oltp-Tenant-Id': tenantH, 'X-Oltp-User-Id': adminH },
+        headers: {
+          'X-Oltp-Tenant-Id': tenantH,
+          'X-Oltp-User-Id': adminH,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ expectedVersion: 2 }),
       }
     );
     expect(rcRestoreRes.status).toBe(200);

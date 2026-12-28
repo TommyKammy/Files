@@ -282,7 +282,11 @@ export function listGovernanceApprovals(options?: {
 
 export function decideGovernanceApproval(
   requestId: string,
-  payload: { decision: 'approved' | 'rejected'; reason?: 'returned' }
+  payload: {
+    decision: 'approved' | 'rejected';
+    reason?: 'returned';
+    expectedTargetVersion?: string;
+  }
 ): Promise<GovernanceOperationBundleDto> {
   return apiFetch(`/api/governance/approvals/${encodeURIComponent(requestId)}/decide`, {
     method: 'POST',

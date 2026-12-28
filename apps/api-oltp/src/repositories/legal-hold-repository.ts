@@ -1574,6 +1574,8 @@ export async function updateRetentionPolicyInTx(
     name?: unknown;
     retentionDays?: unknown;
     enabled?: unknown;
+    expectedVersion?: string;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -1594,6 +1596,20 @@ export async function updateRetentionPolicyInTx(
     .executeTakeFirst();
   if (!existing) {
     throw new OltpDomainError('RETENTION_POLICY_NOT_FOUND', 404, 'Retention policy not found');
+  }
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
+  if (
+    input.expectedVersion !== undefined &&
+    String(existing.policy_version) !== input.expectedVersion
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Retention policy version conflict: expected v${input.expectedVersion}, current is v${existing.policy_version}`,
+      { details: { currentVersion: String(existing.policy_version) } }
+    );
   }
 
   let nextName = existing.name;
@@ -1693,6 +1709,8 @@ export async function deleteRetentionPolicyInTx(
   user: OltpAuthUser,
   input: {
     policyId: string;
+    expectedVersion?: string;
+    requireExpectedVersion?: boolean;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
@@ -1704,15 +1722,37 @@ export async function deleteRetentionPolicyInTx(
   // Serialize retention policy deletion with concurrent upload/restore/backfill snapshot writes.
   await lockTenantFolderHierarchy(tx, user.tenantId);
 
+  const existing = await tx
+    .selectFrom('retention_policies')
+    .select(['id', 'policy_version'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.policyId)
+    .forUpdate()
+    .executeTakeFirst();
+  if (!existing) {
+    throw new OltpDomainError('RETENTION_POLICY_NOT_FOUND', 404, 'Retention policy not found');
+  }
+  if (input.requireExpectedVersion && input.expectedVersion === undefined) {
+    throw new OltpDomainError('EXPECTED_VERSION_REQUIRED', 400, 'expectedVersion is required');
+  }
+  if (
+    input.expectedVersion !== undefined &&
+    String(existing.policy_version) !== input.expectedVersion
+  ) {
+    throw new OltpDomainError(
+      'VERSION_CONFLICT',
+      409,
+      `Retention policy version conflict: expected v${input.expectedVersion}, current is v${existing.policy_version}`,
+      { details: { currentVersion: String(existing.policy_version) } }
+    );
+  }
+
   const deleted = await tx
     .deleteFrom('retention_policies')
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', input.policyId)
     .returningAll()
-    .executeTakeFirst();
-  if (!deleted) {
-    throw new OltpDomainError('RETENTION_POLICY_NOT_FOUND', 404, 'Retention policy not found');
-  }
+    .executeTakeFirstOrThrow();
 
   const operationId = crypto.randomUUID();
   const scopeSnapshot = {
