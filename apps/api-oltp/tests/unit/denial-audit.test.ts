@@ -196,10 +196,19 @@ describe('C-06c denial-audit (Issue #45)', () => {
       params: {},
       routeTemplate: '/api/timeline/:itemType/:itemId',
       url: 'http://127.0.0.1/api/timeline/admin/itm-99?targetType=tenant&intent=delete',
-      body: { targetType: 'secret', itemType: 'user', intent: 'raw' },
+      body: { targetType: 'secret', itemType: 'user', intent: 'raw', conflictPolicy: 'truncate' },
     });
     expect(invalid.context.discriminators).toEqual({});
     expect(invalid.targetIds).toEqual(['itm-99']);
+
+    const conflictDisc = extractRequestTargetContext({
+      params: {},
+      routeTemplate: '/api/files/upload-init',
+      url: 'http://127.0.0.1/api/files/upload-init',
+      body: { folderId: 'fld-1', conflictPolicy: 'new_version', targetFileId: 'fil-1' },
+    });
+    expect(conflictDisc.context.discriminators).toEqual({ conflictPolicy: 'new_version' });
+    expect(conflictDisc.targetIds).toEqual(['fld-1', 'fil-1']);
   });
 
   it('normalizes only operationId UUID casing on upload-operation routes while preserving other IDs (R4-P3-02)', () => {

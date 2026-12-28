@@ -1174,6 +1174,161 @@ describe.skipIf(!ADMIN_URL)(
       expect(patchCmtAncFolderRes.status).toBe(404);
       expect(await getAuditsByCorr('c06c-cmt-anc-folder-patch')).toHaveLength(0);
 
+      // PR #83 Codex P2 (5069486608): version-only API token calling upload-init with
+      // conflictPolicy='new_version' and nonexistent targetFileId in authorized folder
+      // returns 404 FILE_NOT_FOUND with ZERO blocked audits.
+      const verOnlyTokRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/api-tokens`, {
+          method: 'POST',
+          headers: webHeaders(ownerCookie),
+          body: JSON.stringify({
+            name: 'VersionOnlyUploadToken',
+            purpose: 'Verify upload_init uses item.upload_version for new_version policy',
+            scopes: ['files:version:create'],
+            folderIds: [sharedFolder.folderId],
+            includeSubfolders: true,
+            expiresInDays: 7,
+          }),
+        })
+      );
+      expect(verOnlyTokRes.status).toBe(201);
+      const verOnlyToken = ((await verOnlyTokRes.json()) as { token: string }).token;
+
+      const verOnlyInitRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/upload-init`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${verOnlyToken}`,
+            'X-Request-Id': 'c06c-upload-init-ver-only-404',
+          },
+          body: JSON.stringify({
+            folderId: sharedFolder.folderId,
+            fileName: 'missing-target.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: 12,
+            conflictPolicy: 'new_version',
+            targetFileId: crypto.randomUUID(),
+          }),
+        })
+      );
+      expect(verOnlyInitRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-upload-init-ver-only-404')).toHaveLength(0);
+
+      // Option 2 (local Codex fix6): targetFileId belonging to a different folder than folderId
+      // returns genuine 404 FILE_NOT_FOUND matching web-bff-routes.ts:3658 with ZERO blocked audits.
+      const verOnlyCrossFolderRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/upload-init`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${verOnlyToken}`,
+            'X-Request-Id': 'c06c-upload-init-cross-folder-404',
+          },
+          body: JSON.stringify({
+            folderId: sharedFolder.folderId,
+            fileName: 'wrong-folder.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: 12,
+            conflictPolicy: 'new_version',
+            targetFileId: privateFileId,
+          }),
+        })
+      );
+      expect(verOnlyCrossFolderRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-upload-init-cross-folder-404')).toHaveLength(0);
+
+      // Local Codex fix7: replaying an actor-owned upload_operations row outside the token's
+      // folder scope on upload-init (with an authorized request folderId and missing targetFileId)
+      // returns 404 UPLOAD_OPERATION_NOT_FOUND and MUST record 1 token_folder_out_of_scope audit.
+      const replayOosOpId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('upload_operations')
+          .values({
+            id: crypto.randomUUID(),
+            tenant_id: tenantId,
+            actor_id: ownerId,
+            operation_id: replayOosOpId,
+            request_fingerprint: 'c'.repeat(64),
+            folder_id: privateFolder.folderId,
+            target_file_id: privateFileId,
+            file_name: 'private-replay.bin',
+            size_bytes: '12',
+            requested_classification: null,
+            conflict_policy: 'new_version',
+            expected_base_version_id: null,
+            expected_sha256: null,
+            session_id: null,
+            failure_code: null,
+            file_id: null,
+            version_id: null,
+            version_num: null,
+            sha256: null,
+            committed_size_bytes: null,
+            classification: null,
+            completed_at: null,
+            expires_at: new Date(Date.now() + 60_000),
+            retention_until: new Date(Date.now() + 86_400_000),
+          })
+          .execute();
+      });
+
+      const replayOosRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/upload-init`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${verOnlyToken}`,
+            'X-Request-Id': 'c06c-upload-init-replay-oos',
+          },
+          body: JSON.stringify({
+            operationId: replayOosOpId.toUpperCase(),
+            folderId: sharedFolder.folderId,
+            fileName: 'missing-replay.bin',
+            mimeType: 'application/octet-stream',
+            sizeBytes: 12,
+            conflictPolicy: 'new_version',
+            targetFileId: crypto.randomUUID(),
+          }),
+        })
+      );
+      expect(replayOosRes.status).toBe(404);
+      const replayOosAudits = await getAuditsByCorr('c06c-upload-init-replay-oos');
+      expect(replayOosAudits).toHaveLength(1);
+      expect(replayOosAudits[0]).toMatchObject({
+        target_type: 'upload_operation',
+        target_id: replayOosOpId,
+        metadata_json: expect.objectContaining({ reason: 'token_folder_out_of_scope' }),
+      });
+      const replayOosMeta = replayOosAudits[0]!.metadata_json as { targetIds?: string[] };
+      expect(
+        (replayOosMeta.targetIds ?? []).filter(
+          (id) => id.toLowerCase() === replayOosOpId.toLowerCase()
+        )
+      ).toEqual([replayOosOpId]);
+
+      // PR #83 Codex P2 (5069486611): DELETE /api/notes/:fileId and /v1/oltp/notes/:fileId
+      // against an ordinary binary file MUST return 404 with ZERO blocked audits even when
+      // caller cannot preview the underlying binary file.
+      const delNonNoteWebRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/notes/${privateFileId}`, {
+          method: 'DELETE',
+          headers: webHeaders(outsiderCookie, 'c06c-note-del-binary-web'),
+        })
+      );
+      expect(delNonNoteWebRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-note-del-binary-web')).toHaveLength(0);
+
+      const delNonNoteOltpRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/notes/${privateFileId}`, {
+          method: 'DELETE',
+          headers: testHeaders(tenantId, outsiderId, 'c06c-note-del-binary-oltp'),
+        })
+      );
+      expect(delNonNoteOltpRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-note-del-binary-oltp')).toHaveLength(0);
+
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(
         new Request(`${APP_ORIGIN}/v1/oltp/files/${sharedFileId}/versions/${crypto.randomUUID()}`, {

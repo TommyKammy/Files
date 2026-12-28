@@ -2,6 +2,7 @@ import type { Kysely, Transaction } from 'kysely';
 import { withTenantTransaction } from '../db/connection.js';
 import type { OltpDatabase } from '../db/types.js';
 import { can, isTenantAdmin } from '../domain/capabilities.js';
+import { FILES_NOTE_MIME_TYPE } from '../domain/nobita-note.js';
 import { normalizeUploadOperationId } from '../domain/upload-operations.js';
 import {
   type Hidden404Kind,
@@ -67,7 +68,12 @@ async function inspectFileAccess(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   fileId: string,
-  opts?: { allowDeleted?: boolean; checkVersionId?: string | null; isDownload?: boolean }
+  opts?: {
+    allowDeleted?: boolean;
+    checkVersionId?: string | null;
+    isDownload?: boolean;
+    expectedFolderId?: string;
+  }
 ): Promise<TargetAuthzInspection> {
   const fileRow = await tx
     .selectFrom('files')
@@ -76,6 +82,9 @@ async function inspectFileAccess(
     .where('id', '=', fileId)
     .executeTakeFirst();
   if (!fileRow) return { status: 'missing' };
+  if (opts?.expectedFolderId && fileRow.folder_id !== opts.expectedFolderId) {
+    return { status: 'missing' };
+  }
   if (!opts?.allowDeleted && fileRow.deleted_at !== null) return { status: 'missing' };
   if (!opts?.allowDeleted && fileRow.upload_state !== 'active') return { status: 'missing' };
   if (!opts?.allowDeleted && (await hasDeletedAncestor(tx, user.tenantId, fileRow.folder_id))) {
@@ -145,7 +154,12 @@ async function checkFileExistsAndUnauthorized(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   fileId: string,
-  opts?: { allowDeleted?: boolean; checkVersionId?: string | null; isDownload?: boolean }
+  opts?: {
+    allowDeleted?: boolean;
+    checkVersionId?: string | null;
+    isDownload?: boolean;
+    expectedFolderId?: string;
+  }
 ): Promise<Hidden404DenialMatch | null> {
   const res = await inspectFileAccess(tx, user, fileId, opts);
   return res.status === 'denied' ? res.match : null;
@@ -155,7 +169,7 @@ async function inspectFolderAccess(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   folderId: string,
-  opts?: { allowDeleted?: boolean; requiredCap?: 'folder.list' | 'folder.create' | 'folder.move' | 'folder.delete' | 'item.upload_new' }
+  opts?: { allowDeleted?: boolean; requiredCap?: 'folder.list' | 'folder.create' | 'folder.move' | 'folder.delete' | 'item.upload_new' | 'item.upload_version' }
 ): Promise<TargetAuthzInspection> {
   const folderRow = await tx
     .selectFrom('folders')
@@ -209,7 +223,7 @@ async function checkFolderExistsAndUnauthorized(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   folderId: string,
-  opts?: { allowDeleted?: boolean; requiredCap?: 'folder.list' | 'folder.create' | 'folder.move' | 'folder.delete' | 'item.upload_new' }
+  opts?: { allowDeleted?: boolean; requiredCap?: 'folder.list' | 'folder.create' | 'folder.move' | 'folder.delete' | 'item.upload_new' | 'item.upload_version' }
 ): Promise<Hidden404DenialMatch | null> {
   const res = await inspectFolderAccess(tx, user, folderId, opts);
   return res.status === 'denied' ? res.match : null;
@@ -224,7 +238,8 @@ async function checkFolderExistsAndUnauthorized(
 async function checkUploadOperationHidden404(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
-  operationId: string
+  operationId: string,
+  opts?: { ownOnly?: boolean }
 ): Promise<Hidden404DenialMatch | null> {
   const parsed = normalizeUploadOperationId(operationId);
   if (!parsed.ok) return null;
@@ -283,6 +298,8 @@ async function checkUploadOperationHidden404(
     }
     return null;
   }
+
+  if (opts?.ownOnly) return null;
 
   const otherRow = await tx
     .selectFrom('upload_operations')
@@ -375,29 +392,39 @@ export async function resolveHidden404AuthzDenial(
       }
       case 'upload_init': {
         const folderId = b.folderId ?? q.folderId;
-        const fileId = b.fileId ?? q.fileId;
+        const fileId = b.targetFileId ?? b.fileId ?? q.fileId;
         const ids = collectNonEmptyIds(folderId, fileId);
+        if (b.operationId) {
+          const opDeny = await checkUploadOperationHidden404(tx, user, b.operationId, {
+            ownOnly: true,
+          });
+          if (opDeny) {
+            return {
+              ...opDeny,
+              targetIds: collectNonEmptyIds(opDeny.targetId, ...opDeny.targetIds, ...ids),
+            };
+          }
+        }
+        const isVersionUpload =
+          d.conflictPolicy === 'new_version' ||
+          d.conflictPolicy === 'overwrite' ||
+          Boolean(b.targetFileId ?? b.expectedBaseVersionId ?? b.fileId);
         if (folderId) {
-          const folderRow = await tx
-            .selectFrom('folders')
-            .select(['id', 'deleted_at'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', '=', folderId)
-            .executeTakeFirst();
-          if (folderRow && folderRow.deleted_at === null) {
-            const access = await resolveTargetAccess(tx, user, 'folder', folderId);
-            if (!access || access.accessMode === null || !can(access.capabilities, 'item.upload_new')) {
-              return {
-                targetType: 'folder',
-                targetId: folderId,
-                targetIds: ids,
-                reason: user.apiToken && !access ? 'token_folder_out_of_scope' : 'not_authorized_hidden',
-              };
-            }
+          const folderCheck = await inspectFolderAccess(tx, user, folderId, {
+            requiredCap: isVersionUpload ? 'item.upload_version' : 'item.upload_new',
+          });
+          if (folderCheck.status === 'missing') return null;
+          if (folderCheck.status === 'denied') {
+            return { ...folderCheck.match, targetIds: ids };
           }
         }
         if (fileId) {
-          const fileDeny = await checkFileExistsAndUnauthorized(tx, user, fileId);
+          const fileDeny = await checkFileExistsAndUnauthorized(
+            tx,
+            user,
+            fileId,
+            folderId ? { expectedFolderId: folderId } : undefined
+          );
           if (fileDeny) return { ...fileDeny, targetIds: ids };
         }
         return null;
@@ -493,6 +520,19 @@ export async function resolveHidden404AuthzDenial(
       case 'note_attachment': {
         const fileId = p.fileId ?? b.fileId;
         if (!fileId) return null;
+        const noteFile = await tx
+          .selectFrom('files as f')
+          .innerJoin('note_documents as nd', (join) =>
+            join
+              .onRef('nd.tenant_id', '=', 'f.tenant_id')
+              .onRef('nd.file_id', '=', 'f.id')
+          )
+          .select('f.id')
+          .where('f.tenant_id', '=', user.tenantId)
+          .where('f.id', '=', fileId)
+          .where('f.mime_type', '=', FILES_NOTE_MIME_TYPE)
+          .executeTakeFirst();
+        if (!noteFile) return null;
         return checkFileExistsAndUnauthorized(tx, user, fileId);
       }
       case 'note_create': {

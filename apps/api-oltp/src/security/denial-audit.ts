@@ -42,6 +42,7 @@ export interface RequestTargetDiscriminators {
   readonly targetType?: 'file' | 'folder';
   readonly itemType?: 'file' | 'folder';
   readonly intent?: 'preview' | 'download';
+  readonly conflictPolicy?: 'fail' | 'rename' | 'overwrite' | 'new_version';
 }
 
 export interface RequestTargetContext {
@@ -162,6 +163,7 @@ function pushUniqueId(out: string[], seen: Set<string>, candidate: string | null
 const UPLOAD_OPERATION_ROUTES = new Set<string>([
   '/api/upload-operations/:operationId',
   '/v1/oltp/upload-operations/:operationId',
+  '/api/files/upload-init',
   '/api/files/upload-complete',
 ]);
 
@@ -269,6 +271,14 @@ function asIntentDiscriminator(raw: unknown): 'preview' | 'download' | undefined
   return raw === 'preview' || raw === 'download' ? raw : undefined;
 }
 
+function asConflictPolicyDiscriminator(
+  raw: unknown
+): 'fail' | 'rename' | 'overwrite' | 'new_version' | undefined {
+  return raw === 'fail' || raw === 'rename' || raw === 'overwrite' || raw === 'new_version'
+    ? raw
+    : undefined;
+}
+
 export function extractRequestTargetContext(input: {
   params?: Record<string, string | undefined>;
   url?: string;
@@ -309,6 +319,7 @@ export function extractRequestTargetContext(input: {
   let targetTypeDisc: 'file' | 'folder' | undefined;
   let itemTypeDisc: 'file' | 'folder' | undefined;
   let intentDisc: 'preview' | 'download' | undefined;
+  let conflictPolicyDisc: 'fail' | 'rename' | 'overwrite' | 'new_version' | undefined;
   const normalizeUploadOpId =
     input.routeTemplate !== undefined && UPLOAD_OPERATION_ROUTES.has(input.routeTemplate);
 
@@ -358,6 +369,9 @@ export function extractRequestTargetContext(input: {
       if (!targetTypeDisc) targetTypeDisc = asTargetTypeDiscriminator(top.targetType);
       if (!itemTypeDisc) itemTypeDisc = asTargetTypeDiscriminator(top.itemType);
       if (!intentDisc) intentDisc = asIntentDiscriminator(top.intent);
+      if (!conflictPolicyDisc) {
+        conflictPolicyDisc = asConflictPolicyDiscriminator(top.conflictPolicy);
+      }
     }
     const bodySeen = new Set<string>();
     collectBodyTargetIds(
@@ -377,6 +391,7 @@ export function extractRequestTargetContext(input: {
     ...(targetTypeDisc ? { targetType: targetTypeDisc } : {}),
     ...(itemTypeDisc ? { itemType: itemTypeDisc } : {}),
     ...(intentDisc ? { intent: intentDisc } : {}),
+    ...(conflictPolicyDisc ? { conflictPolicy: conflictPolicyDisc } : {}),
   };
 
   return {
