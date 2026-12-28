@@ -993,3 +993,57 @@ test('P2-2 & P3-1: paginated scan starts at cursor=null (ignores sorted cursor),
     /ファイル数が多すぎる/
   );
 });
+
+test('PR #84 Edge multipart coexistence: >= 100 MiB new_version skips single-PUT preconditions and reaches /api/files/multipart/init', async () => {
+  const snap = captureObservedBaseSnapshotFromDirectory({
+    fileName: 'large.bin',
+    conflictPolicy: 'new_version',
+    sizeBytes: MULTIPART_THRESHOLD_BYTES,
+    directoryFiles: [
+      makeFileItem({
+        id: 'file-large-1',
+        name: 'large.bin',
+        current_version_num: 3,
+        current_version_id: 'ver-large-3',
+      }),
+    ],
+    directoryExistsInCache: true,
+    directoryNextCursor: null,
+  });
+  assert.deepEqual(snap, { baseLookupState: 'resolved' });
+
+  const largeFile = new File(['x'], 'large.bin', { type: 'application/octet-stream' });
+  Object.defineProperty(largeFile, 'size', { value: MULTIPART_THRESHOLD_BYTES });
+  let multipartInitBody: Record<string, unknown> | undefined;
+
+  await uploadWorkspaceFile({
+    folderId: 'fld-edge-1',
+    file: largeFile,
+    conflictPolicy: 'new_version',
+    targetFileId: snap.targetFileId,
+    expectedBaseVersionId: snap.expectedBaseVersionId,
+    deps: {
+      apiFetchFn: (async (path: string, init?: RequestInit) => {
+        if (path === '/api/files/multipart/init') {
+          multipartInitBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+          return {
+            fileId: 'file-large-1',
+            versionId: 'ver-large-4',
+            partSizeBytes: MULTIPART_THRESHOLD_BYTES,
+            totalParts: 1,
+            parts: [{ partNumber: 1, url: 'https://upload.example.test/part-1' }],
+          };
+        }
+        if (path === '/api/files/multipart/complete') {
+          return { file: { id: 'file-large-1', name: 'large.bin' } };
+        }
+        throw new Error(`Unexpected path: ${path}`);
+      }) as typeof import('@/lib/files-api/core').apiFetch,
+      putBlobFn: async () => ({ etag: 'etag-part-1' }),
+    },
+  });
+
+  assert.equal(multipartInitBody?.conflictPolicy, 'new_version');
+  assert.equal('targetFileId' in (multipartInitBody ?? {}), false);
+  assert.equal('expectedBaseVersionId' in (multipartInitBody ?? {}), false);
+});

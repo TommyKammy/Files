@@ -76,11 +76,15 @@ function extractVersionId(
 export function captureObservedBaseSnapshotFromDirectory(input: {
   fileName: string;
   conflictPolicy: 'fail' | 'new_version';
+  sizeBytes?: number;
   directoryFiles: readonly FileItem[];
   directoryExistsInCache: boolean;
   directoryNextCursor: string | null;
 }): ObservedBaseVersionSnapshot {
-  if (input.conflictPolicy !== 'new_version') {
+  if (
+    input.conflictPolicy !== 'new_version' ||
+    (input.sizeBytes !== undefined && input.sizeBytes >= MULTIPART_THRESHOLD_BYTES)
+  ) {
     return { baseLookupState: 'resolved' };
   }
 
@@ -484,13 +488,15 @@ export function useFileDropzoneUploader({
                 ? captureObservedBaseSnapshotFromDirectory({
                     fileName: entry.file.name,
                     conflictPolicy: itemConflictPolicy,
+                    sizeBytes: entry.file.size,
                     directoryFiles: rootDirViewSnapshot.files,
                     directoryExistsInCache: rootDirViewSnapshot.existsInCache,
                     directoryNextCursor: rootDirViewSnapshot.nextCursor,
                   })
                 : {
                     baseLookupState:
-                      itemConflictPolicy === 'new_version'
+                      itemConflictPolicy === 'new_version' &&
+                      entry.file.size < MULTIPART_THRESHOLD_BYTES
                         ? 'pending_folder_scan'
                         : 'resolved',
                   };
@@ -535,6 +541,7 @@ export function useFileDropzoneUploader({
         const initialSnapshot = captureObservedBaseSnapshotFromDirectory({
           fileName: entry.file.name,
           conflictPolicy: itemConflictPolicy,
+          sizeBytes: entry.file.size,
           directoryFiles: dirView.files,
           directoryExistsInCache: dirView.existsInCache,
           directoryNextCursor: dirView.nextCursor,
@@ -673,6 +680,7 @@ export function useFileDropzoneUploader({
                   return captureObservedBaseSnapshotFromDirectory({
                     fileName: item.file.name,
                     conflictPolicy: item.conflictPolicy,
+                    sizeBytes: item.file.size,
                     directoryFiles: dirView.files,
                     directoryExistsInCache: dirView.existsInCache,
                     directoryNextCursor: dirView.nextCursor,
