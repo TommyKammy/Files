@@ -1088,6 +1088,92 @@ describe.skipIf(!ADMIN_URL)(
         });
       }
 
+      // PR #83 Codex P2 (5069440375): visible comments on soft-deleted file or ancestor-deleted
+      // folder MUST return 404 with ZERO blocked audits for non-admin, non-author callers.
+      const cmtOnTrashedFileId = crypto.randomUUID();
+      const cmtOnAncDelFolderId = crypto.randomUUID();
+      await withTenantTransaction(appDbHandle.db, tenantId, async (tx) => {
+        await tx
+          .insertInto('timeline_entries')
+          .values([
+            {
+              id: cmtOnTrashedFileId,
+              tenant_id: tenantId,
+              item_type: 'file',
+              item_id: trashedFileId,
+              seq: '9003',
+              family: 'comment',
+              event_type: 'comment.created',
+              audience: 'participants',
+              actor_kind: 'user',
+              actor_id: viewerId,
+              actor_label: 'Viewer',
+              summary: 'Comment on deleted file',
+              content_state: 'visible',
+              projection_version: 1,
+              source_name: 'files-oltp',
+              source_event_id: `cmt-del-file-${cmtOnTrashedFileId}`,
+            },
+            {
+              id: cmtOnAncDelFolderId,
+              tenant_id: tenantId,
+              item_type: 'folder',
+              item_id: descFolder.folderId,
+              seq: '9004',
+              family: 'comment',
+              event_type: 'comment.created',
+              audience: 'participants',
+              actor_kind: 'user',
+              actor_id: viewerId,
+              actor_label: 'Viewer',
+              summary: 'Comment on ancestor-deleted folder',
+              content_state: 'visible',
+              projection_version: 1,
+              source_name: 'files-oltp',
+              source_event_id: `cmt-anc-fld-${cmtOnAncDelFolderId}`,
+            },
+          ])
+          .execute();
+      });
+
+      const delCmtTrashedFileRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${cmtOnTrashedFileId}`, {
+          method: 'DELETE',
+          headers: webHeaders(uploaderCookie, 'c06c-cmt-trashed-file-del'),
+        })
+      );
+      expect(delCmtTrashedFileRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-trashed-file-del')).toHaveLength(0);
+
+      const patchCmtTrashedFileRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${cmtOnTrashedFileId}`, {
+          method: 'PATCH',
+          headers: webHeaders(uploaderCookie, 'c06c-cmt-trashed-file-patch'),
+          body: JSON.stringify({ body: 'edited' }),
+        })
+      );
+      expect(patchCmtTrashedFileRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-trashed-file-patch')).toHaveLength(0);
+
+      const delCmtAncFolderRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${cmtOnAncDelFolderId}`, {
+          method: 'DELETE',
+          headers: webHeaders(uploaderCookie, 'c06c-cmt-anc-folder-del'),
+        })
+      );
+      expect(delCmtAncFolderRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-anc-folder-del')).toHaveLength(0);
+
+      const patchCmtAncFolderRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/comments/${cmtOnAncDelFolderId}`, {
+          method: 'PATCH',
+          headers: webHeaders(uploaderCookie, 'c06c-cmt-anc-folder-patch'),
+          body: JSON.stringify({ body: 'edited' }),
+        })
+      );
+      expect(patchCmtAncFolderRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-cmt-anc-folder-patch')).toHaveLength(0);
+
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(
         new Request(`${APP_ORIGIN}/v1/oltp/files/${sharedFileId}/versions/${crypto.randomUUID()}`, {

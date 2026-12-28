@@ -23,6 +23,11 @@ export interface Hidden404DenialMatch {
   readonly reason: string;
 }
 
+type TargetAuthzInspection =
+  | { readonly status: 'missing' }
+  | { readonly status: 'authorized' }
+  | { readonly status: 'denied'; readonly match: Hidden404DenialMatch };
+
 function collectNonEmptyIds(...ids: Array<string | null | undefined>): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
@@ -58,23 +63,23 @@ async function hasDeletedAncestor(
   return Boolean(deletedAnc);
 }
 
-async function checkFileExistsAndUnauthorized(
+async function inspectFileAccess(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   fileId: string,
   opts?: { allowDeleted?: boolean; checkVersionId?: string | null; isDownload?: boolean }
-): Promise<Hidden404DenialMatch | null> {
+): Promise<TargetAuthzInspection> {
   const fileRow = await tx
     .selectFrom('files')
     .select(['id', 'folder_id', 'deleted_at', 'upload_state'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', fileId)
     .executeTakeFirst();
-  if (!fileRow) return null;
-  if (!opts?.allowDeleted && fileRow.deleted_at !== null) return null;
-  if (!opts?.allowDeleted && fileRow.upload_state !== 'active') return null;
+  if (!fileRow) return { status: 'missing' };
+  if (!opts?.allowDeleted && fileRow.deleted_at !== null) return { status: 'missing' };
+  if (!opts?.allowDeleted && fileRow.upload_state !== 'active') return { status: 'missing' };
   if (!opts?.allowDeleted && (await hasDeletedAncestor(tx, user.tenantId, fileRow.folder_id))) {
-    return null;
+    return { status: 'missing' };
   }
 
   if (user.apiToken && fileRow.folder_id) {
@@ -86,18 +91,24 @@ async function checkFileExistsAndUnauthorized(
     );
     if (!inScope) {
       return {
-        targetType: 'file',
-        targetId: fileRow.id,
-        targetIds: collectNonEmptyIds(fileRow.id, opts?.checkVersionId),
-        reason: 'token_folder_out_of_scope',
+        status: 'denied',
+        match: {
+          targetType: 'file',
+          targetId: fileRow.id,
+          targetIds: collectNonEmptyIds(fileRow.id, opts?.checkVersionId),
+          reason: 'token_folder_out_of_scope',
+        },
       };
     }
   } else if (user.apiToken && !fileRow.folder_id) {
     return {
-      targetType: 'file',
-      targetId: fileRow.id,
-      targetIds: collectNonEmptyIds(fileRow.id, opts?.checkVersionId),
-      reason: 'token_folder_out_of_scope',
+      status: 'denied',
+      match: {
+        targetType: 'file',
+        targetId: fileRow.id,
+        targetIds: collectNonEmptyIds(fileRow.id, opts?.checkVersionId),
+        reason: 'token_folder_out_of_scope',
+      },
     };
   }
 
@@ -105,10 +116,13 @@ async function checkFileExistsAndUnauthorized(
   const requiredCap = opts?.isDownload ? 'item.download' : 'item.preview';
   if (!access || access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
     return {
-      targetType: 'file',
-      targetId: fileRow.id,
-      targetIds: collectNonEmptyIds(fileRow.id, opts?.checkVersionId),
-      reason: 'not_authorized_hidden',
+      status: 'denied',
+      match: {
+        targetType: 'file',
+        targetId: fileRow.id,
+        targetIds: collectNonEmptyIds(fileRow.id, opts?.checkVersionId),
+        reason: 'not_authorized_hidden',
+      },
     };
   }
   if (opts?.checkVersionId) {
@@ -121,28 +135,38 @@ async function checkFileExistsAndUnauthorized(
       .executeTakeFirst();
     if (!verRow) {
       // Authorized caller asked for a genuinely nonexistent version -> NOT a denial.
-      return null;
+      return { status: 'missing' };
     }
   }
-  return null;
+  return { status: 'authorized' };
 }
 
-async function checkFolderExistsAndUnauthorized(
+async function checkFileExistsAndUnauthorized(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  fileId: string,
+  opts?: { allowDeleted?: boolean; checkVersionId?: string | null; isDownload?: boolean }
+): Promise<Hidden404DenialMatch | null> {
+  const res = await inspectFileAccess(tx, user, fileId, opts);
+  return res.status === 'denied' ? res.match : null;
+}
+
+async function inspectFolderAccess(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   folderId: string,
   opts?: { allowDeleted?: boolean; requiredCap?: 'folder.list' | 'folder.create' | 'folder.move' | 'folder.delete' | 'item.upload_new' }
-): Promise<Hidden404DenialMatch | null> {
+): Promise<TargetAuthzInspection> {
   const folderRow = await tx
     .selectFrom('folders')
     .select(['id', 'deleted_at'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', folderId)
     .executeTakeFirst();
-  if (!folderRow) return null;
-  if (!opts?.allowDeleted && folderRow.deleted_at !== null) return null;
+  if (!folderRow) return { status: 'missing' };
+  if (!opts?.allowDeleted && folderRow.deleted_at !== null) return { status: 'missing' };
   if (!opts?.allowDeleted && (await hasDeletedAncestor(tx, user.tenantId, folderRow.id))) {
-    return null;
+    return { status: 'missing' };
   }
 
   if (user.apiToken) {
@@ -154,10 +178,13 @@ async function checkFolderExistsAndUnauthorized(
     );
     if (!inScope) {
       return {
-        targetType: 'folder',
-        targetId: folderRow.id,
-        targetIds: [folderRow.id],
-        reason: 'token_folder_out_of_scope',
+        status: 'denied',
+        match: {
+          targetType: 'folder',
+          targetId: folderRow.id,
+          targetIds: [folderRow.id],
+          reason: 'token_folder_out_of_scope',
+        },
       };
     }
   }
@@ -166,13 +193,26 @@ async function checkFolderExistsAndUnauthorized(
   const requiredCap = opts?.requiredCap ?? 'folder.list';
   if (!access || access.accessMode === null || !can(access.capabilities, requiredCap)) {
     return {
-      targetType: 'folder',
-      targetId: folderRow.id,
-      targetIds: [folderRow.id],
-      reason: 'not_authorized_hidden',
+      status: 'denied',
+      match: {
+        targetType: 'folder',
+        targetId: folderRow.id,
+        targetIds: [folderRow.id],
+        reason: 'not_authorized_hidden',
+      },
     };
   }
-  return null;
+  return { status: 'authorized' };
+}
+
+async function checkFolderExistsAndUnauthorized(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  folderId: string,
+  opts?: { allowDeleted?: boolean; requiredCap?: 'folder.list' | 'folder.create' | 'folder.move' | 'folder.delete' | 'item.upload_new' }
+): Promise<Hidden404DenialMatch | null> {
+  const res = await inspectFolderAccess(tx, user, folderId, opts);
+  return res.status === 'denied' ? res.match : null;
 }
 
 /**
@@ -310,24 +350,12 @@ export async function resolveHidden404AuthzDenial(
         const dstId = b.targetParentId;
         const ids = collectNonEmptyIds(srcId, dstId);
         if (srcId) {
-          const srcRow = await tx
-            .selectFrom('folders')
-            .select(['id', 'deleted_at'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', '=', srcId)
-            .executeTakeFirst();
-          if (
-            !srcRow ||
-            srcRow.deleted_at !== null ||
-            (await hasDeletedAncestor(tx, user.tenantId, srcRow.id))
-          ) {
-            return null;
-          }
-          const srcDeny = await checkFolderExistsAndUnauthorized(tx, user, srcId, {
+          const srcCheck = await inspectFolderAccess(tx, user, srcId, {
             requiredCap: 'folder.move',
           });
-          if (srcDeny) {
-            return { ...srcDeny, targetIds: ids };
+          if (srcCheck.status === 'missing') return null;
+          if (srcCheck.status === 'denied') {
+            return { ...srcCheck.match, targetIds: ids };
           }
         }
         if (dstId) {
@@ -495,16 +523,17 @@ export async function resolveHidden404AuthzDenial(
           .where('content_state', '=', 'visible')
           .executeTakeFirst();
         if (!row) return null;
-        const targetDeny =
+        const targetCheck =
           row.item_type === 'folder'
-            ? await checkFolderExistsAndUnauthorized(tx, user, row.item_id)
-            : await checkFileExistsAndUnauthorized(tx, user, row.item_id);
-        if (targetDeny) {
+            ? await inspectFolderAccess(tx, user, row.item_id)
+            : await inspectFileAccess(tx, user, row.item_id);
+        if (targetCheck.status === 'missing') return null;
+        if (targetCheck.status === 'denied') {
           return {
             targetType: 'comment',
             targetId: row.id,
             targetIds: collectNonEmptyIds(row.id, row.item_id),
-            reason: targetDeny.reason,
+            reason: targetCheck.match.reason,
           };
         }
         if (row.actor_id !== user.id && !isTenantAdmin(user)) {
