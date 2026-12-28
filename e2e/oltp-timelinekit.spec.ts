@@ -308,10 +308,10 @@ test.describe('Phase 5 Item 1c-1: <timeline-kit> apps/web <-> apps/api-oltp E2E'
         (el as unknown as { refresh?: () => void }).refresh?.();
       });
       await expect(member.page.getByTestId('timeline-comment-edit-box')).toBeHidden();
+      await expect(member.page.getByTestId('timeline-access-revoked')).toBeVisible();
       await member.page.unroute('**/api/items/**/timeline*');
-      await tlHost.evaluate((el) => {
-        (el as unknown as { refresh?: () => void }).refresh?.();
-      });
+      await member.page.getByTestId('timeline-access-revoked-reload').click();
+      await expect(tlHost).toBeVisible();
       await expect(tlHost).toContainText(editedText);
 
       // AC-26 / OBS-01: Activity tab displays projected file.uploaded activity without raw audit_logs fields
