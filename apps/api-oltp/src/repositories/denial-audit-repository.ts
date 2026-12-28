@@ -364,16 +364,15 @@ export async function resolveHidden404AuthzDenial(
       }
       case 'folder_move': {
         const srcId = p.folderId ?? p.id;
+        if (!srcId) return null;
         const dstId = b.targetParentId;
         const ids = collectNonEmptyIds(srcId, dstId);
-        if (srcId) {
-          const srcCheck = await inspectFolderAccess(tx, user, srcId, {
-            requiredCap: 'folder.move',
-          });
-          if (srcCheck.status === 'missing') return null;
-          if (srcCheck.status === 'denied') {
-            return { ...srcCheck.match, targetIds: ids };
-          }
+        const srcCheck = await inspectFolderAccess(tx, user, srcId, {
+          requiredCap: 'folder.move',
+        });
+        if (srcCheck.status === 'missing') return null;
+        if (srcCheck.status === 'denied') {
+          return { ...srcCheck.match, targetIds: ids };
         }
         if (dstId) {
           const dstDeny = await checkFolderExistsAndUnauthorized(tx, user, dstId, {

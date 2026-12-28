@@ -140,10 +140,119 @@ export function isTargetIdKey(key: string): boolean {
  */
 export function validateTargetId(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed || !SAFE_TARGET_ID_RE.test(trimmed)) return null;
-  if (containsSensitiveValue(trimmed)) return null;
-  return trimmed;
+  if (!raw || !SAFE_TARGET_ID_RE.test(raw)) return null;
+  if (containsSensitiveValue(raw)) return null;
+  return raw;
+}
+
+function validateRequestTargetId(raw: unknown, allowTrim: boolean): string | null {
+  if (typeof raw !== 'string') return null;
+  return validateTargetId(allowTrim ? raw.trim() : raw);
+}
+
+/**
+ * Exact route/source/field combinations whose handlers call `.trim()` (or
+ * `normalizeUploadOperationId` / `normalizeExpectedBaseVersionId`) before
+ * querying PostgreSQL. All other identifiers preserve exact request identity
+ * so whitespace-padded inputs (e.g. `GET /api/files/%20<fileId>%20`) never
+ * misclassify a missing-item 404 as a hidden authorization denial.
+ */
+const TRIMMED_ID_PARAMS_BY_ROUTE: Readonly<Record<string, ReadonlySet<string>>> = {
+  '/api/items/:itemType/:itemId/timeline': new Set(['itemId']),
+  '/api/items/:itemType/:itemId/timeline/comments': new Set(['itemId']),
+  '/api/items/:itemType/:itemId/timeline/submissions/:submissionId': new Set(['itemId']),
+  '/api/upload-operations/:operationId': new Set(['operationId']),
+  '/v1/oltp/upload-operations/:operationId': new Set(['operationId']),
+  '/v1/oltp/files/:fileId/versions/:versionId': new Set(['fileId', 'versionId']),
+};
+
+const TRIMMED_ID_QUERY_BY_ROUTE: Readonly<Record<string, ReadonlySet<string>>> = {
+  '/api/permissions': new Set(['targetId']),
+  '/v1/oltp/timeline': new Set(['itemId']),
+  '/v1/oltp/timeline/submissions/:submissionId': new Set(['itemId']),
+  '/v1/oltp/sync/bootstrap': new Set(['folderId']),
+  '/v1/oltp/sync/delta': new Set(['folderId']),
+  '/api/folders/:folderId/purge': new Set(['operationId']),
+  '/v1/oltp/folders/:folderId/purge': new Set(['operationId']),
+  '/v1/oltp/audit/events': new Set(['targetId']),
+  '/api/search': new Set(['folderId', 'ownerId']),
+  '/v1/oltp/files/search': new Set(['subtreeAncestorId']),
+};
+
+const TRIMMED_ID_BODY_BY_ROUTE: Readonly<Record<string, ReadonlySet<string>>> = {
+  '/api/folders': new Set(['parentId']),
+  '/api/folders/:folderId/move': new Set(['targetParentId']),
+  '/api/files/upload-init': new Set([
+    'folderId',
+    'targetFileId',
+    'expectedBaseVersionId',
+    'operationId',
+  ]),
+  '/api/files/upload-complete': new Set(['versionId', 'operationId']),
+  '/api/permissions': new Set(['targetId', 'granteeId']),
+  '/v1/oltp/timeline/comments': new Set(['itemId']),
+  '/api/trash/restore-preview': new Set(['targetId']),
+  '/api/trash/restore': new Set(['targetId']),
+  '/v1/oltp/trash/restore-preview': new Set(['targetId']),
+  '/v1/oltp/trash/restore': new Set(['targetId']),
+  '/api/governance/version-retentions/backfill': new Set(['folderId']),
+  '/v1/oltp/governance/version-retentions/backfill': new Set(['folderId']),
+  '/api/trash/bulk-purge': new Set(['operationId']),
+  '/v1/oltp/trash/bulk-purge': new Set(['operationId']),
+  '/v1/oltp/files/:fileId/delivery-ticket': new Set(['versionId', 'shareGrantId']),
+  '/v1/oltp/sync/uploads/init': new Set(['expectedFileId']),
+  '/api/files/:fileId/versions/:versionId/restore': new Set(['expectedCurrentVersionId']),
+  '/v1/oltp/files/:fileId/versions/:versionId/restore': new Set(['expectedCurrentVersionId']),
+  '/api/folders/:folderId/purge': new Set(['operationId']),
+  '/v1/oltp/folders/:folderId/purge': new Set(['operationId']),
+  '/v1/oltp/files/:fileId/ai-classify': new Set(['operationId']),
+  '/api/governance/workflows': new Set(['definitionId', 'pinnedRuleId', 'approvalPolicyId']),
+  '/v1/oltp/governance/workflows': new Set(['definitionId', 'pinnedRuleId', 'approvalPolicyId']),
+  '/api/governance/events': new Set(['targetFileId', 'definitionId']),
+  '/v1/oltp/governance/events': new Set(['targetFileId', 'definitionId']),
+  '/v1/oltp/governance/legal-holds': new Set(['targetId']),
+  '/v1/oltp/audit/viewer-token': new Set(['targetId']),
+  '/v1/oltp/mcp/audit-and-verify': new Set([
+    'fileId',
+    'versionId',
+    'expectedCurrentVersionId',
+    'folderId',
+  ]),
+};
+
+const TRIMMED_ID_BODY_ARRAY_BY_ROUTE: Readonly<Record<string, ReadonlySet<string>>> = {
+  '/api/governance/version-retentions/backfill': new Set(['fileIds']),
+  '/v1/oltp/governance/version-retentions/backfill': new Set(['fileIds']),
+  '/api/files/:fileId/versions/prune': new Set(['versionIds']),
+  '/v1/oltp/files/:fileId/versions/prune': new Set(['versionIds']),
+  '/api/trash/bulk-purge': new Set(['fileIds']),
+  '/v1/oltp/trash/bulk-purge': new Set(['fileIds']),
+  '/api/api-tokens': new Set(['folderIds']),
+  '/v1/oltp/api-tokens': new Set(['folderIds']),
+  '/api/admin/folder-ai-policies/:folderId': new Set(['allowedRouteIds']),
+  '/v1/oltp/governance/folder-ai-policies/:folderId': new Set(['allowedRouteIds']),
+  '/v1/oltp/mcp/audit-and-verify': new Set([
+    'deliveredVersionIds',
+    'deliveredFileIds',
+    'deliveredFileCurrentVersionIds',
+  ]),
+};
+
+const TRIMMED_ID_BODY_NESTED_PATHS_BY_ROUTE: Readonly<
+  Record<string, readonly (readonly string[])[]>
+> = {
+  '/api/governance/events': [['actionPayload', 'targetFolderId']],
+  '/v1/oltp/governance/events': [['actionPayload', 'targetFolderId']],
+};
+
+function matchesNestedPath(
+  path: readonly string[],
+  allowedPaths: readonly (readonly string[])[] | undefined
+): boolean {
+  if (!allowedPaths) return false;
+  return allowedPaths.some(
+    (allowed) => allowed.length === path.length && allowed.every((seg, i) => seg === path[i])
+  );
 }
 
 export function sanitizeDenialReasonCode(raw: unknown, fallback = 'FORBIDDEN'): string {
@@ -186,7 +295,11 @@ function collectBodyTargetIds(
   out: string[],
   seen: Set<string>,
   bodyTargetFields: Record<string, string>,
-  normalizeUploadOpId: boolean
+  normalizeUploadOpId: boolean,
+  trimmedBodyFields?: ReadonlySet<string>,
+  trimmedBodyArrayFields?: ReadonlySet<string>,
+  trimmedNestedPaths?: readonly (readonly string[])[],
+  objectPath: readonly string[] | null = []
 ): void {
   if (depth > MAX_EXTRACT_DEPTH || out.length >= MAX_AUDIT_TARGET_IDS) return;
   if (!value || typeof value !== 'object') return;
@@ -194,7 +307,18 @@ function collectBodyTargetIds(
     for (const item of value) {
       if (out.length >= MAX_AUDIT_TARGET_IDS) return;
       if (item && typeof item === 'object') {
-        collectBodyTargetIds(item, depth + 1, out, seen, bodyTargetFields, normalizeUploadOpId);
+        collectBodyTargetIds(
+          item,
+          depth + 1,
+          out,
+          seen,
+          bodyTargetFields,
+          normalizeUploadOpId,
+          trimmedBodyFields,
+          trimmedBodyArrayFields,
+          trimmedNestedPaths,
+          null
+        );
       }
     }
     return;
@@ -203,9 +327,14 @@ function collectBodyTargetIds(
   for (const [key, fieldVal] of Object.entries(obj)) {
     if (out.length >= MAX_AUDIT_TARGET_IDS) return;
     if (isExcludedSecretKey(key)) continue;
+    const fieldPath: readonly string[] | null =
+      objectPath === null ? null : [...objectPath, key];
     if (isTargetIdKey(key)) {
       if (typeof fieldVal === 'string') {
-        const valid = validateTargetId(fieldVal);
+        const allowTrim =
+          (depth === 0 && Boolean(trimmedBodyFields?.has(key))) ||
+          (fieldPath !== null && matchesNestedPath(fieldPath, trimmedNestedPaths));
+        const valid = validateRequestTargetId(fieldVal, allowTrim);
         if (valid) {
           const normalized = normalizeAuditTargetField(key, valid, normalizeUploadOpId);
           pushUniqueId(out, seen, normalized);
@@ -214,9 +343,10 @@ function collectBodyTargetIds(
           }
         }
       } else if (Array.isArray(fieldVal)) {
+        const allowArrayTrim = depth === 0 && Boolean(trimmedBodyArrayFields?.has(key));
         for (const elem of fieldVal) {
           if (out.length >= MAX_AUDIT_TARGET_IDS) return;
-          const valid = validateTargetId(elem);
+          const valid = validateRequestTargetId(elem, allowArrayTrim);
           pushUniqueId(
             out,
             seen,
@@ -227,7 +357,18 @@ function collectBodyTargetIds(
       continue;
     }
     if (fieldVal && typeof fieldVal === 'object') {
-      collectBodyTargetIds(fieldVal, depth + 1, out, seen, bodyTargetFields, normalizeUploadOpId);
+      collectBodyTargetIds(
+        fieldVal,
+        depth + 1,
+        out,
+        seen,
+        bodyTargetFields,
+        normalizeUploadOpId,
+        trimmedBodyFields,
+        trimmedBodyArrayFields,
+        trimmedNestedPaths,
+        Array.isArray(fieldVal) ? null : fieldPath
+      );
     }
   }
 }
@@ -322,6 +463,26 @@ export function extractRequestTargetContext(input: {
   let conflictPolicyDisc: 'fail' | 'rename' | 'overwrite' | 'new_version' | undefined;
   const normalizeUploadOpId =
     input.routeTemplate !== undefined && UPLOAD_OPERATION_ROUTES.has(input.routeTemplate);
+  const trimmedParams =
+    input.routeTemplate !== undefined
+      ? TRIMMED_ID_PARAMS_BY_ROUTE[input.routeTemplate]
+      : undefined;
+  const trimmedQuery =
+    input.routeTemplate !== undefined
+      ? TRIMMED_ID_QUERY_BY_ROUTE[input.routeTemplate]
+      : undefined;
+  const trimmedBody =
+    input.routeTemplate !== undefined
+      ? TRIMMED_ID_BODY_BY_ROUTE[input.routeTemplate]
+      : undefined;
+  const trimmedBodyArrays =
+    input.routeTemplate !== undefined
+      ? TRIMMED_ID_BODY_ARRAY_BY_ROUTE[input.routeTemplate]
+      : undefined;
+  const trimmedNestedPaths =
+    input.routeTemplate !== undefined
+      ? TRIMMED_ID_BODY_NESTED_PATHS_BY_ROUTE[input.routeTemplate]
+      : undefined;
 
   for (const [key, val] of Object.entries(mergedParams)) {
     if (key === 'itemType' && !itemTypeDisc) {
@@ -334,7 +495,7 @@ export function extractRequestTargetContext(input: {
       intentDisc = asIntentDiscriminator(val);
     }
     if (NON_ID_ROUTE_PARAMS.has(key)) continue;
-    const valid = validateTargetId(val);
+    const valid = validateRequestTargetId(val, Boolean(trimmedParams?.has(key)));
     if (valid) {
       const normalized = normalizeAuditTargetField(key, valid, normalizeUploadOpId);
       params[key] = normalized;
@@ -343,21 +504,26 @@ export function extractRequestTargetContext(input: {
   }
 
   if (parsedUrl) {
+    const seenQueryKeys = new Set<string>();
     for (const [key, val] of parsedUrl.searchParams.entries()) {
-      if (key === 'itemType' && !itemTypeDisc) {
-        itemTypeDisc = asTargetTypeDiscriminator(val);
-      }
-      if (key === 'targetType' && !targetTypeDisc) {
-        targetTypeDisc = asTargetTypeDiscriminator(val);
-      }
-      if (key === 'intent' && !intentDisc) {
-        intentDisc = asIntentDiscriminator(val);
+      const isFirstForKey = !seenQueryKeys.has(key);
+      if (isFirstForKey) {
+        seenQueryKeys.add(key);
+        if (key === 'itemType' && !itemTypeDisc) {
+          itemTypeDisc = asTargetTypeDiscriminator(val);
+        }
+        if (key === 'targetType' && !targetTypeDisc) {
+          targetTypeDisc = asTargetTypeDiscriminator(val);
+        }
+        if (key === 'intent' && !intentDisc) {
+          intentDisc = asIntentDiscriminator(val);
+        }
       }
       if (!isTargetIdKey(key)) continue;
-      const valid = validateTargetId(val);
+      const valid = validateRequestTargetId(val, Boolean(trimmedQuery?.has(key)));
       if (valid) {
         const normalized = normalizeAuditTargetField(key, valid, normalizeUploadOpId);
-        if (!(key in query)) query[key] = normalized;
+        if (isFirstForKey) query[key] = normalized;
         pushUniqueId(out, seen, normalized);
       }
     }
@@ -380,7 +546,10 @@ export function extractRequestTargetContext(input: {
       bodyTargetIds,
       bodySeen,
       bodyTargetFields,
-      normalizeUploadOpId
+      normalizeUploadOpId,
+      trimmedBody,
+      trimmedBodyArrays,
+      trimmedNestedPaths
     );
     for (const id of bodyTargetIds) {
       pushUniqueId(out, seen, id);

@@ -623,7 +623,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
     expect(hasAuthz('app.ts', 3595, 3605)).toBe(true);
     expect(hasAuthz('web-bff-routes.ts', 2918, 2928)).toBe(true);
-    for (const line of [637, 780, 2483, 3391, 3419, 3454]) {
+    for (const line of [637, 780, 2484, 3393, 3421, 3456]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
   });

@@ -781,7 +781,7 @@ export async function publishGovernanceWorkflow(
     const workflowTargetIds = [
       ...new Set(
         [input.definitionId, input.pinnedRuleId, input.approvalPolicyId]
-          .map((v) => validateTargetId(v))
+          .map((v) => validateTargetId(typeof v === 'string' ? v.trim() : v))
           .filter((v): v is string => v !== null)
       ),
     ];
@@ -1773,7 +1773,8 @@ export async function triggerGovernanceEvent(
     ...new Set(
       [
         targetFileId,
-        typeof input.definitionId === 'string' ? input.definitionId : null,
+        explicitDefinitionId ??
+          (typeof input.definitionId === 'string' ? input.definitionId.trim() : null),
         (actionPayload as Record<string, unknown> | undefined)?.targetFolderId,
         (actionPayload as Record<string, unknown> | undefined)?.granteeId,
       ]

@@ -1329,6 +1329,205 @@ describe.skipIf(!ADMIN_URL)(
       expect(delNonNoteOltpRes.status).toBe(404);
       expect(await getAuditsByCorr('c06c-note-del-binary-oltp')).toHaveLength(0);
 
+      // PR #83 Codex P2 (5069565113): whitespace-padded untrimmed route params return ordinary
+      // missing-file 404 with ZERO blocked audits, while handlers that explicitly `.trim()`
+      // their identifier still record the hidden authorization denial.
+      const paddedFileRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/files/%20${privateFileId}%20`, {
+          headers: webHeaders(outsiderCookie, 'c06c-padded-file-untrimmed'),
+        })
+      );
+      expect(paddedFileRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-padded-file-untrimmed')).toHaveLength(0);
+
+      const paddedTimelineRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/items/file/%20${privateFileId}%20/timeline`, {
+          headers: webHeaders(outsiderCookie, 'c06c-padded-timeline-trimmed'),
+        })
+      );
+      expect(paddedTimelineRes.status).toBe(403);
+      const paddedTimelineAudits = await getAuditsByCorr('c06c-padded-timeline-trimmed');
+      expect(paddedTimelineAudits).toHaveLength(1);
+      expect(paddedTimelineAudits[0]!.action).toBe('timeline.read_denied');
+      expect(paddedTimelineAudits[0]!.target_id).toBe(privateFileId);
+
+      // P2-01 (local Codex fix9): GET /v1/oltp/files/:fileId/versions/:versionId trims both
+      // params in getFileVersionMetadata, so padded private-file hidden 404 MUST still audit,
+      // while authorized missing version MUST produce ZERO audits.
+      const paddedVerDenyRes = await app.fetch(
+        new Request(
+          `${APP_ORIGIN}/v1/oltp/files/%20${privateFileId}%20/versions/%20${crypto.randomUUID()}%20`,
+          { headers: testHeaders(tenantId, outsiderId, 'c06c-padded-ver-meta-deny') }
+        )
+      );
+      expect(paddedVerDenyRes.status).toBe(404);
+      const paddedVerDenyAudits = await getAuditsByCorr('c06c-padded-ver-meta-deny');
+      expect(paddedVerDenyAudits).toHaveLength(1);
+      expect(paddedVerDenyAudits[0]!.target_id).toBe(privateFileId);
+
+      const paddedVerMissRes = await app.fetch(
+        new Request(
+          `${APP_ORIGIN}/v1/oltp/files/%20${sharedFileId}%20/versions/%20${crypto.randomUUID()}%20`,
+          { headers: testHeaders(tenantId, ownerId, 'c06c-padded-ver-meta-miss') }
+        )
+      );
+      expect(paddedVerMissRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-padded-ver-meta-miss')).toHaveLength(0);
+
+      // P2-02 (local Codex fix9): padded nonexistent move source MUST return 404 with ZERO
+      // blocked audits (no false destination denial).
+      const paddedMoveMissSrcRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/folders/%20${crypto.randomUUID()}%20/move`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, viewerId, 'c06c-padded-move-miss-src'),
+          body: JSON.stringify({ targetParentId: privateFolder.folderId }),
+        })
+      );
+      expect(paddedMoveMissSrcRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-padded-move-miss-src')).toHaveLength(0);
+
+      // P2-03 (local Codex fix9): batch backfill denial retains trimmed fileIds[] and folderId.
+      const padBackfill1 = crypto.randomUUID();
+      const padBackfill2 = crypto.randomUUID();
+      const padBackfillFld = crypto.randomUUID();
+      const paddedBackfillFilesRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/governance/version-retentions/backfill`, {
+          method: 'POST',
+          headers: webHeaders(outsiderCookie, 'c06c-padded-backfill-files'),
+          body: JSON.stringify({
+            fileIds: [` ${padBackfill1} `, ` ${padBackfill2} `],
+          }),
+        })
+      );
+      expect(paddedBackfillFilesRes.status).toBe(403);
+      const paddedBackfillFilesAudits = await getAuditsByCorr('c06c-padded-backfill-files');
+      expect(paddedBackfillFilesAudits).toHaveLength(1);
+      expect(
+        (paddedBackfillFilesAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds
+      ).toEqual(expect.arrayContaining([padBackfill1, padBackfill2]));
+
+      const paddedBackfillFolderRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/governance/version-retentions/backfill`, {
+          method: 'POST',
+          headers: webHeaders(outsiderCookie, 'c06c-padded-backfill-folder'),
+          body: JSON.stringify({
+            folderId: ` ${padBackfillFld} `,
+          }),
+        })
+      );
+      expect(paddedBackfillFolderRes.status).toBe(403);
+      const paddedBackfillFolderAudits = await getAuditsByCorr('c06c-padded-backfill-folder');
+      expect(paddedBackfillFolderAudits).toHaveLength(1);
+      expect(
+        (paddedBackfillFolderAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds
+      ).toEqual(expect.arrayContaining([padBackfillFld]));
+
+      // P2-05 (local Codex fix9): Draflow workflow publish denial retains trimmed governance IDs.
+      const paddedWfRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/governance/workflows`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, outsiderId, 'c06c-padded-draflow-wf'),
+          body: JSON.stringify({
+            definitionId: ' wf_pad_def ',
+            revision: 1,
+            name: 'Padded Denied WF',
+            triggerEvent: 'dlp.scan_completed',
+            pinnedRuleId: ' rule_pad_pin ',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: ' policy_pad_app ',
+            approvalPolicyRevision: 1,
+          }),
+        })
+      );
+      expect(paddedWfRes.status).toBe(403);
+      const paddedWfAudits = await getAuditsByCorr('c06c-padded-draflow-wf');
+      expect(paddedWfAudits).toHaveLength(1);
+      expect((paddedWfAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds).toEqual(
+        expect.arrayContaining(['wf_pad_def', 'rule_pad_pin', 'policy_pad_app'])
+      );
+
+      // P2-06 (local Codex fix10): pre-lookup API-token denial on /api/governance/workflows
+      // retains padded workflow/rule/policy IDs.
+      const tokWfDenyRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/governance/workflows`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${mintedToken}`,
+            'X-Request-Id': 'c06c-padded-wf-tok-deny',
+          },
+          body: JSON.stringify({
+            definitionId: ' wf_tok_pad ',
+            revision: 1,
+            name: 'Token Denied WF',
+            triggerEvent: 'dlp.scan_completed',
+            pinnedRuleId: ' rule_tok_pad ',
+            pinnedRuleRevision: 1,
+            approvalPolicyId: ' policy_tok_pad ',
+            approvalPolicyRevision: 1,
+          }),
+        })
+      );
+      expect(tokWfDenyRes.status).toBe(403);
+      const tokWfDenyAudits = await getAuditsByCorr('c06c-padded-wf-tok-deny');
+      expect(tokWfDenyAudits).toHaveLength(1);
+      expect((tokWfDenyAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds).toEqual(
+        expect.arrayContaining(['wf_tok_pad', 'rule_tok_pad', 'policy_tok_pad'])
+      );
+
+      // P2-07 (local Codex fix10): non-admin legal-hold denial retains trimmed targetId.
+      const paddedLegalHoldRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/v1/oltp/governance/legal-holds`, {
+          method: 'POST',
+          headers: testHeaders(tenantId, outsiderId, 'c06c-padded-legal-hold'),
+          body: JSON.stringify({
+            targetType: 'file',
+            targetId: ` ${privateFileId} `,
+            reason: 'Audit trim check',
+          }),
+        })
+      );
+      expect(paddedLegalHoldRes.status).toBe(403);
+      const paddedLegalHoldAudits = await getAuditsByCorr('c06c-padded-legal-hold');
+      expect(paddedLegalHoldAudits).toHaveLength(1);
+      expect(
+        (paddedLegalHoldAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds
+      ).toEqual(expect.arrayContaining([privateFileId]));
+
+      // P2-08 (local Codex fix10): API-token creation with padded folderId where caller lacks
+      // capability returns 403 and retains the trimmed folderId.
+      const paddedTokCapRes = await app.fetch(
+        new Request(`${APP_ORIGIN}/api/api-tokens`, {
+          method: 'POST',
+          headers: webHeaders(viewerCookie, 'c06c-padded-tok-cap'),
+          body: JSON.stringify({
+            name: 'ViewerUploadToken',
+            purpose: 'Verify trimmed folderIds on capability denial',
+            scopes: ['files:create'],
+            folderIds: [` ${sharedFolder.folderId} `],
+            includeSubfolders: false,
+            expiresInDays: 7,
+          }),
+        })
+      );
+      expect(paddedTokCapRes.status).toBe(403);
+      const paddedTokCapAudits = await getAuditsByCorr('c06c-padded-tok-cap');
+      expect(paddedTokCapAudits).toHaveLength(1);
+      expect(
+        (paddedTokCapAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds
+      ).toEqual(expect.arrayContaining([sharedFolder.folderId]));
+
+      // P2-10 (local Codex fix10): duplicate query parameter follows Hono first-occurrence
+      // semantics — missing first targetId MUST produce 404 with ZERO blocked audits.
+      const dupPermRes = await app.fetch(
+        new Request(
+          `${APP_ORIGIN}/api/permissions?targetType=file&targetId=missing%20id&targetId=%20${privateFileId}%20`,
+          { headers: webHeaders(outsiderCookie, 'c06c-dup-perm-query') }
+        )
+      );
+      expect(dupPermRes.status).toBe(404);
+      expect(await getAuditsByCorr('c06c-dup-perm-query')).toHaveLength(0);
+
       // 8b. Authorized missing sub-resource (:versionId) produces 0 audits, while unauthorized file matches nonexistent file 404 byte-for-byte and produces 1!
       const authMissingVerRes = await app.fetch(
         new Request(`${APP_ORIGIN}/v1/oltp/files/${sharedFileId}/versions/${crypto.randomUUID()}`, {
@@ -1834,6 +2033,8 @@ describe.skipIf(!ADMIN_URL)(
             idempotencyKey: `idem-${crypto.randomUUID()}`,
             triggerEvent: 'dlp.scan_completed',
             targetFileId: unsafeEventTarget,
+            definitionId: ' wf_ev_pad ',
+            definitionRevision: 1,
             purpose: 'quarantine',
             actionPayload: {},
             eventFacts: {},
@@ -1848,6 +2049,9 @@ describe.skipIf(!ADMIN_URL)(
         (evDenyAudits[0]!.scope_snapshot_json as { targetId?: string })?.targetId
       ).toBe('unknown');
       expect(JSON.stringify(evDenyAudits[0])).not.toContain(unsafeEventTarget);
+      expect((evDenyAudits[0]!.metadata_json as { targetIds?: string[] }).targetIds).toEqual(
+        expect.arrayContaining(['wf_ev_pad'])
+      );
 
       // R4-P2-01: Draflow approval pre-lookup denial validates requestId in target_id and scope_snapshot_json.
       const unsafeReqId = 'fls_abcdefghijklmnopqrstuvwxyz012345';
