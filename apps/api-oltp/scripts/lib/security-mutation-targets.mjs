@@ -2373,7 +2373,7 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
         scope: 'ancestor_statement',
         relPath: 'repositories/version-retention-repository.ts',
         snippets: [
-          'const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx( tx, caller.tenantId, caller.id, { lockUser: true, lockTenant: true } );',
+          'const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx( tx, caller.tenantId, caller.id, { lockUser: true, lockTenant: true, asOf: postLockNow } );',
         ],
       },
       {
@@ -2407,7 +2407,7 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
         relPath: 'web-bff-routes.ts',
         snippets: [
           'await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);',
-          "const opFolderAccess = await resolveTargetAccess( tx, effectiveUser, 'folder', existingOp.folder_id );",
+          "const opFolderAccess = await resolveTargetAccess( tx, effectiveUser, 'folder', existingOp.folder_id, { asOf: now } );",
           "if ( !opFolderAccess || !opFolderAccess.exists || opFolderAccess.deletedAt !== null || opFolderAccess.accessMode !== 'full' || !can(opFolderAccess.capabilities, opRequiredCap) ) { throw new OltpDomainError( 'FORBIDDEN', 403, `Forbidden: ${opRequiredCap} required` ); }",
         ],
       },
@@ -2500,7 +2500,7 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
         relPath: 'web-bff-routes.ts',
         snippets: [
           'await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);',
-          "const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId);",
+          "const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId, { asOf: now, });",
           "if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) { throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found'); }",
         ],
       },
@@ -2543,14 +2543,14 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
   {
     id: 'web-bff:computeGrantableRolesForCaller:owner_role_guard',
     category: 'authz',
-    relPath: 'web-bff-routes.ts',
+    relPath: 'repositories/permission-repository.ts',
     enclosingFn: 'computeGrantableRolesForCaller',
     fullCondition: "role === 'owner' && input.callerRole !== 'owner' && !input.isAdmin",
     statementText: "if (role === 'owner' && input.callerRole !== 'owner' && !input.isAdmin) { return false; }",
     requiredSourceInvariants: [
       {
         scope: 'following_statement',
-        relPath: 'web-bff-routes.ts',
+        relPath: 'repositories/permission-repository.ts',
         snippets: ['return capabilitiesForRole(role).every((cap) => callerCapSet.has(cap));'],
       },
       UPLOAD_VERSION_CAPABILITY_INVARIANTS,

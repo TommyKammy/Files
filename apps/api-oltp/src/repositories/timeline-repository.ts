@@ -27,6 +27,7 @@ import {
   recordAuditLog,
 } from '../outbox/outbox-service.js';
 import {
+  readDbClockTimestampInTx,
   resolveAuthzEpoch,
   resolveTargetAccess,
   type OltpAuthUser,
@@ -219,9 +220,11 @@ export async function verifyActiveTimelineReadAccess(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'role' | 'status'> & { userType?: UserType },
   itemType: TimelineItemType,
-  itemId: string
+  itemId: string,
+  opts?: { asOf?: Date; audience?: Audience }
 ): Promise<ActiveTimelineAccess> {
-  const access = await resolveTargetAccess(tx, user, itemType, itemId);
+  const asOf = opts?.asOf ?? (await readDbClockTimestampInTx(tx));
+  const access = await resolveTargetAccess(tx, user, itemType, itemId, { asOf });
   if (
     !access ||
     !access.exists ||
@@ -237,12 +240,19 @@ export async function verifyActiveTimelineReadAccess(
   }
 
   const canViewInternal = canUserViewInternalNotes(user, access.effectiveRole);
+  if (opts?.audience === 'internal' && !canViewInternal) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: internal notes require owner, co_owner, or admin role'
+    );
+  }
   const commentAudiences: Audience[] = canViewInternal
     ? ['participants', 'internal']
     : ['participants'];
 
   const [authzEpoch, scopeRev] = await Promise.all([
-    resolveAuthzEpoch(tx, user.tenantId, user.id),
+    resolveAuthzEpoch(tx, user.tenantId, user.id, { asOf }),
     readScopeRevision(tx, user.tenantId, itemType, itemId),
   ]);
 
@@ -679,20 +689,9 @@ export async function submitTimelineComment(
   }
 
   const normalizedBody = normalizePlainCommentBody(input.bodyText);
-  const authz = await verifyActiveTimelineReadAccess(
-    tx,
-    user,
-    input.itemType,
-    input.itemId
-  );
-
-  if (input.audience === 'internal' && !authz.canViewInternal) {
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Forbidden: internal notes require owner, co_owner, or admin role'
-    );
-  }
+  await verifyActiveTimelineReadAccess(tx, user, input.itemType, input.itemId, {
+    audience: input.audience,
+  });
 
   await lockTimelineSubmissionKey(tx, user.tenantId, user.id, input.submissionId);
 
@@ -728,6 +727,9 @@ export async function submitTimelineComment(
     }
 
     if (existingSub.status === 'committed' && existingSub.entry_id && existingSub.committed_at) {
+      await verifyActiveTimelineReadAccess(tx, user, input.itemType, input.itemId, {
+        audience: input.audience,
+      });
       return {
         status: 'committed',
         receipt: {
@@ -743,12 +745,18 @@ export async function submitTimelineComment(
       };
     }
     if (existingSub.status === 'rejected') {
+      await verifyActiveTimelineReadAccess(tx, user, input.itemType, input.itemId, {
+        audience: input.audience,
+      });
       return {
         status: 'rejected',
         code: existingSub.rejection_code ?? 'REJECTED',
         message: existingSub.rejection_message ?? 'コメント投稿が拒否されました',
       };
     }
+    await verifyActiveTimelineReadAccess(tx, user, input.itemType, input.itemId, {
+      audience: input.audience,
+    });
     return { status: 'pending', retryAfterMs: 1000 };
   }
 
@@ -758,10 +766,15 @@ export async function submitTimelineComment(
     input.itemType,
     input.itemId
   );
+  const postLockNow = await readDbClockTimestampInTx(tx);
+  const authz = await verifyActiveTimelineReadAccess(tx, user, input.itemType, input.itemId, {
+    asOf: postLockNow,
+    audience: input.audience,
+  });
 
   const entryId = crypto.randomUUID();
   const operationId = crypto.randomUUID();
-  const committedAt = new Date();
+  const committedAt = postLockNow;
   const actorLabel = input.actorDisplayName?.trim() || user.email;
   const summary =
     input.audience === 'internal' ? '内部メモを投稿しました' : 'コメントを投稿しました';
@@ -981,16 +994,17 @@ export async function editTimelineComment(
     throw new OltpDomainError('COMMENT_NOT_FOUND', 404, 'Comment not found');
   }
 
+  await ensureAndLockScope(tx, user.tenantId, existing.item_type, existing.item_id);
+  const postLockNow = await readDbClockTimestampInTx(tx);
+
   // Always re-verify active target item access (`AC-04`) before author/admin check.
   const authz = await verifyActiveTimelineReadAccess(
     tx,
     user,
     existing.item_type,
-    existing.item_id
+    existing.item_id,
+    { asOf: postLockNow, audience: existing.audience }
   );
-  if (existing.audience === 'internal' && !authz.canViewInternal) {
-    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden');
-  }
 
   const isAdmin = isTenantAdmin(user);
   if (existing.actor_id !== user.id && !isAdmin) {
@@ -1013,9 +1027,7 @@ export async function editTimelineComment(
 
   const normalizedBody = normalizePlainCommentBody(input.bodyText);
   const nextVersion = existing.projection_version + 1;
-  const now = new Date();
-
-  await ensureAndLockScope(tx, user.tenantId, existing.item_type, existing.item_id);
+  const now = postLockNow;
 
   await tx
     .updateTable('timeline_entries')
@@ -1119,16 +1131,17 @@ export async function deleteTimelineComment(
     throw new OltpDomainError('COMMENT_NOT_FOUND', 404, 'Comment not found');
   }
 
+  await ensureAndLockScope(tx, user.tenantId, existing.item_type, existing.item_id);
+  const postLockNow = await readDbClockTimestampInTx(tx);
+
   // Always re-verify active target item access (`AC-04`) before author/admin check.
   const authz = await verifyActiveTimelineReadAccess(
     tx,
     user,
     existing.item_type,
-    existing.item_id
+    existing.item_id,
+    { asOf: postLockNow, audience: existing.audience }
   );
-  if (existing.audience === 'internal' && !authz.canViewInternal) {
-    throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden');
-  }
 
   const isAdmin = isTenantAdmin(user);
   if (existing.actor_id !== user.id && !isAdmin) {
@@ -1150,9 +1163,7 @@ export async function deleteTimelineComment(
   }
 
   const nextVersion = existing.projection_version + 1;
-  const now = new Date();
-
-  await ensureAndLockScope(tx, user.tenantId, existing.item_type, existing.item_id);
+  const now = postLockNow;
 
   await tx
     .updateTable('timeline_entries')

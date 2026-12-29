@@ -18,11 +18,12 @@ import { createCaslProvider } from '@accesskit/provider-casl';
 import type { OltpAuthUser } from '../repositories/authorization-repository.js';
 
 export const GOVERNANCE_MAX_OUTPUT_BYTES = 64 * 1024;
+export const EXTERNAL_SHARE_POLICY_MAX_OUTPUT_BYTES = 160 * 1024;
 
 export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
   catalogVersion: 1,
   id: 'files-governance-catalog',
-  revision: 2,
+  revision: 3,
   roles: [
     { id: 'sys_admin' },
     { id: 'sec_admin' },
@@ -71,6 +72,43 @@ export const FILES_ACCESSKIT_CATALOG: CatalogDefinition = {
             'maxLinkExpirationDays',
             'trashRetentionDays',
           ],
+        },
+      ],
+    },
+    {
+      type: 'external_share_expiry_policy',
+      attributes: [{ name: 'locked', type: 'boolean' }],
+      fields: [
+        { name: 'tenantId', type: 'string' },
+        { name: 'mode', type: 'string' },
+        { name: 'maxDays', type: 'integer' },
+        { name: 'version', type: 'string' },
+        { name: 'updatedBy', type: 'string' },
+        { name: 'updatedAt', type: 'string' },
+        { name: 'recentHistoryJson', type: 'string' },
+        { name: 'backfillExpiresAt', type: 'string' },
+        { name: 'reason', type: 'string' },
+        { name: 'siemHmacKeyEncrypted', type: 'string' },
+      ],
+      hardProhibitedFields: ['siemHmacKeyEncrypted'],
+      actions: [
+        {
+          id: 'external_share_expiry_policy_read',
+          direction: 'read',
+          fields: [
+            'tenantId',
+            'mode',
+            'maxDays',
+            'version',
+            'updatedBy',
+            'updatedAt',
+            'recentHistoryJson',
+          ],
+        },
+        {
+          id: 'external_share_expiry_policy_update',
+          direction: 'write',
+          fields: ['mode', 'maxDays', 'backfillExpiresAt', 'reason'],
         },
       ],
     },
@@ -572,6 +610,7 @@ export interface TenantAccessKitBundle {
   readonly catalogRef: CatalogRef;
   readonly compiled: CompiledPolicy;
   readonly tenantPolicyReadProtection: CompiledProtection;
+  readonly externalShareExpiryPolicyReadProtection: CompiledProtection;
   readonly dlpRuleReadProtection: CompiledProtection;
   readonly fileGovernanceReadProtection: CompiledProtection;
   readonly apiTokenReadProtection: CompiledProtection;
@@ -595,7 +634,7 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
     semanticsVersion: SEMANTICS_VERSION,
     id: 'files-governance-policy',
     tenantId,
-    revision: 2,
+    revision: 3,
     mandatoryDenies: [
       {
         id: 'deny_guest_tenant_policy_read',
@@ -611,6 +650,22 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
         roles: ['guest'],
         action: 'tenant_policy_update',
         subjectType: 'tenant_policy',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_external_share_expiry_policy_read',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'external_share_expiry_policy_read',
+        subjectType: 'external_share_expiry_policy',
+        conditions: [],
+      },
+      {
+        id: 'deny_guest_external_share_expiry_policy_update',
+        principalKinds: ['human', 'service'],
+        roles: ['guest'],
+        action: 'external_share_expiry_policy_update',
+        subjectType: 'external_share_expiry_policy',
         conditions: [],
       },
       {
@@ -784,6 +839,49 @@ export function buildTenantGovernancePolicy(tenantId: string): PolicyDefinition 
           'trashRetentionDays',
           'updatedBy',
           'version',
+        ],
+      },
+      {
+        id: 'grant_sys_admin_external_share_expiry_policy_read',
+        principalKinds: ['human'],
+        roles: ['sys_admin'],
+        action: 'external_share_expiry_policy_read',
+        subjectType: 'external_share_expiry_policy',
+        conditions: [],
+        fields: [
+          'tenantId',
+          'mode',
+          'maxDays',
+          'version',
+          'updatedBy',
+          'updatedAt',
+          'recentHistoryJson',
+        ],
+      },
+      {
+        id: 'grant_sys_admin_external_share_expiry_policy_update',
+        principalKinds: ['human'],
+        roles: ['sys_admin'],
+        action: 'external_share_expiry_policy_update',
+        subjectType: 'external_share_expiry_policy',
+        conditions: [],
+        fields: ['mode', 'maxDays', 'backfillExpiresAt', 'reason'],
+      },
+      {
+        id: 'grant_sec_admin_external_share_expiry_policy_read',
+        principalKinds: ['human'],
+        roles: ['sec_admin'],
+        action: 'external_share_expiry_policy_read',
+        subjectType: 'external_share_expiry_policy',
+        conditions: [],
+        fields: [
+          'tenantId',
+          'mode',
+          'maxDays',
+          'version',
+          'updatedBy',
+          'updatedAt',
+          'recentHistoryJson',
         ],
       },
       {
@@ -1299,6 +1397,23 @@ export function compileTenantAccessKitBundle(
     );
   }
 
+  const externalShareExpiryPolicyReadProtectionRes = compileProtectionProfile(
+    compileRes.compiled,
+    {
+      profileId: 'files-external-share-expiry-policy-read-v1',
+      revision: 1,
+      resourceType: 'external_share_expiry_policy',
+      action: 'external_share_expiry_policy_read',
+      rules: [],
+    },
+    { maxOutputBytes: EXTERNAL_SHARE_POLICY_MAX_OUTPUT_BYTES }
+  );
+  if (externalShareExpiryPolicyReadProtectionRes.status !== 'ok') {
+    throw new Error(
+      `external_share_expiry_policy protection compile failed: ${externalShareExpiryPolicyReadProtectionRes.detail}`
+    );
+  }
+
   const bundle: TenantAccessKitBundle = Object.freeze({
     tenantId,
     policy,
@@ -1306,6 +1421,8 @@ export function compileTenantAccessKitBundle(
     catalogRef: FILES_CATALOG_REF,
     compiled: compileRes.compiled,
     tenantPolicyReadProtection: tenantPolicyReadProtectionRes.protection,
+    externalShareExpiryPolicyReadProtection:
+      externalShareExpiryPolicyReadProtectionRes.protection,
     dlpRuleReadProtection: dlpRuleReadProtectionRes.protection,
     fileGovernanceReadProtection: fileGovernanceReadProtectionRes.protection,
     apiTokenReadProtection: apiTokenReadProtectionRes.protection,

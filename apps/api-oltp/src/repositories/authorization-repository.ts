@@ -215,24 +215,87 @@ export function decodeKeysetCursor(raw: string | undefined | null): KeysetCursor
   }
 }
 
-export async function resolveAuthzEpoch(
+export async function readDbClockTimestampInTx(
+  tx: Transaction<OltpDatabase>
+): Promise<Date> {
+  const res = await sql<{ ts: Date }>`SELECT clock_timestamp() AS ts`.execute(tx);
+  const raw = res.rows[0]?.ts;
+  return raw instanceof Date ? raw : new Date(raw ?? Date.now());
+}
+
+/**
+ * Reads both the expiry-aware resource authorization epoch (`accessEpoch`) and
+ * the two-component governance epoch (`governanceAccessEpoch`) from a single
+ * atomic SQL statement so both always reflect the exact same DB snapshot.
+ */
+export async function resolveAuthzAndGovernanceEpochs(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
-  userId: string
-): Promise<string> {
-  const res = await sql<{ tenant_epoch: string; user_epoch: string | null }>`
+  userId: string,
+  options?: { asOf?: Date }
+): Promise<{ accessEpoch: string; governanceAccessEpoch: string } | null> {
+  const refTs = options?.asOf
+    ? sql`${options.asOf.toISOString()}::timestamptz`
+    : sql`now()`;
+  const res = await sql<{
+    tenant_epoch: string;
+    user_epoch: string | null;
+    expired_cnt: string | null;
+    latest_expired_ts: string | null;
+  }>`
     SELECT t.authz_epoch::text AS tenant_epoch,
            (
              SELECT u.permission_epoch::text
                FROM users u
               WHERE u.tenant_id = t.id
                 AND u.id = ${userId}
-           ) AS user_epoch
+           ) AS user_epoch,
+           exp.expired_cnt::text AS expired_cnt,
+           exp.latest_expired_ts AS latest_expired_ts
       FROM tenants t
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*) AS expired_cnt,
+               to_char(MAX(p.expires_at) AT TIME ZONE 'UTC', 'YYYYMMDDHH24MISSUS') AS latest_expired_ts
+          FROM permissions p
+         WHERE p.tenant_id = t.id
+           AND p.expires_at IS NOT NULL
+           AND p.expires_at <= ${refTs}
+           AND (
+             (p.grantee_type = 'user' AND p.grantee_id = ${userId})
+             OR (
+               p.grantee_type = 'group'
+               AND EXISTS (
+                 SELECT 1
+                   FROM group_members gm
+                  WHERE gm.tenant_id = p.tenant_id
+                    AND gm.group_id = p.grantee_id
+                    AND gm.user_id = ${userId}
+               )
+             )
+           )
+      ) exp ON TRUE
      WHERE t.id = ${tenantId}
   `.execute(tx);
   const row = res.rows[0];
-  return `${row?.tenant_epoch ?? '1'}:${row?.user_epoch ?? '1'}`;
+  if (!row || row.user_epoch === null) {
+    return null;
+  }
+  const governanceAccessEpoch = `${row.tenant_epoch}:${row.user_epoch}`;
+  const accessEpoch =
+    !row.expired_cnt || row.expired_cnt === '0'
+      ? governanceAccessEpoch
+      : `${governanceAccessEpoch}:x${row.expired_cnt}:${row.latest_expired_ts ?? '0'}`;
+  return { accessEpoch, governanceAccessEpoch };
+}
+
+export async function resolveAuthzEpoch(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string,
+  options?: { asOf?: Date }
+): Promise<string> {
+  const res = await resolveAuthzAndGovernanceEpochs(tx, tenantId, userId, options);
+  return res?.accessEpoch ?? '1:1';
 }
 
 function parsePgRoleArray(raw: string[] | string | null | undefined): ResourceRole[] {
@@ -278,6 +341,11 @@ const FOLDER_PREVIEW_ROLES_SQL = sql.raw(
 const DIRECT_FILE_PREVIEW_ROLES_SQL = sql.raw(
   FILE_PREVIEW_DIRECT_FILE_ROLES.map((r) => `'${r}'`).join(', ')
 );
+
+export function permissionNotExpiredSql(alias: string, asOf?: Date) {
+  const refTs = asOf ? sql`${asOf.toISOString()}::timestamptz` : sql`now()`;
+  return sql<boolean>`(${sql.raw(alias)}.expires_at IS NULL OR ${sql.raw(alias)}.expires_at > ${refTs})`;
+}
 
 function granteeMatchSql(alias: string, tenantCol: string, userId: string) {
   return sql<boolean>`(
@@ -417,7 +485,7 @@ export async function isFolderInTokenScopeInTx(
   return Boolean(res.rows[0]?.allowed);
 }
 
-function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
+function folderHasReachableDescendantSql(folderAlias: string, userId: string, asOf?: Date) {
   const f = sql.raw(folderAlias);
   return sql<boolean>`(
     EXISTS (
@@ -437,6 +505,7 @@ function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
             WHERE p.tenant_id = fc.tenant_id
               AND p.target_type = 'folder'
               AND p.target_id = d.id
+              AND ${permissionNotExpiredSql('p', asOf)}
               AND ${granteeMatchSql('p', 'fc.tenant_id', userId)}
          )
     )
@@ -449,6 +518,7 @@ function folderHasReachableDescendantSql(folderAlias: string, userId: string) {
        WHERE p.tenant_id = ${f}.tenant_id
          AND p.target_type = 'file'
          AND p.role IN (${DIRECT_FILE_PREVIEW_ROLES_SQL})
+         AND ${permissionNotExpiredSql('p', asOf)}
          AND ${granteeMatchSql('p', 'p.tenant_id', userId)}
          AND fl.deleted_at IS NULL
          AND fl.upload_state = 'active'
@@ -481,6 +551,7 @@ export function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
            AND p.target_type = 'file'
            AND p.target_id = ${fl}.id
            AND p.role IN (${DIRECT_FILE_PREVIEW_ROLES_SQL})
+           AND ${permissionNotExpiredSql('p')}
            AND ${granteeMatchSql('p', `${fileAlias}.tenant_id`, userId)}
       )
       OR (
@@ -499,6 +570,7 @@ export function filePreviewAuthorizedSql(fileAlias: string, userId: string) {
            WHERE fc.tenant_id = ${fl}.tenant_id
              AND fc.descendant_id = ${fl}.folder_id
              AND p.role IN (${FOLDER_PREVIEW_ROLES_SQL})
+             AND ${permissionNotExpiredSql('p')}
              AND ${granteeMatchSql('p', 'fc.tenant_id', userId)}
         )
       )
@@ -514,11 +586,13 @@ export async function resolveTargetAccess(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'status' | 'apiToken'>,
   targetType: 'folder' | 'file',
-  targetId: string
+  targetId: string,
+  options?: { asOf?: Date }
 ): Promise<TargetMetadata | null> {
   if (user.status !== 'active') {
     return null;
   }
+  const asOf = options?.asOf;
 
   const applyTokenConstraint = async (
     meta: TargetMetadata | null
@@ -585,6 +659,7 @@ export async function resolveTargetAccess(
                   AND p.target_id = fc.ancestor_id
                 WHERE fc.tenant_id = f.tenant_id
                   AND fc.descendant_id = f.id
+                  AND ${permissionNotExpiredSql('p', asOf)}
                   AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
                   AND (
                     fc.depth = 0
@@ -597,7 +672,7 @@ export async function resolveTargetAccess(
              (
                f.deleted_at IS NULL
                AND ${folderHasNoDeletedAncestorSql('f.id', 'f.tenant_id', true)}
-               AND ${folderHasReachableDescendantSql('f', user.id)}
+               AND ${folderHasReachableDescendantSql('f', user.id, asOf)}
              ) AS path_reachable
         FROM folders f
        WHERE f.tenant_id = ${user.tenantId}
@@ -674,6 +749,7 @@ export async function resolveTargetAccess(
               WHERE p.tenant_id = fl.tenant_id
                 AND p.target_type = 'file'
                 AND p.target_id = fl.id
+                AND ${permissionNotExpiredSql('p', asOf)}
                 AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS direct_roles,
            COALESCE((
@@ -691,6 +767,7 @@ export async function resolveTargetAccess(
                 AND fc.tenant_id = fl.tenant_id
                 AND fc.descendant_id = fl.folder_id
                 AND ${folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false)}
+                AND ${permissionNotExpiredSql('p', asOf)}
                 AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS inherited_roles
       FROM files fl
@@ -876,6 +953,7 @@ export async function listAuthorizedFolders(
        AND p.target_id = fc.ancestor_id
      WHERE fc.tenant_id = f.tenant_id
        AND fc.descendant_id = f.id
+       AND ${permissionNotExpiredSql('p')}
        AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
   )`;
 
@@ -969,6 +1047,7 @@ export async function listAuthorizedFolders(
                 AND p.target_id = fc.ancestor_id
               WHERE fc.tenant_id = f.tenant_id
                 AND fc.descendant_id = f.id
+                AND ${permissionNotExpiredSql('p')}
                 AND ${granteeMatchSql('p', 'f.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS roles
       FROM folders f
@@ -1364,6 +1443,7 @@ export async function listAndSearchAuthorizedFiles(
               WHERE p.tenant_id = fl.tenant_id
                 AND p.target_type = 'file'
                 AND p.target_id = fl.id
+                AND ${permissionNotExpiredSql('p')}
                 AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS direct_roles,
            COALESCE((
@@ -1381,6 +1461,7 @@ export async function listAndSearchAuthorizedFiles(
                 AND fc.tenant_id = fl.tenant_id
                 AND fc.descendant_id = fl.folder_id
                 AND ${folderHasNoDeletedAncestorSql('fl.folder_id', 'fl.tenant_id', false)}
+                AND ${permissionNotExpiredSql('p')}
                 AND ${granteeMatchSql('p', 'fl.tenant_id', user.id)}
            ), ARRAY[]::text[]) AS inherited_roles
       FROM files fl
@@ -1459,17 +1540,68 @@ export async function listAndSearchAuthorizedFiles(
   return { items, totalCount, nextCursor, accessEpoch: currentAuthzEpoch };
 }
 
+export async function resolveTrashedPermissionManageRoleInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  userId: string,
+  target: { targetType: 'file' | 'folder'; targetId: string; folderId: string | null },
+  asOf: Date
+): Promise<'owner' | 'co_owner' | null> {
+  const lookupFolderId = target.targetType === 'folder' ? target.targetId : target.folderId;
+  const folderClause = lookupFolderId
+    ? sql`OR (
+        p.target_type = 'folder'
+        AND p.target_id IN (
+          SELECT fc.ancestor_id
+            FROM folder_closures fc
+           WHERE fc.tenant_id = ${tenantId}
+             AND fc.descendant_id = ${lookupFolderId}
+        )
+      )`
+    : sql``;
+  const directFileClause =
+    target.targetType === 'file'
+      ? sql`(p.target_type = 'file' AND p.target_id = ${target.targetId})`
+      : sql`false`;
+  const res = await sql<{ role: 'owner' | 'co_owner' }>`
+    SELECT DISTINCT p.role
+      FROM permissions p
+     WHERE p.tenant_id = ${tenantId}
+       AND p.role IN ('owner', 'co_owner')
+       AND ${permissionNotExpiredSql('p', asOf)}
+       AND ${granteeMatchSql('p', 'p.tenant_id', userId)}
+       AND (
+         ${directFileClause}
+         ${folderClause}
+       )
+  `.execute(tx);
+  if (res.rows.some((r) => r.role === 'owner')) {
+    return 'owner';
+  }
+  if (res.rows.some((r) => r.role === 'co_owner')) {
+    return 'co_owner';
+  }
+  return null;
+}
+
 export async function countEffectiveOwners(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   targetType: 'folder' | 'file',
   targetId: string,
   folderIdForFile: string | null,
-  excludePermissionId?: string
+  excludePermissionId?: string,
+  options?: { includeExpiring?: boolean; includeDeletedAncestors?: boolean }
 ): Promise<number> {
   const excludeClause = excludePermissionId
     ? sql`AND p.id <> ${excludePermissionId}`
     : sql``;
+  const expiryClause = options?.includeExpiring
+    ? permissionNotExpiredSql('p')
+    : sql`p.expires_at IS NULL`;
+  const ancestorAliveClause = options?.includeDeletedAncestors
+    ? sql``
+    : sql`AND anc.deleted_at IS NULL`;
 
   if (targetType === 'folder') {
     const res = await sql<{ cnt: string }>`
@@ -1486,6 +1618,7 @@ export async function countEffectiveOwners(
        WHERE p.tenant_id = ${tenantId}
          AND p.target_type = 'folder'
          AND p.role = 'owner'
+         AND ${expiryClause}
          ${excludeClause}
          AND p.target_id IN (
            SELECT fc.ancestor_id
@@ -1493,7 +1626,7 @@ export async function countEffectiveOwners(
              JOIN folders anc
                ON anc.tenant_id = fc.tenant_id
               AND anc.id = fc.ancestor_id
-              AND anc.deleted_at IS NULL
+              ${ancestorAliveClause}
             WHERE fc.tenant_id = ${tenantId}
               AND fc.descendant_id = ${targetId}
          )
@@ -1514,6 +1647,7 @@ export async function countEffectiveOwners(
        AND u.status = 'active'
      WHERE p.tenant_id = ${tenantId}
        AND p.role = 'owner'
+       AND ${expiryClause}
        ${excludeClause}
        AND (
          (p.target_type = 'file' AND p.target_id = ${targetId})
@@ -1526,7 +1660,7 @@ export async function countEffectiveOwners(
                JOIN folders anc
                  ON anc.tenant_id = fc.tenant_id
                 AND anc.id = fc.ancestor_id
-                AND anc.deleted_at IS NULL
+                ${ancestorAliveClause}
               WHERE fc.tenant_id = ${tenantId}
                 AND fc.descendant_id = ${folderIdForFile}
            )
@@ -1547,12 +1681,19 @@ export async function insertPermissionRowInTx(
     grantee_id: string;
     role: ResourceRole;
     version: string;
+    expires_at?: Date | null;
     granted_by: string;
     created_at: Date;
     updated_at: Date;
   }
 ): Promise<void> {
-  await tx.insertInto('permissions').values(values).execute();
+  await tx
+    .insertInto('permissions')
+    .values({
+      ...values,
+      expires_at: values.expires_at ?? null,
+    })
+    .execute();
 }
 
 export async function updatePermissionRoleOptimisticallyInTx(
@@ -1562,22 +1703,38 @@ export async function updatePermissionRoleOptimisticallyInTx(
     id: string;
     expectedVersion: string;
     role: ResourceRole;
+    expiresAt?: Date | null;
+    reactivatedAt?: Date;
     grantedBy: string;
     updatedAt: Date;
   }
-): Promise<{ id: string; version: string } | undefined> {
+): Promise<{ id: string; version: string; role: ResourceRole; expires_at: Date | null } | undefined> {
+  const patch: {
+    role: ResourceRole;
+    version: ReturnType<typeof sql<string>>;
+    granted_by: string;
+    updated_at: Date;
+    expires_at?: Date | null;
+    reactivated_at?: Date;
+  } = {
+    role: params.role,
+    version: sql<string>`version + 1`,
+    granted_by: params.grantedBy,
+    updated_at: params.updatedAt,
+  };
+  if (params.expiresAt !== undefined) {
+    patch.expires_at = params.expiresAt;
+  }
+  if (params.reactivatedAt !== undefined) {
+    patch.reactivated_at = params.reactivatedAt;
+  }
   return tx
     .updateTable('permissions')
-    .set({
-      role: params.role,
-      version: sql<string>`version + 1`,
-      granted_by: params.grantedBy,
-      updated_at: params.updatedAt,
-    })
+    .set(patch)
     .where('tenant_id', '=', params.tenantId)
     .where('id', '=', params.id)
     .where('version', '=', params.expectedVersion)
-    .returning(['id', 'version'])
+    .returning(['id', 'version', 'role', 'expires_at'])
     .executeTakeFirst();
 }
 

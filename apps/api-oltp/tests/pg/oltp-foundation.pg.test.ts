@@ -93,6 +93,7 @@ describe.skipIf(!ADMIN_URL)(
           '0018_folder_ai_policies',
           '0019_version_retention_restore',
           '0020_concurrency_versions',
+          '0021_external_share_expiry',
         ]);
       }
 
@@ -152,8 +153,8 @@ describe.skipIf(!ADMIN_URL)(
            AND c.relkind = 'r'
            AND c.relname NOT LIKE 'kysely_migration%'
       `);
-      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003) + 3 Files Notes tables (0005) + 7 Draflow governance workflow tables (0006) + 1 data plane delivery table (0007) + 3 sync engine tables (0008) + 2 AI governance tables (0009) + 2 auth/SCIM tables (0010) + 4 CAS/legal-hold/retention tables (0014) + 1 tenant_storage_stats table (0015) + 1 api_tokens table (0016) + 1 upload_operations table (0017) + 2 folder AI policy tables (0018), all FORCE RLS.
-      expect(rlsFlags.rows.length).toBe(47);
+      // 12 core tables (0001) + 5 timeline projection tables (0002) + 1 governance table (0003) + 3 Files Notes tables (0005) + 7 Draflow governance workflow tables (0006) + 1 data plane delivery table (0007) + 3 sync engine tables (0008) + 2 AI governance tables (0009) + 2 auth/SCIM tables (0010) + 4 CAS/legal-hold/retention tables (0014) + 1 tenant_storage_stats table (0015) + 1 api_tokens table (0016) + 1 upload_operations table (0017) + 2 folder AI policy tables (0018) + 2 version retention/purge tables (0019) + 1 tenant_policy_change_history table (0021), all FORCE RLS.
+      expect(rlsFlags.rows.length).toBe(48);
       for (const row of rlsFlags.rows) {
         expect(row.relrowsecurity, `${row.relname} must enable RLS`).toBe(true);
         expect(row.relforcerowsecurity, `${row.relname} must FORCE RLS`).toBe(true);
@@ -2497,7 +2498,7 @@ describe.skipIf(!ADMIN_URL)(
             AND c.relrowsecurity = true
             AND c.relforcerowsecurity = true`
       );
-      expect(rlsCountRes.rows[0]?.total).toBe(47);
+      expect(rlsCountRes.rows[0]?.total).toBe(48);
 
       const tenantId = `t-0011-${crypto.randomUUID().slice(0, 8)}`;
       const userId = `u-0011-${crypto.randomUUID().slice(0, 8)}`;
@@ -2641,7 +2642,7 @@ describe.skipIf(!ADMIN_URL)(
             AND c.relrowsecurity = true
             AND c.relforcerowsecurity = true`
       );
-      expect(rlsCountRes.rows[0]?.total).toBe(47);
+      expect(rlsCountRes.rows[0]?.total).toBe(48);
 
       const ownerRes = await adminPool.query<{
         rolcanlogin: boolean;

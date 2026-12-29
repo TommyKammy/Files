@@ -158,6 +158,10 @@ describe.skipIf(!ADMIN_URL)(
           .values({ id: tenantA, name: 'Draflow Org A', slug: tenantA })
           .execute();
         await tx
+          .insertInto('tenant_policies')
+          .values({ tenant_id: tenantA })
+          .execute();
+        await tx
           .insertInto('users')
           .values([
             {
@@ -1167,6 +1171,10 @@ describe.skipIf(!ADMIN_URL)(
         await tx
           .insertInto('tenants')
           .values({ id: tenant, name: 'Draflow R1 Org', slug: tenant })
+          .execute();
+        await tx
+          .insertInto('tenant_policies')
+          .values({ tenant_id: tenant })
           .execute();
         await tx
           .insertInto('users')

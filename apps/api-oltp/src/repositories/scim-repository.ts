@@ -19,7 +19,7 @@ import {
   revokeAllUserSessionsInTx,
   type AuthRepositoryDeps,
 } from './auth-session-repository.js';
-import { OltpDomainError } from './folder-repository.js';
+import { lockTenantFolderHierarchy, OltpDomainError } from './folder-repository.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
 
 const LAST_USED_THROTTLE_MS = 60 * 60 * 1000;
@@ -976,6 +976,7 @@ export async function scimPatchGroup(
   deps: AuthRepositoryDeps = {}
 ): Promise<{ row: ScimGroupDbRow; members: ScimGroupMemberRef[] } | null> {
   return withTenantTransaction(db, scim.tenantId, async (tx) => {
+    await lockTenantFolderHierarchy(tx, scim.tenantId);
     const existing = await tx
       .selectFrom('groups')
       .select(['id', 'tenant_id', 'external_idp_id', 'name', 'created_at'])
@@ -1155,6 +1156,7 @@ export async function scimDeleteGroup(
   deps: AuthRepositoryDeps = {}
 ): Promise<boolean> {
   return withTenantTransaction(db, scim.tenantId, async (tx) => {
+    await lockTenantFolderHierarchy(tx, scim.tenantId);
     const existing = await tx
       .selectFrom('groups')
       .select(['id', 'name'])

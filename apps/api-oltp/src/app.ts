@@ -111,6 +111,8 @@ import {
   hasConfiguredCursorSigningSecret,
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
+  readDbClockTimestampInTx,
+  resolveAuthzAndGovernanceEpochs,
   resolveAuthzEpoch,
   resolveTargetAccess,
   StaleCursorError,
@@ -124,19 +126,29 @@ import {
   createFolder,
   lockTenantFolderHierarchy,
   lookupIdempotentOperation,
+  lockMoveFoldersInTx,
   moveFolderSubtree,
   OltpDomainError,
   type CreateFolderResult,
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
+import { revokeFileShareGrantById } from './repositories/permission-repository.js';
+import {
+  isExternalShareExpiryMode,
+  parseExternalShareMaxExpiryDays,
+  parseOptionalShareExpiresAt,
+} from './domain/external-share-expiry.js';
 import {
   enforceDlpRuleRead,
   enforceDlpRuleUpdate,
   enforceFileGovernanceRead,
   enforceTenantPolicyRead,
   enforceTenantPolicyUpdate,
+  getExternalShareExpiryPolicy,
   GovernanceExpectedVersionRequiredError,
   GovernanceVersionConflictError,
+  previewExternalShareExpiryPolicyChange,
+  updateExternalShareExpiryPolicy,
 } from './repositories/governance-repository.js';
 import {
   cancelGovernanceOperation,
@@ -2225,21 +2237,25 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   app.get('/v1/oltp/auth/me', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const user = c.get('authUser');
-    const accessEpoch = await withTenantTransaction(db, user.tenantId, async (tx) => {
-      const row = await tx
-        .selectFrom('users as u')
-        .innerJoin('tenants as t', 't.id', 'u.tenant_id')
-        .select(['t.authz_epoch', 'u.permission_epoch'])
-        .where('u.tenant_id', '=', user.tenantId)
-        .where('u.id', '=', user.id)
-        .executeTakeFirst();
-      if (!row) return '0:0';
-      return `${row.authz_epoch.toString()}:${row.permission_epoch.toString()}`;
+    const epochs = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const resolved = await resolveAuthzAndGovernanceEpochs(tx, user.tenantId, user.id);
+      if (!resolved) {
+        return { accessEpoch: '0:0', governanceAccessEpoch: '0:0' };
+      }
+      return resolved;
     });
     const mcpSyntheticEligible = resolveSyntheticAllowedTenantIds(
       options.mcpSyntheticAllowedTenantIds
     ).has(user.tenantId);
-    return c.json({ user, accessEpoch, mcpSyntheticEligible }, 200);
+    return c.json(
+      {
+        user,
+        accessEpoch: epochs.accessEpoch,
+        governanceAccessEpoch: epochs.governanceAccessEpoch,
+        mcpSyntheticEligible,
+      },
+      200
+    );
   });
 
   app.post('/v1/oltp/mcp/audit-and-verify', async (c) => {
@@ -3398,13 +3414,47 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             }),
           });
           if (replayed) {
+            const replayNow = await readDbClockTimestampInTx(tx);
+            const replayAccess = await resolveTargetAccess(
+              tx,
+              user,
+              'folder',
+              replayed.replay.folderId,
+              { asOf: replayNow }
+            );
+            if (!replayAccess || !replayAccess.exists || replayAccess.deletedAt !== null) {
+              throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+            }
+            if (replayAccess.accessMode !== 'full') {
+              return {
+                denied: {
+                  action: 'folder.create.denied',
+                  targetType: 'folder',
+                  targetId: replayed.replay.folderId,
+                  reason: 'access revoked before idempotent replay',
+                  message: 'Forbidden: access to folder has been revoked',
+                },
+              } as const;
+            }
             return { created: { ...replayed.replay, replayed: true } } as const;
           }
         }
         await lockTenantFolderHierarchy(tx, user.tenantId);
+        if (parentId !== null) {
+          await tx
+            .selectFrom('folders')
+            .select('id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', parentId)
+            .forUpdate()
+            .executeTakeFirst();
+        }
+        const postLockNow = await readDbClockTimestampInTx(tx);
 
         if (parentId !== null) {
-          const access = await resolveTargetAccess(tx, user, 'folder', parentId);
+          const access = await resolveTargetAccess(tx, user, 'folder', parentId, {
+            asOf: postLockNow,
+          });
           if (!access || access.deletedAt !== null) {
             throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
           }
@@ -3546,12 +3596,38 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             }),
           });
           if (replayed) {
+            const replayNow = await readDbClockTimestampInTx(tx);
+            const replayAccess = await resolveTargetAccess(
+              tx,
+              user,
+              'folder',
+              replayed.replay.folderId,
+              { asOf: replayNow }
+            );
+            if (!replayAccess || !replayAccess.exists || replayAccess.deletedAt !== null) {
+              throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+            }
+            if (replayAccess.accessMode !== 'full') {
+              return {
+                denied: {
+                  action: 'folder.move.denied',
+                  targetType: 'folder',
+                  targetId: replayed.replay.folderId,
+                  reason: 'access revoked before idempotent replay',
+                  message: 'Forbidden: access to folder has been revoked',
+                },
+              } as const;
+            }
             return { moved: { ...replayed.replay, replayed: true } } as const;
           }
         }
         await lockTenantFolderHierarchy(tx, user.tenantId);
+        await lockMoveFoldersInTx(tx, user.tenantId, folderId, targetParentId);
+        const postLockNow = await readDbClockTimestampInTx(tx);
 
-        const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
+        const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId, {
+          asOf: postLockNow,
+        });
         if (!srcAccess || srcAccess.deletedAt !== null) {
           throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Source folder not found');
         }
@@ -3567,7 +3643,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           } as const;
         }
         if (targetParentId !== null) {
-          const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId);
+          const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId, {
+            asOf: postLockNow,
+          });
           if (!dstAccess || dstAccess.deletedAt !== null) {
             throw new OltpDomainError('TARGET_NOT_FOUND', 404, 'Target parent folder not found');
           }
@@ -4179,6 +4257,218 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         return c.json(
           { error: err.message, code: err.code, currentVersion: err.currentVersion },
           409
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/v1/oltp/governance/tenant-policy/external-share-expiry', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    try {
+      const policy = await getExternalShareExpiryPolicy(db, {
+        user,
+        callerExpectedEpoch,
+      });
+      return c.json(policy, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/tenant-policy/external-share-expiry/preview', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = rawBody as { mode?: unknown; maxDays?: unknown; limit?: unknown; cursor?: unknown };
+    if (!isExternalShareExpiryMode(body.mode)) {
+      return c.json(
+        { error: 'mode must be one of required, optional, disabled', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const parsedMaxDays =
+      body.maxDays === undefined
+        ? { ok: true as const, value: null }
+        : parseExternalShareMaxExpiryDays(body.maxDays);
+    if (!parsedMaxDays.ok) {
+      return c.json({ error: parsedMaxDays.message, code: parsedMaxDays.code }, 400);
+    }
+    let limit: number | undefined;
+    if (body.limit !== undefined) {
+      if (typeof body.limit !== 'number' || !Number.isSafeInteger(body.limit)) {
+        return c.json({ error: 'limit must be an integer between 1 and 200', code: 'INVALID_REQUEST' }, 400);
+      }
+      limit = body.limit;
+    }
+    let cursor: string | undefined;
+    if (body.cursor !== undefined && body.cursor !== null && body.cursor !== '') {
+      if (typeof body.cursor !== 'string') {
+        return c.json({ error: 'cursor must be a string', code: 'INVALID_REQUEST' }, 400);
+      }
+      cursor = body.cursor;
+    }
+    try {
+      const preview = await previewExternalShareExpiryPolicyChange(db, {
+        user,
+        callerExpectedEpoch,
+        mode: body.mode,
+        maxDays: parsedMaxDays.value,
+        limit,
+        cursor,
+      });
+      return c.json(preview, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/v1/oltp/governance/tenant-policy/external-share-expiry', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const callerExpectedEpoch =
+      c.req.header('x-accesskit-expected-epoch')?.trim() || undefined;
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = rawBody as {
+      mode?: unknown;
+      maxDays?: unknown;
+      reason?: unknown;
+      backfillExpiresAt?: unknown;
+      expectedVersion?: unknown;
+      expectedImpactDigest?: unknown;
+    };
+    if (!isExternalShareExpiryMode(body.mode)) {
+      return c.json(
+        { error: 'mode must be one of required, optional, disabled', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const parsedMaxDays =
+      body.maxDays === undefined
+        ? { ok: true as const, value: null }
+        : parseExternalShareMaxExpiryDays(body.maxDays);
+    if (!parsedMaxDays.ok) {
+      return c.json({ error: parsedMaxDays.message, code: parsedMaxDays.code }, 400);
+    }
+    const parsedBackfill = parseOptionalShareExpiresAt(body.backfillExpiresAt);
+    if (!parsedBackfill.ok) {
+      return c.json({ error: parsedBackfill.message, code: parsedBackfill.code }, 400);
+    }
+    if (
+      body.reason !== undefined &&
+      body.reason !== null &&
+      typeof body.reason !== 'string'
+    ) {
+      return c.json(
+        { error: 'reason must be a string or null', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    let expectedVersion: string | undefined;
+    if (
+      body.expectedVersion !== undefined &&
+      body.expectedVersion !== null &&
+      body.expectedVersion !== ''
+    ) {
+      const parsedVer = parseOptionalExpectedVersionString(body.expectedVersion);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
+    let expectedImpactDigest: string | undefined;
+    if (
+      body.expectedImpactDigest !== undefined &&
+      body.expectedImpactDigest !== null &&
+      body.expectedImpactDigest !== ''
+    ) {
+      if (typeof body.expectedImpactDigest !== 'string') {
+        return c.json(
+          { error: 'expectedImpactDigest must be a string', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      expectedImpactDigest = body.expectedImpactDigest.trim();
+    }
+    try {
+      const updated = await updateExternalShareExpiryPolicy(db, {
+        user,
+        callerExpectedEpoch,
+        expectedVersion,
+        expectedImpactDigest,
+        mode: body.mode,
+        maxDays: parsedMaxDays.value,
+        reason: body.reason,
+        backfillExpiresAt: parsedBackfill.value,
+        boss,
+        correlationId: c.get('correlationId'),
+        auditCapacityPolicy,
+      });
+      return c.json(updated, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/v1/oltp/governance/share-grants/:grantId/revoke', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const user = c.get('authUser');
+    const grantId = validateTargetId(c.req.param('grantId'));
+    if (!grantId) {
+      return c.json({ error: 'Invalid grantId', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const revoked = await revokeFileShareGrantById(
+        db,
+        { boss, auditCapacityPolicy },
+        {
+          user,
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
+          correlationId: c.get('correlationId'),
+        },
+        { grantId }
+      );
+      return c.json({ shareGrant: revoked }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
         );
       }
       throw err;

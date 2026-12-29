@@ -139,8 +139,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
   it('discovers upload commit, share grant/update/revoke, authz gates, and worker/CLI guards in live api-oltp src and produces syntactically valid mutated TS', () => {
     const targets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(targets.some((t) => t.category === 'audit' && t.description.includes('sync.upload.committed'))).toBe(true);
-    expect(targets.some((t) => t.category === 'audit' && t.relPath === 'web-bff-routes.ts' && t.description.includes('permission.updated'))).toBe(true);
-    expect(targets.some((t) => t.category === 'audit' && t.relPath === 'web-bff-routes.ts' && t.description.includes('permission.revoked'))).toBe(true);
+    expect(targets.some((t) => t.category === 'audit' && t.relPath === 'repositories/permission-repository.ts' && t.description.includes('permission.updated'))).toBe(true);
+    expect(targets.some((t) => t.category === 'audit' && t.relPath === 'repositories/permission-repository.ts' && t.description.includes('permission.revoked'))).toBe(true);
     expect(targets.some((t) => t.category === 'authz' && t.relPath === 'web-bff-routes.ts')).toBe(true);
     expect(targets.some((t) => t.category === 'worker_cli_guard' && t.relPath === 'server.ts')).toBe(true);
     expect(targets.some((t) => t.category === 'worker_cli_guard' && t.relPath === 'mcp/config.ts')).toBe(true);
@@ -311,27 +311,27 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     expect(authz.length).toBeGreaterThanOrEqual(4);
 
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 528 && t.line <= 540)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 522 && t.line <= 528)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 430 && t.line <= 438)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3355 && t.line <= 3365)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 590 && t.line <= 615)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 534 && t.line <= 540)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 438 && t.line <= 446)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3415 && t.line <= 3435)).toBe(true);
   });
 
   it('P2-01: produces audit-only mutations for multi-effect audit+outbox helpers without removing Outbox writes', () => {
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
-    const webBffSrc = fs.readFileSync(path.join(SRC_ROOT, 'web-bff-routes.ts'), 'utf8');
+    const permRepoSrc = fs.readFileSync(path.join(SRC_ROOT, 'repositories/permission-repository.ts'), 'utf8');
     const shareTargets = liveTargets.filter(
       (t) =>
         t.category === 'audit' &&
-        t.relPath === 'web-bff-routes.ts' &&
+        t.relPath === 'repositories/permission-repository.ts' &&
         (t.description.includes('permission.updated') || t.description.includes('permission.revoked'))
     );
     expect(shareTargets.length).toBeGreaterThanOrEqual(2);
     for (const target of shareTargets) {
-      const mutated = applyEditsToSource(webBffSrc, target.edits);
+      const mutated = applyEditsToSource(permRepoSrc, target.edits);
       expect(mutated).toContain('__mutSkipAudit');
       expect(mutated).toContain('enqueueOutboxEvent(');
-      expect(transpileValidCheck('web-bff-routes.ts', mutated).ok).toBe(true);
+      expect(transpileValidCheck('repositories/permission-repository.ts', mutated).ok).toBe(true);
     }
   });
 
@@ -621,9 +621,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
-    expect(hasAuthz('app.ts', 3605, 3620)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 2915, 2930)).toBe(true);
-    for (const line of [636, 779, 2485, 3414, 3442, 3477]) {
+    expect(hasAuthz('app.ts', 3620, 3640)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 2946, 2970)).toBe(true);
+    for (const line of [648, 791, 2544, 3474, 3502, 3537]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
   });
@@ -760,7 +760,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     }
 
     // R3-P1-04: governance authz gates
-    for (const line of [1192, 1199, 1209, 1245, 1867]) {
+    for (const line of [1210, 1220, 1257, 1899]) {
       expect(hasCatLine('authz', 'repositories/draflow-governance-repository.ts', line - 2, line + 2)).toBe(true);
     }
 
@@ -1252,11 +1252,11 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const live = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
     const hasAuthz = (rel: string, line: number) =>
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
-    expect(hasAuthz('repositories/sync-repository.ts', 1516)).toBe(true);
-    expect(hasAuthz('repositories/sync-repository.ts', 1734)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4128)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4217)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4454)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 1569)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 1786)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4195)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4285)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4527)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -1800,8 +1800,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       'utf8'
     );
     const unlockedVrSource = vrSource.replace(
-      '{ lockUser: true, lockTenant: true }',
-      '{ lockUser: false, lockTenant: true }'
+      '{ lockUser: true, lockTenant: true, asOf: postLockNow }',
+      '{ lockUser: false, lockTenant: true, asOf: postLockNow }'
     );
     expect(unlockedVrSource).not.toBe(vrSource);
     const vrEntries = [
@@ -2123,7 +2123,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
               tx,
               effectiveUser,
               'folder',
-              existingOp.folder_id
+              existingOp.folder_id,
+              { asOf: now }
             );`;
     expect(webBffSource.includes(opFolderLookupBlock)).toBe(true);
     const reorderedReplaySrc = webBffSource
@@ -2146,7 +2147,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       'web-bff:uploadInit:folderPolicyRes_ok',
     ]);
 
-    const freshFolderLookupLine = `        const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId);`;
+    const freshFolderLookupLine = `        const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId, {
+          asOf: now,
+        });`;
     const anchoredFreshLockLine = `\n        ${lockLine}`;
     expect(webBffSource.includes(freshFolderLookupLine)).toBe(true);
     expect(webBffSource.includes(anchoredFreshLockLine)).toBe(true);
@@ -2239,16 +2242,24 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     for (const t of discovered) {
       byCat[t.category] += 1;
     }
-    // Issue #45 (C-06c): +1 audit (recordAuthorizationDeniedAudit) and +11 authz
-    // (requireWebSession authenticated-CSRF denial audit guard + 10 guards inside
-    // denial-audit-repository.ts); all prior 379 authz targets preserved.
-    expect(byCat).toEqual({ audit: 131, authz: 390, worker_cli_guard: 172 });
+    // Issue #45 (C-06c): +1 audit and +11 authz (390).
+    // Issue #46 PR 1/2 (C-03b): +3 audit (permission.updated in updatePermissionById +
+    // governance.external_share_expiry_policy.update + share_grant.revoked in revokeFileShareGrantById)
+    // and +25 authz (PATCH permission + external share expiry policy guards + AccessKit
+    // enforceRead/enforceWrite guards + R4/R5 post-lock actor checks, missing-perm oracle guard,
+    // preview final freshness checks, projection limit check, and share-grant revoke guards);
+    // all prior targets preserved.
+    // R8-P1-03: removing the now-unreachable subfolder isFolderInTokenScopeInTx check
+    // (superseded by post-lock refreshedRootAccess + !includeSubfolders) reduces authz by 2 (415 -> 413).
+    // R9-P2-03: +1 authz target (post-lock !liveRequester check in triggerGovernanceEvent; 413 -> 414).
+    // R12-P2-02: +2 authz targets (replayAccess.accessMode !== 'full' on OLTP folder create/move replay; 414 -> 416).
+    expect(byCat).toEqual({ audit: 134, authz: 416, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&
         t.relPath === 'web-bff-routes.ts' &&
-        t.line >= 2450 &&
-        t.line <= 2520
+        t.line >= 2480 &&
+        t.line <= 2565
     );
     expect(folderPatchAuthz).toHaveLength(4);
     expect(folderPatchAuthz.filter((t) => t.snippet.includes("'folder.rename'"))).toHaveLength(2);
@@ -2279,10 +2290,10 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       activeAuthz.filter(
         (t) =>
           t.relPath === 'repositories/sync-repository.ts' &&
-          t.enclosingFn === 'initSyncUpload' &&
+          (t.enclosingFn === 'initSyncUpload' || t.enclosingFn === 'assertSyncRootAccess') &&
           t.fullCondition === 'user . apiToken'
       )
-    ).toHaveLength(3);
+    ).toHaveLength(2);
     expect(
       activeAuthz.filter(
         (t) =>

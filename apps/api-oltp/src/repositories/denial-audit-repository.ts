@@ -11,7 +11,9 @@ import {
 } from '../security/denial-audit.js';
 import {
   isFolderInTokenScopeInTx,
+  readDbClockTimestampInTx,
   resolveTargetAccess,
+  resolveTrashedPermissionManageRoleInTx,
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
@@ -19,6 +21,7 @@ import {
   hasTrashedFolderPurgeGrantInTx,
   hasTrashedTrashRestoreGrantInTx,
 } from './version-retention-repository.js';
+import { authorizeExternalPartnerShareGrantAccess } from './permission-repository.js';
 
 export interface Hidden404DenialMatch {
   readonly targetType: string;
@@ -543,6 +546,99 @@ export async function resolveHidden404AuthzDenial(
             targetId: row.id,
             targetIds: collectNonEmptyIds(row.id, row.target_id),
             reason: targetDeny.reason,
+          };
+        }
+        return null;
+      }
+      case 'permission_delete_id': {
+        const permissionId = p.permissionId;
+        if (!permissionId) return null;
+        const row = await tx
+          .selectFrom('permissions')
+          .select(['id', 'target_type', 'target_id'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', permissionId)
+          .executeTakeFirst();
+        if (!row) return null;
+        const now = await readDbClockTimestampInTx(tx);
+        const access = await resolveTargetAccess(tx, user, row.target_type, row.target_id, {
+          asOf: now,
+        });
+        if (
+          !access ||
+          !access.exists ||
+          (row.target_type === 'file' && access.uploadState !== 'active')
+        ) {
+          return null;
+        }
+        if (access.deletedAt === null) {
+          const targetDeny =
+            row.target_type === 'folder'
+              ? await checkFolderExistsAndUnauthorized(tx, user, row.target_id, {
+                  requiredCap: 'folder.list',
+                })
+              : await checkFileExistsAndUnauthorized(tx, user, row.target_id);
+          if (targetDeny) {
+            return {
+              targetType: 'permission',
+              targetId: row.id,
+              targetIds: collectNonEmptyIds(row.id, row.target_id),
+              reason: targetDeny.reason,
+            };
+          }
+          return null;
+        }
+        const manageRole = isTenantAdmin(user)
+          ? 'owner'
+          : await resolveTrashedPermissionManageRoleInTx(
+              tx,
+              user.tenantId,
+              user.id,
+              {
+                targetType: row.target_type,
+                targetId: row.target_id,
+                folderId: access.folderId,
+              },
+              now
+            );
+        if (!manageRole) {
+          return {
+            targetType: 'permission',
+            targetId: row.id,
+            targetIds: collectNonEmptyIds(row.id, row.target_id),
+            reason: 'not_authorized_hidden',
+          };
+        }
+        return null;
+      }
+      case 'share_grant': {
+        const grantId = p.grantId;
+        if (!grantId) return null;
+        const row = await tx
+          .selectFrom('file_share_grants')
+          .select(['id', 'file_id', 'scope'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', grantId)
+          .executeTakeFirst();
+        if (!row || row.scope !== 'external_partner') return null;
+        const fileRow = await tx
+          .selectFrom('files')
+          .select(['id', 'deleted_at', 'upload_state'])
+          .where('tenant_id', '=', user.tenantId)
+          .where('id', '=', row.file_id)
+          .executeTakeFirst();
+        const access = await resolveTargetAccess(tx, user, 'file', row.file_id);
+        const decision = authorizeExternalPartnerShareGrantAccess({
+          user,
+          file: fileRow,
+          access,
+        });
+        if (decision === 'hidden_404_denied') {
+          return {
+            targetType: 'share_grant',
+            targetId: row.id,
+            targetIds: collectNonEmptyIds(row.id, row.file_id),
+            reason: 'not_authorized_hidden',
           };
         }
         return null;

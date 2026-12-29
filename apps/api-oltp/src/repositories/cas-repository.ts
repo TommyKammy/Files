@@ -20,6 +20,8 @@ import {
 import {
   filePreviewAuthorizedSql,
   folderHasNoDeletedAncestorSql,
+  permissionNotExpiredSql,
+  readDbClockTimestampInTx,
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
@@ -197,7 +199,8 @@ async function hasTrashedFolderPurgeGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,
-  folderId: string
+  folderId: string,
+  asOf?: Date
 ): Promise<boolean> {
   const res = await sql<{ allowed: boolean }>`
     SELECT EXISTS (
@@ -210,6 +213,7 @@ async function hasTrashedFolderPurgeGrantInTx(
        WHERE fc.tenant_id = ${tenantId}
          AND fc.descendant_id = ${folderId}
          AND p.role IN ('owner', 'co_owner')
+         AND ${permissionNotExpiredSql('p', asOf)}
          AND (
            (p.grantee_type = 'user' AND p.grantee_id = ${userId})
            OR (
@@ -260,16 +264,19 @@ export async function purgeTrashedFileInTx(
     actorIp?: string;
     correlationId?: string;
     now?: Date;
+    retentionNow?: Date;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
 ): Promise<PurgeTrashedFileResult> {
-  const now = input.now ?? new Date();
+  await lockTenantFolderHierarchy(tx, caller.tenantId);
+
   const userRow = await tx
     .selectFrom('users')
     .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
     .where('tenant_id', '=', caller.tenantId)
     .where('id', '=', caller.id)
+    .forShare()
     .executeTakeFirst();
   if (!userRow || userRow.status !== 'active') {
     throw new OltpDomainError('USER_INACTIVE', 403, 'User is inactive or does not exist');
@@ -284,8 +291,6 @@ export async function purgeTrashedFileInTx(
     ...(caller.apiToken ? { apiToken: caller.apiToken } : {}),
   };
 
-  await lockTenantFolderHierarchy(tx, user.tenantId);
-
   const fileRow = await tx
     .selectFrom('files')
     .select(['id', 'folder_id', 'name', 'classification', 'size_bytes', 'deleted_at'])
@@ -297,12 +302,15 @@ export async function purgeTrashedFileInTx(
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
   }
 
-  const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+  const now = input.now ?? (await readDbClockTimestampInTx(tx));
+  const retentionNow = input.retentionNow ?? now;
+
+  const access = await resolveTargetAccess(tx, user, 'file', fileRow.id, { asOf: now });
   const isTrashed = fileRow.deleted_at !== null || (access?.deletedAt ?? null) !== null;
   const isAdmin = isTenantAdmin(user);
   const hasFolderTrashPurge =
     isTrashed && !isAdmin && fileRow.folder_id !== null
-      ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id)
+      ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id, now)
       : false;
 
   const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
@@ -343,7 +351,7 @@ export async function purgeTrashedFileInTx(
   }
 
   const protection = await checkPurgeProtectionInTx(tx, user.tenantId, 'file', fileRow.id, {
-    now,
+    now: retentionNow,
   });
   if (protection.blocked) {
     const code =

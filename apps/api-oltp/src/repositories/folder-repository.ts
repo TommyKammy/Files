@@ -484,6 +484,25 @@ export interface MoveFolderResult {
  * ID to prevent deadlocks), Closure Table rebuild, confidential floor escalation,
  * audit logging, and outbox/pg-boss transactional enqueue.
  */
+export async function lockMoveFoldersInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  folderId: string,
+  targetParentId: string | null
+): Promise<void> {
+  const lockIds = targetParentId
+    ? [...new Set([folderId, targetParentId])].sort()
+    : [folderId];
+  await tx
+    .selectFrom('folders')
+    .select('id')
+    .where('tenant_id', '=', tenantId)
+    .where('id', 'in', lockIds)
+    .orderBy('id', 'asc')
+    .forUpdate()
+    .execute();
+}
+
 export async function moveFolderSubtree(
   tx: Transaction<OltpDatabase>,
   input: MoveFolderInput,
@@ -678,6 +697,8 @@ export async function moveFolderSubtree(
        )
   `.execute(tx);
 
+  let promotedOwnerPermissionId: string | undefined;
+  let ownerExpiryCleared = false;
   // Re-attach new ancestors from targetParentId, or establish direct owner
   // when promoting an inherited-owned nested folder to workspace root.
   if (input.targetParentId !== null) {
@@ -695,18 +716,33 @@ export async function moveFolderSubtree(
          AND desc_sub.ancestor_id = ${input.folderId}
     `.execute(tx);
   } else if (source.parent_id !== null) {
-    await sql`
-      INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, granted_by)
-      VALUES (${crypto.randomUUID()}, ${input.tenantId}, 'folder', ${input.folderId}, 'user', ${input.actorId}, 'owner', ${input.actorId})
+    const prevOwnerPerm = await tx
+      .selectFrom('permissions')
+      .select(['id', 'role', 'expires_at'])
+      .where('tenant_id', '=', input.tenantId)
+      .where('target_type', '=', 'folder')
+      .where('target_id', '=', input.folderId)
+      .where('grantee_type', '=', 'user')
+      .where('grantee_id', '=', input.actorId)
+      .executeTakeFirst();
+    ownerExpiryCleared = Boolean(prevOwnerPerm?.expires_at);
+    const upsertedOwner = await sql<{ id: string }>`
+      INSERT INTO permissions (id, tenant_id, target_type, target_id, grantee_type, grantee_id, role, expires_at, granted_by)
+      VALUES (${crypto.randomUUID()}, ${input.tenantId}, 'folder', ${input.folderId}, 'user', ${input.actorId}, 'owner', NULL, ${input.actorId})
       ON CONFLICT (tenant_id, target_type, target_id, grantee_type, grantee_id)
       DO UPDATE SET
         role = 'owner',
+        expires_at = NULL,
         version = CASE
-          WHEN permissions.role IS DISTINCT FROM 'owner' THEN permissions.version + 1
+          WHEN permissions.role IS DISTINCT FROM 'owner'
+            OR permissions.expires_at IS NOT NULL
+          THEN permissions.version + 1
           ELSE permissions.version
         END,
         updated_at = now()
+      RETURNING id
     `.execute(tx);
+    promotedOwnerPermissionId = upsertedOwner.rows[0]?.id;
   }
 
   const updatedVersion = String(BigInt(source.version) + 1n);
@@ -923,6 +959,9 @@ export async function moveFolderSubtree(
       fromDepth: source.depth,
       toDepth: newRootDepth,
       classificationEscalated: escalateConfidential,
+      ...(promotedOwnerPermissionId
+        ? { promotedOwnerPermissionId, ownerExpiryCleared }
+        : {}),
     },
   });
 

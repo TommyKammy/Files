@@ -12,11 +12,15 @@ import {
 } from '../domain/upload-operations.js';
 import {
   compileTenantAccessKitBundle,
-  formatAccessEpoch,
   toPrincipalSnapshot,
 } from '../security/accesskit-policy.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
-import { resolveTargetAccess, type OltpAuthUser } from './authorization-repository.js';
+import {
+  readDbClockTimestampInTx,
+  resolveAuthzEpoch,
+  resolveTargetAccess,
+  type OltpAuthUser,
+} from './authorization-repository.js';
 import { OltpDomainError } from './folder-repository.js';
 
 export interface UploadOperationResultDto {
@@ -100,7 +104,8 @@ export async function lockUploadOperationInTx(
 export async function loadLiveUserAndEpochInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
-  userId: string
+  userId: string,
+  opts?: { asOf?: Date }
 ): Promise<{ user: OltpAuthUser; epoch: string }> {
   const row = await tx
     .selectFrom('users as u')
@@ -121,6 +126,7 @@ export async function loadLiveUserAndEpochInTx(
   if (!row || row.status !== 'active') {
     throw new OltpDomainError('UNAUTHORIZED', 401, 'Active user required');
   }
+  const epoch = await resolveAuthzEpoch(tx, tenantId, userId, { asOf: opts?.asOf });
   return {
     user: {
       id: row.id,
@@ -130,7 +136,7 @@ export async function loadLiveUserAndEpochInTx(
       userType: row.user_type,
       status: row.status,
     },
-    epoch: formatAccessEpoch(row.authz_epoch, row.permission_epoch),
+    epoch,
   };
 }
 
@@ -412,7 +418,7 @@ export async function getUploadOperation(
   const operationId = normalized.value;
 
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
-    const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
+    const { user: liveUser } = await loadLiveUserAndEpochInTx(
       tx,
       caller.tenantId,
       caller.id
@@ -430,7 +436,8 @@ export async function getUploadOperation(
       .forUpdate()
       .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
 
-    if (!row || row.retention_until.getTime() <= Date.now()) {
+    const now = await readDbClockTimestampInTx(tx);
+    if (!row || row.retention_until.getTime() <= now.getTime()) {
       throw new OltpDomainError(
         'UPLOAD_OPERATION_NOT_FOUND',
         404,
@@ -460,7 +467,9 @@ export async function getUploadOperation(
       }
     }
 
-    const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', row.folder_id);
+    const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', row.folder_id, {
+      asOf: now,
+    });
     const requiredCap = row.target_file_id ? 'item.upload_version' : 'item.upload_new';
     if (
       !folderAccess ||
@@ -476,8 +485,7 @@ export async function getUploadOperation(
       );
     }
 
-    // Reconcile expiry state against current time and linked session row.
-    const now = new Date();
+    // Reconcile expiry state against authoritative DB clock and linked session row.
     let sessionOpen = false;
     if (row.session_id) {
       const session = await tx
@@ -514,7 +522,10 @@ export async function getUploadOperation(
       }
     }
 
-    const dto = projectUploadOperationDto(liveUser, epoch, row);
+    const liveEpoch = await resolveAuthzEpoch(tx, effectiveUser.tenantId, effectiveUser.id, {
+      asOf: now,
+    });
+    const dto = projectUploadOperationDto(liveUser, liveEpoch, row);
     const uploadUrl =
       row.status === 'pending' && sessionOpen && row.session_id
         ? `/api/files/upload-put/${encodeURIComponent(row.session_id)}`
@@ -531,15 +542,16 @@ export async function getUploadOperation(
 export async function cleanupExpiredUploadOperations(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
-  now = new Date()
+  now?: Date
 ): Promise<{ expiredCount: number; deletedCount: number }> {
+  const effectiveNow = now ?? (await readDbClockTimestampInTx(tx));
   const expiredRes = await sql<{ id: string }>`
     WITH to_expire AS (
       SELECT tenant_id, actor_id, operation_id
         FROM upload_operations
        WHERE tenant_id = ${tenantId}
          AND status IN ('pending', 'verifying')
-         AND expires_at <= ${now}
+         AND expires_at <= ${effectiveNow}
        ORDER BY expires_at ASC
        LIMIT 500
        FOR UPDATE SKIP LOCKED
@@ -548,7 +560,7 @@ export async function cleanupExpiredUploadOperations(
        SET status = 'expired',
            retryable = true,
            failure_code = 'UPLOAD_SESSION_EXPIRED',
-           updated_at = ${now}
+           updated_at = ${effectiveNow}
       FROM to_expire
      WHERE uo.tenant_id = to_expire.tenant_id
        AND uo.actor_id = to_expire.actor_id
@@ -561,8 +573,8 @@ export async function cleanupExpiredUploadOperations(
       SELECT tenant_id, actor_id, operation_id
         FROM upload_operations
        WHERE tenant_id = ${tenantId}
-         AND retention_until <= ${now}
-         AND (status NOT IN ('pending', 'verifying') OR expires_at <= ${now})
+         AND retention_until <= ${effectiveNow}
+         AND (status NOT IN ('pending', 'verifying') OR expires_at <= ${effectiveNow})
        ORDER BY retention_until ASC
        LIMIT 500
        FOR UPDATE SKIP LOCKED

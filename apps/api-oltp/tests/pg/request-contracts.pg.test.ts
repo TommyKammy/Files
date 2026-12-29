@@ -309,11 +309,11 @@ describe.skipIf(!ADMIN_URL)(
               granteeType: 'user',
               granteeId: memberId,
               role: 'viewer',
-              expiresAt: secretVal,
+              bogus: secretVal,
             }),
           }),
           expectedStatus: 422,
-          expectedField: 'expiresAt',
+          expectedField: 'bogus',
         },
         {
           req: new Request(`${APP_ORIGIN}/api/files/${fileId}`, {

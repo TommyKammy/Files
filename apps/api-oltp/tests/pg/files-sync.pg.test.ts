@@ -2501,7 +2501,9 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       expect(deltaRes.changes).toHaveLength(0);
     }
 
-    // L1166 & L1173 — initSyncUpload existingSub moved outside API token folderIds under READ COMMITTED before lockTenantFolderHierarchy
+    // R8-P1-03: initSyncUpload refreshes rootAccess immediately after lockTenantFolderHierarchy,
+    // so moving subRootId outside API token folderIds before the hierarchy lock fails closed
+    // earlier with anti-oracle 404 FOLDER_NOT_FOUND (before entering the subfolder loop).
     {
       const { outerId, subRootId } = await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
         const outer = await createFolder(tx, {
@@ -2600,7 +2602,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
             chunkCount: 1,
           })
         )
-      ).rejects.toMatchObject({ status: 403, code: 'TOKEN_FOLDER_OUT_OF_SCOPE' });
+      ).rejects.toMatchObject({ status: 404, code: 'FOLDER_NOT_FOUND' });
       expect(movedSubtreeInHook).toBe(true);
     }
 

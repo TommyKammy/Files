@@ -440,6 +440,28 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
   ['PATCH /v1/oltp/timeline/comments/:entryId', TIMELINE_COMMENT_EDIT_CONTRACT],
   ['DELETE /v1/oltp/timeline/comments/:entryId', EXPECTED_VERSION_DELETE_CONTRACT],
   ['GET /v1/oltp/governance/tenant-policy', NO_PARAMS_NO_BODY],
+  ['GET /v1/oltp/governance/tenant-policy/external-share-expiry', NO_PARAMS_NO_BODY],
+  [
+    'POST /v1/oltp/governance/tenant-policy/external-share-expiry/preview',
+    {
+      allowedQueryParams: EMPTY_SET,
+      bodyKind: 'json',
+      body: {
+        allowedKeys: keys('mode', 'maxDays', 'limit', 'cursor'),
+      },
+    },
+  ],
+  [
+    'PATCH /v1/oltp/governance/tenant-policy/external-share-expiry',
+    {
+      allowedQueryParams: EMPTY_SET,
+      bodyKind: 'json',
+      body: {
+        allowedKeys: keys('mode', 'maxDays', 'reason', 'backfillExpiresAt', 'expectedVersion', 'expectedImpactDigest'),
+      },
+    },
+  ],
+  ['POST /v1/oltp/governance/share-grants/:grantId/revoke', NO_PARAMS_NO_BODY],
   [
     'PATCH /v1/oltp/governance/tenant-policy',
     {
@@ -841,11 +863,52 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
       body: {
-        allowedKeys: keys('targetType', 'targetId', 'granteeType', 'granteeId', 'role', 'expectedVersion', 'expectedPermissionId'),
+        allowedKeys: keys(
+          'targetType',
+          'targetId',
+          'granteeType',
+          'granteeId',
+          'role',
+          'expiresAt',
+          'expectedVersion',
+          'expectedPermissionId'
+        ),
+      },
+    },
+  ],
+  [
+    'PATCH /api/permissions/:permissionId',
+    {
+      allowedQueryParams: EMPTY_SET,
+      bodyKind: 'json',
+      body: {
+        allowedKeys: keys('role', 'expiresAt', 'expectedVersion'),
       },
     },
   ],
   ['DELETE /api/permissions/:permissionId', EXPECTED_VERSION_DELETE_CONTRACT],
+  ['GET /api/admin/external-share-expiry', NO_PARAMS_NO_BODY],
+  [
+    'POST /api/admin/external-share-expiry/preview',
+    {
+      allowedQueryParams: EMPTY_SET,
+      bodyKind: 'json',
+      body: {
+        allowedKeys: keys('mode', 'maxDays', 'limit', 'cursor'),
+      },
+    },
+  ],
+  [
+    'PATCH /api/admin/external-share-expiry',
+    {
+      allowedQueryParams: EMPTY_SET,
+      bodyKind: 'json',
+      body: {
+        allowedKeys: keys('mode', 'maxDays', 'reason', 'backfillExpiresAt', 'expectedVersion', 'expectedImpactDigest'),
+      },
+    },
+  ],
+  ['POST /api/share-grants/:grantId/revoke', NO_PARAMS_NO_BODY],
   [
     'GET /api/principals/search',
     {

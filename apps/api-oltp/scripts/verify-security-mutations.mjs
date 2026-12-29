@@ -270,7 +270,17 @@ function mapStage1Tests(relPath) {
     unit.push('tests/unit/data-plane-ticket.test.ts');
     pgTests.push('tests/pg/data-plane-gateway.pg.test.ts', 'tests/pg/web-bff.pg.test.ts', 'tests/pg/api-tokens.pg.test.ts');
   } else if (base === 'repositories/authorization-repository.ts') {
-    pgTests.push('tests/pg/oltp-foundation.pg.test.ts', 'tests/pg/api-tokens.pg.test.ts');
+    pgTests.push(
+      'tests/pg/oltp-foundation.pg.test.ts',
+      'tests/pg/api-tokens.pg.test.ts',
+      'tests/pg/external-share-expiry.pg.test.ts'
+    );
+  } else if (base === 'repositories/permission-repository.ts') {
+    pgTests.push(
+      'tests/pg/web-bff.pg.test.ts',
+      'tests/pg/optimistic-concurrency.pg.test.ts',
+      'tests/pg/external-share-expiry.pg.test.ts'
+    );
   } else if (base === 'repositories/draflow-governance-repository.ts') {
     unit.push('tests/unit/draflow-governance.test.ts');
     pgTests.push('tests/pg/draflow-governance.pg.test.ts');
@@ -278,7 +288,10 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/oltp-foundation.pg.test.ts', 'tests/pg/web-bff.pg.test.ts');
   } else if (base === 'repositories/governance-repository.ts') {
     unit.push('tests/unit/accesskit-integration.test.ts');
-    pgTests.push('tests/pg/accesskit-governance.pg.test.ts');
+    pgTests.push(
+      'tests/pg/accesskit-governance.pg.test.ts',
+      'tests/pg/external-share-expiry.pg.test.ts'
+    );
   } else if (base === 'repositories/legal-hold-repository.ts') {
     pgTests.push('tests/pg/tenant-cas.pg.test.ts');
   } else if (base === 'repositories/note-repository.ts') {
@@ -335,7 +348,11 @@ function listAllTestFiles() {
   for (const sub of ['tests/unit', 'tests/pg']) {
     const dir = path.join(pkgDir, sub);
     for (const name of fs.readdirSync(dir).sort()) {
-      if (name.endsWith('.test.ts') && name !== 'security-mutation-targets.test.ts') {
+      if (
+        name.endsWith('.test.ts') &&
+        name !== 'security-mutation-targets.test.ts' &&
+        name !== 'entry-layer-write-guard.test.ts'
+      ) {
         result.push(`${sub}/${name}`);
       }
     }
