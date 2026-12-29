@@ -238,7 +238,20 @@ export function withModuleMocks<T>(
 
   const overrideKeys = new Map<string, unknown>();
   for (const [key, value] of Object.entries(overrides)) {
-    overrideKeys.set(key, value);
+    const normalizedValue =
+      key === '@/lib/files-api' &&
+      value &&
+      typeof value === 'object' &&
+      !('createIdempotencyKey' in value)
+        ? (() => {
+            let seq = 0;
+            return {
+              createIdempotencyKey: () => `mock-idem-${++seq}`,
+              ...(value as Record<string, unknown>),
+            };
+          })()
+        : value;
+    overrideKeys.set(key, normalizedValue);
     if (key.startsWith('@/')) {
       try {
         const mapped = internalModule._resolveFilename(
@@ -246,7 +259,7 @@ export function withModuleMocks<T>(
           null,
           false
         );
-        overrideKeys.set(mapped, value);
+        overrideKeys.set(mapped, normalizedValue);
       } catch {
         // Ignore non-resolvable virtual override keys.
       }

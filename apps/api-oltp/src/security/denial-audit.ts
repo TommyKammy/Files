@@ -34,6 +34,32 @@ export type Hidden404Kind =
   | 'file_or_folder_deleted'
   | 'share_grant';
 
+export interface Hidden404DenialMetadata {
+  readonly targetType: string;
+  readonly targetId: string | null;
+  readonly targetIds: readonly string[];
+  readonly reason: string;
+}
+
+const hidden404DenialWeakMap = new WeakMap<object, Hidden404DenialMetadata>();
+
+export function attachHidden404Denial<T extends object>(
+  error: T,
+  metadata: Hidden404DenialMetadata
+): T {
+  hidden404DenialWeakMap.set(error, metadata);
+  return error;
+}
+
+export function getAttachedHidden404Denial(
+  error: unknown
+): Hidden404DenialMetadata | undefined {
+  if (error && typeof error === 'object') {
+    return hidden404DenialWeakMap.get(error);
+  }
+  return undefined;
+}
+
 export interface RouteDenialOperation {
   readonly action: string;
   readonly operationKind: DenialOperationKind;

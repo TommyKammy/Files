@@ -279,7 +279,8 @@ function mapStage1Tests(relPath) {
     pgTests.push(
       'tests/pg/web-bff.pg.test.ts',
       'tests/pg/optimistic-concurrency.pg.test.ts',
-      'tests/pg/external-share-expiry.pg.test.ts'
+      'tests/pg/external-share-expiry.pg.test.ts',
+      'tests/pg/share-idempotency.pg.test.ts'
     );
   } else if (base === 'repositories/draflow-governance-repository.ts') {
     unit.push('tests/unit/draflow-governance.test.ts');

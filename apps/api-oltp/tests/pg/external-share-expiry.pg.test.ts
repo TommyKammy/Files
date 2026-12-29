@@ -351,12 +351,24 @@ describe.skipIf(!ADMIN_URL)(
       ) {
         const cookie = await cookieFor(userId);
         const method = init?.method ?? 'GET';
+        const isSharingMutation =
+          (method === 'POST' || method === 'PATCH' || method === 'DELETE') &&
+          (reqPath === '/api/permissions' ||
+            reqPath.startsWith('/api/permissions/') ||
+            reqPath.startsWith('/api/share-grants/') ||
+            reqPath.startsWith('/v1/oltp/governance/share-grants/'));
+        const hasIdemHeader = Object.keys(init?.headers ?? {}).some(
+          (k) => k.toLowerCase() === 'idempotency-key'
+        );
         return app.fetch(
           new Request(`${APP_ORIGIN}${reqPath}`, {
             method,
             headers: {
               Cookie: cookie,
               Origin: APP_ORIGIN,
+              ...(isSharingMutation && !hasIdemHeader
+                ? { 'Idempotency-Key': crypto.randomUUID() }
+                : {}),
               ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
               ...(init?.headers ?? {}),
             },
@@ -371,12 +383,24 @@ describe.skipIf(!ADMIN_URL)(
         init?: { method?: string; body?: unknown; headers?: Record<string, string> }
       ) {
         const method = init?.method ?? 'GET';
+        const isSharingMutation =
+          (method === 'POST' || method === 'PATCH' || method === 'DELETE') &&
+          (reqPath === '/api/permissions' ||
+            reqPath.startsWith('/api/permissions/') ||
+            reqPath.startsWith('/api/share-grants/') ||
+            reqPath.startsWith('/v1/oltp/governance/share-grants/'));
+        const hasIdemHeader = Object.keys(init?.headers ?? {}).some(
+          (k) => k.toLowerCase() === 'idempotency-key'
+        );
         return app.fetch(
           new Request(`http://127.0.0.1${reqPath}`, {
             method,
             headers: {
               'X-Oltp-Tenant-Id': tenantId,
               'X-Oltp-User-Id': userId,
+              ...(isSharingMutation && !hasIdemHeader
+                ? { 'Idempotency-Key': crypto.randomUUID() }
+                : {}),
               ...(init?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
               ...(init?.headers ?? {}),
             },
@@ -1925,6 +1949,7 @@ describe.skipIf(!ADMIN_URL)(
             expiresAtProvided: false,
             expiresAt: null,
             expectedVersion: coOwnerPerm.version,
+            idempotencyKey: crypto.randomUUID(),
           }
         )
       ).rejects.toBeInstanceOf(AuditCapacityExceededError);
@@ -2688,6 +2713,7 @@ describe.skipIf(!ADMIN_URL)(
             expectedVersion: 1,
             expiresAtProvided: true,
             expiresAt: new Date(Date.now() + 7 * DAY_MS),
+            idempotencyKey: crypto.randomUUID(),
           }
         ).then(
           () => undefined,
@@ -2796,6 +2822,7 @@ describe.skipIf(!ADMIN_URL)(
           role: 'viewer',
           expiresAtProvided: false,
           expiresAt: null,
+          idempotencyKey: crypto.randomUUID(),
         })
       );
       await runSuspendedRace(() =>
@@ -2804,12 +2831,14 @@ describe.skipIf(!ADMIN_URL)(
           expectedVersion: 1,
           expiresAtProvided: true,
           expiresAt: new Date(Date.now() + 5 * DAY_MS),
+          idempotencyKey: crypto.randomUUID(),
         })
       );
       await runSuspendedRace(() =>
         revokePermissionById(dbHandle.db, {}, ownerActor, {
           permissionId: p102PermId,
           expectedVersion: 1,
+          idempotencyKey: crypto.randomUUID(),
         })
       );
       await expect(
@@ -3674,6 +3703,7 @@ describe.skipIf(!ADMIN_URL)(
             role: 'viewer',
             expiresAtProvided: false,
             expiresAt: null,
+            idempotencyKey: crypto.randomUUID(),
           }
         ),
       ]);
@@ -3693,6 +3723,7 @@ describe.skipIf(!ADMIN_URL)(
             role: 'editor',
             expiresAtProvided: false,
             expiresAt: null,
+            idempotencyKey: crypto.randomUUID(),
           }
         ),
       ]);
@@ -4838,6 +4869,7 @@ describe.skipIf(!ADMIN_URL)(
             expiresAt: new Date(Date.now() + 5 * DAY_MS),
             expectedPermissionId: targetPermId,
             expectedVersion: 1,
+            idempotencyKey: crypto.randomUUID(),
           }
         )
           .then(() => undefined)

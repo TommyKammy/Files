@@ -85,8 +85,10 @@ import {
 import {
   emitSecurityOperationalLog,
   extractValidatedTargetIds,
+  getAttachedHidden404Denial,
   resolveRouteDenialOperation,
   validateTargetId,
+  type Hidden404DenialMetadata,
   type RequestTargetContext,
   type SecurityOperationalLogSink,
 } from './security/denial-audit.js';
@@ -237,6 +239,10 @@ import {
   restoreFileVersion,
   restoreFromTrash,
 } from './repositories/version-retention-repository.js';
+import {
+  parseOptionalIdempotencyKeyFromHeader,
+  parseOptionalIdempotencyKeyFromHeaderOrBody,
+} from './security/idempotency.js';
 import {
   deleteTimelineComment,
   editTimelineComment,
@@ -1060,6 +1066,7 @@ export function registerWebBffRoutes(
       matchedRouteTemplate?: string;
       requestTargetIds?: string[];
       requestTargetContext?: RequestTargetContext;
+      hidden404Denial?: Hidden404DenialMetadata;
     };
   }>,
   deps: WebBffDeps
@@ -6944,6 +6951,7 @@ export function registerWebBffRoutes(
       expiresAt?: unknown;
       expectedVersion?: unknown;
       expectedPermissionId?: unknown;
+      idempotencyKey?: unknown;
     } | null;
 
     if (
@@ -6966,6 +6974,16 @@ export function registerWebBffRoutes(
     const parsedExpiresAt = parseOptionalShareExpiresAt(body.expiresAt);
     if (!parsedExpiresAt.ok) {
       return c.json({ error: parsedExpiresAt.message, code: parsedExpiresAt.code }, 400);
+    }
+    const parsedIdempotencyKey = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      body.idempotencyKey
+    );
+    if (!parsedIdempotencyKey.ok) {
+      return c.json(
+        { error: parsedIdempotencyKey.message, code: parsedIdempotencyKey.code },
+        400
+      );
     }
     let expectedPermissionId: string | undefined;
     if (
@@ -7008,8 +7026,46 @@ export function registerWebBffRoutes(
           expectedPermissionId,
           expiresAtProvided: parsedExpiresAt.provided,
           expiresAt: parsedExpiresAt.value,
+          idempotencyKey: parsedIdempotencyKey.value,
         }
       );
+
+      if (outcome.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        if (outcome.currentState === 'deleted') {
+          return c.json(
+            {
+              ok: true,
+              replayed: true,
+              currentState: 'deleted',
+              id: outcome.permissionId,
+              version: null,
+              permission: null,
+            },
+            200
+          );
+        }
+        return c.json(
+          {
+            ok: true,
+            replayed: true,
+            currentState: 'active',
+            id: outcome.permissionId,
+            version: outcome.version,
+            permission: {
+              id: outcome.permissionId,
+              targetType,
+              targetId,
+              granteeType,
+              granteeId,
+              role: outcome.role,
+              version: outcome.version,
+              expiresAt: outcome.expiresAt,
+            },
+          },
+          outcome.created ? 201 : 200
+        );
+      }
 
       return c.json(
         {
@@ -7054,6 +7110,7 @@ export function registerWebBffRoutes(
       role?: unknown;
       expiresAt?: unknown;
       expectedVersion?: unknown;
+      idempotencyKey?: unknown;
     } | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
@@ -7074,6 +7131,16 @@ export function registerWebBffRoutes(
     if (!parsedVersion.ok) {
       return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
+    const parsedIdempotencyKey = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      body.idempotencyKey
+    );
+    if (!parsedIdempotencyKey.ok) {
+      return c.json(
+        { error: parsedIdempotencyKey.message, code: parsedIdempotencyKey.code },
+        400
+      );
+    }
 
     try {
       const updated = await updatePermissionById(
@@ -7086,9 +7153,42 @@ export function registerWebBffRoutes(
           expiresAtProvided: parsedExpiresAt.provided,
           expiresAt: parsedExpiresAt.value,
           expectedVersion: parsedVersion.value,
+          idempotencyKey: parsedIdempotencyKey.value,
         }
       );
-      return c.json({ ok: true, id: updated.id, version: updated.version, permission: updated }, 200);
+      if (updated.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        if (updated.currentState === 'deleted') {
+          return c.json(
+            {
+              ok: true,
+              replayed: true,
+              currentState: 'deleted',
+              id: updated.id,
+              version: null,
+              permission: null,
+            },
+            200
+          );
+        }
+        const { replayed: _replayed, currentState: _currentState, ...permissionDto } = updated;
+        return c.json(
+          {
+            ok: true,
+            replayed: true,
+            currentState: 'active',
+            id: permissionDto.id,
+            version: permissionDto.version,
+            permission: permissionDto,
+          },
+          200
+        );
+      }
+      const { replayed: _replayed, ...permissionDto } = updated;
+      return c.json(
+        { ok: true, id: permissionDto.id, version: permissionDto.version, permission: permissionDto },
+        200
+      );
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) {
         return c.json({ error: err.message, code: err.code }, 503);
@@ -7120,23 +7220,41 @@ export function registerWebBffRoutes(
     if (!parsedVersion.ok) {
       return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
     }
+    const parsedIdempotencyKey = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      parsedBody.body?.idempotencyKey
+    );
+    if (!parsedIdempotencyKey.ok) {
+      return c.json(
+        { error: parsedIdempotencyKey.message, code: parsedIdempotencyKey.code },
+        400
+      );
+    }
 
     try {
-      await revokePermissionById(
+      const revoked = await revokePermissionById(
         db,
         { boss: deps.boss, auditCapacityPolicy: deps.auditCapacityPolicy },
         { user, ipAddress, correlationId: c.get('correlationId') },
         {
           permissionId,
           expectedVersion: parsedVersion.value,
+          idempotencyKey: parsedIdempotencyKey.value,
         }
       );
+      if (revoked.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+      }
       return c.json({ ok: true, id: permissionId }, 200);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) {
         return c.json({ error: err.message, code: err.code }, 503);
       }
       if (err instanceof OltpDomainError) {
+        const attached = getAttachedHidden404Denial(err);
+        if (attached) {
+          c.set('hidden404Denial', attached);
+        }
         return c.json(
           { error: err.message, code: err.code, ...(err.details ?? {}) },
           err.status as 400 | 403 | 404 | 409 | 500 | 503
@@ -7373,6 +7491,15 @@ export function registerWebBffRoutes(
     if (!grantId) {
       return c.json({ error: 'Invalid grantId', code: 'INVALID_REQUEST' }, 400);
     }
+    const parsedIdempotencyKey = parseOptionalIdempotencyKeyFromHeader(
+      c.req.header('idempotency-key')
+    );
+    if (!parsedIdempotencyKey.ok) {
+      return c.json(
+        { error: parsedIdempotencyKey.message, code: parsedIdempotencyKey.code },
+        400
+      );
+    }
     try {
       const revoked = await revokeFileShareGrantById(
         db,
@@ -7382,9 +7509,13 @@ export function registerWebBffRoutes(
           ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
           correlationId: c.get('correlationId'),
         },
-        { grantId }
+        { grantId, idempotencyKey: parsedIdempotencyKey.value }
       );
-      return c.json({ shareGrant: revoked }, 200);
+      if (revoked.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+      }
+      const { replayed: _replayed, ...shareGrantDto } = revoked;
+      return c.json({ shareGrant: shareGrantDto }, 200);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) {
         return c.json({ error: err.message, code: err.code }, 503);

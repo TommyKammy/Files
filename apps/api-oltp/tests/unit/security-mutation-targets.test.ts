@@ -622,7 +622,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const hasAuthz = (rel: string, minLine: number, maxLine: number) =>
       liveTargets.some((t) => t.category === 'authz' && t.relPath === rel && t.line >= minLine && t.line <= maxLine);
     expect(hasAuthz('app.ts', 3620, 3640)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 2946, 2970)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 2970, 2990)).toBe(true);
     for (const line of [648, 791, 2544, 3474, 3502, 3537]) {
       expect(hasAuthz('repositories/draflow-governance-repository.ts', line - 1, line + 1)).toBe(true);
     }
@@ -1254,9 +1254,10 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
     expect(hasAuthz('repositories/sync-repository.ts', 1569)).toBe(true);
     expect(hasAuthz('repositories/sync-repository.ts', 1786)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4196)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4286)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4528)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4203)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4206)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4293)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4535)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -2254,7 +2255,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     // R9-P2-03: +1 authz target (post-lock !liveRequester check in triggerGovernanceEvent; 413 -> 414).
     // R12-P2-02: +2 authz targets (replayAccess.accessMode !== 'full' on OLTP folder create/move replay; 414 -> 416).
     // Issue #46 PR 2/2: +4 authz targets (apiToken check + cursor tenant/actor check + cursor accessEpoch check + post-snapshot finalCheck in listActiveExternalPartnerShareGrants; 416 -> 420).
-    expect(byCat).toEqual({ audit: 134, authz: 420, worker_cli_guard: 172 });
+    // Issue #63 PR 1/2 (C-07b): +6 authz targets (replay live-actor check + replay permission.manage / owner / trashed manage guards across grantOrUpdatePermission, updatePermissionById, revokePermissionById; 420 -> 426). Unreachable Branch A revoke replay owner check replaced with fail-closed 409 IDEMPOTENCY_CONFLICT. All 134 audit targets preserved.
+    expect(byCat).toEqual({ audit: 134, authz: 426, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&

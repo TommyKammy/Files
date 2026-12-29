@@ -3188,10 +3188,15 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     expect(patchOk.status).toBe(200);
     expect(((await patchOk.json()) as { ok: boolean }).ok).toBe(true);
 
-    // Permissions guardrails: uploader role on file rejected (400), member without access rejected (403)
+    // Permissions guardrails: uploader role on file rejected (400 INVALID_ROLE), member without access rejected (403)
     const badFileRole = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: {
+        Cookie: adminCookie,
+        Origin: APP_ORIGIN,
+        'Content-Type': 'application/json',
+        'Idempotency-Key': crypto.randomUUID(),
+      },
       body: JSON.stringify({
         targetType: 'file',
         targetId: fileId,
@@ -3201,6 +3206,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       }),
     });
     expect(badFileRole.status).toBe(400);
+    expect(((await badFileRole.json()) as { code: string }).code).toBe('INVALID_ROLE');
 
     const memberForbiddenGrant = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
@@ -3239,7 +3245,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     // Advanced folder role rejected when tenant_policies.advanced_roles_enabled = false
     const advDisabledRes = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({
         targetType: 'folder',
         targetId: folderId,
@@ -3255,7 +3261,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(adminPermId)}?expectedVersion=1`,
       {
         method: 'DELETE',
-        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Idempotency-Key': crypto.randomUUID() },
       }
     );
     expect(lastOwnerDel.status).toBe(409);
@@ -3264,7 +3270,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     // Grant member co_owner, post internal note, paginate limit=1, downgrade -> viewer => 409 VIEW_CHANGED
     const grantRes = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({
         targetType: 'folder',
         targetId: folderId,
@@ -3349,7 +3355,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     // Downgrade member co_owner -> viewer via UPSERT
     const downgradeRes = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({
         targetType: 'folder',
         targetId: folderId,
@@ -3469,7 +3475,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}?expectedVersion=2`,
       {
         method: 'DELETE',
-        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Idempotency-Key': crypto.randomUUID() },
       }
     );
     expect(revokeRes.status).toBe(200);
@@ -3590,7 +3596,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     // Grant viewer to member
     const grantRes = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({
         targetType: 'folder',
         targetId: folderId,
@@ -4122,7 +4128,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
 
     const permRes = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({
         targetType: 'folder',
         targetId: folderId,
@@ -4323,7 +4329,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(memberPermId)}?expectedVersion=1`,
       {
         method: 'DELETE',
-        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+        headers: { Cookie: adminCookie, Origin: APP_ORIGIN, 'Idempotency-Key': crypto.randomUUID() },
       }
     );
     expect(revokeRes.status).toBe(200);
@@ -4616,14 +4622,14 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     const grpOwnerACookie = await loginAs(grpOwnerUserA);
     const delSoleGrpRes = await app.request(
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(groupOwnerPermId)}?expectedVersion=1`,
-      { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN } }
+      { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN, 'Idempotency-Key': crypto.randomUUID() } }
     );
     expect(delSoleGrpRes.status).toBe(409);
     expect(((await delSoleGrpRes.json()) as { code?: string }).code).toBe('LAST_OWNER_LOCKOUT');
 
     const demoteSoleGrpRes = await app.request(`${API_ORIGIN}/api/permissions`, {
       method: 'POST',
-      headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+      headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN, 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
       body: JSON.stringify({
         targetType: 'folder',
         targetId: grpFolderId,
@@ -4640,7 +4646,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
     // Deleting redundant direct owner grant on child folder succeeds because user retains inherited ownership
     const delRedundantRes = await app.request(
       `${API_ORIGIN}/api/permissions/${encodeURIComponent(redundantDirectPermId)}?expectedVersion=1`,
-      { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN } }
+      { method: 'DELETE', headers: { Cookie: grpOwnerACookie, Origin: APP_ORIGIN, 'Idempotency-Key': crypto.randomUUID() } }
     );
     expect(delRedundantRes.status).toBe(200);
 
@@ -4826,6 +4832,9 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
         headers: {
           Cookie: cookie,
           Origin: APP_ORIGIN,
+          ...(p.startsWith('/api/permissions') && (method === 'POST' || method === 'PATCH' || method === 'DELETE')
+            ? { 'Idempotency-Key': crypto.randomUUID() }
+            : {}),
           ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
           ...extraHeaders,
         },

@@ -80,6 +80,7 @@ import {
   resolveRouteDenialOperation,
   sanitizeDenialReasonCode,
   validateTargetId,
+  type Hidden404DenialMetadata,
   type RequestTargetContext,
   type SecurityOperationalLogSink,
 } from './security/denial-audit.js';
@@ -133,6 +134,7 @@ import {
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
 import { revokeFileShareGrantById } from './repositories/permission-repository.js';
+import { parseOptionalIdempotencyKeyFromHeader } from './security/idempotency.js';
 import {
   isExternalShareExpiryMode,
   parseExternalShareMaxExpiryDays,
@@ -539,6 +541,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       matchedRouteTemplate?: string;
       requestTargetIds?: string[];
       requestTargetContext?: RequestTargetContext;
+      hidden404Denial?: Hidden404DenialMetadata;
     };
   }>();
   const {
@@ -705,12 +708,14 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
               routeTemplate: effectiveRouteTemplate,
             }).context;
           try {
-            const hidden = await resolveHidden404AuthzDenial(db, activeUser, {
-              kind: denialOp.hidden404Kind,
-              method: c.req.method,
-              routeTemplate: effectiveRouteTemplate,
-              context: ctx,
-            });
+            const hidden =
+              c.get('hidden404Denial') ??
+              (await resolveHidden404AuthzDenial(db, activeUser, {
+                kind: denialOp.hidden404Kind,
+                method: c.req.method,
+                routeTemplate: effectiveRouteTemplate,
+                context: ctx,
+              }));
             if (hidden) {
               const mergedHiddenTargetIds = [
                 ...new Set([
@@ -4449,6 +4454,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     if (!grantId) {
       return c.json({ error: 'Invalid grantId', code: 'INVALID_REQUEST' }, 400);
     }
+    const parsedIdempotencyKey = parseOptionalIdempotencyKeyFromHeader(
+      c.req.header('idempotency-key')
+    );
+    if (!parsedIdempotencyKey.ok) {
+      return c.json(
+        { error: parsedIdempotencyKey.message, code: parsedIdempotencyKey.code },
+        400
+      );
+    }
     try {
       const revoked = await revokeFileShareGrantById(
         db,
@@ -4458,9 +4472,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
           correlationId: c.get('correlationId'),
         },
-        { grantId }
+        { grantId, idempotencyKey: parsedIdempotencyKey.value }
       );
-      return c.json({ shareGrant: revoked }, 200);
+      if (revoked.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+      }
+      const { replayed: _replayed, ...shareGrantDto } = revoked;
+      return c.json({ shareGrant: shareGrantDto }, 200);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) {
         return c.json({ error: err.message, code: err.code }, 503);

@@ -143,6 +143,7 @@ describe.skipIf(!ADMIN_URL)(
         Cookie: cookie,
         Origin: APP_ORIGIN,
         'Content-Type': 'application/json',
+        'Idempotency-Key': crypto.randomUUID(),
       });
 
       const countAllowedAuditAndOutbox = async () =>

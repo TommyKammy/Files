@@ -27,6 +27,7 @@ import {
 } from '@/lib/external-share-expiry';
 import {
   ApiClientError,
+  createIdempotencyKey,
   getExternalShareExpiryPolicy,
   listActiveExternalShareGrants,
   previewExternalShareExpiryPolicy,
@@ -159,6 +160,9 @@ export function AdminExternalShareExpirySection({
   policyVersionRef.current = policy?.version ?? null;
   const saveTokenRef = useRef<symbol | null>(null);
   const revokingGrantTokensRef = useRef<Map<string, symbol>>(new Map());
+  const pendingRevokeGrantIntentRef = useRef<Map<string, { signature: string; key: string }>>(
+    new Map()
+  );
   const onAuthRevokedRef = useRef(onAuthRevoked);
   onAuthRevokedRef.current = onAuthRevoked;
   const maxDaysInputRef = useRef<HTMLInputElement | null>(null);
@@ -189,6 +193,7 @@ export function AdminExternalShareExpirySection({
       initialHydratedRef.current = false;
       saveTokenRef.current = null;
       revokingGrantTokensRef.current.clear();
+      pendingRevokeGrantIntentRef.current.clear();
       setLoading(false);
       setSaving(false);
       setRevokingGrantIds(new Set());
@@ -252,6 +257,7 @@ export function AdminExternalShareExpirySection({
     draftBaseVersionRef.current = null;
     saveTokenRef.current = null;
     revokingGrantTokensRef.current.clear();
+    pendingRevokeGrantIntentRef.current.clear();
     initialHydratedRef.current = false;
     setLoadedScopeKey('');
     setPolicy(null);
@@ -296,6 +302,7 @@ export function AdminExternalShareExpirySection({
       grantsReqIdRef.current += 1;
       saveTokenRef.current = null;
       revokingGrantTokensRef.current.clear();
+      pendingRevokeGrantIntentRef.current.clear();
     };
   }, []);
 
@@ -728,8 +735,22 @@ export function AdminExternalShareExpirySection({
     setNotice(null);
     setPreviewError(null);
     setActiveGrantsError(null);
+    const revokeSignature = JSON.stringify([scopeGen, capturedEpochGen, grantId]);
+    let revokeIdempotencyKey: string;
+    const existingIntent = pendingRevokeGrantIntentRef.current.get(grantId);
+    if (existingIntent?.signature === revokeSignature) {
+      revokeIdempotencyKey = existingIntent.key;
+    } else {
+      revokeIdempotencyKey = createIdempotencyKey();
+      pendingRevokeGrantIntentRef.current.set(grantId, {
+        signature: revokeSignature,
+        key: revokeIdempotencyKey,
+      });
+    }
     try {
-      await revokeExternalShareGrant(grantId);
+      await revokeExternalShareGrant(grantId, {
+        idempotencyKey: revokeIdempotencyKey,
+      });
       if (
         !mountedRef.current ||
         authRevokedRef.current ||
@@ -737,6 +758,12 @@ export function AdminExternalShareExpirySection({
         epochGenRef.current !== capturedEpochGen
       ) {
         return;
+      }
+      if (
+        revokingGrantTokensRef.current.get(grantId) === token &&
+        pendingRevokeGrantIntentRef.current.get(grantId)?.key === revokeIdempotencyKey
+      ) {
+        pendingRevokeGrantIntentRef.current.delete(grantId);
       }
       setActiveGrants((prev) => prev.filter((item) => item.id !== grantId));
       setActiveGrantsTotal((prev) => Math.max(0, prev - 1));
@@ -767,8 +794,24 @@ export function AdminExternalShareExpirySection({
       }
       const revoked = isAuthRevocationError(err);
       if (revoked) {
+        if (
+          revokingGrantTokensRef.current.get(grantId) === token &&
+          pendingRevokeGrantIntentRef.current.get(grantId)?.key === revokeIdempotencyKey
+        ) {
+          pendingRevokeGrantIntentRef.current.delete(grantId);
+        }
         purgeState(revoked);
         return;
+      }
+      if (
+        err instanceof ApiClientError &&
+        err.status < 500 &&
+        err.status !== 429 &&
+        err.status !== 408 &&
+        revokingGrantTokensRef.current.get(grantId) === token &&
+        pendingRevokeGrantIntentRef.current.get(grantId)?.key === revokeIdempotencyKey
+      ) {
+        pendingRevokeGrantIntentRef.current.delete(grantId);
       }
       const msg = formatExternalShareExpiryError(
         err,
