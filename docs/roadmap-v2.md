@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `2836da9`, `2026-12-28`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `e14af02`, `2026-12-29`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -265,9 +265,13 @@
 - [x] **Issue #47 PR 2/2 — Web 4 画面 `409`/`400` 競合再読込・明示的再適用 UI（PR #85 / `2836da9`、`Closes #47`・Wave 1 Step 3 完了）**
   - `PermissionsModal`・ファイル詳細/メタデータ編集・`NobitaNoteEditor`・`/admin/governance`（Draflow 承認/詳細キャンセル）で `409 VERSION_CONFLICT` / `400 EXPECTED_VERSION_REQUIRED` 発生時に最新状態を自動再読込しつつ未保存編集を保持し、明示的操作でのみ再適用する UI、および `FileDropzoneUploader` `< 100 MiB` 基準版送信・Edge `>= 100 MiB` multipart 共存回帰テストを実装（新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` 47 テーブル維持）。
   - **検証（PR #85 / `2836da9`）**: CI **4/4 `SUCCESS`**（`oltp-web-e2e` **11/11 PASS**）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R23 **`LGTM`**（0 P0 / 0 P1 / 0 P2 / P3×1）、GitHub Codex レビュー **`"Codex Review: Didn't find any major issues. Hooray!"`**（`1a70f23`、リトライ 2/10）、`@files/web` 単体 **401/401 PASS**。
+- [x] **Issue #46 PR 1/2 — `C-03b` テナント別社外共有期限方針・全入口期限強制・早期失効（Migration `0021_external_share_expiry`・`entry-writes 64→58`）（PR #86 / `e14af02`、`Part of #46`・Wave 1 Step 4 PR 1/2 完了）**
+  - `0021_external_share_expiry.ts`（`tenant_policies.external_share_expiry_mode`［既定 `'required'`］/`external_share_max_expiry_days`・`permissions.expires_at`/`reactivated_at` を非破壊追加、`tenant_policy_change_history` を新設し **`FORCE RLS` 47 → 48 テーブル**、新規依存 **0 件**）および契約 Runbook [oltp-external-share-expiry-contract.md](runbooks/oltp-external-share-expiry-contract.md) を追加。
+  - `required`/`optional`/`disabled` 3 モード・`permissionNotExpiredSql` 全入口強制・`REQUEST_CONTRACTS` **180 契約**・`concurrency-contracts` **102 ルート**・緩和理由の `audit_logs` 分離永続化・ゴミ箱内権限の早期失効・`reactivated_at` 復元再有効化検知・`POST /api/share-grants/:grantId/revoke` を実装。`apps/web` 管理・共有 UI は PR 2/2（`Closes #46`）へ分離。
+  - **検証（PR #86 / `e14af02`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R17 **`LGTM`**（0 P0 / 0 P1 / 0 P2 / P3×1）、GitHub Codex レビュー **`has_any_findings: false`**、`@files/api-oltp` 単体 **31 ファイル / 319 テスト**・PG 18 統合 **24 ファイル / 149 テスト**・`oltp:verify:entry-writes --summary --check-base` **58/58**（`64 → 58` 単調減少、`regressions=0`）・`C-12d` AST **722 件**（`audit: 134 / authz: 416 / worker_cli_guard: 172`、除外 9 件、診断 0）・PR #86 変更対象 16 ファイル隔離ミューテーション **436/436 KILLED**（未変更 `denial-audit-repository.ts` の PR #83 由来 6 件は既存残債として明記）。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`64 → 0`）**: GitHub Issues にて管理（Wave 1: `#46` / `#63`〜）。
+- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`58 → 0`）**: GitHub Issues にて管理（Wave 1: `#46` PR 2/2 [`apps/web` 管理・共有 UI] / `#63`〜）。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
