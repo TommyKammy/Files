@@ -26,10 +26,14 @@ import { createApiToken } from '../../src/repositories/api-token-repository.js';
 import { createFilesMcpServer } from '../../src/mcp/server.js';
 import {
   getExternalShareExpiryPolicy,
+  listActiveExternalPartnerShareGrants,
   previewExternalShareExpiryPolicyChange,
   updateExternalShareExpiryPolicy,
 } from '../../src/repositories/governance-repository.js';
-import { resolveAuthzEpoch } from '../../src/repositories/authorization-repository.js';
+import {
+  resolveAuthzEpoch,
+  signOpaqueCursorPayload,
+} from '../../src/repositories/authorization-repository.js';
 import {
   cleanupExpiredSyncUploadSessions,
   commitSyncUpload,
@@ -8625,6 +8629,359 @@ describe.skipIf(!ADMIN_URL)(
         (sdAudit?.metadata_json as { expandsSharingScope?: boolean } | undefined)
           ?.expandsSharingScope
       ).toBe(true);
+    });
+
+    it('Issue #46 PR 2/2: GET /api/admin/external-share-grants lists active finite & non-expiring external_partner grants with pagination, RBAC, finalCheck, and revocation removal', async () => {
+      const ctx = await seedTenantWithUsers();
+      const baseNow = new Date(Date.now());
+      const finiteGrantId = crypto.randomUUID();
+      const nullGrantId = crypto.randomUUID();
+      const expiredGrantId = crypto.randomUUID();
+      const revokedGrantId = crypto.randomUUID();
+      const internalGrantId = crypto.randomUUID();
+
+      await withTenantTransaction(dbHandle.db, ctx.tenantId, async (tx) => {
+        await tx
+          .insertInto('file_share_grants')
+          .values([
+            {
+              id: nullGrantId,
+              tenant_id: ctx.tenantId,
+              file_id: ctx.fileId,
+              scope: 'external_partner',
+              granted_by: ctx.ownerId,
+              approved_by: null,
+              operation_id: crypto.randomUUID(),
+              expires_at: null,
+              revoked_at: null,
+              created_at: new Date(baseNow.getTime() - 2_000),
+            },
+            {
+              id: finiteGrantId,
+              tenant_id: ctx.tenantId,
+              file_id: ctx.fileId,
+              scope: 'external_partner',
+              granted_by: ctx.ownerId,
+              approved_by: null,
+              operation_id: crypto.randomUUID(),
+              expires_at: new Date(baseNow.getTime() + 2 * DAY_MS),
+              revoked_at: null,
+              created_at: new Date(baseNow.getTime() - 1_000),
+            },
+            {
+              id: expiredGrantId,
+              tenant_id: ctx.tenantId,
+              file_id: ctx.fileId,
+              scope: 'external_partner',
+              granted_by: ctx.ownerId,
+              approved_by: null,
+              operation_id: crypto.randomUUID(),
+              expires_at: new Date(baseNow.getTime() - 60_000),
+              revoked_at: null,
+              created_at: new Date(baseNow.getTime() - 3_000),
+            },
+            {
+              id: revokedGrantId,
+              tenant_id: ctx.tenantId,
+              file_id: ctx.fileId,
+              scope: 'external_partner',
+              granted_by: ctx.ownerId,
+              approved_by: null,
+              operation_id: crypto.randomUUID(),
+              expires_at: new Date(baseNow.getTime() + 2 * DAY_MS),
+              revoked_at: new Date(baseNow.getTime() - 30_000),
+              created_at: new Date(baseNow.getTime() - 4_000),
+            },
+            {
+              id: internalGrantId,
+              tenant_id: ctx.tenantId,
+              file_id: ctx.fileId,
+              scope: 'internal_link',
+              granted_by: ctx.ownerId,
+              approved_by: null,
+              operation_id: crypto.randomUUID(),
+              expires_at: null,
+              revoked_at: null,
+              created_at: new Date(baseNow.getTime() - 5_000),
+            },
+          ])
+          .execute();
+      });
+
+      // sys_admin & sec_admin can list with cursor pagination; finite & non-expiring both included
+      const page1Res = await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?limit=1');
+      expect(page1Res.status).toBe(200);
+      const page1 = (await page1Res.json()) as {
+        totalCount: number;
+        items: Array<{ id: string; expiresAt: string | null; scope: string; fileId: string }>;
+        hasMore: boolean;
+        nextCursor: string | null;
+      };
+      expect(page1.totalCount).toBe(2);
+      expect(page1.hasMore).toBe(true);
+      expect(page1.nextCursor).toBeTruthy();
+      expect(page1.items.map((i) => i.id)).toEqual([finiteGrantId]);
+      expect(page1.items[0]?.expiresAt).toBeTruthy();
+      expect(page1.items[0]?.scope).toBe('external_partner');
+
+      const page2Res = await ctx.webFetch(
+        ctx.sysAdminId,
+        `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(page1.nextCursor!)}`
+      );
+      expect(page2Res.status).toBe(200);
+      const page2 = (await page2Res.json()) as typeof page1;
+      expect(page2.totalCount).toBe(2);
+      expect(page2.hasMore).toBe(false);
+      expect(page2.nextCursor).toBeNull();
+      expect(page2.items.map((i) => i.id)).toEqual([nullGrantId]);
+      expect(page2.items[0]?.expiresAt).toBeNull();
+
+      // P2-07: cursor MUST be bound to actor, tenant, accessEpoch, and TTL
+      const crossActorCursorRes = await ctx.webFetch(
+        ctx.secAdminId,
+        `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(page1.nextCursor!)}`
+      );
+      expect(crossActorCursorRes.status).toBe(400);
+
+      const currentEpoch = await withTenantTransaction(dbHandle.db, ctx.tenantId, (tx) =>
+        resolveAuthzEpoch(tx, ctx.tenantId, ctx.sysAdminId)
+      );
+      const encodeUnsignedCursor = (overrides: Record<string, unknown>) =>
+        Buffer.from(
+          JSON.stringify({
+            op: 'admin_external_share_grants',
+            tenantId: ctx.tenantId,
+            actorId: ctx.sysAdminId,
+            accessEpoch: currentEpoch,
+            order: 'created_at_desc_id_desc',
+            createdAt: '2026-01-15T00:00:00.000000Z',
+            id: finiteGrantId,
+            expiresAtMs: Date.now() + 60_000,
+            ...overrides,
+          }),
+          'utf8'
+        ).toString('base64url');
+      const encodeForgedCursor = (overrides: Record<string, unknown>) => {
+        const payloadB64 = encodeUnsignedCursor(overrides);
+        return `${payloadB64}.${signOpaqueCursorPayload(payloadB64)}`;
+      };
+
+      // R3-P2-05: unsigned cursor, tampered signature, and modified payload with original signature MUST return 400
+      expect(
+        (
+          await ctx.webFetch(
+            ctx.sysAdminId,
+            `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(encodeUnsignedCursor({}))}`
+          )
+        ).status
+      ).toBe(400);
+      const [validPayloadB64, validSig] = page1.nextCursor!.split('.');
+      const flippedSig = `${validSig!.startsWith('0') ? '1' : '0'}${validSig!.slice(1)}`;
+      expect(
+        (
+          await ctx.webFetch(
+            ctx.sysAdminId,
+            `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(`${validPayloadB64}.${flippedSig}`)}`
+          )
+        ).status
+      ).toBe(400);
+      const extendedPayloadB64 = Buffer.from(
+        JSON.stringify({
+          ...(JSON.parse(
+            Buffer.from(validPayloadB64!, 'base64url').toString('utf8')
+          ) as Record<string, unknown>),
+          expiresAtMs: Date.now() + 999_999_999,
+        }),
+        'utf8'
+      ).toString('base64url');
+      expect(
+        (
+          await ctx.webFetch(
+            ctx.sysAdminId,
+            `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(`${extendedPayloadB64}.${validSig}`)}`
+          )
+        ).status
+      ).toBe(400);
+
+      expect(
+        (
+          await ctx.webFetch(
+            ctx.sysAdminId,
+            `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(encodeForgedCursor({ tenantId: 'other-tenant' }))}`
+          )
+        ).status
+      ).toBe(400);
+      expect(
+        (
+          await ctx.webFetch(
+            ctx.sysAdminId,
+            `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(encodeForgedCursor({ expiresAtMs: Date.now() - 1000 }))}`
+          )
+        ).status
+      ).toBe(400);
+
+      // P2-09: invalid calendar date cursor and empty limit/cursor rejected with 400 (never 500 or ignored)
+      expect(
+        (
+          await ctx.webFetch(
+            ctx.sysAdminId,
+            `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(encodeForgedCursor({ createdAt: '2026-02-30T00:00:00.000000Z' }))}`
+          )
+        ).status
+      ).toBe(400);
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?limit=')).status).toBe(400);
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?cursor=')).status).toBe(400);
+
+      // Validation: invalid limit / cursor / unknown query param
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?limit=0')).status).toBe(400);
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?limit=201')).status).toBe(400);
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?limit=abc')).status).toBe(400);
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?cursor=bad!')).status).toBe(400);
+      expect((await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants?extra=1')).status).toBe(422);
+
+      // RBAC: member, guest, and API tokens are forbidden
+      expect((await ctx.webFetch(ctx.memberId, '/api/admin/external-share-grants')).status).toBe(403);
+      expect((await ctx.webFetch(ctx.guestId, '/api/admin/external-share-grants')).status).toBe(403);
+      const tokenCreated = await createApiToken(
+        dbHandle.db,
+        ctx.ownerUser,
+        {
+          name: 'grant-list-denied',
+          purpose: 'issue46-pr2-test',
+          scopes: ['files:metadata:read'],
+          folderIds: [ctx.folderId],
+          includeSubfolders: true,
+          expiresInDays: 7,
+        },
+        {}
+      );
+      const tokRes = await ctx.app.request('/api/admin/external-share-grants', {
+        headers: { Authorization: `Bearer ${tokenCreated.token}` },
+      });
+      expect(tokRes.status).toBe(403);
+      await expect(
+        listActiveExternalPartnerShareGrants(dbHandle.db, {
+          user: {
+            ...ctx.ownerUser,
+            apiToken: {
+              id: tokenCreated.apiToken.id,
+              tokenPrefix: tokenCreated.apiToken.tokenPrefix,
+              scopes: ['files:metadata:read'],
+              folderIds: [ctx.folderId],
+              includeSubfolders: true,
+              expiresAt: tokenCreated.apiToken.expiresAt,
+            },
+          },
+        })
+      ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 });
+
+      // Denial audit recorded for member attempt
+      const denialAudit = await withTenantTransaction(dbHandle.db, ctx.tenantId, (tx) =>
+        tx
+          .selectFrom('audit_logs')
+          .select(['action', 'status', 'target_type'])
+          .where('tenant_id', '=', ctx.tenantId)
+          .where('actor_id', '=', ctx.memberId)
+          .where('action', '=', 'governance.read_denied')
+          .where('target_type', '=', 'share_grant')
+          .orderBy('created_at', 'desc')
+          .executeTakeFirst()
+      );
+      expect(denialAudit).toBeDefined();
+      expect(denialAudit?.status).toBe('blocked');
+
+      // Mid-read access epoch change -> 409 STALE_ACCESS_EPOCH
+      await expect(
+        listActiveExternalPartnerShareGrants(dbHandle.db, {
+          user: ctx.sysAdminUser,
+          onAfterInventoryRead: async () => {
+            await withTenantTransaction(dbHandle.db, ctx.tenantId, (tx) =>
+              sql`UPDATE tenants SET authz_epoch = authz_epoch + 1 WHERE id = ${ctx.tenantId}`.execute(tx)
+            );
+          },
+        })
+      ).rejects.toMatchObject({ code: 'STALE_ACCESS_EPOCH', status: 409 });
+
+      // P2-07: cursor issued before the epoch bump MUST be rejected with 409 STALE_ACCESS_EPOCH
+      const staleEpochCursorRes = await ctx.webFetch(
+        ctx.sysAdminId,
+        `/api/admin/external-share-grants?limit=1&cursor=${encodeURIComponent(page1.nextCursor!)}`
+      );
+      expect(staleEpochCursorRes.status).toBe(409);
+      expect(((await staleEpochCursorRes.json()) as { code: string }).code).toBe(
+        'STALE_ACCESS_EPOCH'
+      );
+
+      // Mid-read demotion -> 403 FORBIDDEN
+      await expect(
+        listActiveExternalPartnerShareGrants(dbHandle.db, {
+          user: ctx.secAdminUser,
+          onAfterInventoryRead: async () => {
+            await withTenantTransaction(dbHandle.db, ctx.tenantId, (tx) =>
+              tx
+                .updateTable('users')
+                .set({ role: 'member' })
+                .where('tenant_id', '=', ctx.tenantId)
+                .where('id', '=', ctx.secAdminId)
+                .execute()
+            );
+          },
+        })
+      ).rejects.toMatchObject({ code: 'FORBIDDEN', status: 403 });
+
+      // Early revocation of finite-expiry grant removes it from list immediately
+      const revokeRes = await ctx.webFetch(
+        ctx.sysAdminId,
+        `/api/share-grants/${finiteGrantId}/revoke`,
+        { method: 'POST' }
+      );
+      expect(revokeRes.status).toBe(200);
+      const afterRevokeRes = await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants');
+      expect(afterRevokeRes.status).toBe(200);
+      const afterRevoke = (await afterRevokeRes.json()) as typeof page1;
+      expect(afterRevoke.totalCount).toBe(1);
+      expect(afterRevoke.items.map((i) => i.id)).toEqual([nullGrantId]);
+
+      // P2-08: email-valued display_name (e.g. from OIDC/SCIM) MUST NOT leak raw email in grantedByName
+      const emailDisplayUserId = crypto.randomUUID();
+      const emailGrantId = crypto.randomUUID();
+      await withTenantTransaction(dbHandle.db, ctx.tenantId, async (tx) => {
+        await tx
+          .insertInto('users')
+          .values({
+            id: emailDisplayUserId,
+            tenant_id: ctx.tenantId,
+            email: `oidc-raw@${ctx.tenantId}.test`,
+            display_name: `oidc-raw@${ctx.tenantId}.test`,
+            role: 'member',
+            user_type: 'member',
+            status: 'active',
+          })
+          .execute();
+        await tx
+          .insertInto('file_share_grants')
+          .values({
+            id: emailGrantId,
+            tenant_id: ctx.tenantId,
+            file_id: ctx.fileId,
+            scope: 'external_partner',
+            granted_by: emailDisplayUserId,
+            approved_by: null,
+            operation_id: crypto.randomUUID(),
+            expires_at: new Date(Date.now() + DAY_MS),
+            revoked_at: null,
+          })
+          .execute();
+      });
+      const emailCheckRes = await ctx.webFetch(ctx.sysAdminId, '/api/admin/external-share-grants');
+      expect(emailCheckRes.status).toBe(200);
+      const emailCheck = (await emailCheckRes.json()) as {
+        items: Array<{ id: string; grantedByName: string }>;
+      };
+      const emailItem = emailCheck.items.find((i) => i.id === emailGrantId);
+      expect(emailItem).toBeDefined();
+      expect(emailItem!.grantedByName).not.toContain('@');
+      expect(emailItem!.grantedByName).toBe(`メンバー (${emailDisplayUserId.slice(0, 8)})`);
     });
   }
 );

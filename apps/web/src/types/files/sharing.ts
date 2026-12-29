@@ -70,6 +70,106 @@ export interface EffectiveBreakdownGrant {
   targetId: string;
 }
 
+export type ExternalShareExpiryMode = 'required' | 'optional' | 'disabled';
+
+export interface ExternalShareExpiryPolicySummary {
+  mode: ExternalShareExpiryMode;
+  maxDays: number | null;
+}
+
+export interface ExternalShareExpiryPolicyHistoryItem {
+  id: string;
+  operationId: string;
+  actorId: string;
+  actorEmail: string | null;
+  policyField: string;
+  previousMode: ExternalShareExpiryMode;
+  newMode: ExternalShareExpiryMode;
+  previousMaxDays: number | null;
+  newMaxDays: number | null;
+  reason: string | null;
+  affectedShareCount: number;
+  createdAt: string;
+}
+
+export interface ExternalShareExpiryPolicyDto {
+  tenantId: string;
+  mode: ExternalShareExpiryMode;
+  maxDays: number | null;
+  version: string;
+  updatedBy: string | null;
+  updatedAt: string;
+  recentHistory: ExternalShareExpiryPolicyHistoryItem[];
+}
+
+export interface ExternalShareImpactItem {
+  shareType: 'permission' | 'share_grant';
+  id: string;
+  targetType: 'folder' | 'file';
+  targetId: string;
+  targetName: string;
+  granteeLabel: string;
+  role: string;
+  expiresAt: string | null;
+}
+
+export interface ActiveExternalShareGrantItem {
+  id: string;
+  fileId: string;
+  fileName: string;
+  scope: 'external_partner';
+  granteeLabel: string;
+  grantedBy: string;
+  grantedByName: string;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface ActiveExternalShareGrantsListDto {
+  totalCount: number;
+  items: ActiveExternalShareGrantItem[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface ExternalShareExpiryPreviewDto {
+  currentPolicy: ExternalShareExpiryPolicySummary;
+  proposedPolicy: ExternalShareExpiryPolicySummary;
+  currentVersion: string;
+  impactDigest: string;
+  requiresReason: boolean;
+  isTightening: boolean;
+  isRelaxing: boolean;
+  switchedToRequired: boolean;
+  shortenedMaxDays: boolean;
+  needsBackfill: boolean;
+  cutoffExpiresAt: string | null;
+  affectedNoExpiryPermissionsCount: number;
+  affectedNoExpiryShareGrantsCount: number;
+  affectedExceedingPermissionsCount: number;
+  affectedExceedingShareGrantsCount: number;
+  totalNoExpiryCount: number;
+  totalAffectedCount: number;
+  existingNoExpiryShares: ExternalShareImpactItem[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+export interface ExternalShareExpiryUpdateResponse {
+  changed: boolean;
+  tenantId: string;
+  mode: ExternalShareExpiryMode;
+  maxDays: number | null;
+  version: string;
+  updatedBy: string | null;
+  updatedAt: string;
+  changeHistoryId: string | null;
+  reasonRecorded: boolean;
+  affectedShareCount: number;
+  updatedPermissionRows: number;
+  updatedShareGrantRows: number;
+}
+
 export interface PermissionEntry {
   id: string;
   targetType: 'folder' | 'file';
@@ -80,6 +180,9 @@ export interface PermissionEntry {
   granteeEmail: string | null;
   role: ResourceRole;
   version?: number;
+  expiresAt?: string | null;
+  expired?: boolean;
+  containsExternalGuests?: boolean;
   inherited: boolean;
   sourceName: string | null;
   grantedBy: string;
@@ -111,6 +214,7 @@ export interface PermissionsListResponse {
   effectiveCapabilities?: Capability[];
   grantedRoles: ResourceRole[];
   advancedRolesEnabled: boolean;
+  externalShareExpiryPolicy?: ExternalShareExpiryPolicySummary | null;
   canManage?: boolean;
   canInvite?: boolean;
   invitePolicy?: InvitePolicyInfo;
@@ -128,6 +232,7 @@ export interface PrincipalCandidate {
   email: string | null;
   department?: string | null;
   userType?: 'member' | 'guest';
+  containsExternalGuests?: boolean;
   externalOrg?: string | null;
   expiresAt?: string | null;
   lastLoginAt?: string | null;

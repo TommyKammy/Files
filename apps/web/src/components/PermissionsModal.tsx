@@ -36,6 +36,21 @@ export function PermissionsModal({
     permissions,
     capabilities,
     advancedRolesEnabled,
+    externalShareExpiryPolicyState,
+    externalShareExpiryPolicy,
+    grantExpiresAtLocal,
+    setGrantExpiresAtLocal,
+    grantExpiryError,
+    setGrantExpiryError,
+    editingExpiryId,
+    editingExpiryLocal,
+    setEditingExpiryLocal,
+    editingExpiryError,
+    setEditingExpiryError,
+    updatingIds,
+    beginEditExpiry,
+    cancelEditExpiry,
+    handleUpdateExpiry,
     permissionInheritanceMode,
     invitePolicy,
     grantableRoles,
@@ -45,6 +60,7 @@ export function PermissionsModal({
     canViewPermissions: hookCanViewPermissions,
     reloadFailed,
     accessRevoked,
+    requireReauthAfterAuthorityLoss,
     policySaving,
     policyNotice,
     setPolicyNotice,
@@ -75,6 +91,7 @@ export function PermissionsModal({
   const effectiveCapabilities = targetCapabilities ?? capabilities;
   const canViewPermissions =
     !accessRevoked &&
+    !requireReauthAfterAuthorityLoss &&
     hookCanViewPermissions &&
     canAccess(
       { capabilities: effectiveCapabilities, effectiveRole: currentEffectiveRole },
@@ -249,6 +266,33 @@ export function PermissionsModal({
           </div>
         )}
 
+        {externalShareExpiryPolicyState === 'unavailable' &&
+          !accessRevoked &&
+          !requireReauthAfterAuthorityLoss && (
+          <div
+            role="alert"
+            data-testid="permissions-policy-unavailable-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900"
+          >
+            <span className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
+              <span>
+                社外共有の期限方針を取得できないため、安全のため新規社外共有と期限編集を停止しています。最新の権限を再読み込みしてください。
+              </span>
+            </span>
+            <button
+              type="button"
+              data-testid="permissions-policy-unavailable-reload-button"
+              disabled={loading}
+              onClick={() => void reloadPermissions({ clearPendingConflict: true })}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-red-300 bg-white px-2.5 text-[0.6875rem] font-medium text-red-800 transition hover:bg-red-100 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              最新の権限を再読み込み
+            </button>
+          </div>
+        )}
+
         {invitePolicy && (
           <InvitePolicyBanner
             targetType={targetType}
@@ -259,20 +303,22 @@ export function PermissionsModal({
           />
         )}
 
-        <div
-          data-testid="permission-inheritance-mode"
-          className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[0.6875rem] font-medium ${
-            permissionInheritanceMode === 'waterfall'
-              ? 'border-sky-200 bg-sky-50 text-sky-800'
-              : 'border-slate-200 bg-slate-50 text-slate-700'
-          }`}
-        >
-          <Shield className="h-3.5 w-3.5" />
-          継承:{' '}
-          {permissionInheritanceMode === 'waterfall'
-            ? 'Waterfall (親優先)'
-            : 'Additive (加算)'}
-        </div>
+        {permissionInheritanceMode !== null && (
+          <div
+            data-testid="permission-inheritance-mode"
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[0.6875rem] font-medium ${
+              permissionInheritanceMode === 'waterfall'
+                ? 'border-sky-200 bg-sky-50 text-sky-800'
+                : 'border-slate-200 bg-slate-50 text-slate-700'
+            }`}
+          >
+            <Shield className="h-3.5 w-3.5" />
+            継承:{' '}
+            {permissionInheritanceMode === 'waterfall'
+              ? 'Waterfall (親優先)'
+              : 'Additive (加算)'}
+          </div>
+        )}
 
         {canInvite &&
           permissionInheritanceMode === 'waterfall' &&
@@ -300,6 +346,12 @@ export function PermissionsModal({
               <PermissionGrantForm
                 targetType={targetType}
                 advancedRolesEnabled={advancedRolesEnabled}
+                externalShareExpiryPolicyState={externalShareExpiryPolicyState}
+                externalShareExpiryPolicy={externalShareExpiryPolicy}
+                grantExpiresAtLocal={grantExpiresAtLocal}
+                setGrantExpiresAtLocal={setGrantExpiresAtLocal}
+                grantExpiryError={grantExpiryError}
+                setGrantExpiryError={setGrantExpiryError}
                 query={query}
                 setQuery={setQuery}
                 candidates={candidates}
@@ -364,7 +416,18 @@ export function PermissionsModal({
               permissions={permissions}
               loading={loading}
               canManage={canManage}
-              permissionInheritanceMode={permissionInheritanceMode}
+              permissionInheritanceMode={permissionInheritanceMode ?? 'additive'}
+              externalShareExpiryPolicyState={externalShareExpiryPolicyState}
+              externalShareExpiryPolicy={externalShareExpiryPolicy}
+              editingExpiryId={editingExpiryId}
+              editingExpiryLocal={editingExpiryLocal}
+              setEditingExpiryLocal={setEditingExpiryLocal}
+              editingExpiryError={editingExpiryError}
+              setEditingExpiryError={setEditingExpiryError}
+              updatingIds={updatingIds}
+              onBeginEditExpiry={beginEditExpiry}
+              onCancelEditExpiry={cancelEditExpiry}
+              onSaveExpiry={handleUpdateExpiry}
               revokingIds={revokingIds}
               onRevoke={handleRevoke}
               onOpenGuestDetail={(userId) => {

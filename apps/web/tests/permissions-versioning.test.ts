@@ -4,7 +4,11 @@ import path from 'node:path';
 import test from 'node:test';
 import type React from 'react';
 import { ApiClientError } from '@/lib/files-api/core';
-import { grantPermission, revokePermission } from '@/lib/files-api/sharing';
+import {
+  grantPermission,
+  revokePermission,
+  updatePermission,
+} from '@/lib/files-api/sharing';
 import {
   classifyPermissionReloadFailure,
   computePermissionModalGuards,
@@ -62,6 +66,107 @@ test('grantPermission sends expectedVersion and revokePermission appends expecte
   assert.equal(calls[1]!.url, '/api/permissions/perm-1?expectedVersion=2');
   assert.equal(calls[2]!.method, 'DELETE');
   assert.equal(calls[2]!.url, '/api/permissions/perm-2');
+});
+
+test('updatePermission expiry conflict reloads permissions with dedicated update_expiry notice', async () => {
+  const events: string[] = [];
+  const outcome = await executePermissionMutationWithConflictReload({
+    action: 'update_expiry',
+    mutate: async () => {
+      throw new ApiClientError(409, 'stale', 'VERSION_CONFLICT');
+    },
+    reload: async () => {
+      events.push('reloaded');
+      return 'reloaded';
+    },
+    isStillCurrent: () => true,
+    onSuccess: () => {
+      events.push('success');
+    },
+    onConflictReloaded: (msg) => {
+      events.push(msg);
+    },
+    onConflictReloadFailed: () => {
+      events.push('reload_failed');
+    },
+    onError: (msg) => {
+      events.push(`error:${msg}`);
+    },
+    fallbackError: 'fallback',
+  });
+  assert.equal(outcome, 'conflict_reloaded');
+  assert.equal(events[0], 'reloaded');
+  assert.match(events[1] ?? '', /入力した有効期限を確認/);
+
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+  let capturedMethod = '';
+  let capturedBody: unknown = null;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    capturedUrl = String(input);
+    capturedMethod = init?.method ?? 'GET';
+    capturedBody = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    return new Response(JSON.stringify({ ok: true, id: 'perm-9', version: 4 }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+  try {
+    await updatePermission('perm-9', {
+      expiresAt: '2030-06-01T00:00:00.000Z',
+      expectedVersion: 3,
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(capturedUrl, '/api/permissions/perm-9');
+  assert.equal(capturedMethod, 'PATCH');
+  assert.deepEqual(capturedBody, {
+    expiresAt: '2030-06-01T00:00:00.000Z',
+    expectedVersion: 3,
+  });
+});
+
+test('executePermissionMutationWithConflictReload triggers onAuthorityLost on 403 and onPolicyUnavailable on 503', async () => {
+  let authorityLostCalled = 0;
+  const authOutcome = await executePermissionMutationWithConflictReload({
+    action: 'update_expiry',
+    mutate: async () => {
+      throw new ApiClientError(403, 'manage required', 'MANAGE_PERMISSION_REQUIRED');
+    },
+    reload: async () => 'reloaded',
+    isStillCurrent: () => true,
+    onSuccess: () => {},
+    onConflictReloaded: () => {},
+    onConflictReloadFailed: () => {},
+    onAuthorityLost: async () => {
+      authorityLostCalled += 1;
+    },
+    onError: () => {},
+    fallbackError: 'fallback',
+  });
+  assert.equal(authOutcome, 'authority_lost');
+  assert.equal(authorityLostCalled, 1);
+
+  let policyUnavailableCalled = 0;
+  const policyOutcome = await executePermissionMutationWithConflictReload({
+    action: 'grant',
+    mutate: async () => {
+      throw new ApiClientError(503, 'policy missing', 'EXTERNAL_SHARE_POLICY_UNAVAILABLE');
+    },
+    reload: async () => 'reloaded',
+    isStillCurrent: () => true,
+    onSuccess: () => {},
+    onConflictReloaded: () => {},
+    onConflictReloadFailed: () => {},
+    onPolicyUnavailable: () => {
+      policyUnavailableCalled += 1;
+    },
+    onError: () => {},
+    fallbackError: 'fallback',
+  });
+  assert.equal(policyOutcome, 'policy_unavailable');
+  assert.equal(policyUnavailableCalled, 1);
 });
 
 test('permission 409 VERSION_CONFLICT helpers classify errors and return Japanese reload guidance', () => {
@@ -199,6 +304,17 @@ test('PR #47 PR 2/2 R2: executePermissionMutationWithConflictReload reloads once
       rawCanInvite: true,
     }),
     { canManage: false, canInvite: false, canViewPermissions: true }
+  );
+  assert.deepEqual(
+    computePermissionModalGuards({
+      accessRevoked: false,
+      requireReauthAfterAuthorityLoss: true,
+      reloadFailed: true,
+      capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+      serverEffectiveRole: 'owner',
+      rawCanInvite: true,
+    }),
+    { canManage: false, canInvite: false, canViewPermissions: false }
   );
 
   // R2-04: Monotonic scope tracker rejects stale A closure after A -> B -> A
@@ -2494,5 +2610,334 @@ test('R22-01: HTTP 200 downgrade (canView=true, canInvite=false, canManage=false
     } else {
       delete (globalThis as { window?: unknown }).window;
     }
+  }
+});
+
+test('Issue #46 R3: usePermissionsModal handles 403 busy reset + kept error, 403->500 full wipe, 503 stale GET fencing, and GUEST_ROLE_RESTRICTED message', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+
+  const { buildPresetLocalDateTime } = await import('@/lib/external-share-expiry');
+  const validExpiry7d = buildPresetLocalDateTime(7);
+
+  const guestPerm = {
+    id: 'perm-guest-1',
+    targetType: 'folder' as const,
+    targetId: 'fld-R3',
+    granteeType: 'user' as const,
+    granteeId: 'usr-guest',
+    granteeName: 'Guest User',
+    granteeEmail: 'guest@partner.example',
+    granteeUserType: 'guest' as const,
+    role: 'viewer' as const,
+    inherited: false,
+    sourceName: 'Folder R3',
+    grantedBy: 'usr-owner',
+    version: 1,
+    expiresAt: '2030-05-01T00:00:00.000Z',
+    createdAt: '2026-12-29T00:00:00.000Z',
+  };
+
+  const fullPayload = {
+    targetType: 'folder' as const,
+    targetId: 'fld-R3',
+    effectiveRole: 'co_owner' as const,
+    capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+    advancedRolesEnabled: false,
+    permissionInheritanceMode: 'waterfall' as const,
+    externalShareExpiryPolicy: { mode: 'required' as const, maxDays: 30 },
+    invitePolicy: null,
+    grantableRoles: ['viewer', 'editor'],
+    guestInvitations: [
+      {
+        id: 'inv-1',
+        email: 'invited@partner.example',
+        role: 'viewer',
+        status: 'pending',
+        expiresAt: '2030-05-01T00:00:00.000Z',
+      },
+    ],
+    guestPolicy: { enabled: true, allowGuestElevatedRoles: false },
+    permissions: [guestPerm],
+    effectiveBreakdown: [],
+  };
+
+  // (a) 403 FORBIDDEN -> reload 200 clears updatingIds (retryable) and keeps error (R3-P3-02)
+  // (b) 403 MANAGE_PERMISSION_REQUIRED -> reload 500 wipes list, guests, effectiveRole, inheritance (R3-P3-01)
+  {
+    const reactRuntime = createMockReact();
+    let listCalls = 0;
+    let updateCalls = 0;
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            listCalls += 1;
+            if (listCalls === 3) {
+              throw new ApiClientError(500, 'temp down', 'INTERNAL_ERROR');
+            }
+            return fullPayload;
+          },
+          grantPermission: async () => {
+            throw new ApiClientError(403, 'restricted', 'GUEST_ROLE_RESTRICTED');
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => {
+            updateCalls += 1;
+            if (updateCalls === 1) {
+              throw new ApiClientError(403, 'cannot edit owner', 'FORBIDDEN');
+            }
+            throw new ApiClientError(403, 'manage required', 'MANAGE_PERMISSION_REQUIRED');
+          },
+          updateFolderInvitePolicy: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const harness = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-R3',
+              effectiveRole: 'co_owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await harness.flush();
+        assert.equal(harness.current.canManage, true);
+
+        // (a) First 403 FORBIDDEN -> GET #2 returns 200
+        harness.current.beginEditExpiry(guestPerm);
+        await harness.flush();
+        await harness.current.handleUpdateExpiry(guestPerm, validExpiry7d);
+        await harness.flush();
+        assert.equal(harness.current.updatingIds.size, 0);
+        assert.ok(harness.current.error);
+
+        // (b) Second 403 MANAGE_PERMISSION_REQUIRED -> GET #3 fails 500
+        harness.current.beginEditExpiry(guestPerm);
+        await harness.flush();
+        await harness.current.handleUpdateExpiry(guestPerm, validExpiry7d);
+        await harness.flush();
+        assert.equal(harness.current.requireReauthAfterAuthorityLoss, true);
+        assert.equal(harness.current.canViewPermissions, false);
+        assert.equal(harness.current.canManage, false);
+        assert.equal(harness.current.effectiveRole, null);
+        assert.equal(harness.current.permissionInheritanceMode, null);
+        assert.equal(harness.current.permissions.length, 0);
+        assert.equal(harness.current.guestInvitations.length, 0);
+        assert.equal(harness.current.loading, false);
+        assert.equal(updateCalls, 2);
+        harness.unmount();
+      }
+    );
+  }
+
+  // (c) 503 EXTERNAL_SHARE_POLICY_UNAVAILABLE fences earlier pending GET 200 & clears loading
+  {
+    const reactRuntime = createMockReact();
+    let listCalls = 0;
+    let resolveStaleGet!: (val: typeof fullPayload) => void;
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: () => {
+            listCalls += 1;
+            if (listCalls === 1) return Promise.resolve(fullPayload);
+            return new Promise<typeof fullPayload>((res) => {
+              resolveStaleGet = res;
+            });
+          },
+          grantPermission: async () => ({ ok: true }),
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => {
+            throw new ApiClientError(503, 'policy missing', 'EXTERNAL_SHARE_POLICY_UNAVAILABLE');
+          },
+          updateFolderInvitePolicy: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const harness = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-R3',
+              effectiveRole: 'co_owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await harness.flush();
+
+        // Start a pending reload GET (#2)
+        const pendingGet = harness.current.reloadPermissions();
+        await harness.flush();
+        assert.equal(listCalls, 2);
+
+        // 503 hits while GET #2 is still in flight
+        harness.current.beginEditExpiry(guestPerm);
+        await harness.flush();
+        await harness.current.handleUpdateExpiry(guestPerm, validExpiry7d);
+        await harness.flush();
+        assert.equal(harness.current.externalShareExpiryPolicyState, 'unavailable');
+        assert.equal(harness.current.loading, false);
+
+        // Earlier GET #2 resolves with old loaded policy -> MUST NOT override unavailable
+        resolveStaleGet(fullPayload);
+        await pendingGet;
+        await harness.flush();
+        assert.equal(harness.current.externalShareExpiryPolicyState, 'unavailable');
+        assert.equal(harness.current.loading, false);
+        harness.unmount();
+      }
+    );
+  }
+
+  // (d) GUEST_ROLE_RESTRICTED produces dedicated Japanese error message
+  {
+    const reactRuntime = createMockReact();
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => fullPayload,
+          grantPermission: async () => {
+            throw new ApiClientError(403, 'raw-code', 'GUEST_ROLE_RESTRICTED');
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true }),
+          updateFolderInvitePolicy: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const harness = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-R3',
+              effectiveRole: 'co_owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await harness.flush();
+        harness.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-new-guest',
+          name: 'New Guest',
+          email: 'ng@partner.example',
+          userType: 'guest',
+        });
+        harness.current.setGrantExpiresAtLocal(validExpiry7d);
+        await harness.flush();
+        await harness.current.handleGrant({
+          preventDefault: () => {},
+        } as unknown as React.FormEvent);
+        await harness.flush();
+        assert.match(harness.current.error ?? '', /テナントポリシーで制限/);
+        harness.unmount();
+      }
+    );
+  }
+
+  // (e) R4-P2-03: editing expiry A (v1) while deleting B reloads A (v2) -> closes stale editor, sets conflictNotice, 0 PATCH sent
+  {
+    const reactRuntime = createMockReact();
+    let patchCalls = 0;
+    let revB = false;
+    const permA1 = { ...guestPerm, id: 'perm-A', version: 1, expiresAt: buildPresetLocalDateTime(14) };
+    const permA2 = { ...guestPerm, id: 'perm-A', version: 2, expiresAt: buildPresetLocalDateTime(1) };
+    const permB = { ...guestPerm, id: 'perm-B', granteeId: 'usr-other', version: 1 };
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            ...fullPayload,
+            permissions: revB ? [permA2] : [permA1, permB],
+          }),
+          grantPermission: async () => ({ ok: true }),
+          revokePermission: async () => {
+            revB = true;
+            return { ok: true };
+          },
+          updatePermission: async () => {
+            patchCalls += 1;
+            return { ok: true };
+          },
+          updateFolderInvitePolicy: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const harness = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-R4',
+              effectiveRole: 'co_owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await harness.flush();
+
+        harness.current.beginEditExpiry(permA1);
+        await harness.flush();
+        assert.equal(harness.current.editingExpiryId, 'perm-A');
+        const staleSaveA1 = harness.current.handleUpdateExpiry;
+
+        // Delete B -> reload fetches permA v2 (version changed from baseVersion 1)
+        await harness.current.handleRevoke(permB);
+        await harness.flush();
+        assert.equal(harness.current.editingExpiryId, null);
+        assert.match(harness.current.conflictNotice ?? '', /有効期限が別の操作で更新/);
+        assert.equal(patchCalls, 0);
+
+        // R5-P2-03: calling stale submit closure captured BEFORE conflict MUST send 0 PATCH
+        const staleResClosed = await staleSaveA1(permA1, validExpiry7d);
+        await harness.flush();
+        assert.equal(staleResClosed, false);
+        assert.equal(patchCalls, 0);
+
+        // Re-opening editor on v2 and calling stale submit closure MUST send 0 PATCH AND keep v2 editor open
+        harness.current.beginEditExpiry(permA2);
+        await harness.flush();
+        assert.equal(harness.current.editingExpiryId, 'perm-A');
+        const staleResReopened = await staleSaveA1(permA1, validExpiry7d);
+        await harness.flush();
+        assert.equal(staleResReopened, false);
+        assert.equal(patchCalls, 0);
+        assert.equal(harness.current.editingExpiryId, 'perm-A');
+        harness.unmount();
+      }
+    );
+  }
+
+  // (f) R4-P3-01: PermissionsModal unavailable banner includes a reload button
+  {
+    const modalSrc = fs.readFileSync(
+      path.join(process.cwd(), 'src/components/PermissionsModal.tsx'),
+      'utf8'
+    );
+    assert.match(modalSrc, /data-testid="permissions-policy-unavailable-reload-button"/);
   }
 });

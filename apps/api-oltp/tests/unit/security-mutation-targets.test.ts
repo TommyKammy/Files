@@ -312,7 +312,7 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
 
     const liveTargets = discoverSecurityMutationTargets(SRC_ROOT, { groups: [], exclusions: [] });
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/authorization-repository.ts' && t.line >= 590 && t.line <= 615)).toBe(true);
-    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 534 && t.line <= 540)).toBe(true);
+    expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/governance-repository.ts' && t.line >= 534 && t.line <= 544)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 438 && t.line <= 446)).toBe(true);
     expect(liveTargets.some((t) => t.category === 'authz' && t.relPath === 'repositories/draflow-governance-repository.ts' && t.line >= 3415 && t.line <= 3435)).toBe(true);
   });
@@ -1254,9 +1254,9 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
     expect(hasAuthz('repositories/sync-repository.ts', 1569)).toBe(true);
     expect(hasAuthz('repositories/sync-repository.ts', 1786)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4195)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4285)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4527)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4196)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4286)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4528)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -2253,7 +2253,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     // (superseded by post-lock refreshedRootAccess + !includeSubfolders) reduces authz by 2 (415 -> 413).
     // R9-P2-03: +1 authz target (post-lock !liveRequester check in triggerGovernanceEvent; 413 -> 414).
     // R12-P2-02: +2 authz targets (replayAccess.accessMode !== 'full' on OLTP folder create/move replay; 414 -> 416).
-    expect(byCat).toEqual({ audit: 134, authz: 416, worker_cli_guard: 172 });
+    // Issue #46 PR 2/2: +4 authz targets (apiToken check + cursor tenant/actor check + cursor accessEpoch check + post-snapshot finalCheck in listActiveExternalPartnerShareGrants; 416 -> 420).
+    expect(byCat).toEqual({ audit: 134, authz: 420, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&

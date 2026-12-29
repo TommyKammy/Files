@@ -908,6 +908,13 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
       },
     },
   ],
+  [
+    'GET /api/admin/external-share-grants',
+    {
+      allowedQueryParams: keys('limit', 'cursor'),
+      bodyKind: 'none',
+    },
+  ],
   ['POST /api/share-grants/:grantId/revoke', NO_PARAMS_NO_BODY],
   [
     'GET /api/principals/search',

@@ -48,6 +48,7 @@ import {
 } from './domain/external-share-expiry.js';
 import {
   getExternalShareExpiryPolicy,
+  listActiveExternalPartnerShareGrants,
   previewExternalShareExpiryPolicyChange,
   updateExternalShareExpiryPolicy,
 } from './repositories/governance-repository.js';
@@ -7312,6 +7313,47 @@ export function registerWebBffRoutes(
       if (err instanceof AuditCapacityExceededError) {
         return c.json({ error: err.message, code: err.code }, 503);
       }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.get('/api/admin/external-share-grants', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+
+    const rawLimit = c.req.query('limit');
+    let limit: number | undefined;
+    if (rawLimit !== undefined) {
+      if (!/^[0-9]+$/.test(rawLimit)) {
+        return c.json(
+          { error: 'limit must be an integer between 1 and 200', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      limit = Number(rawLimit);
+    }
+    const rawCursor = c.req.query('cursor');
+    if (rawCursor !== undefined && rawCursor === '') {
+      return c.json({ error: 'cursor must not be empty', code: 'INVALID_REQUEST' }, 400);
+    }
+    const cursor = rawCursor;
+
+    try {
+      const payload = await listActiveExternalPartnerShareGrants(db, {
+        user,
+        limit,
+        cursor,
+      });
+      return c.json(payload, 200);
+    } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code, ...(err.details ?? {}) },

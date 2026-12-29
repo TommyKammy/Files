@@ -730,6 +730,7 @@ export const ROUTE_DENIAL_OPERATIONS: ReadonlyMap<string, RouteDenialOperation> 
   ['POST /api/permissions', op('permission.share_denied', 'write', 'permission', 'permission_create')],
   ['PATCH /api/permissions/:permissionId', op('permission.share_denied', 'write', 'permission', 'permission_id')],
   ['DELETE /api/permissions/:permissionId', op('permission.delete_denied', 'write', 'permission', 'permission_delete_id')],
+  ['GET /api/admin/external-share-grants', op('governance.read_denied', 'read', 'share_grant')],
   ['POST /api/share-grants/:grantId/revoke', op('permission.delete_denied', 'write', 'share_grant', 'share_grant')],
   ['GET /api/admin/external-share-expiry', op('governance.read_denied', 'read', 'tenant_policy')],
   ['POST /api/admin/external-share-expiry/preview', op('governance.read_denied', 'read', 'tenant_policy')],

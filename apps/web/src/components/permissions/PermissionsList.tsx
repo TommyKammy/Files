@@ -1,16 +1,35 @@
 'use client';
 
-import { Trash2 } from 'lucide-react';
+import { AlertTriangle, CalendarClock, Loader2, Trash2 } from 'lucide-react';
 import { CapabilityChips } from '@/components/permissions/CapabilityChips';
 import { ROLE_CAPABILITY_CHIPS, ROLE_META } from '@/lib/capabilities';
+import {
+  isExternalPermission,
+  type ExternalShareExpiryPolicyState,
+} from '@/lib/external-share-expiry';
 import { formatDateTime } from '@/lib/formatters';
-import type { PermissionEntry, PermissionInheritanceMode } from '@/types/files';
+import type {
+  ExternalShareExpiryPolicySummary,
+  PermissionEntry,
+  PermissionInheritanceMode,
+} from '@/types/files';
 
 export function PermissionsList({
   permissions,
   loading,
   canManage,
   permissionInheritanceMode,
+  externalShareExpiryPolicyState = 'legacy',
+  externalShareExpiryPolicy = null,
+  editingExpiryId = null,
+  editingExpiryLocal = '',
+  setEditingExpiryLocal,
+  editingExpiryError = null,
+  setEditingExpiryError,
+  updatingIds,
+  onBeginEditExpiry,
+  onCancelEditExpiry,
+  onSaveExpiry,
   revokingIds,
   onRevoke,
   onOpenGuestDetail,
@@ -19,6 +38,17 @@ export function PermissionsList({
   loading: boolean;
   canManage: boolean;
   permissionInheritanceMode: PermissionInheritanceMode;
+  externalShareExpiryPolicyState?: ExternalShareExpiryPolicyState;
+  externalShareExpiryPolicy?: ExternalShareExpiryPolicySummary | null;
+  editingExpiryId?: string | null;
+  editingExpiryLocal?: string;
+  setEditingExpiryLocal?: (value: string) => void;
+  editingExpiryError?: string | null;
+  setEditingExpiryError?: (message: string | null) => void;
+  updatingIds?: ReadonlySet<string>;
+  onBeginEditExpiry?: (perm: PermissionEntry) => void;
+  onCancelEditExpiry?: () => void;
+  onSaveExpiry?: (perm: PermissionEntry, nextLocalValue: string | null) => void;
   revokingIds?: ReadonlySet<string>;
   onRevoke: (perm: PermissionEntry) => void;
   onOpenGuestDetail: (userId: string) => void;
@@ -63,6 +93,33 @@ export function PermissionsList({
                       className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[0.625rem] font-medium text-amber-800"
                     >
                       外部ゲスト
+                    </span>
+                  )}
+                  {perm.granteeType === 'group' && perm.containsExternalGuests && (
+                    <span
+                      data-testid="permission-external-group-badge"
+                      className="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[0.625rem] font-medium text-amber-800"
+                    >
+                      外部ゲスト含む
+                    </span>
+                  )}
+                  {perm.expiresAt && (
+                    <span
+                      data-testid="permission-expiry-badge"
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[0.625rem] font-medium ${
+                        perm.expired
+                          ? 'border-red-200 bg-red-50 text-red-800'
+                          : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                      }`}
+                    >
+                      {perm.expired ? (
+                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      ) : (
+                        <CalendarClock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                      )}
+                      {perm.expired
+                        ? `期限切れ (${formatDateTime(perm.expiresAt)})`
+                        : `共有期限: ${formatDateTime(perm.expiresAt)}`}
                     </span>
                   )}
                   {perm.inherited && (
@@ -130,9 +187,135 @@ export function PermissionsList({
                       perm.synthesizedRole}
                   </p>
                 )}
+                {editingExpiryId === perm.id && (() => {
+                  const isExternal = isExternalPermission(perm);
+                  const mode = externalShareExpiryPolicy?.mode ?? null;
+                  const canSetNewDate =
+                    externalShareExpiryPolicyState === 'loaded' &&
+                    mode !== null &&
+                    mode !== 'disabled';
+                  const canClear =
+                    externalShareExpiryPolicyState === 'loaded' &&
+                    !(mode === 'required' && isExternal);
+                  const isBusy = Boolean(updatingIds?.has(perm.id));
+                  const errorId = `permission-edit-expiry-error-${perm.id}`;
+                  const hintId = `permission-edit-expiry-hint-${perm.id}`;
+                  return (
+                    <div
+                      data-testid={`permission-expiry-editor-${perm.id}`}
+                      className="mt-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5"
+                    >
+                      <p id={hintId} className="text-[0.625rem] text-slate-600">
+                        {mode === 'disabled'
+                          ? '現在テナント方針で期限機能は無効です。既存期限の解除または早期失効のみ行えます。'
+                          : mode === 'required' && isExternal
+                            ? `社外共有のため期限の解除はできません。${externalShareExpiryPolicy?.maxDays ? `上限: ${externalShareExpiryPolicy.maxDays} 日以内。` : ''}`
+                            : externalShareExpiryPolicy?.maxDays
+                              ? `上限: ${externalShareExpiryPolicy.maxDays} 日以内。`
+                              : '未来の日時を指定してください。'}
+                      </p>
+                      {canSetNewDate && (
+                        <div>
+                          <label
+                            htmlFor={`permission-edit-expiry-input-${perm.id}`}
+                            className="sr-only"
+                          >
+                            {perm.granteeName ?? perm.granteeId} の共有期限
+                          </label>
+                          <input
+                            id={`permission-edit-expiry-input-${perm.id}`}
+                            type="datetime-local"
+                            data-testid={`permission-expiry-input-${perm.id}`}
+                            value={editingExpiryLocal}
+                            disabled={isBusy}
+                            aria-invalid={editingExpiryError ? 'true' : 'false'}
+                            aria-describedby={
+                              editingExpiryError ? `${hintId} ${errorId}` : hintId
+                            }
+                            onChange={(e) => {
+                              setEditingExpiryLocal?.(e.target.value);
+                              if (editingExpiryError) setEditingExpiryError?.(null);
+                            }}
+                            className={`w-full rounded-md border bg-white px-2 py-1 text-xs text-slate-900 sm:max-w-xs ${
+                              editingExpiryError ? 'border-red-500' : 'border-slate-300'
+                            }`}
+                          />
+                        </div>
+                      )}
+                      {editingExpiryError && (
+                        <p
+                          id={errorId}
+                          role="alert"
+                          className="text-[0.6875rem] font-medium text-red-700"
+                        >
+                          {editingExpiryError}
+                        </p>
+                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {canSetNewDate && (
+                          <button
+                            type="button"
+                            data-testid={`permission-expiry-save-${perm.id}`}
+                            disabled={isBusy}
+                            onClick={() => onSaveExpiry?.(perm, editingExpiryLocal)}
+                            className="inline-flex h-7 items-center gap-1 rounded-md bg-blue-600 px-2.5 text-[0.6875rem] font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            {isBusy && <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />}
+                            期限を保存
+                          </button>
+                        )}
+                        {canClear && perm.expiresAt && (
+                          <button
+                            type="button"
+                            data-testid={`permission-expiry-clear-${perm.id}`}
+                            disabled={isBusy}
+                            onClick={() => onSaveExpiry?.(perm, null)}
+                            className="inline-flex h-7 items-center rounded-md border border-slate-300 bg-white px-2.5 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                          >
+                            期限を解除
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onCancelEditExpiry?.()}
+                          className="inline-flex h-7 items-center rounded-md px-2 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 disabled:opacity-50"
+                        >
+                          キャンセル
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
+                {canManage &&
+                  !perm.inherited &&
+                  onBeginEditExpiry &&
+                  externalShareExpiryPolicyState === 'loaded' &&
+                  externalShareExpiryPolicy !== null &&
+                  (externalShareExpiryPolicy.mode !== 'disabled' ||
+                    Boolean(perm.expiresAt)) && (
+                    <button
+                      type="button"
+                      data-testid={`permission-edit-expiry-${perm.id}`}
+                      aria-label={
+                        editingExpiryId === perm.id
+                          ? `${perm.granteeName ?? perm.granteeId} の共有期限編集を閉じる`
+                          : `${perm.granteeName ?? perm.granteeId} の共有期限を編集`
+                      }
+                      disabled={Boolean(updatingIds && updatingIds.size > 0)}
+                      onClick={() =>
+                        editingExpiryId === perm.id
+                          ? onCancelEditExpiry?.()
+                          : onBeginEditExpiry(perm)
+                      }
+                      className="inline-flex min-h-7 items-center rounded border border-slate-200 bg-white px-2 py-0.5 text-[0.625rem] font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {editingExpiryId === perm.id ? '閉じる' : '期限編集'}
+                    </button>
+                  )}
                 {perm.granteeUserType === 'guest' && !perm.inherited && (
                   <button
                     type="button"
@@ -149,9 +332,10 @@ export function PermissionsList({
                 {canManage && !perm.inherited && (
                   <button
                     type="button"
+                    data-testid={`permission-revoke-${perm.id}`}
                     disabled={Boolean(revokingIds?.has(perm.id))}
                     onClick={() => onRevoke(perm)}
-                    title="権限を削除"
+                    title="早期失効・削除"
                     aria-label={`${perm.granteeName ?? perm.granteeId} の権限を削除`}
                     className="flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
                   >

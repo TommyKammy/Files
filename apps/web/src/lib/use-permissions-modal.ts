@@ -9,14 +9,27 @@ import {
   revokePermission,
   searchPrincipals,
   updateFolderInvitePolicy as apiUpdateFolderInvitePolicy,
+  updatePermission,
 } from '@/lib/files-api';
 import { canAccess, capabilitiesForRole } from '@/lib/capabilities';
+import {
+  formatExternalShareExpiryError,
+  isExternalPermission,
+  isExternalPrincipal,
+  isExternalSharePolicyUnavailableError,
+  isPermissionAuthorityLossError,
+  isoToLocalDateTimeInput,
+  resolveExternalShareExpiryPolicyState,
+  validateShareExpiryInput,
+  type ExternalShareExpiryPolicyState,
+} from '@/lib/external-share-expiry';
 import {
   INVITE_POLICY_LABEL,
 } from '@/lib/invite-policy';
 import type {
   Capability,
   EffectiveBreakdownGrant,
+  ExternalShareExpiryPolicySummary,
   GuestInvitationSummary,
   GuestPolicyProjection,
   InvitePolicy,
@@ -91,6 +104,8 @@ export function formatPermissionError(
       return '停止中のユーザーには権限を付与できません。';
     case 'GUEST_ROLE_FORBIDDEN':
       return '外部ゲストには Owner / Co-Owner を付与できません。Editor はテナントポリシーで許可された場合のみ付与できます。';
+    case 'GUEST_ROLE_RESTRICTED':
+      return '外部ゲストに付与できるロールはテナントポリシーで制限されています。許可されたロールを選択してください。';
     case 'EXTERNAL_COLLABORATORS_DISABLED':
       return '外部ゲストコラボレーターがテナントポリシーで無効です。管理者が /admin で有効化してください。';
     case 'EXTERNAL_DOMAIN_NOT_ALLOWED':
@@ -105,6 +120,15 @@ export function formatPermissionError(
       return 'ゲスト招待が見つかりません。画面を再読み込みしてください。';
     case 'VERSION_CONFLICT':
       return '他のユーザーによって権限が変更されました。最新の状態を再読み込みしてから再度お試しください。';
+    case 'EXTERNAL_SHARE_EXPIRY_REQUIRED':
+    case 'EXTERNAL_SHARE_EXPIRY_DISABLED':
+    case 'EXTERNAL_SHARE_EXPIRY_EXCEEDS_MAX':
+    case 'EXPIRY_IN_PAST':
+    case 'EXTERNAL_SHARE_POLICY_UNAVAILABLE':
+    case 'GROUP_HAS_NON_EXPIRING_PERMISSIONS':
+    case 'AUDIT_CAPACITY_HALT':
+    case 'AUDIT_PERSISTENCE_UNAVAILABLE':
+      return formatExternalShareExpiryError(err, fallback);
     default:
       return err.message || fallback;
   }
@@ -120,11 +144,14 @@ export function isPermissionVersionConflictError(err: unknown): boolean {
 }
 
 export function formatPermissionConflictReloadMessage(
-  action: 'grant' | 'revoke',
+  action: 'grant' | 'revoke' | 'update_expiry',
   reloaded: boolean
 ): string {
   if (!reloaded) {
     return '他のユーザーによって権限が変更されました。最新の権限一覧を再読み込みしてから再度お試しください。';
+  }
+  if (action === 'update_expiry') {
+    return '他のユーザーによって権限が変更されたため、最新の権限一覧を再読み込みしました。入力した有効期限を確認してから再度保存してください。';
   }
   return action === 'grant'
     ? '他のユーザーによって権限が変更されたため、最新の権限一覧を再読み込みしました。内容を確認してから再度付与・変更してください。'
@@ -145,6 +172,7 @@ export function classifyPermissionReloadFailure(
 
 export function computePermissionModalGuards(input: {
   accessRevoked: boolean;
+  requireReauthAfterAuthorityLoss?: boolean;
   reloadFailed: boolean;
   capabilities: Capability[];
   serverEffectiveRole: ResourceRole | null;
@@ -154,7 +182,7 @@ export function computePermissionModalGuards(input: {
   canInvite: boolean;
   canViewPermissions: boolean;
 } {
-  if (input.accessRevoked) {
+  if (input.accessRevoked || input.requireReauthAfterAuthorityLoss) {
     return {
       canManage: false,
       canInvite: false,
@@ -188,7 +216,7 @@ export function computePermissionModalGuards(input: {
 }
 
 export async function executePermissionMutationWithConflictReload<T>(input: {
-  action: 'grant' | 'revoke';
+  action: 'grant' | 'revoke' | 'update_expiry';
   mutate: () => Promise<T>;
   reload: (options?: {
     keepConflictNotice?: boolean;
@@ -198,10 +226,12 @@ export async function executePermissionMutationWithConflictReload<T>(input: {
   onConflictDetected?: (message: string) => void;
   onConflictReloaded: (message: string) => void;
   onConflictReloadFailed: () => void;
+  onPolicyUnavailable?: () => void;
+  onAuthorityLost?: (err: unknown) => Promise<void> | void;
   onError: (message: string) => void;
   fallbackError: string;
 }): Promise<
-  'succeeded' | 'conflict_reloaded' | 'conflict_reload_failed' | 'error' | 'stale'
+  'succeeded' | 'conflict_reloaded' | 'conflict_reload_failed' | 'authority_lost' | 'policy_unavailable' | 'error' | 'stale'
 > {
   try {
     if (!input.isStillCurrent()) return 'stale';
@@ -225,6 +255,16 @@ export async function executePermissionMutationWithConflictReload<T>(input: {
       }
       input.onConflictReloadFailed();
       return 'conflict_reload_failed';
+    }
+    if (isExternalSharePolicyUnavailableError(err) && input.onPolicyUnavailable) {
+      input.onPolicyUnavailable();
+      input.onError(formatPermissionError(err, input.fallbackError));
+      return 'policy_unavailable';
+    }
+    if (isPermissionAuthorityLossError(err) && input.onAuthorityLost) {
+      input.onError(formatPermissionError(err, input.fallbackError));
+      await input.onAuthorityLost(err);
+      return 'authority_lost';
     }
     input.onError(formatPermissionError(err, input.fallbackError));
     return 'error';
@@ -288,6 +328,18 @@ export function usePermissionsModal({
     capabilitiesForRole(effectiveRole)
   );
   const [advancedRolesEnabled, setAdvancedRolesEnabled] = useState(false);
+  const [externalShareExpiryPolicyState, setExternalShareExpiryPolicyState] =
+    useState<ExternalShareExpiryPolicyState>('legacy');
+  const [externalShareExpiryPolicy, setExternalShareExpiryPolicy] =
+    useState<ExternalShareExpiryPolicySummary | null>(null);
+  const [grantExpiresAtLocal, setGrantExpiresAtLocal] = useState('');
+  const [grantExpiryError, setGrantExpiryError] = useState<string | null>(null);
+  const [editingExpiryId, setEditingExpiryId] = useState<string | null>(null);
+  const [editingExpiryLocal, setEditingExpiryLocal] = useState('');
+  const [editingExpiryError, setEditingExpiryError] = useState<string | null>(null);
+  const [updatingIds, setUpdatingIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
   const [permissionInheritanceMode, setPermissionInheritanceMode] =
     useState<PermissionInheritanceMode>('additive');
   const [invitePolicy, setInvitePolicy] = useState<InvitePolicyInfo | null>(null);
@@ -311,6 +363,8 @@ export function usePermissionsModal({
   const [conflictNotice, setConflictNotice] = useState<string | null>(null);
   const [reloadFailed, setReloadFailed] = useState(false);
   const [accessRevoked, setAccessRevoked] = useState(false);
+  const [requireReauthAfterAuthorityLoss, setRequireReauthAfterAuthorityLoss] =
+    useState(false);
   const loadReqIdRef = useRef(0);
   const authGenRef = useRef(0);
   const grantGenRef = useRef(0);
@@ -320,6 +374,13 @@ export function usePermissionsModal({
   const pendingConflictNoticeRef = useRef<string | null>(null);
   const grantTokenRef = useRef<symbol | null>(null);
   const revokingTokensRef = useRef<Map<string, symbol>>(new Map());
+  const updatingTokensRef = useRef<Map<string, symbol>>(new Map());
+  const editSessionGenRef = useRef(0);
+  const editingExpiryIdRef = useRef<string | null>(null);
+  editingExpiryIdRef.current = editingExpiryId;
+  const editingExpiryBaseRef = useRef<{ id: string; version: number | undefined } | null>(null);
+  const renderEditSessionGen = editSessionGenRef.current;
+  const renderEditingExpiryId = editingExpiryId;
   const policyTokenRef = useRef<symbol | null>(null);
   const renderAuthGen = authGenRef.current;
   const renderGrantGen = grantGenRef.current;
@@ -358,6 +419,7 @@ export function usePermissionsModal({
       loadReqIdRef.current += 1;
       grantTokenRef.current = null;
       revokingTokensRef.current.clear();
+      updatingTokensRef.current.clear();
       policyTokenRef.current = null;
     };
   }, []);
@@ -374,9 +436,12 @@ export function usePermissionsModal({
       pendingConflictNoticeRef.current = null;
       grantTokenRef.current = null;
       revokingTokensRef.current.clear();
+      updatingTokensRef.current.clear();
       policyTokenRef.current = null;
       setRevokingIds(new Set());
+      setUpdatingIds(new Set());
       setAccessRevoked(true);
+      setRequireReauthAfterAuthorityLoss(false);
       setReloadFailed(true);
       setLoading(false);
       setSubmitting(false);
@@ -387,6 +452,14 @@ export function usePermissionsModal({
       setPermissions([]);
       setCapabilities([]);
       setInvitePolicy(null);
+      setExternalShareExpiryPolicyState('unavailable');
+      setExternalShareExpiryPolicy(null);
+      setGrantExpiresAtLocal('');
+      setGrantExpiryError(null);
+      editingExpiryBaseRef.current = null;
+      setEditingExpiryId(null);
+      setEditingExpiryLocal('');
+      setEditingExpiryError(null);
       setGuestInvitations([]);
       setGuestPolicy(null);
       setGrantableRoles([]);
@@ -416,6 +489,8 @@ export function usePermissionsModal({
     setQuery('');
     setCandidates([]);
     setSearching(false);
+    setGrantExpiresAtLocal('');
+    setGrantExpiryError(null);
     setRole(
       targetType === 'file' && roleForFileOwner === 'owner'
         ? 'owner'
@@ -427,12 +502,20 @@ export function usePermissionsModal({
     () =>
       computePermissionModalGuards({
         accessRevoked,
+        requireReauthAfterAuthorityLoss,
         reloadFailed,
         capabilities,
         serverEffectiveRole,
         rawCanInvite: canInvite,
       }),
-    [accessRevoked, reloadFailed, capabilities, serverEffectiveRole, canInvite]
+    [
+      accessRevoked,
+      requireReauthAfterAuthorityLoss,
+      reloadFailed,
+      capabilities,
+      serverEffectiveRole,
+      canInvite,
+    ]
   );
 
   const selectedPrincipalLock = useMemo(() => {
@@ -466,6 +549,7 @@ export function usePermissionsModal({
 
   async function reloadPermissionsDetailed(options?: {
     keepConflictNotice?: boolean;
+    keepError?: boolean;
     scopeGen?: number;
     authGen?: number;
   }): Promise<'reloaded' | 'superseded' | 'failed'> {
@@ -481,7 +565,9 @@ export function usePermissionsModal({
     const reqId = loadReqIdRef.current + 1;
     loadReqIdRef.current = reqId;
     setLoading(true);
-    setError(null);
+    if (!options?.keepError) {
+      setError(null);
+    }
     if (!options?.keepConflictNotice && pendingConflictNoticeRef.current === null) {
       setConflictNotice(null);
     }
@@ -517,9 +603,17 @@ export function usePermissionsModal({
       });
       setReloadFailed(false);
       setAccessRevoked(false);
+      setRequireReauthAfterAuthorityLoss(false);
       setPermissions(res.permissions);
       setCapabilities(resolvedCapabilities);
       setAdvancedRolesEnabled(Boolean(res.advancedRolesEnabled));
+      const resolvedExpiryPolicy = resolveExternalShareExpiryPolicyState(res);
+      setExternalShareExpiryPolicyState(resolvedExpiryPolicy.state);
+      setExternalShareExpiryPolicy(resolvedExpiryPolicy.policy);
+      if (resolvedExpiryPolicy.policy?.mode === 'disabled') {
+        setGrantExpiresAtLocal('');
+        setGrantExpiryError(null);
+      }
       setPermissionInheritanceMode(
         res.permissionInheritanceMode ?? 'additive'
       );
@@ -556,7 +650,34 @@ export function usePermissionsModal({
       if (!nextGuards.canManage) {
         manageGenRef.current += 1;
         revokingTokensRef.current.clear();
+        updatingTokensRef.current.clear();
         setRevokingIds(new Set());
+        setUpdatingIds(new Set());
+        editingExpiryBaseRef.current = null;
+        setEditingExpiryId(null);
+        setEditingExpiryLocal('');
+        setEditingExpiryError(null);
+      } else if (editingExpiryBaseRef.current !== null) {
+        const liveEditing = res.permissions.find(
+          (p) => p.id === editingExpiryBaseRef.current!.id
+        );
+        if (!liveEditing) {
+          editSessionGenRef.current += 1;
+          editingExpiryBaseRef.current = null;
+          setEditingExpiryId(null);
+          setEditingExpiryLocal('');
+          setEditingExpiryError(null);
+          pendingConflictNoticeRef.current =
+            '編集していた権限は別の操作で削除されました。最新の権限一覧を確認してください。';
+        } else if (liveEditing.version !== editingExpiryBaseRef.current.version) {
+          editSessionGenRef.current += 1;
+          editingExpiryBaseRef.current = null;
+          setEditingExpiryId(null);
+          setEditingExpiryLocal('');
+          setEditingExpiryError(null);
+          pendingConflictNoticeRef.current =
+            '編集中の権限の有効期限が別の操作で更新されました。最新の期限を確認してから再度編集してください。';
+        }
       }
       if (pendingConflictNoticeRef.current !== null) {
         setConflictNotice(pendingConflictNoticeRef.current);
@@ -585,18 +706,26 @@ export function usePermissionsModal({
         pendingConflictNoticeRef.current = null;
         grantTokenRef.current = null;
         revokingTokensRef.current.clear();
+        updatingTokensRef.current.clear();
         policyTokenRef.current = null;
         setRevokingIds(new Set());
+        setUpdatingIds(new Set());
         setSubmitting(false);
         setPolicySaving(false);
         setPolicyNotice(null);
         setLoading(false);
         setAccessRevoked(true);
+        setRequireReauthAfterAuthorityLoss(false);
         setPermissions([]);
         setCapabilities([]);
         setServerEffectiveRole(null);
         setEffectiveBreakdown([]);
         setInvitePolicy(null);
+        setExternalShareExpiryPolicyState('unavailable');
+        setExternalShareExpiryPolicy(null);
+        setEditingExpiryId(null);
+        setEditingExpiryLocal('');
+        setEditingExpiryError(null);
         setGuestInvitations([]);
         setGuestPolicy(null);
         setCanInvite(false);
@@ -645,8 +774,10 @@ export function usePermissionsModal({
     pendingConflictNoticeRef.current = null;
     grantTokenRef.current = null;
     revokingTokensRef.current.clear();
+    updatingTokensRef.current.clear();
     policyTokenRef.current = null;
     setRevokingIds(new Set());
+    setUpdatingIds(new Set());
     setSubmitting(false);
     setPolicySaving(false);
     setPolicyNotice(null);
@@ -654,6 +785,12 @@ export function usePermissionsModal({
     setError(null);
     setReloadFailed(false);
     setAccessRevoked(false);
+    setRequireReauthAfterAuthorityLoss(false);
+    setExternalShareExpiryPolicyState('legacy');
+    setExternalShareExpiryPolicy(null);
+    setEditingExpiryId(null);
+    setEditingExpiryLocal('');
+    setEditingExpiryError(null);
     resetInviteDraft(effectiveRole);
     setPermissions([]);
     setEffectiveBreakdown([]);
@@ -739,17 +876,81 @@ export function usePermissionsModal({
       );
       return;
     }
-    const grantToken = Symbol('grant');
-    grantTokenRef.current = grantToken;
-    setSubmitting(true);
-    setError(null);
-    setConflictNotice(null);
     const existingDirect = permissions.find(
       (entry) =>
         !entry.inherited &&
         entry.granteeType === selectedPrincipal.type &&
         entry.granteeId === selectedPrincipal.id
     );
+    const expiryCheck = validateShareExpiryInput({
+      policyState: externalShareExpiryPolicyState,
+      policy: externalShareExpiryPolicy,
+      isExternal: isExternalPrincipal(selectedPrincipal),
+      localValue: grantExpiresAtLocal,
+      allowClearingExisting: false,
+    });
+    if (!expiryCheck.ok) {
+      setGrantExpiryError(expiryCheck.message);
+      setError(expiryCheck.message);
+      if (typeof document !== 'undefined') {
+        document.getElementById('permission-grant-expires-at')?.focus();
+      }
+      return;
+    }
+    setGrantExpiryError(null);
+    const grantToken = Symbol('grant');
+    grantTokenRef.current = grantToken;
+    setSubmitting(true);
+    setError(null);
+    setConflictNotice(null);
+    const handlePolicyUnavailable = () => {
+      // Invalidate any in-flight GET so it cannot flip unavailable back to loaded (P2-03).
+      loadReqIdRef.current += 1;
+      setLoading(false);
+      setExternalShareExpiryPolicyState('unavailable');
+      setExternalShareExpiryPolicy(null);
+      setGrantExpiresAtLocal('');
+      setGrantExpiryError(null);
+      editSessionGenRef.current += 1;
+      editingExpiryBaseRef.current = null;
+      setEditingExpiryId(null);
+      setEditingExpiryLocal('');
+      setEditingExpiryError(null);
+    };
+    const handleAuthorityLost = async () => {
+      manageGenRef.current += 1;
+      grantGenRef.current += 1;
+      policyGenRef.current += 1;
+      editSessionGenRef.current += 1;
+      grantTokenRef.current = null;
+      revokingTokensRef.current.clear();
+      updatingTokensRef.current.clear();
+      policyTokenRef.current = null;
+      setSubmitting(false);
+      setPolicySaving(false);
+      setRevokingIds(new Set());
+      setUpdatingIds(new Set());
+      setEditingExpiryId(null);
+      setEditingExpiryLocal('');
+      setEditingExpiryError(null);
+      // Clear cached permissions immediately so a failing re-auth GET never shows stale data (P2-02).
+      setRequireReauthAfterAuthorityLoss(true);
+      setPermissions([]);
+      setCapabilities([]);
+      setEffectiveBreakdown([]);
+      setInvitePolicy(null);
+      setGuestInvitations([]);
+      setGuestPolicy(null);
+      setCanInvite(false);
+      setGrantableRoles([]);
+      setServerEffectiveRole(null);
+      resetInviteDraft(null);
+      await reloadPermissionsDetailed({
+        scopeGen: mutationScopeGen,
+        authGen: mutationAuthGen,
+        keepError: true,
+      });
+    };
     try {
       await executePermissionMutationWithConflictReload({
         action: 'grant',
@@ -760,6 +961,7 @@ export function usePermissionsModal({
             granteeType: selectedPrincipal.type,
             granteeId: selectedPrincipal.id,
             role,
+            ...(!expiryCheck.omitField ? { expiresAt: expiryCheck.iso } : {}),
             ...(existingDirect
               ? {
                   expectedPermissionId: existingDirect.id,
@@ -778,6 +980,8 @@ export function usePermissionsModal({
           setSelectedPrincipal(null);
           setQuery('');
           setCandidates([]);
+          setGrantExpiresAtLocal('');
+          setGrantExpiryError(null);
           await reloadPermissionsDetailed({
             scopeGen: mutationScopeGen,
             authGen: mutationAuthGen,
@@ -795,6 +999,8 @@ export function usePermissionsModal({
         onConflictReloadFailed: () => {
           setConflictNotice(null);
         },
+        onPolicyUnavailable: handlePolicyUnavailable,
+        onAuthorityLost: handleAuthorityLost,
         onError: (message) => {
           setError(message);
         },
@@ -866,6 +1072,39 @@ export function usePermissionsModal({
           pendingConflictNoticeRef.current = null;
           setConflictNotice(null);
         },
+        onAuthorityLost: async () => {
+          manageGenRef.current += 1;
+          grantGenRef.current += 1;
+          policyGenRef.current += 1;
+          editSessionGenRef.current += 1;
+          grantTokenRef.current = null;
+          revokingTokensRef.current.clear();
+          updatingTokensRef.current.clear();
+          policyTokenRef.current = null;
+          setSubmitting(false);
+          setPolicySaving(false);
+          setRevokingIds(new Set());
+          setUpdatingIds(new Set());
+          setEditingExpiryId(null);
+          setEditingExpiryLocal('');
+          setEditingExpiryError(null);
+          setRequireReauthAfterAuthorityLoss(true);
+          setPermissions([]);
+          setCapabilities([]);
+          setEffectiveBreakdown([]);
+          setInvitePolicy(null);
+          setGuestInvitations([]);
+          setGuestPolicy(null);
+          setCanInvite(false);
+          setGrantableRoles([]);
+          setServerEffectiveRole(null);
+          resetInviteDraft(null);
+          await reloadPermissionsDetailed({
+            scopeGen: mutationScopeGen,
+            authGen: mutationAuthGen,
+            keepError: true,
+          });
+        },
         onError: (message) => {
           setError(message);
         },
@@ -876,6 +1115,194 @@ export function usePermissionsModal({
         revokingTokensRef.current.delete(entry.id);
         if (isStillCurrent()) {
           setRevokingIds(new Set(revokingTokensRef.current.keys()));
+        }
+      }
+    }
+  }
+
+  function beginEditExpiry(entry: PermissionEntry) {
+    if (entry.inherited || !canManage || accessRevoked || reloadFailed) return;
+    if (updatingTokensRef.current.size > 0) return;
+    editSessionGenRef.current += 1;
+    editingExpiryBaseRef.current = { id: entry.id, version: entry.version };
+    setEditingExpiryId(entry.id);
+    setEditingExpiryLocal(isoToLocalDateTimeInput(entry.expiresAt));
+    setEditingExpiryError(null);
+    setError(null);
+  }
+
+  function cancelEditExpiry() {
+    editSessionGenRef.current += 1;
+    editingExpiryBaseRef.current = null;
+    setEditingExpiryId(null);
+    setEditingExpiryLocal('');
+    setEditingExpiryError(null);
+  }
+
+  async function handleUpdateExpiry(
+    entry: PermissionEntry,
+    nextLocalValue: string | null
+  ): Promise<boolean> {
+    const mutationScopeGen = capturedScopeGen;
+    const mutationAuthGen = authGenRef.current;
+    const mutationManageGen = manageGenRef.current;
+    const capturedEditId = entry.id;
+    const capturedEditGen = editSessionGenRef.current;
+    const isStillCurrent = () =>
+      mountedRef.current &&
+      authGenRef.current === mutationAuthGen &&
+      manageGenRef.current === mutationManageGen &&
+      scopeTrackerRef.current.isCurrent(mutationScopeGen);
+    if (
+      renderAuthGen !== authGenRef.current ||
+      renderManageGen !== manageGenRef.current ||
+      !isStillCurrent()
+    ) {
+      return false;
+    }
+    if (entry.inherited || !canManage || accessRevoked || reloadFailed) {
+      return false;
+    }
+    if (updatingTokensRef.current.has(entry.id)) {
+      return false;
+    }
+    const activeBase = editingExpiryBaseRef.current;
+    if (
+      renderEditSessionGen !== editSessionGenRef.current ||
+      renderEditingExpiryId !== entry.id ||
+      editingExpiryIdRef.current !== entry.id ||
+      activeBase === null ||
+      activeBase.id !== entry.id ||
+      activeBase.version !== entry.version
+    ) {
+      return false;
+    }
+    const expectedVersion = activeBase.version;
+    const localStr = nextLocalValue ?? '';
+    const check = validateShareExpiryInput({
+      policyState: externalShareExpiryPolicyState,
+      policy: externalShareExpiryPolicy,
+      isExternal: isExternalPermission(entry),
+      localValue: localStr,
+      allowClearingExisting: true,
+    });
+    if (!check.ok) {
+      setEditingExpiryError(check.message);
+      setError(check.message);
+      if (typeof document !== 'undefined') {
+        document.getElementById(`permission-edit-expiry-input-${entry.id}`)?.focus();
+      }
+      return false;
+    }
+    const updateToken = Symbol(`expiry:${entry.id}`);
+    updatingTokensRef.current.set(entry.id, updateToken);
+    setUpdatingIds(new Set(updatingTokensRef.current.keys()));
+    setEditingExpiryError(null);
+    setError(null);
+    if (pendingConflictNoticeRef.current === null) {
+      setConflictNotice(null);
+    }
+    try {
+      const outcome = await executePermissionMutationWithConflictReload({
+        action: 'update_expiry',
+        mutate: () =>
+          updatePermission(entry.id, {
+            expiresAt: check.iso,
+            expectedVersion,
+          }),
+        reload: (opts) =>
+          reloadPermissionsDetailed({
+            ...opts,
+            scopeGen: mutationScopeGen,
+            authGen: mutationAuthGen,
+          }),
+        isStillCurrent,
+        onSuccess: async () => {
+          if (
+            editingExpiryIdRef.current === capturedEditId &&
+            editSessionGenRef.current === capturedEditGen
+          ) {
+            editingExpiryBaseRef.current = null;
+            setEditingExpiryId(null);
+            setEditingExpiryLocal('');
+            setEditingExpiryError(null);
+          }
+          await reloadPermissionsDetailed({
+            scopeGen: mutationScopeGen,
+            authGen: mutationAuthGen,
+            keepConflictNotice: true,
+          });
+        },
+        onConflictDetected: (message) => {
+          pendingConflictNoticeRef.current = message;
+        },
+        onConflictReloaded: (message) => {
+          pendingConflictNoticeRef.current = null;
+          setError(null);
+          setConflictNotice(message);
+        },
+        onConflictReloadFailed: () => {
+          pendingConflictNoticeRef.current = null;
+          setConflictNotice(null);
+        },
+        onPolicyUnavailable: () => {
+          loadReqIdRef.current += 1;
+          setLoading(false);
+          setExternalShareExpiryPolicyState('unavailable');
+          setExternalShareExpiryPolicy(null);
+          setGrantExpiresAtLocal('');
+          setGrantExpiryError(null);
+          editSessionGenRef.current += 1;
+          editingExpiryBaseRef.current = null;
+          setEditingExpiryId(null);
+          setEditingExpiryLocal('');
+          setEditingExpiryError(null);
+        },
+        onAuthorityLost: async () => {
+          manageGenRef.current += 1;
+          grantGenRef.current += 1;
+          policyGenRef.current += 1;
+          editSessionGenRef.current += 1;
+          grantTokenRef.current = null;
+          revokingTokensRef.current.clear();
+          updatingTokensRef.current.clear();
+          policyTokenRef.current = null;
+          setSubmitting(false);
+          setPolicySaving(false);
+          setRevokingIds(new Set());
+          setUpdatingIds(new Set());
+          setEditingExpiryId(null);
+          setEditingExpiryLocal('');
+          setEditingExpiryError(null);
+          setRequireReauthAfterAuthorityLoss(true);
+          setPermissions([]);
+          setCapabilities([]);
+          setEffectiveBreakdown([]);
+          setInvitePolicy(null);
+          setGuestInvitations([]);
+          setGuestPolicy(null);
+          setCanInvite(false);
+          setGrantableRoles([]);
+          setServerEffectiveRole(null);
+          resetInviteDraft(null);
+          await reloadPermissionsDetailed({
+            scopeGen: mutationScopeGen,
+            authGen: mutationAuthGen,
+            keepError: true,
+          });
+        },
+        onError: (message) => {
+          setEditingExpiryError(message);
+          setError(message);
+        },
+        fallbackError: '有効期限の更新に失敗しました',
+      });
+      return outcome === 'succeeded';
+    } finally {
+      if (updatingTokensRef.current.get(entry.id) === updateToken) {
+        updatingTokensRef.current.delete(entry.id);
+        if (isStillCurrent()) {
+          setUpdatingIds(new Set(updatingTokensRef.current.keys()));
         }
       }
     }
@@ -956,7 +1383,25 @@ export function usePermissionsModal({
     permissions,
     capabilities,
     advancedRolesEnabled,
-    permissionInheritanceMode,
+    externalShareExpiryPolicyState,
+    externalShareExpiryPolicy,
+    grantExpiresAtLocal,
+    setGrantExpiresAtLocal,
+    grantExpiryError,
+    setGrantExpiryError,
+    editingExpiryId,
+    editingExpiryLocal,
+    setEditingExpiryLocal,
+    editingExpiryError,
+    setEditingExpiryError,
+    updatingIds,
+    beginEditExpiry,
+    cancelEditExpiry,
+    handleUpdateExpiry,
+    permissionInheritanceMode:
+      accessRevoked || requireReauthAfterAuthorityLoss
+        ? null
+        : permissionInheritanceMode,
     invitePolicy,
     grantableRoles,
     guestInvitations,
@@ -965,11 +1410,15 @@ export function usePermissionsModal({
     canViewPermissions,
     reloadFailed,
     accessRevoked,
+    requireReauthAfterAuthorityLoss,
     policySaving,
     policyNotice,
     setPolicyNotice,
     effectiveBreakdown,
-    effectiveRole: accessRevoked ? null : (serverEffectiveRole ?? effectiveRole),
+    effectiveRole:
+      accessRevoked || requireReauthAfterAuthorityLoss
+        ? null
+        : (serverEffectiveRole ?? effectiveRole),
     loading,
     error,
     conflictNotice,

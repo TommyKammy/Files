@@ -1,11 +1,17 @@
 'use client';
 
-import { Loader2, Search, UserPlus, Users } from 'lucide-react';
+import { AlertTriangle, CalendarClock, Loader2, Search, UserPlus, Users } from 'lucide-react';
 import type { FormEvent } from 'react';
 import { CapabilityChips } from '@/components/permissions/CapabilityChips';
 import { ROLE_CAPABILITY_CHIPS, ROLE_META } from '@/lib/capabilities';
+import {
+  buildPresetLocalDateTime,
+  isExternalPrincipal,
+  type ExternalShareExpiryPolicyState,
+} from '@/lib/external-share-expiry';
 import { formatDateTime } from '@/lib/formatters';
 import type {
+  ExternalShareExpiryPolicySummary,
   GuestPolicyProjection,
   PrincipalCandidate,
   ResourceRole,
@@ -23,6 +29,12 @@ export interface RoleGroupOption {
 export function PermissionGrantForm({
   targetType,
   advancedRolesEnabled,
+  externalShareExpiryPolicyState = 'legacy',
+  externalShareExpiryPolicy = null,
+  grantExpiresAtLocal = '',
+  setGrantExpiresAtLocal,
+  grantExpiryError = null,
+  setGrantExpiryError,
   query,
   setQuery,
   candidates,
@@ -42,6 +54,12 @@ export function PermissionGrantForm({
 }: {
   targetType: 'folder' | 'file';
   advancedRolesEnabled: boolean;
+  externalShareExpiryPolicyState?: ExternalShareExpiryPolicyState;
+  externalShareExpiryPolicy?: ExternalShareExpiryPolicySummary | null;
+  grantExpiresAtLocal?: string;
+  setGrantExpiresAtLocal?: (value: string) => void;
+  grantExpiryError?: string | null;
+  setGrantExpiryError?: (message: string | null) => void;
   query: string;
   setQuery: (query: string) => void;
   candidates: PrincipalCandidate[];
@@ -63,13 +81,33 @@ export function PermissionGrantForm({
   submitting: boolean;
   onSubmit: (event: FormEvent) => void;
 }) {
+  const externalSelected = isExternalPrincipal(selectedPrincipal);
+  const policyUnavailableForExternal =
+    externalShareExpiryPolicyState === 'unavailable' && externalSelected;
+  const showExpiryField =
+    externalShareExpiryPolicyState === 'loaded' &&
+    externalShareExpiryPolicy !== null &&
+    externalShareExpiryPolicy.mode !== 'disabled';
+  const expiryRequired =
+    showExpiryField &&
+    externalSelected &&
+    externalShareExpiryPolicy.mode === 'required';
+  const maxDays =
+    showExpiryField && externalShareExpiryPolicy.maxDays !== null
+      ? externalShareExpiryPolicy.maxDays
+      : null;
+  const presetDays = ([7, 30, 90] as const).filter(
+    (d) => maxDays === null || d <= maxDays
+  );
+
   return (
     <form
       onSubmit={onSubmit}
+      noValidate
       className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4"
       aria-describedby="permission-role-description"
     >
-      <fieldset className="space-y-3">
+      <fieldset disabled={submitting} className="space-y-3">
         <legend className="text-xs font-semibold text-slate-700">
           ユーザーまたは SCIM グループを追加
         </legend>
@@ -149,6 +187,14 @@ export function PermissionGrantForm({
                             外部ゲスト
                           </span>
                         )}
+                        {cand.type === 'group' && cand.containsExternalGuests && (
+                          <span
+                            data-testid="principal-external-group-badge"
+                            className="rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-800"
+                          >
+                            外部ゲスト含む
+                          </span>
+                        )}
                       </span>
                       <span className="min-w-0 break-all text-[0.6875rem] text-slate-600">
                         {cand.email ?? 'SCIM Group'}
@@ -206,12 +252,15 @@ export function PermissionGrantForm({
               !selectedPrincipal ||
               submitting ||
               Boolean(selectedPrincipalLock) ||
+              policyUnavailableForExternal ||
               (guestSelected && guestAssignableRoles.length === 0)
             }
             title={
               selectedPrincipalLock
                 ? `親フォルダ「${selectedPrincipalLock.sourceName}」で変更してください`
-                : undefined
+                : policyUnavailableForExternal
+                  ? '社外共有の期限方針を取得できないため付与できません'
+                  : undefined
             }
             className="inline-flex items-center justify-center gap-1.5 self-end rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 sm:mb-0"
           >
@@ -219,6 +268,112 @@ export function PermissionGrantForm({
             <span>付与</span>
           </button>
         </div>
+
+        {policyUnavailableForExternal && (
+          <div
+            role="alert"
+            data-testid="permission-expiry-policy-unavailable"
+            className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[0.6875rem] leading-relaxed text-red-800"
+          >
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>
+              社外共有の期限方針を取得できないため、安全のため外部ゲスト・外部ゲストを含むグループへの権限付与を停止しています。最新の権限を再読み込みしてください。
+            </span>
+          </div>
+        )}
+
+        {showExpiryField && (
+          <div
+            data-testid="permission-grant-expiry-section"
+            className="space-y-1.5 rounded-lg border border-slate-200 bg-white p-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="permission-grant-expires-at"
+                className="inline-flex items-center gap-1.5 text-[0.6875rem] font-medium text-slate-800"
+              >
+                <CalendarClock className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                <span>
+                  共有の有効期限
+                  {expiryRequired ? (
+                    <span className="ml-1 text-red-700">（必須）</span>
+                  ) : (
+                    <span className="ml-1 text-slate-500">（任意）</span>
+                  )}
+                </span>
+              </label>
+              {presetDays.length > 0 && setGrantExpiresAtLocal && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {presetDays.map((days) => (
+                    <button
+                      key={days}
+                      type="button"
+                      data-testid={`permission-grant-expiry-preset-${days}`}
+                      onClick={() => {
+                        setGrantExpiresAtLocal(buildPresetLocalDateTime(days));
+                        setGrantExpiryError?.(null);
+                      }}
+                      className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[0.625rem] font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      {days}日後
+                    </button>
+                  ))}
+                  {!expiryRequired && grantExpiresAtLocal && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGrantExpiresAtLocal('');
+                        setGrantExpiryError?.(null);
+                      }}
+                      className="rounded border border-slate-200 bg-white px-2 py-0.5 text-[0.625rem] text-slate-600 hover:bg-slate-50"
+                    >
+                      クリア
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+            <p
+              id="permission-grant-expires-hint"
+              className="text-[0.625rem] text-slate-600"
+            >
+              {expiryRequired
+                ? 'テナント方針により社外共有は有効期限の指定が必須です。'
+                : '指定しない場合は無期限の共有になります。'}
+              {maxDays !== null ? ` 社外共有の上限: ${maxDays} 日以内。` : ''}
+            </p>
+            <input
+              id="permission-grant-expires-at"
+              name="expiresAt"
+              type="datetime-local"
+              data-testid="permission-grant-expires-at"
+              value={grantExpiresAtLocal}
+              required={expiryRequired}
+              aria-invalid={grantExpiryError ? 'true' : 'false'}
+              aria-describedby={
+                grantExpiryError
+                  ? 'permission-grant-expires-hint permission-grant-expires-error'
+                  : 'permission-grant-expires-hint'
+              }
+              onChange={(e) => {
+                setGrantExpiresAtLocal?.(e.target.value);
+                if (grantExpiryError) setGrantExpiryError?.(null);
+              }}
+              className={`w-full rounded-lg border bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 sm:max-w-xs ${
+                grantExpiryError ? 'border-red-500' : 'border-slate-300'
+              }`}
+            />
+            {grantExpiryError && (
+              <p
+                id="permission-grant-expires-error"
+                role="alert"
+                className="text-[0.6875rem] font-medium text-red-700"
+              >
+                {grantExpiryError}
+              </p>
+            )}
+          </div>
+        )}
 
         <div
           id="permission-role-description"

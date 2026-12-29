@@ -53,6 +53,8 @@ import {
 import {
   readDbClockTimestampInTx,
   resolveTargetAccess,
+  signOpaqueCursorPayload,
+  verifyOpaqueCursorSignature,
   type OltpAuthUser,
 } from './authorization-repository.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
@@ -1496,6 +1498,126 @@ export interface ExternalShareImpactItem {
   granteeLabel: string;
   role: string;
   expiresAt: string | null;
+}
+
+export interface ActiveExternalShareGrantItem {
+  id: string;
+  fileId: string;
+  fileName: string;
+  scope: 'external_partner';
+  granteeLabel: string;
+  grantedBy: string;
+  grantedByName: string;
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+export interface ActiveExternalShareGrantsListDto {
+  totalCount: number;
+  items: ActiveExternalShareGrantItem[];
+  hasMore: boolean;
+  nextCursor: string | null;
+}
+
+interface ActiveShareGrantPaginationCursor {
+  op: 'admin_external_share_grants';
+  tenantId: string;
+  actorId: string;
+  accessEpoch: string;
+  order: 'created_at_desc_id_desc';
+  createdAt: string;
+  id: string;
+  expiresAtMs: number;
+}
+
+const ACTIVE_SHARE_GRANT_CURSOR_TTL_MS = 15 * 60 * 1000;
+const STRICT_UTC_ISO_MICROS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/;
+
+function isValidStrictUtcIsoTimestamp(value: string): boolean {
+  const m = STRICT_UTC_ISO_MICROS_RE.exec(value);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return false;
+  }
+  const probe = new Date(Date.UTC(year, month - 1, day, 0, 0, 0));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
+function sanitizeGrantorDisplayName(displayName: string | null, fallbackId: string): string {
+  const trimmed = displayName?.trim() ?? '';
+  if (!trimmed || trimmed.includes('@')) {
+    return `メンバー (${fallbackId.slice(0, 8)})`;
+  }
+  return trimmed;
+}
+
+function encodeActiveShareGrantCursor(cursor: ActiveShareGrantPaginationCursor): string {
+  const payloadB64 = Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+  return `${payloadB64}.${signOpaqueCursorPayload(payloadB64)}`;
+}
+
+function decodeActiveShareGrantCursor(raw: string): ActiveShareGrantPaginationCursor | null {
+  if (!raw || raw.length > 1088) return null;
+  const dotIdx = raw.indexOf('.');
+  if (dotIdx <= 0 || dotIdx !== raw.lastIndexOf('.')) {
+    return null;
+  }
+  const payloadB64 = raw.slice(0, dotIdx);
+  const sig = raw.slice(dotIdx + 1);
+  if (!verifyOpaqueCursorSignature(payloadB64, sig)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8')
+    ) as Partial<ActiveShareGrantPaginationCursor>;
+    if (
+      parsed.op !== 'admin_external_share_grants' ||
+      typeof parsed.tenantId !== 'string' ||
+      parsed.tenantId.length === 0 ||
+      parsed.tenantId.length > 128 ||
+      typeof parsed.actorId !== 'string' ||
+      parsed.actorId.length === 0 ||
+      parsed.actorId.length > 128 ||
+      typeof parsed.accessEpoch !== 'string' ||
+      parsed.accessEpoch.length === 0 ||
+      parsed.accessEpoch.length > 128 ||
+      parsed.order !== 'created_at_desc_id_desc' ||
+      typeof parsed.createdAt !== 'string' ||
+      !isValidStrictUtcIsoTimestamp(parsed.createdAt) ||
+      typeof parsed.id !== 'string' ||
+      parsed.id.length === 0 ||
+      parsed.id.length > 128 ||
+      typeof parsed.expiresAtMs !== 'number' ||
+      !Number.isSafeInteger(parsed.expiresAtMs)
+    ) {
+      return null;
+    }
+    return {
+      op: parsed.op,
+      tenantId: parsed.tenantId,
+      actorId: parsed.actorId,
+      accessEpoch: parsed.accessEpoch,
+      order: parsed.order,
+      createdAt: parsed.createdAt,
+      id: parsed.id,
+      expiresAtMs: parsed.expiresAtMs,
+    };
+  } catch {
+    return null;
+  }
 }
 
 interface PreviewPaginationCursor {
@@ -3118,4 +3240,222 @@ export async function updateExternalShareExpiryPolicy(
     );
   }
   return capturedResult;
+}
+
+/**
+ * Lists all active (non-revoked, non-expired) `external_partner` share grants
+ * for the tenant, including BOTH finite-expiry and non-expiring grants, so
+ * tenant admins (`sys_admin` / `sec_admin`) can inspect and revoke any grant
+ * early (`Issue #46` / `C-03b`).
+ */
+export async function listActiveExternalPartnerShareGrants(
+  db: Kysely<OltpDatabase>,
+  params: {
+    user: OltpAuthUser;
+    limit?: number;
+    cursor?: string;
+    callerExpectedEpoch?: string;
+    now?: Date;
+    onAfterInventoryRead?: () => Promise<void> | void;
+  }
+): Promise<ActiveExternalShareGrantsListDto> {
+  if (params.user.apiToken) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'API tokens cannot list external share grants'
+    );
+  }
+  const pageLimit = params.limit ?? DEFAULT_PREVIEW_PAGE_LIMIT;
+  if (
+    !Number.isSafeInteger(pageLimit) ||
+    pageLimit < 1 ||
+    pageLimit > MAX_PREVIEW_PAGE_LIMIT
+  ) {
+    throw new OltpDomainError(
+      'INVALID_REQUEST',
+      400,
+      `limit must be an integer between 1 and ${MAX_PREVIEW_PAGE_LIMIT}`
+    );
+  }
+  let parsedCursor: ActiveShareGrantPaginationCursor | null = null;
+  if (params.cursor !== undefined) {
+    parsedCursor = decodeActiveShareGrantCursor(params.cursor);
+    if (!parsedCursor) {
+      throw new OltpDomainError('INVALID_REQUEST', 400, 'Invalid share grant cursor');
+    }
+  }
+
+  const bundle = compileTenantAccessKitBundle(params.user.tenantId);
+  const preFlight = await authorizeGovernancePreFlight(db, bundle, {
+    user: params.user,
+    resourceType: 'external_share_expiry_policy',
+    resourceId: params.user.tenantId,
+    action: 'external_share_expiry_policy_read',
+    minimalAttributes: { locked: false },
+    callerExpectedEpoch: params.callerExpectedEpoch,
+  });
+  const activeSubject = assertPreFlightAllowed(
+    preFlight,
+    'Only tenant admins can list external share grants'
+  );
+  const expectedEpoch = params.callerExpectedEpoch ?? activeSubject.expectedAccessEpoch;
+
+  if (parsedCursor) {
+    if (
+      parsedCursor.tenantId !== params.user.tenantId ||
+      parsedCursor.actorId !== params.user.id
+    ) {
+      throw new OltpDomainError(
+        'INVALID_REQUEST',
+        400,
+        'Share grant cursor does not belong to the current caller or tenant'
+      );
+    }
+    if (parsedCursor.accessEpoch !== expectedEpoch) {
+      throw new OltpDomainError(
+        'STALE_ACCESS_EPOCH',
+        409,
+        'Share grant cursor access epoch is stale; reload from the first page'
+      );
+    }
+  }
+
+  const listResult = await withTenantTransaction(
+    db,
+    params.user.tenantId,
+    async (tx) => {
+      const dbNow = params.now ?? (await readDbClockTimestampInTx(tx));
+      if (parsedCursor && parsedCursor.expiresAtMs <= dbNow.getTime()) {
+        throw new OltpDomainError(
+          'INVALID_REQUEST',
+          400,
+          'Share grant cursor has expired; reload from the first page'
+        );
+      }
+      const countRes = await sql<{ cnt: string }>`
+        SELECT COUNT(*)::text AS cnt
+          FROM file_share_grants sg
+         WHERE sg.tenant_id = ${params.user.tenantId}
+           AND sg.scope = 'external_partner'
+           AND sg.revoked_at IS NULL
+           AND (sg.expires_at IS NULL OR sg.expires_at > ${dbNow})
+      `.execute(tx);
+      const totalCount = Number(countRes.rows[0]?.cnt ?? 0);
+
+      const cursorSql = parsedCursor
+        ? sql`AND (sg.created_at, sg.id) < (${parsedCursor.createdAt}::timestamptz, ${parsedCursor.id})`
+        : sql``;
+      const rows = (
+        await sql<{
+          id: string;
+          file_id: string;
+          file_name: string | null;
+          granted_by: string;
+          granted_by_name: string | null;
+          expires_at: Date | null;
+          created_at_iso: string;
+        }>`
+          SELECT sg.id,
+                 sg.file_id,
+                 fl.name AS file_name,
+                 sg.granted_by,
+                 u.display_name AS granted_by_name,
+                 sg.expires_at,
+                 to_char(sg.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at_iso
+            FROM file_share_grants sg
+            LEFT JOIN files fl
+              ON fl.tenant_id = sg.tenant_id
+             AND fl.id = sg.file_id
+            LEFT JOIN users u
+              ON u.tenant_id = sg.tenant_id
+             AND u.id = sg.granted_by
+           WHERE sg.tenant_id = ${params.user.tenantId}
+             AND sg.scope = 'external_partner'
+             AND sg.revoked_at IS NULL
+             AND (sg.expires_at IS NULL OR sg.expires_at > ${dbNow})
+             ${cursorSql}
+           ORDER BY sg.created_at DESC, sg.id DESC
+           LIMIT ${pageLimit + 1}
+        `.execute(tx)
+      ).rows;
+
+      const hasMore = rows.length > pageLimit;
+      const pageSlice = hasMore ? rows.slice(0, pageLimit) : rows;
+      const last = pageSlice[pageSlice.length - 1];
+      const nextCursor =
+        hasMore && last
+          ? encodeActiveShareGrantCursor({
+              op: 'admin_external_share_grants',
+              tenantId: params.user.tenantId,
+              actorId: params.user.id,
+              accessEpoch: expectedEpoch,
+              order: 'created_at_desc_id_desc',
+              createdAt: last.created_at_iso,
+              id: last.id,
+              expiresAtMs: dbNow.getTime() + ACTIVE_SHARE_GRANT_CURSOR_TTL_MS,
+            })
+          : null;
+
+      return {
+        totalCount,
+        items: pageSlice.map((row) => ({
+          id: row.id,
+          fileId: row.file_id,
+          fileName: row.file_name ?? row.file_id,
+          scope: 'external_partner' as const,
+          granteeLabel: PUBLIC_LINK_GRANTEE_LABEL,
+          grantedBy: row.granted_by,
+          grantedByName: sanitizeGrantorDisplayName(row.granted_by_name, row.granted_by),
+          expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+          createdAt: row.created_at_iso,
+        })),
+        hasMore,
+        nextCursor,
+      };
+    },
+    { isolationLevel: 'repeatable read' }
+  );
+
+  await params.onAfterInventoryRead?.();
+
+  // Post-snapshot authorization and access-epoch revalidation.
+  await withTenantTransaction(db, params.user.tenantId, async (tx) => {
+    const state = await tx
+      .selectFrom('users as u')
+      .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+      .select([
+        'u.status',
+        'u.user_type',
+        'u.role',
+        'u.permission_epoch',
+        't.authz_epoch',
+      ])
+      .where('u.tenant_id', '=', params.user.tenantId)
+      .where('u.id', '=', params.user.id)
+      .executeTakeFirst();
+
+    if (
+      !state ||
+      state.status !== 'active' ||
+      state.user_type === 'guest' ||
+      (state.role !== 'sys_admin' && state.role !== 'sec_admin')
+    ) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Only tenant admins can list external share grants'
+      );
+    }
+    const latestEpoch = formatAccessEpoch(state.authz_epoch, state.permission_epoch);
+    if (latestEpoch !== expectedEpoch) {
+      throw new OltpDomainError(
+        'STALE_ACCESS_EPOCH',
+        409,
+        'Access context changed concurrently; please retry'
+      );
+    }
+  });
+
+  return listResult;
 }
