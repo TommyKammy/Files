@@ -95,7 +95,7 @@ async function grantPermissionViaApi(
   }
 ): Promise<{ id: string; version: number }> {
   const res = await api.post('/api/permissions', {
-    headers: { Origin: WEB_ORIGIN },
+    headers: { Origin: WEB_ORIGIN, 'Idempotency-Key': randomUUID() },
     data: input,
   });
   expect([200, 201], 'POST /api/permissions').toContain(res.status());
@@ -110,7 +110,7 @@ async function revokePermissionViaApi(
   const res = await api.delete(
     `/api/permissions/${encodeURIComponent(permissionId)}?expectedVersion=${encodeURIComponent(String(expectedVersion))}`,
     {
-      headers: { Origin: WEB_ORIGIN },
+      headers: { Origin: WEB_ORIGIN, 'Idempotency-Key': randomUUID() },
     }
   );
   expect(res.status(), 'DELETE /api/permissions/:id').toBe(200);

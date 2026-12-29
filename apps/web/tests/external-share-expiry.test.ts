@@ -567,7 +567,13 @@ test('Issue #46 R3: AdminExternalShareExpirySection locks down draft sync, confl
         return { jsx: jsxFactory, jsxs: jsxFactory, Fragment: 'Fragment' };
       }
       if (spec === 'lucide-react') return new Proxy({}, { get: () => iconStub });
-      if (spec === '@/lib/files-api') return filesApiMock;
+      if (spec === '@/lib/files-api') {
+        let keySeq = 0;
+        return {
+          createIdempotencyKey: () => `test-idem-key-${++keySeq}`,
+          ...filesApiMock,
+        };
+      }
       if (spec === '@/lib/external-share-expiry') return externalShareExpiryLib;
       if (spec === '@/lib/formatters') return formattersLib;
       throw new Error(`Unexpected require in AdminExternalShareExpirySection test: ${spec}`);
@@ -1858,5 +1864,222 @@ test('Issue #46 R3: AdminExternalShareExpirySection locks down draft sync, confl
       assert.equal(previewCalls, 1);
       harness.unmount();
     }
+  }
+
+  // C-07b / P2-03: AdminExternalShareExpirySection reuses revoke Idempotency-Key on 503/network,
+  // mints fresh key on 409/4xx, and protects newer epoch key from stale responses.
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const revokeKeys: string[] = [];
+    let revokeCalls = 0;
+    let resolveStaleEpochRevoke!: () => void;
+
+    const grantItem = {
+      id: 'grant-retry-1',
+      fileId: 'file-1',
+      fileName: 'doc.pdf',
+      scope: 'external_partner' as const,
+      grantedBy: 'owner-1',
+      grantedByName: 'Owner',
+      grantedByEmail: 'owner@example.com',
+      expiresAt: '2027-01-10T00:00:00.000Z',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+
+    const grantsResponse = {
+      totalCount: 1,
+      items: [grantItem],
+      hasMore: false,
+      nextCursor: null,
+    };
+
+    const mod = loadSection(
+      { ...reactRuntime.react, useId: () => 'ext-c07b-admin-retry' },
+      {
+        ApiClientError,
+        createIdempotencyKey: () => `admin-sg-k-${++keySeq}`,
+        registerAuthPurgeHook: () => () => undefined,
+        getExternalShareExpiryPolicy: async () => makePolicy('required', 90, '1'),
+        listActiveExternalShareGrants: async () => grantsResponse,
+        previewExternalShareExpiryPolicy: async () => makePreview('required', 90, '1'),
+        updateExternalShareExpiryPolicy: async () => ({}),
+        revokeExternalShareGrant: (
+          _grantId: string,
+          options?: { idempotencyKey?: string }
+        ) => {
+          revokeKeys.push(options?.idempotencyKey ?? '');
+          revokeCalls += 1;
+          if (revokeCalls === 1) {
+            return Promise.reject(new ApiClientError(503, 'service unavailable', 'UNAVAILABLE'));
+          }
+          if (revokeCalls === 2) {
+            return Promise.reject(new TypeError('network reset'));
+          }
+          if (revokeCalls === 3) {
+            return Promise.reject(
+              new ApiClientError(409, 'conflict', 'SHARE_GRANT_ALREADY_REVOKED')
+            );
+          }
+          if (revokeCalls === 4) {
+            return Promise.reject(new ApiClientError(400, 'bad request', 'INVALID_REQUEST'));
+          }
+          if (revokeCalls === 5) {
+            return new Promise<void>((res) => {
+              resolveStaleEpochRevoke = res;
+            });
+          }
+          return Promise.resolve({
+            shareGrant: {
+              id: grantItem.id,
+              fileId: grantItem.fileId,
+              scope: 'external_partner',
+              revokedAt: '2026-12-29T00:00:00.000Z',
+            },
+          });
+        },
+      }
+    );
+
+    const harness = mountHook(
+      () => mod.AdminExternalShareExpirySection({ user: adminUser }),
+      undefined,
+      reactRuntime
+    );
+    await harness.flush();
+
+    const clickRevoke = async () => {
+      const btn = findByTestId(harness.current, `active-share-grant-revoke-${grantItem.id}`);
+      assert.ok(btn, 'revoke button should be visible');
+      (btn.props!.onClick as () => void)();
+      await harness.flush();
+    };
+
+    // 1) 503 -> key 1; retry -> SAME key 1 (network error)
+    await clickRevoke();
+    await clickRevoke();
+    // 2) network error -> retry -> SAME key 1 (409 clears key)
+    await clickRevoke();
+    assert.equal(revokeKeys[0], 'admin-sg-k-1');
+    assert.equal(revokeKeys[1], 'admin-sg-k-1');
+    assert.equal(revokeKeys[2], 'admin-sg-k-1');
+
+    // 3) After 409 -> fresh key 2 (400 clears key)
+    await clickRevoke();
+    assert.equal(revokeKeys[3], 'admin-sg-k-2');
+
+    // 4) After 400 -> fresh key 3 (call 5 hangs)
+    await clickRevoke();
+    assert.equal(revokeKeys[4], 'admin-sg-k-3');
+    resolveStaleEpochRevoke();
+    await harness.flush();
+    harness.unmount();
+
+    // Sub-test: strict P2-03 stale epoch response does NOT wipe newer epoch pending key
+    const reactRuntime2 = createMockReact();
+    let seq2 = 0;
+    const epochKeys: string[] = [];
+    let revCalls2 = 0;
+    let resolveOldEpoch!: (v: unknown) => void;
+    let shouldTriggerStaleEpoch = false;
+
+    const mod2 = loadSection(
+      { ...reactRuntime2.react, useId: () => 'ext-p203-stale' },
+      {
+        ApiClientError,
+        createIdempotencyKey: () => `p203-k-${++seq2}`,
+        registerAuthPurgeHook: () => () => undefined,
+        getExternalShareExpiryPolicy: async () => makePolicy('required', 90, '1'),
+        listActiveExternalShareGrants: async () => grantsResponse,
+        previewExternalShareExpiryPolicy: async () => {
+          if (shouldTriggerStaleEpoch) {
+            shouldTriggerStaleEpoch = false;
+            throw new ApiClientError(409, 'stale epoch', 'STALE_ACCESS_EPOCH');
+          }
+          return makePreview('required', 90, '1');
+        },
+        updateExternalShareExpiryPolicy: async () => ({}),
+        revokeExternalShareGrant: (
+          _grantId: string,
+          options?: { idempotencyKey?: string }
+        ) => {
+          epochKeys.push(options?.idempotencyKey ?? '');
+          revCalls2 += 1;
+          if (revCalls2 === 1) {
+            return new Promise((res) => {
+              resolveOldEpoch = res;
+            });
+          }
+          if (revCalls2 === 2) {
+            return Promise.reject(new ApiClientError(503, 'temp outage', 'UNAVAILABLE'));
+          }
+          return Promise.resolve({
+            shareGrant: {
+              id: grantItem.id,
+              fileId: grantItem.fileId,
+              scope: 'external_partner',
+              revokedAt: '2026-12-29T00:00:00.000Z',
+            },
+          });
+        },
+      }
+    );
+    const h2 = mountHook(
+      () => mod2.AdminExternalShareExpirySection({ user: adminUser }),
+      undefined,
+      reactRuntime2
+    );
+    await h2.flush();
+
+    // Call 1 starts in epoch 0 (hangs)
+    (
+      findByTestId(h2.current, `active-share-grant-revoke-${grantItem.id}`)!.props!
+        .onClick as () => void
+    )();
+    await h2.flush();
+    assert.equal(epochKeys[0], 'p203-k-1');
+
+    // Force epoch advance via preview STALE_ACCESS_EPOCH
+    shouldTriggerStaleEpoch = true;
+    (
+      findByTestId(h2.current, 'external-share-expiry-preview-btn')!.props!
+        .onClick as () => void
+    )();
+    await h2.flush();
+
+    // Reload to display grant button in epoch 1
+    (
+      findByTestId(h2.current, 'external-share-expiry-reload-btn')!.props!
+        .onClick as () => void
+    )();
+    await h2.flush();
+
+    // Call 2 in epoch 1 fails 503 -> keeps key p203-k-2
+    (
+      findByTestId(h2.current, `active-share-grant-revoke-${grantItem.id}`)!.props!
+        .onClick as () => void
+    )();
+    await h2.flush();
+    assert.equal(epochKeys[1], 'p203-k-2');
+
+    // Late response from epoch 0 arrives -> MUST NOT delete p203-k-2!
+    resolveOldEpoch({
+      shareGrant: {
+        id: grantItem.id,
+        fileId: grantItem.fileId,
+        scope: 'external_partner',
+        revokedAt: '2026-12-29T00:00:00.000Z',
+      },
+    });
+    await h2.flush();
+
+    // Call 3 retries in epoch 1 -> MUST reuse p203-k-2!
+    (
+      findByTestId(h2.current, `active-share-grant-revoke-${grantItem.id}`)!.props!
+        .onClick as () => void
+    )();
+    await h2.flush();
+    assert.equal(epochKeys[2], 'p203-k-2');
+    h2.unmount();
   }
 });

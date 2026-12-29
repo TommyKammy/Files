@@ -106,6 +106,12 @@ const EXPECTED_VERSION_DELETE_CONTRACT: RouteRequestContract = {
   body: { allowedKeys: keys('expectedVersion') },
 };
 
+const PERMISSION_DELETE_CONTRACT: RouteRequestContract = {
+  allowedQueryParams: keys('expectedVersion'),
+  bodyKind: 'optional-json',
+  body: { allowedKeys: keys('expectedVersion', 'idempotencyKey') },
+};
+
 const VERSION_RETENTION_BACKFILL_CONTRACT: RouteRequestContract = {
   allowedQueryParams: EMPTY_SET,
   bodyKind: 'optional-json',
@@ -871,7 +877,8 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
           'role',
           'expiresAt',
           'expectedVersion',
-          'expectedPermissionId'
+          'expectedPermissionId',
+          'idempotencyKey'
         ),
       },
     },
@@ -882,11 +889,11 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
       body: {
-        allowedKeys: keys('role', 'expiresAt', 'expectedVersion'),
+        allowedKeys: keys('role', 'expiresAt', 'expectedVersion', 'idempotencyKey'),
       },
     },
   ],
-  ['DELETE /api/permissions/:permissionId', EXPECTED_VERSION_DELETE_CONTRACT],
+  ['DELETE /api/permissions/:permissionId', PERMISSION_DELETE_CONTRACT],
   ['GET /api/admin/external-share-expiry', NO_PARAMS_NO_BODY],
   [
     'POST /api/admin/external-share-expiry/preview',

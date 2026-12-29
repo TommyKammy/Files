@@ -182,7 +182,7 @@ async function cleanupFolderGuestPermission(
     try {
       const delRes = await api.delete(
         `/api/permissions/${encodeURIComponent(perm.id)}?expectedVersion=${encodeURIComponent(String(perm.version))}`,
-        { headers: { Origin: WEB_ORIGIN } }
+        { headers: { Origin: WEB_ORIGIN, 'Idempotency-Key': randomUUID() } }
       );
       expect(delRes.status(), `cleanup DELETE permission ${perm.id}`).toBe(200);
     } catch (err) {
@@ -199,7 +199,7 @@ async function cleanupShareGrantBestEffort(
   grantId: string
 ): Promise<void> {
   const res = await api.post(`/api/share-grants/${encodeURIComponent(grantId)}/revoke`, {
-    headers: { Origin: WEB_ORIGIN },
+    headers: { Origin: WEB_ORIGIN, 'Idempotency-Key': randomUUID() },
   });
   if (res.status() !== 200 && res.status() !== 404) {
     throw new Error(`Failed to revoke share grant ${grantId} in cleanup: HTTP ${res.status()}`);

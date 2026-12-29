@@ -364,6 +364,10 @@ export function formatExternalShareExpiryError(
       return '監査ログの記録容量または永続化に問題が発生したため、安全のため変更を停止しました。';
     case 'SHARE_GRANT_NOT_FOUND':
       return '対象の社外共有グラントは既に失効済みか存在しません。';
+    case 'IDEMPOTENCY_CONFLICT':
+      return '同じ再送防止キーが異なる操作内容で使用されました。最新状態を確認してから再度お試しください。';
+    case 'IDEMPOTENCY_KEY_REQUIRED':
+      return '再送防止キーが不足しています。画面を再読み込みしてから再度お試しください。';
     default:
       return err.message || fallback;
   }

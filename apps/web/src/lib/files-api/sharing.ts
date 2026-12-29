@@ -19,6 +19,24 @@ import {
   parseContentDispositionFilename,
 } from './core';
 
+export function createIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export function listPermissions(
   targetType: 'folder' | 'file',
   targetId: string
@@ -27,7 +45,7 @@ export function listPermissions(
   return apiFetch(`/api/permissions?${params.toString()}`);
 }
 
-export function grantPermission(payload: {
+export interface GrantPermissionPayload {
   targetType: 'folder' | 'file';
   targetId: string;
   granteeType: 'user' | 'group';
@@ -36,9 +54,68 @@ export function grantPermission(payload: {
   expiresAt?: string | null;
   expectedVersion?: number;
   expectedPermissionId?: string;
-}): Promise<{ ok: boolean; version?: number }> {
+  idempotencyKey?: string;
+}
+
+export type GrantPermissionResponse =
+  | {
+      ok: boolean;
+      replayed?: false;
+      id?: string;
+      version?: number;
+      permission?: unknown;
+    }
+  | {
+      ok: true;
+      replayed: true;
+      currentState: 'active';
+      id: string;
+      version: number;
+      permission: unknown;
+    }
+  | {
+      ok: true;
+      replayed: true;
+      currentState: 'deleted';
+      id: string;
+      version: null;
+      permission: null;
+    };
+
+export type UpdatePermissionResponse =
+  | {
+      ok: boolean;
+      replayed?: false;
+      id: string;
+      version: number;
+      permission?: unknown;
+    }
+  | {
+      ok: true;
+      replayed: true;
+      currentState: 'active';
+      id: string;
+      version: number;
+      permission: unknown;
+    }
+  | {
+      ok: true;
+      replayed: true;
+      currentState: 'deleted';
+      id: string;
+      version: null;
+      permission: null;
+    };
+
+export function grantPermission(
+  payload: GrantPermissionPayload,
+  options?: { idempotencyKey?: string }
+): Promise<GrantPermissionResponse> {
+  const idempotencyKey =
+    options?.idempotencyKey ?? payload.idempotencyKey ?? createIdempotencyKey();
   return apiFetch('/api/permissions', {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(payload),
   });
 }
@@ -49,28 +126,38 @@ export function updatePermission(
     role?: ResourceRole;
     expiresAt?: string | null;
     expectedVersion?: number;
-  }
-): Promise<{ ok: boolean; id: string; version: number }> {
+    idempotencyKey?: string;
+  },
+  options?: { idempotencyKey?: string }
+): Promise<UpdatePermissionResponse> {
+  const idempotencyKey =
+    options?.idempotencyKey ?? payload.idempotencyKey ?? createIdempotencyKey();
   return apiFetch(`/api/permissions/${encodeURIComponent(permissionId)}`, {
     method: 'PATCH',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(payload),
   });
 }
 
 export function revokePermission(
   permissionId: string,
-  options?: { expectedVersion?: number }
+  options?: { expectedVersion?: number; idempotencyKey?: string }
 ): Promise<{ ok: boolean }> {
+  const idempotencyKey = options?.idempotencyKey ?? createIdempotencyKey();
   const qs =
     options?.expectedVersion !== undefined
       ? `?expectedVersion=${encodeURIComponent(String(options.expectedVersion))}`
       : '';
   return apiFetch(`/api/permissions/${encodeURIComponent(permissionId)}${qs}`, {
     method: 'DELETE',
+    headers: { 'Idempotency-Key': idempotencyKey },
   });
 }
 
-export function revokeExternalShareGrant(grantId: string): Promise<{
+export function revokeExternalShareGrant(
+  grantId: string,
+  options?: { idempotencyKey?: string }
+): Promise<{
   shareGrant: {
     id: string;
     fileId: string;
@@ -78,8 +165,10 @@ export function revokeExternalShareGrant(grantId: string): Promise<{
     revokedAt: string;
   };
 }> {
+  const idempotencyKey = options?.idempotencyKey ?? createIdempotencyKey();
   return apiFetch(`/api/share-grants/${encodeURIComponent(grantId)}/revoke`, {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
   });
 }
 

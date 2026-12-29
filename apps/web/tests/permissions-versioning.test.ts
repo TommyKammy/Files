@@ -19,14 +19,16 @@ import {
   syncPermissionsScopeOnRender,
 } from '@/lib/use-permissions-modal';
 
-test('grantPermission sends expectedVersion and revokePermission appends expectedVersion query param', async () => {
+test('grantPermission sends expectedVersion and Idempotency-Key; revokePermission appends expectedVersion query param and Idempotency-Key', async () => {
   const originalFetch = globalThis.fetch;
-  const calls: Array<{ url: string; method: string; body: string | null }> = [];
+  const calls: Array<{ url: string; method: string; body: string | null; idempotencyKey: string | null }> = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
     calls.push({
       url: String(input),
       method: init?.method ?? 'GET',
       body: typeof init?.body === 'string' ? init.body : null,
+      idempotencyKey: headers.get('Idempotency-Key'),
     });
     return new Response(JSON.stringify({ ok: true, version: 2 }), {
       status: 200,
@@ -35,16 +37,19 @@ test('grantPermission sends expectedVersion and revokePermission appends expecte
   }) as typeof fetch;
 
   try {
-    await grantPermission({
-      targetType: 'folder',
-      targetId: 'fld-1',
-      granteeType: 'user',
-      granteeId: 'usr-1',
-      role: 'editor',
-      expectedPermissionId: 'perm-1',
-      expectedVersion: 1,
-    });
-    await revokePermission('perm-1', { expectedVersion: 2 });
+    await grantPermission(
+      {
+        targetType: 'folder',
+        targetId: 'fld-1',
+        granteeType: 'user',
+        granteeId: 'usr-1',
+        role: 'editor',
+        expectedPermissionId: 'perm-1',
+        expectedVersion: 1,
+      },
+      { idempotencyKey: 'key-grant-1' }
+    );
+    await revokePermission('perm-1', { expectedVersion: 2, idempotencyKey: 'key-revoke-1' });
     await revokePermission('perm-2');
   } finally {
     globalThis.fetch = originalFetch;
@@ -53,6 +58,7 @@ test('grantPermission sends expectedVersion and revokePermission appends expecte
   assert.equal(calls.length, 3);
   assert.equal(calls[0]!.method, 'POST');
   assert.equal(calls[0]!.url, '/api/permissions');
+  assert.equal(calls[0]!.idempotencyKey, 'key-grant-1');
   assert.deepEqual(JSON.parse(calls[0]!.body ?? '{}'), {
     targetType: 'folder',
     targetId: 'fld-1',
@@ -64,8 +70,10 @@ test('grantPermission sends expectedVersion and revokePermission appends expecte
   });
   assert.equal(calls[1]!.method, 'DELETE');
   assert.equal(calls[1]!.url, '/api/permissions/perm-1?expectedVersion=2');
+  assert.equal(calls[1]!.idempotencyKey, 'key-revoke-1');
   assert.equal(calls[2]!.method, 'DELETE');
   assert.equal(calls[2]!.url, '/api/permissions/perm-2');
+  assert.match(calls[2]!.idempotencyKey ?? '', /^[\x21-\x7e]{1,128}$/);
 });
 
 test('updatePermission expiry conflict reloads permissions with dedicated update_expiry notice', async () => {
@@ -2939,5 +2947,3135 @@ test('Issue #46 R3: usePermissionsModal handles 403 busy reset + kept error, 403
       'utf8'
     );
     assert.match(modalSrc, /data-testid="permissions-policy-unavailable-reload-button"/);
+  }
+});
+
+test('C-07b: usePermissionsModal reuses Idempotency-Key across retryable 5xx failure and mints fresh key after success, 409, or input change', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const reactRuntime = createMockReact();
+  let keyCounter = 0;
+  const grantKeys: string[] = [];
+  const revokeKeys: string[] = [];
+  const updateKeys: string[] = [];
+  let grantAttempt = 0;
+  let revokeAttempt = 0;
+  let updateAttempt = 0;
+  const futureIso = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 16);
+
+  const permEntry = {
+    id: 'perm-idem-1',
+    targetType: 'folder' as const,
+    targetId: 'fld-idem',
+    granteeType: 'user' as const,
+    granteeId: 'usr-member',
+    granteeName: 'Member',
+    granteeEmail: 'member@example.com',
+    granteeUserType: 'member' as const,
+    role: 'viewer' as const,
+    version: 1,
+    expiresAt: null,
+    inherited: false,
+    sourceName: null,
+    grantedBy: 'usr-owner',
+    createdAt: '2026-12-01T00:00:00.000Z',
+  };
+
+  await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+    {
+      react: reactRuntime.react,
+      '@/lib/files-api': {
+        ApiClientError,
+        createIdempotencyKey: () => `idem-key-${++keyCounter}`,
+        registerAuthPurgeHook: () => () => undefined,
+        listPermissions: async () => ({
+          targetType: 'folder',
+          targetId: 'fld-idem',
+          effectiveRole: 'owner',
+          capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+          advancedRolesEnabled: false,
+          externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+          canManage: true,
+          canInvite: true,
+          grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+          effectiveBreakdown: [],
+          permissions: [permEntry],
+        }),
+        grantPermission: async (_payload: unknown, options?: { idempotencyKey?: string }) => {
+          grantKeys.push(options?.idempotencyKey ?? '');
+          grantAttempt += 1;
+          if (grantAttempt === 1) {
+            throw new ApiClientError(503, 'transient outage', 'AUDIT_CAPACITY_HALT');
+          }
+          if (grantAttempt === 4) {
+            throw new ApiClientError(409, 'conflict', 'VERSION_CONFLICT');
+          }
+          return { ok: true, version: 1 };
+        },
+        revokePermission: async (_id: string, options?: { idempotencyKey?: string }) => {
+          revokeKeys.push(options?.idempotencyKey ?? '');
+          revokeAttempt += 1;
+          if (revokeAttempt === 1) {
+            throw new ApiClientError(502, 'gateway timeout', 'BAD_GATEWAY');
+          }
+          return { ok: true };
+        },
+        updatePermission: async (
+          _id: string,
+          _payload: unknown,
+          options?: { idempotencyKey?: string }
+        ) => {
+          updateKeys.push(options?.idempotencyKey ?? '');
+          updateAttempt += 1;
+          if (updateAttempt === 1) {
+            throw new TypeError('network reset');
+          }
+          return { ok: true, id: 'perm-idem-1', version: 2 };
+        },
+        searchPrincipals: async () => ({ principals: [] }),
+        updateFolderInvitePolicy: async () => ({}),
+      },
+    },
+    path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+    async (mod) => {
+      const harness = mountHook(
+        () =>
+          mod.usePermissionsModal({
+            targetType: 'folder',
+            targetId: 'fld-idem',
+            effectiveRole: 'owner',
+          }),
+        undefined,
+        reactRuntime
+      );
+      await harness.flush();
+
+      const fakeEvent = { preventDefault: () => undefined } as React.FormEvent;
+      harness.current.setSelectedPrincipal({
+        type: 'user',
+        id: 'usr-new',
+        name: 'New User',
+        email: 'new@example.com',
+        userType: 'member',
+      });
+      harness.current.setRole('viewer');
+      await harness.flush();
+
+      // 1) Transient 503 followed by retry with identical input -> SAME Idempotency-Key
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      assert.equal(grantKeys[0], grantKeys[1]);
+
+      // 2) After success, a brand-new grant uses a FRESH Idempotency-Key
+      harness.current.setSelectedPrincipal({
+        type: 'user',
+        id: 'usr-new',
+        name: 'New User',
+        email: 'new@example.com',
+        userType: 'member',
+      });
+      harness.current.setRole('editor');
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      assert.notEqual(grantKeys[2], grantKeys[1]);
+
+      // 3) After 409 conflict, next grant attempt uses a FRESH Idempotency-Key
+      harness.current.setSelectedPrincipal({
+        type: 'user',
+        id: 'usr-new',
+        name: 'New User',
+        email: 'new@example.com',
+        userType: 'member',
+      });
+      harness.current.setRole('editor');
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      assert.notEqual(grantKeys[4], grantKeys[3]);
+
+      // 4) Revoke transient 502 retry reuses SAME key
+      await harness.current.handleRevoke(permEntry);
+      await harness.flush();
+      await harness.current.handleRevoke(permEntry);
+      await harness.flush();
+      assert.equal(revokeKeys[0], revokeKeys[1]);
+
+      // 5) Update expiry network retry reuses SAME key
+      harness.current.beginEditExpiry(permEntry);
+      await harness.flush();
+      await harness.current.handleUpdateExpiry(permEntry, futureIso);
+      await harness.flush();
+      await harness.current.handleUpdateExpiry(permEntry, futureIso);
+      await harness.flush();
+      assert.equal(updateKeys[0], updateKeys[1]);
+
+      harness.unmount();
+    }
+  );
+});
+
+test('P1-02 (C-07b): lost grant response retains retry key across unrelated revoke reload and prevents resurrection, while grant->revoke->re-share mints fresh key', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const reactRuntime = createMockReact();
+  let keyCounter = 0;
+  const grantKeys: string[] = [];
+  const serverIdem = new Map<string, { permId: string }>();
+  const activePerms = new Map<string, {
+    id: string;
+    targetType: 'folder';
+    targetId: string;
+    granteeType: 'user';
+    granteeId: string;
+    granteeName: string;
+    granteeEmail: string;
+    granteeUserType: 'member';
+    role: 'viewer';
+    version: number;
+    expiresAt: null;
+    inherited: false;
+    sourceName: null;
+    grantedBy: string;
+    createdAt: string;
+  }>([
+    [
+      'perm-b',
+      {
+        id: 'perm-b',
+        targetType: 'folder',
+        targetId: 'fld-p102',
+        granteeType: 'user',
+        granteeId: 'usr-b',
+        granteeName: 'User B',
+        granteeEmail: 'b@example.com',
+        granteeUserType: 'member',
+        role: 'viewer',
+        version: 1,
+        expiresAt: null,
+        inherited: false,
+        sourceName: null,
+        grantedBy: 'usr-owner',
+        createdAt: '2026-12-01T00:00:00.000Z',
+      },
+    ],
+  ]);
+  let loseNextGrantResponse = true;
+  let permSeq = 0;
+
+  await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+    {
+      react: reactRuntime.react,
+      '@/lib/files-api': {
+        ApiClientError,
+        createIdempotencyKey: () => `p102-k-${++keyCounter}`,
+        registerAuthPurgeHook: () => () => undefined,
+        listPermissions: async () => ({
+          targetType: 'folder',
+          targetId: 'fld-p102',
+          effectiveRole: 'owner',
+          capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+          advancedRolesEnabled: false,
+          externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+          canManage: true,
+          canInvite: true,
+          grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+          effectiveBreakdown: [],
+          permissions: [...activePerms.values()],
+        }),
+        grantPermission: async (
+          payload: { granteeId: string; role: 'viewer' },
+          options?: { idempotencyKey?: string }
+        ) => {
+          const key = options?.idempotencyKey ?? '';
+          grantKeys.push(key);
+          const replay = serverIdem.get(key);
+          if (replay) {
+            // Replay after third-party revoke MUST NOT resurrect permission.
+            return { ok: true, id: replay.permId, version: null, permission: null };
+          }
+          const permId = `perm-a-${++permSeq}`;
+          activePerms.set(permId, {
+            id: permId,
+            targetType: 'folder',
+            targetId: 'fld-p102',
+            granteeType: 'user',
+            granteeId: payload.granteeId,
+            granteeName: payload.granteeId,
+            granteeEmail: `${payload.granteeId}@example.com`,
+            granteeUserType: 'member',
+            role: payload.role,
+            version: 1,
+            expiresAt: null,
+            inherited: false,
+            sourceName: null,
+            grantedBy: 'usr-owner',
+            createdAt: '2026-12-01T00:00:00.000Z',
+          });
+          serverIdem.set(key, { permId });
+          if (loseNextGrantResponse) {
+            loseNextGrantResponse = false;
+            throw new TypeError('connection dropped after commit');
+          }
+          return { ok: true, id: permId, version: 1 };
+        },
+        revokePermission: async (id: string) => {
+          activePerms.delete(id);
+          return { ok: true };
+        },
+        updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+        searchPrincipals: async () => ({ principals: [] }),
+        updateFolderInvitePolicy: async () => ({}),
+      },
+    },
+    path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+    async (mod) => {
+      const harness = mountHook(
+        () =>
+          mod.usePermissionsModal({
+            targetType: 'folder',
+            targetId: 'fld-p102',
+            effectiveRole: 'owner',
+          }),
+        undefined,
+        reactRuntime
+      );
+      await harness.flush();
+      const fakeEvent = { preventDefault: () => undefined } as React.FormEvent;
+
+      // Step 1-2: Grant A with K1 commits server-side, response lost client-side.
+      harness.current.setSelectedPrincipal({
+        type: 'user',
+        id: 'usr-a',
+        name: 'User A',
+        email: 'a@example.com',
+        userType: 'member',
+      });
+      harness.current.setRole('viewer');
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      assert.equal(grantKeys[0], 'p102-k-1');
+
+      // Step 3: Third party revokes A.
+      for (const [pid, entry] of [...activePerms.entries()]) {
+        if (entry.granteeId === 'usr-a') activePerms.delete(pid);
+      }
+
+      // Step 4-5: Unrelated revoke B succeeds and auto-reloads permission list.
+      const permB = harness.current.permissions.find((p) => p.id === 'perm-b')!;
+      await harness.current.handleRevoke(permB);
+      await harness.flush();
+
+      // Step 6: Retry grant A -> MUST reuse K1 and NOT resurrect A!
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      assert.equal(grantKeys[1], 'p102-k-1');
+      assert.equal(
+        [...activePerms.values()].filter((p) => p.granteeId === 'usr-a').length,
+        0
+      );
+
+      // Now test genuine grant -> revoke -> re-share with identical input mints FRESH key.
+      harness.current.setSelectedPrincipal({
+        type: 'user',
+        id: 'usr-c',
+        name: 'User C',
+        email: 'c@example.com',
+        userType: 'member',
+      });
+      harness.current.setRole('viewer');
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      const firstCKey = grantKeys[2];
+      const permC = harness.current.permissions.find((p) => p.granteeId === 'usr-c')!;
+      assert.ok(permC);
+
+      await harness.current.handleRevoke(permC);
+      await harness.flush();
+
+      harness.current.setSelectedPrincipal({
+        type: 'user',
+        id: 'usr-c',
+        name: 'User C',
+        email: 'c@example.com',
+        userType: 'member',
+      });
+      harness.current.setRole('viewer');
+      await harness.flush();
+      await harness.current.handleGrant(fakeEvent);
+      await harness.flush();
+      const secondCKey = grantKeys[3];
+      assert.notEqual(secondCKey, firstCKey);
+      assert.equal(
+        [...activePerms.values()].filter((p) => p.granteeId === 'usr-c').length,
+        1
+      );
+
+      harness.unmount();
+    }
+  );
+});
+
+test('R2 P1-01 & P2-01 (C-07b): pins initial payload+key across reloads for update/create retries, clears pending grant intents on explicit revoke, and surfaces deleted replay notices', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const futureIso = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 16);
+
+  // (a) R2 P1-01: Existing permission update (PA, v1) loses response -> third-party revokes PA ->
+  //     unrelated B revoke triggers reload -> retry A MUST reuse K1 + original payload (PA, v1),
+  //     NOT K3 + expectedVersion: 0; deleted replay surfaces conflictNotice without auto-regranting.
+  {
+    const reactRuntime = createMockReact();
+    let keyCounter = 0;
+    const sentGrants: Array<{ key: string; payload: Record<string, unknown> }> = [];
+    const serverIdem = new Map<string, string>();
+    const activePerms = new Map<string, Record<string, unknown>>([
+      [
+        'perm-a',
+        {
+          id: 'perm-a',
+          targetType: 'folder',
+          targetId: 'fld-r2p101',
+          granteeType: 'user',
+          granteeId: 'usr-a',
+          granteeName: 'User A',
+          granteeEmail: 'a@example.com',
+          granteeUserType: 'member',
+          role: 'viewer',
+          version: 1,
+          expiresAt: null,
+          inherited: false,
+          sourceName: null,
+          grantedBy: 'usr-owner',
+          createdAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+      [
+        'perm-b',
+        {
+          id: 'perm-b',
+          targetType: 'folder',
+          targetId: 'fld-r2p101',
+          granteeType: 'user',
+          granteeId: 'usr-b',
+          granteeName: 'User B',
+          granteeEmail: 'b@example.com',
+          granteeUserType: 'member',
+          role: 'viewer',
+          version: 1,
+          expiresAt: null,
+          inherited: false,
+          sourceName: null,
+          grantedBy: 'usr-owner',
+          createdAt: '2026-12-01T00:00:00.000Z',
+        },
+      ],
+    ]);
+    let loseNext = true;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r2-upd-k-${++keyCounter}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r2p101',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [...activePerms.values()],
+          }),
+          grantPermission: async (
+            payload: Record<string, unknown>,
+            options?: { idempotencyKey?: string }
+          ) => {
+            const key = options?.idempotencyKey ?? '';
+            sentGrants.push({ key, payload: { ...payload } });
+            const existingId = serverIdem.get(key);
+            if (existingId) {
+              if (!activePerms.has(existingId)) {
+                return {
+                  ok: true,
+                  replayed: true,
+                  currentState: 'deleted',
+                  id: existingId,
+                  version: null,
+                  permission: null,
+                };
+              }
+              return {
+                ok: true,
+                replayed: true,
+                currentState: 'active',
+                id: existingId,
+                version: 2,
+                permission: activePerms.get(existingId),
+              };
+            }
+            const id = String(payload.expectedPermissionId ?? 'perm-new');
+            activePerms.set(id, {
+              id,
+              targetType: 'folder',
+              targetId: 'fld-r2p101',
+              granteeType: 'user',
+              granteeId: payload.granteeId,
+              granteeName: String(payload.granteeId),
+              granteeEmail: `${String(payload.granteeId)}@example.com`,
+              granteeUserType: 'member',
+              role: payload.role,
+              version: 2,
+              expiresAt: null,
+              inherited: false,
+              sourceName: null,
+              grantedBy: 'usr-owner',
+              createdAt: '2026-12-01T00:00:00.000Z',
+            });
+            serverIdem.set(key, id);
+            if (loseNext) {
+              loseNext = false;
+              throw new TypeError('connection dropped');
+            }
+            return { ok: true, id, version: 2 };
+          },
+          revokePermission: async (id: string) => {
+            activePerms.delete(id);
+            return { ok: true };
+          },
+          updatePermission: async () => ({
+            ok: true,
+            replayed: true,
+            currentState: 'deleted',
+            id: 'perm-a',
+            version: null,
+            permission: null,
+          }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const harness = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r2p101',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await harness.flush();
+        const fakeEvent = { preventDefault: () => undefined } as React.FormEvent;
+
+        harness.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        harness.current.setRole('editor');
+        await harness.flush();
+
+        // First call updates perm-a v1 -> v2 with r2-upd-k-1, response lost.
+        await harness.current.handleGrant(fakeEvent);
+        await harness.flush();
+        assert.equal(sentGrants[0]?.key, 'r2-upd-k-1');
+        assert.equal(sentGrants[0]?.payload.expectedPermissionId, 'perm-a');
+        assert.equal(sentGrants[0]?.payload.expectedVersion, 1);
+
+        // Third party revokes perm-a; unrelated perm-b revoke auto-reloads list.
+        activePerms.delete('perm-a');
+        const permB = harness.current.permissions.find((p) => p.id === 'perm-b')!;
+        await harness.current.handleRevoke(permB);
+        await harness.flush();
+
+        // Retry A with same inputs -> MUST reuse r2-upd-k-1 AND original (perm-a, v1)!
+        await harness.current.handleGrant(fakeEvent);
+        await harness.flush();
+        assert.equal(sentGrants[1]?.key, 'r2-upd-k-1');
+        assert.equal(sentGrants[1]?.payload.expectedPermissionId, 'perm-a');
+        assert.equal(sentGrants[1]?.payload.expectedVersion, 1);
+        assert.equal(activePerms.has('perm-a'), false);
+        assert.equal(activePerms.has('perm-new'), false);
+        assert.match(harness.current.conflictNotice ?? '', /取り消されています/);
+
+        harness.unmount();
+      }
+    );
+  }
+
+  // (b) R2 P1-01 (create -> lost response -> reload shows PA v1 -> retry A keeps K1 + expectedVersion: 0)
+  //     AND R2 P2-01 (explicit revoke PA -> re-share A mints FRESH key + handleUpdateExpiry deleted replay notice).
+  {
+    const reactRuntime = createMockReact();
+    let keyCounter = 0;
+    const sentGrants: Array<{ key: string; payload: Record<string, unknown> }> = [];
+    const serverIdem = new Map<string, string>();
+    const activePerms = new Map<string, Record<string, unknown>>();
+    let loseNext = true;
+    let seq = 0;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r2-crt-k-${++keyCounter}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r2p201',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [...activePerms.values()],
+          }),
+          grantPermission: async (
+            payload: Record<string, unknown>,
+            options?: { idempotencyKey?: string }
+          ) => {
+            const key = options?.idempotencyKey ?? '';
+            sentGrants.push({ key, payload: { ...payload } });
+            const existingId = serverIdem.get(key);
+            if (existingId) {
+              if (!activePerms.has(existingId)) {
+                return {
+                  ok: true,
+                  replayed: true,
+                  currentState: 'deleted',
+                  id: existingId,
+                  version: null,
+                  permission: null,
+                };
+              }
+              return {
+                ok: true,
+                replayed: true,
+                currentState: 'active',
+                id: existingId,
+                version: 1,
+                permission: activePerms.get(existingId),
+              };
+            }
+            const id = `perm-crt-${++seq}`;
+            activePerms.set(id, {
+              id,
+              targetType: 'folder',
+              targetId: 'fld-r2p201',
+              granteeType: 'user',
+              granteeId: payload.granteeId,
+              granteeName: String(payload.granteeId),
+              granteeEmail: `${String(payload.granteeId)}@example.com`,
+              granteeUserType: 'member',
+              role: payload.role,
+              version: 1,
+              expiresAt: null,
+              inherited: false,
+              sourceName: null,
+              grantedBy: 'usr-owner',
+              createdAt: '2026-12-01T00:00:00.000Z',
+            });
+            serverIdem.set(key, id);
+            if (loseNext) {
+              loseNext = false;
+              throw new TypeError('connection dropped');
+            }
+            return { ok: true, id, version: 1 };
+          },
+          revokePermission: async (id: string) => {
+            activePerms.delete(id);
+            return { ok: true };
+          },
+          updatePermission: async () => ({
+            ok: true,
+            replayed: true,
+            currentState: 'deleted',
+            id: 'perm-crt-1',
+            version: null,
+            permission: null,
+          }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const harness = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r2p201',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await harness.flush();
+        const fakeEvent = { preventDefault: () => undefined } as React.FormEvent;
+
+        harness.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        harness.current.setRole('viewer');
+        await harness.flush();
+
+        // 1) Initial create loses response, but server committed perm-crt-1 (v1).
+        await harness.current.handleGrant(fakeEvent);
+        await harness.flush();
+        assert.equal(sentGrants[0]?.key, 'r2-crt-k-1');
+        assert.equal(sentGrants[0]?.payload.expectedVersion, 0);
+
+        // 2) Reload reveals perm-crt-1 (v1).
+        await harness.current.reloadPermissions();
+        await harness.flush();
+
+        // 3) Retry A -> MUST keep r2-crt-k-1 AND expectedVersion: 0 (no version 1->2 bump!).
+        await harness.current.handleGrant(fakeEvent);
+        await harness.flush();
+        assert.equal(sentGrants[1]?.key, 'r2-crt-k-1');
+        assert.equal(sentGrants[1]?.payload.expectedVersion, 0);
+        assert.equal(sentGrants[1]?.payload.expectedPermissionId, undefined);
+        assert.equal((activePerms.get('perm-crt-1') as { version?: number } | undefined)?.version, 1);
+
+        // 4) R2 P2-01 & R7 P2-01: Simulate a lost create followed by reload + explicit revoke
+        //    -> stale pre-revoke handleGrant MUST be blocked; explicit re-share mints fresh key.
+        loseNext = true;
+        harness.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-d',
+          name: 'User D',
+          email: 'd@example.com',
+          userType: 'member',
+        });
+        harness.current.setRole('viewer');
+        await harness.flush();
+        const staleHandleGrantForD = harness.current.handleGrant;
+        await harness.current.handleGrant(fakeEvent);
+        await harness.flush();
+        const lostKeyForD = sentGrants[2]?.key;
+
+        await harness.current.reloadPermissions();
+        await harness.flush();
+        const permD = harness.current.permissions.find((p) => p.granteeId === 'usr-d')!;
+        assert.ok(permD);
+        await harness.current.handleRevoke(permD);
+        await harness.flush();
+        assert.equal(harness.current.selectedPrincipal, null);
+        assert.equal(
+          [...activePerms.values()].filter((p) => p.granteeId === 'usr-d').length,
+          0
+        );
+
+        // Stale pre-revoke handleGrant MUST make 0 additional calls and MUST NOT recreate share!
+        await staleHandleGrantForD(fakeEvent);
+        await harness.flush();
+        assert.equal(sentGrants.length, 3);
+        assert.equal(
+          [...activePerms.values()].filter((p) => p.granteeId === 'usr-d').length,
+          0
+        );
+
+        // Re-share usr-d with same role -> MUST mint FRESH key (!== lostKeyForD) and succeed!
+        harness.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-d',
+          name: 'User D',
+          email: 'd@example.com',
+          userType: 'member',
+        });
+        harness.current.setRole('viewer');
+        await harness.flush();
+        await harness.current.handleGrant(fakeEvent);
+        await harness.flush();
+        assert.notEqual(sentGrants[3]?.key, lostKeyForD);
+        assert.equal(
+          [...activePerms.values()].filter((p) => p.granteeId === 'usr-d').length,
+          1
+        );
+
+        // 5) R2 P2-01: handleUpdateExpiry deleted replay surfaces conflictNotice.
+        const permA = harness.current.permissions.find((p) => p.id === 'perm-crt-1')!;
+        harness.current.beginEditExpiry(permA);
+        await harness.flush();
+        await harness.current.handleUpdateExpiry(permA, futureIso);
+        await harness.flush();
+        assert.match(harness.current.conflictNotice ?? '', /取り消されています/);
+
+        harness.unmount();
+      }
+    );
+  }
+});
+
+test('R3 P1-01, P1-02, P2-01, P2-02 (C-07b): snapshots revoke cleanup, preserves expiry across generic 503, clears pending keys on HTTP 200 downgrade, notifies diverged active replay, and keeps deleted replay notice across transient reload failures', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const { localDateTimeInputToIso } = await import('@/lib/external-share-expiry');
+  const futureLocal = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 16);
+  const expectedIso = localDateTimeInputToIso(futureLocal);
+  assert.ok(expectedIso);
+
+  const makeEntry = (
+    id: string,
+    granteeId: string,
+    role: 'viewer' | 'editor',
+    version: number,
+    expiresAt: string | null = null
+  ) => ({
+    id,
+    targetType: 'folder' as const,
+    targetId: 'fld-r3',
+    granteeType: 'user' as const,
+    granteeId,
+    granteeName: granteeId,
+    granteeEmail: `${granteeId}@example.com`,
+    granteeUserType: 'member' as const,
+    role,
+    version,
+    expiresAt,
+    inherited: false,
+    sourceName: null,
+    grantedBy: 'usr-owner',
+    createdAt: '2026-12-01T00:00:00.000Z',
+  });
+
+  // (a) R3 P1-01: delayed revoke P1 success MUST NOT clear grant K3 created after revoke started
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const sentGrants: Array<{ key: string; payload: Record<string, unknown> }> = [];
+    let rows = [makeEntry('P1', 'usr-a', 'viewer', 1)];
+    let resolveRevokeP1!: () => void;
+    let loseNextGrant = true;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r3-p101-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r3',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [...rows],
+          }),
+          revokePermission: async () =>
+            new Promise<{ ok: boolean }>((res) => {
+              resolveRevokeP1 = () => res({ ok: true });
+            }),
+          grantPermission: async (
+            payload: Record<string, unknown>,
+            options?: { idempotencyKey?: string }
+          ) => {
+            sentGrants.push({ key: options?.idempotencyKey ?? '', payload: { ...payload } });
+            if (loseNextGrant) {
+              loseNextGrant = false;
+              throw new TypeError('lost response');
+            }
+            return {
+              ok: true,
+              replayed: true,
+              currentState: 'deleted',
+              id: 'P2',
+              version: null,
+              permission: null,
+            };
+          },
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r3',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        // Start revoke P1 (hangs in flight).
+        const revokePromise = h.current.handleRevoke(h.current.permissions[0]!);
+        await h.flush();
+
+        // List reload shows P1 removed.
+        rows = [];
+        await h.current.reloadPermissions();
+        await h.flush();
+
+        // User grants usr-a again (new share P2 with key K2), response lost.
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        const newGrantKey = sentGrants[0]?.key;
+        assert.ok(newGrantKey);
+
+        // Delayed revoke P1 finishes now -> MUST NOT wipe newGrantKey!
+        resolveRevokeP1();
+        await revokePromise;
+        await h.flush();
+
+        // Retry grant usr-a -> MUST reuse newGrantKey with expectedVersion: 0!
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(sentGrants[1]?.key, newGrantKey);
+        assert.equal(sentGrants[1]?.payload.expectedVersion, 0);
+        h.unmount();
+      }
+    );
+  }
+
+  // (b) R3 P1-02: Generic 503 preserves grantExpiresAtLocal, blocks retry while unavailable,
+  //     and after reload reuses original K1 + (P1, v1, expiresAt) even if P1 was revoked.
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const sentGrants: Array<{ key: string; payload: Record<string, unknown> }> = [];
+    let rows = [makeEntry('P1', 'usr-a', 'viewer', 1)];
+    let first503 = true;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r3-p102-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r3',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [...rows],
+          }),
+          grantPermission: async (
+            payload: Record<string, unknown>,
+            options?: { idempotencyKey?: string }
+          ) => {
+            sentGrants.push({ key: options?.idempotencyKey ?? '', payload: { ...payload } });
+            if (first503) {
+              first503 = false;
+              throw new ApiClientError(503, 'temp unavailable', 'UNAVAILABLE');
+            }
+            return {
+              ok: true,
+              replayed: true,
+              currentState: 'deleted',
+              id: 'P1',
+              version: null,
+              permission: null,
+            };
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r3',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('editor');
+        h.current.setGrantExpiresAtLocal(futureLocal);
+        await h.flush();
+
+        // 1) Generic 503 -> policyState becomes unavailable, expiry draft MUST be preserved.
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(h.current.externalShareExpiryPolicyState, 'unavailable');
+        assert.equal(h.current.grantExpiresAtLocal, futureLocal);
+        assert.equal(sentGrants.length, 1);
+
+        // 2) Retry while unavailable with non-empty expiry draft is blocked locally.
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(sentGrants.length, 1);
+
+        // 3) Third party revokes P1; reload restores policy.
+        rows = [];
+        await h.current.reloadPermissions();
+        await h.flush();
+        assert.equal(h.current.grantExpiresAtLocal, futureLocal);
+
+        // 4) Retry without retyping -> MUST reuse K1 + (P1, v1, expiresAt)!
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(sentGrants.length, 2);
+        assert.equal(sentGrants[1]?.key, sentGrants[0]?.key);
+        assert.equal(sentGrants[1]?.payload.expectedPermissionId, 'P1');
+        assert.equal(sentGrants[1]?.payload.expectedVersion, 1);
+        assert.equal(sentGrants[1]?.payload.expiresAt, expectedIso);
+        h.unmount();
+      }
+    );
+  }
+
+  // (c) R3 P2-01: HTTP 200 role downgrade clears pending grant intents; diverged active replay notifies.
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const sentGrants: Array<{ key: string; payload: Record<string, unknown> }> = [];
+    let callerDowngraded = false;
+    let grantMode: 'lose' | 'diverged' = 'lose';
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r3-p201-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r3',
+            effectiveRole: callerDowngraded ? 'viewer' : 'owner',
+            capabilities: callerDowngraded
+              ? ['permission.view']
+              : ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: !callerDowngraded,
+            canInvite: !callerDowngraded,
+            grantableRoles: callerDowngraded
+              ? []
+              : ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [],
+          }),
+          grantPermission: async (
+            payload: Record<string, unknown>,
+            options?: { idempotencyKey?: string }
+          ) => {
+            sentGrants.push({ key: options?.idempotencyKey ?? '', payload: { ...payload } });
+            if (grantMode === 'lose') {
+              throw new TypeError('lost response');
+            }
+            return {
+              ok: true,
+              replayed: true,
+              currentState: 'active',
+              id: 'P-div',
+              version: 2,
+              permission: makeEntry('P-div', 'usr-a', 'viewer', 2),
+            };
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r3',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('editor');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        const firstKey = sentGrants[0]?.key;
+
+        // HTTP 200 downgrade to viewer -> clears pending grant intents.
+        callerDowngraded = true;
+        await h.current.reloadPermissions();
+        await h.flush();
+
+        // Re-promoted to owner -> new grant MUST mint fresh key (!== firstKey).
+        callerDowngraded = false;
+        grantMode = 'diverged';
+        await h.current.reloadPermissions();
+        await h.flush();
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('editor');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.notEqual(sentGrants[1]?.key, firstKey);
+        assert.match(h.current.conflictNotice ?? '', /変更されています/);
+        h.unmount();
+      }
+    );
+  }
+
+  // (d) R3 P2-02: deleted replay notice survives transient reload 500 AND error-recovery reload
+  {
+    const reactRuntime = createMockReact();
+    let failNextList = false;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => 'r3-p202-k-1',
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            if (failNextList) {
+              failNextList = false;
+              throw new ApiClientError(500, 'transient list failure', 'INTERNAL_ERROR');
+            }
+            return {
+              targetType: 'folder',
+              targetId: 'fld-r3',
+              effectiveRole: 'owner',
+              capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+              advancedRolesEnabled: false,
+              externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+              canManage: true,
+              canInvite: true,
+              grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+              effectiveBreakdown: [],
+              permissions: [],
+            };
+          },
+          grantPermission: async () => {
+            failNextList = true;
+            return {
+              ok: true,
+              replayed: true,
+              currentState: 'deleted',
+              id: 'P-del',
+              version: null,
+              permission: null,
+            };
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r3',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+
+        // Transient 500 occurred right after deleted replay -> notice MUST remain visible!
+        assert.ok(h.current.error);
+        assert.match(h.current.conflictNotice ?? '', /取り消されています/);
+
+        // User clicks error-recovery reload button (clearPendingConflict: true) -> notice MUST survive!
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.equal(h.current.error, null);
+        assert.match(h.current.conflictNotice ?? '', /取り消されています/);
+
+        // Next reload after user has seen the notice clears it cleanly.
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.equal(h.current.conflictNotice, null);
+        h.unmount();
+      }
+    );
+  }
+});
+
+test('R4 P2-01, P2-02, P3-01, P3-02 (C-07b): merges concurrent conflict/disabled/replay notices, preserves replay notice on 409 reload failure, clears grantExpiryError on recovery, blocks stale handleGrant closures, and resets revoke/expiry keys on canManage downgrade', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const futureLocal = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 16);
+  const futureLocal2 = new Date(Date.now() + 12 * 86_400_000).toISOString().slice(0, 16);
+
+  const makeEntry = (
+    id: string,
+    granteeId: string,
+    role: 'viewer' | 'editor',
+    version: number,
+    expiresAt: string | null = null
+  ) => ({
+    id,
+    targetType: 'folder' as const,
+    targetId: 'fld-r4',
+    granteeType: 'user' as const,
+    granteeId,
+    granteeName: granteeId,
+    granteeEmail: `${granteeId}@example.com`,
+    granteeUserType: 'member' as const,
+    role,
+    version,
+    expiresAt,
+    inherited: false,
+    sourceName: null,
+    grantedBy: 'usr-owner',
+    createdAt: '2026-12-01T00:00:00.000Z',
+  });
+
+  // (a) Delayed handleRevoke success preserves newer update-expiry key created after revoke started
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const updateKeys: string[] = [];
+    const entryA = makeEntry('perm-a', 'usr-a', 'viewer', 1);
+    let resolveRevoke!: () => void;
+    let firstUpdateFails = true;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r4-snap-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r4',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [entryA],
+          }),
+          revokePermission: async () =>
+            new Promise<{ ok: boolean }>((res) => {
+              resolveRevoke = () => res({ ok: true });
+            }),
+          updatePermission: async (
+            _id: string,
+            _payload: unknown,
+            options?: { idempotencyKey?: string }
+          ) => {
+            updateKeys.push(options?.idempotencyKey ?? '');
+            if (firstUpdateFails) {
+              firstUpdateFails = false;
+              throw new TypeError('lost response');
+            }
+            return { ok: true, id: 'perm-a', version: 2 };
+          },
+          grantPermission: async () => ({ ok: true, version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r4',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+
+        // Start revoke perm-a (hangs in flight, snapshots empty update-expiry map).
+        const revokePromise = h.current.handleRevoke(entryA);
+        await h.flush();
+
+        // Start update-expiry on perm-a AFTER revoke began (lost response).
+        h.current.beginEditExpiry(entryA);
+        await h.flush();
+        await h.current.handleUpdateExpiry(entryA, futureLocal);
+        await h.flush();
+        assert.equal(updateKeys.length, 1);
+
+        // Delayed revoke finishes -> MUST NOT wipe update-expiry key minted after revoke started!
+        resolveRevoke();
+        await revokePromise;
+        await h.flush();
+
+        await h.current.handleUpdateExpiry(entryA, futureLocal);
+        await h.flush();
+        assert.equal(updateKeys[1], updateKeys[0]);
+        h.unmount();
+      }
+    );
+  }
+
+  // (b) R4 P2-02: 409 VERSION_CONFLICT auto-reload where policy flips to disabled preserves BOTH notices
+  {
+    const reactRuntime = createMockReact();
+    let policyMode: 'optional' | 'disabled' = 'optional';
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => 'r4-p202-k-1',
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r4',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: policyMode, maxDays: policyMode === 'disabled' ? null : 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [],
+          }),
+          grantPermission: async () => {
+            policyMode = 'disabled';
+            throw new ApiClientError(409, 'conflict', 'VERSION_CONFLICT');
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r4',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        h.current.setGrantExpiresAtLocal(futureLocal);
+        await h.flush();
+
+        await h.current.handleGrant(ev);
+        await h.flush();
+
+        assert.equal(h.current.grantExpiresAtLocal, '');
+        const notice = h.current.conflictNotice ?? '';
+        const countOccurrences = (text: string, sub: string) =>
+          text.split(sub).length - 1;
+        assert.equal(countOccurrences(notice, '有効期限機能が無効化'), 1);
+        assert.equal(countOccurrences(notice, '他のユーザーによって権限が変更'), 1);
+        h.unmount();
+      }
+    );
+  }
+
+  // (c) R4 P2-01 & R5 P2-02 & R5 P3-02:
+  //     (c1) replay notice survives concurrent edit-conflict on recovery AND truly-delayed revoke 409 reload 500
+  //     (c2) concurrent grant deleted replay + update-expiry diverged active replay (each followed by list 500)
+  //          BOTH survive and remain visible after clearPendingConflict recovery reload
+  {
+    const reactRuntime = createMockReact();
+    let permBVersion = 1;
+    let listShouldFail = false;
+    let listCalls = 0;
+    let revokeCalls = 0;
+    let rejectRevoke!: (err: unknown) => void;
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => 'r4-p201-k-1',
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            listCalls += 1;
+            if (listShouldFail) {
+              listShouldFail = false;
+              throw new ApiClientError(500, 'list down', 'INTERNAL_ERROR');
+            }
+            return {
+              targetType: 'folder',
+              targetId: 'fld-r4',
+              effectiveRole: 'owner',
+              capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+              advancedRolesEnabled: false,
+              externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+              canManage: true,
+              canInvite: true,
+              grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+              effectiveBreakdown: [],
+              permissions: [makeEntry('perm-b', 'usr-b', 'viewer', permBVersion)],
+            };
+          },
+          grantPermission: async () => {
+            listShouldFail = true;
+            return {
+              ok: true,
+              replayed: true,
+              currentState: 'deleted',
+              id: 'perm-a',
+              version: null,
+              permission: null,
+            };
+          },
+          revokePermission: async () => {
+            revokeCalls += 1;
+            return new Promise<{ ok: boolean }>((_res, rej) => {
+              rejectRevoke = rej;
+            });
+          },
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r4',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        const permB = h.current.permissions[0]!;
+        h.current.beginEditExpiry(permB);
+        await h.flush();
+
+        // Start revoke BEFORE list 500 so it truly hits the API and stays pending in flight.
+        const revokePromise = h.current.handleRevoke(permB);
+        await h.flush();
+        assert.equal(revokeCalls, 1);
+
+        // Deleted replay + follow-up list 500 -> replay notice visible.
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /取り消されています/);
+
+        // Now delayed revoke rejects 409 VERSION_CONFLICT and its reload fails 500 -> replay notice MUST survive!
+        listShouldFail = true;
+        rejectRevoke(new ApiClientError(409, 'conflict', 'VERSION_CONFLICT'));
+        await revokePromise;
+        await h.flush();
+        assert.equal(revokeCalls, 1);
+        assert.equal(listCalls, 3);
+        assert.match(h.current.conflictNotice ?? '', /取り消されています/);
+
+        // Recovery reload sees perm-b bumped to v2 -> BOTH replay notice AND edit conflict notice shown!
+        permBVersion = 2;
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /取り消されています/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+        h.unmount();
+      }
+    );
+
+    // (c2) R5 P2-02 & R6 P2-02: concurrent grant deleted replay + update-expiry diverged active replay
+    //      across ALL 4 combinations of follow-up list status (500/500, 500/200, 200/500, 200/200)
+    const listModes: Array<['500' | '200', '500' | '200']> = [
+      ['500', '500'],
+      ['500', '200'],
+      ['200', '500'],
+      ['200', '200'],
+    ];
+    for (const [grantListMode, updateListMode] of listModes) {
+      const reactRuntime2 = createMockReact();
+      let seq2 = 0;
+      let nextListStatus: '200' | '500' = '200';
+      let resolveUpdateReplay!: (v: unknown) => void;
+      const permB = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+      await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+        {
+          react: reactRuntime2.react,
+          '@/lib/files-api': {
+            ApiClientError,
+            createIdempotencyKey: () => `r5-p202-${grantListMode}-${updateListMode}-k-${++seq2}`,
+            registerAuthPurgeHook: () => () => undefined,
+            listPermissions: async () => {
+              const status = nextListStatus;
+              nextListStatus = '200';
+              if (status === '500') {
+                throw new ApiClientError(500, 'list down', 'INTERNAL_ERROR');
+              }
+              return {
+                targetType: 'folder',
+                targetId: 'fld-r5',
+                effectiveRole: 'owner',
+                capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+                advancedRolesEnabled: false,
+                externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+                canManage: true,
+                canInvite: true,
+                grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+                effectiveBreakdown: [],
+                permissions: [permB],
+              };
+            },
+            grantPermission: async () => {
+              nextListStatus = grantListMode;
+              return {
+                ok: true,
+                replayed: true,
+                currentState: 'deleted',
+                id: 'perm-a',
+                version: null,
+                permission: null,
+              };
+            },
+            updatePermission: async () =>
+              new Promise((res) => {
+                resolveUpdateReplay = res;
+              }),
+            revokePermission: async () => ({ ok: true }),
+            searchPrincipals: async () => ({ principals: [] }),
+            updateFolderInvitePolicy: async () => ({}),
+          },
+        },
+        path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+        async (mod) => {
+          const h = mountHook(
+            () =>
+              mod.usePermissionsModal({
+                targetType: 'folder',
+                targetId: 'fld-r5',
+                effectiveRole: 'owner',
+              }),
+            undefined,
+            reactRuntime2
+          );
+          await h.flush();
+          const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+          // Start update-expiry first (stays pending in flight).
+          h.current.beginEditExpiry(permB);
+          await h.flush();
+          const updatePromise = h.current.handleUpdateExpiry(permB, futureLocal);
+          await h.flush();
+
+          // Grant completes with deleted replay + grantListMode follow-up list.
+          h.current.setSelectedPrincipal({
+            type: 'user',
+            id: 'usr-a',
+            name: 'User A',
+            email: 'a@example.com',
+            userType: 'member',
+          });
+          h.current.setRole('viewer');
+          await h.flush();
+          await h.current.handleGrant(ev);
+          await h.flush();
+          assert.match(
+            h.current.conflictNotice ?? '',
+            /この共有操作はすでに実行済みでしたが/,
+            `grant notice missing after grant (${grantListMode}/${updateListMode})`
+          );
+
+          // Now update-expiry completes with diverged active replay + updateListMode follow-up list.
+          nextListStatus = updateListMode;
+          resolveUpdateReplay({
+            ok: true,
+            replayed: true,
+            currentState: 'active',
+            id: 'perm-b',
+            version: 2,
+            permission: makeEntry('perm-b', 'usr-b', 'viewer', 2, '2030-01-01T00:00:00.000Z'),
+          });
+          await updatePromise;
+          await h.flush();
+          assert.match(
+            h.current.conflictNotice ?? '',
+            /この共有操作はすでに実行済みでしたが/,
+            `grant notice lost after update (${grantListMode}/${updateListMode})`
+          );
+          assert.match(
+            h.current.conflictNotice ?? '',
+            /有効期限の更新操作はすでに実行済みで/,
+            `update notice missing after update (${grantListMode}/${updateListMode})`
+          );
+
+          // Recovery reload (only when the latest list reload failed with 500) keeps BOTH notices visible.
+          if (updateListMode === '500') {
+            assert.notEqual(h.current.error, null);
+            await h.current.reloadPermissions({ clearPendingConflict: true });
+            await h.flush();
+            assert.equal(h.current.error, null);
+            assert.match(
+              h.current.conflictNotice ?? '',
+              /この共有操作はすでに実行済みでしたが/,
+              `grant notice lost after recovery (${grantListMode}/${updateListMode})`
+            );
+            assert.match(
+              h.current.conflictNotice ?? '',
+              /有効期限の更新操作はすでに実行済みで/,
+              `update notice lost after recovery (${grantListMode}/${updateListMode})`
+            );
+          } else {
+            assert.equal(h.current.error, null);
+          }
+
+          // Subsequent manual clearPendingConflict reload clears BOTH shown notices cleanly.
+          await h.current.reloadPermissions({ clearPendingConflict: true });
+          await h.flush();
+          assert.equal(
+            h.current.conflictNotice,
+            null,
+            `notices did not clear on manual reload (${grantListMode}/${updateListMode})`
+          );
+          h.unmount();
+        }
+      );
+    }
+  }
+
+  // (d) R4 P3-01, P3-02, R5 P2-01 & R6 P3-01: policy recovery clears grantExpiryError,
+  //     stale pre-503 / pre-disabled handleGrant closures are blocked, and submitting unlocks cleanly
+  {
+    const reactRuntime = createMockReact();
+    let grantCalls = 0;
+    let grantKeySeq = 0;
+    let policyMode: 'optional' | 'disabled' = 'optional';
+    let nextGrantError: ApiClientError | null = new ApiClientError(503, 'temp down', 'UNAVAILABLE');
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r4-p3-k-${++grantKeySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r4',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: {
+              mode: policyMode,
+              maxDays: policyMode === 'disabled' ? null : 90,
+            },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [],
+          }),
+          grantPermission: async () => {
+            grantCalls += 1;
+            if (nextGrantError) {
+              throw nextGrantError;
+            }
+            return { ok: true, id: 'perm-new', version: 1 };
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r4',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        h.current.setGrantExpiresAtLocal(futureLocal);
+        await h.flush();
+
+        // Capture pre-503 handleGrant closure before triggering 503.
+        const stalePre503HandleGrant = h.current.handleGrant;
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 1);
+
+        // Invoking stale pre-503 closure MUST be blocked locally via live policy ref (R4 P3-02).
+        await stalePre503HandleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 1);
+        assert.ok(h.current.grantExpiryError);
+
+        // Policy recovery via reload MUST clear stale grantExpiryError (R4 P3-01).
+        await h.current.reloadPermissions();
+        await h.flush();
+        assert.equal(h.current.externalShareExpiryPolicyState, 'loaded');
+        assert.equal(h.current.grantExpiryError, null);
+
+        // R5 P2-01 & R6 P3-01: capture pre-disabled handleGrant closure, trigger 409 -> disabled reset,
+        // invoke stale closure -> 0 extra calls, AND confirm submitting unlocked so a new grant sends!
+        const stalePreDisabledHandleGrant = h.current.handleGrant;
+        policyMode = 'disabled';
+        nextGrantError = new ApiClientError(409, 'conflict', 'VERSION_CONFLICT');
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 2);
+        assert.equal(h.current.submitting, false);
+        assert.equal(h.current.selectedPrincipal, null);
+        assert.equal(h.current.grantExpiresAtLocal, '');
+
+        await stalePreDisabledHandleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 2);
+
+        // Selecting another user and submitting MUST work (submitting lock was released).
+        nextGrantError = null;
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-b',
+          name: 'User B',
+          email: 'b@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 3);
+        assert.equal(h.current.submitting, false);
+        h.unmount();
+      }
+    );
+  }
+
+  // (d2) R6 P2-01: deleted replay advances inviteDraftGenRef so stale handleGrant closure cannot re-create share
+  {
+    const reactRuntime = createMockReact();
+    let grantKeySeq = 0;
+    const grantCalls: Array<{ key: string; expectedVersion?: number }> = [];
+    let grantPhase: 'lost' | 'deleted_replay' | 'recreate' = 'lost';
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r6-p201-k-${++grantKeySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r6',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [],
+          }),
+          grantPermission: async (
+            payload: { expectedVersion?: number },
+            options?: { idempotencyKey?: string }
+          ) => {
+            grantCalls.push({
+              key: options?.idempotencyKey ?? '',
+              expectedVersion: payload.expectedVersion,
+            });
+            if (grantPhase === 'lost') {
+              grantPhase = 'deleted_replay';
+              throw new TypeError('lost response');
+            }
+            if (grantPhase === 'deleted_replay') {
+              grantPhase = 'recreate';
+              return {
+                ok: true,
+                replayed: true,
+                currentState: 'deleted',
+                id: 'perm-a',
+                version: null,
+                permission: null,
+              };
+            }
+            return { ok: true, id: 'perm-a-new', version: 1 };
+          },
+          revokePermission: async () => ({ ok: true }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r6',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+
+        // 1. Initial grant fails with lost response (K1, expectedVersion: 0).
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls.length, 1);
+        const k1 = grantCalls[0]!.key;
+        assert.equal(grantCalls[0]!.expectedVersion, 0);
+
+        // 2. Capture handleGrant closure, retry -> deleted replay clears draft & advances inviteDraftGenRef.
+        const staleHandleGrant = h.current.handleGrant;
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls.length, 2);
+        assert.equal(grantCalls[1]!.key, k1);
+        assert.equal(h.current.selectedPrincipal, null);
+        assert.equal(h.current.submitting, false);
+        assert.match(h.current.conflictNotice ?? '', /取り消されています/);
+
+        // 3. Invoking stale pre-deleted-replay handleGrant MUST make 0 additional API calls.
+        await staleHandleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls.length, 2);
+
+        // 4. Explicit re-selection and fresh submit MUST mint a new key (!== K1) and succeed.
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls.length, 3);
+        assert.notEqual(grantCalls[2]!.key, k1);
+        assert.equal(grantCalls[2]!.expectedVersion, 0);
+        assert.equal(h.current.submitting, false);
+        h.unmount();
+      }
+    );
+  }
+
+  // (e) canManage loss & restore via HTTP 200 reload mints fresh keys for revoke and update-expiry
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const revokeKeys: string[] = [];
+    const updateKeys: string[] = [];
+    let canManageNow = true;
+    const entryA = makeEntry('perm-mgr', 'usr-a', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r4-mgr-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r4',
+            effectiveRole: canManageNow ? 'owner' : 'viewer',
+            capabilities: canManageNow
+              ? ['permission.view', 'permission.invite', 'permission.manage']
+              : ['permission.view'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: canManageNow,
+            canInvite: canManageNow,
+            grantableRoles: canManageNow
+              ? ['owner', 'co_owner', 'editor', 'viewer', 'previewer']
+              : [],
+            effectiveBreakdown: [],
+            permissions: [entryA],
+          }),
+          revokePermission: async (_id: string, options?: { idempotencyKey?: string }) => {
+            revokeKeys.push(options?.idempotencyKey ?? '');
+            throw new TypeError('lost response');
+          },
+          updatePermission: async (
+            _id: string,
+            _payload: unknown,
+            options?: { idempotencyKey?: string }
+          ) => {
+            updateKeys.push(options?.idempotencyKey ?? '');
+            throw new TypeError('lost response');
+          },
+          grantPermission: async () => ({ ok: true, version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r4',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+
+        // Fail revoke & update-expiry transiently to keep keys pending.
+        await h.current.handleRevoke(entryA);
+        await h.flush();
+        h.current.beginEditExpiry(entryA);
+        await h.flush();
+        await h.current.handleUpdateExpiry(entryA, futureLocal2);
+        await h.flush();
+        assert.equal(revokeKeys.length, 1);
+        assert.equal(updateKeys.length, 1);
+
+        // Lose canManage via HTTP 200 reload -> clears revoke & update-expiry pending maps.
+        canManageNow = false;
+        await h.current.reloadPermissions();
+        await h.flush();
+
+        // Restore canManage via HTTP 200 reload -> both MUST mint fresh keys!
+        canManageNow = true;
+        await h.current.reloadPermissions();
+        await h.flush();
+        await h.current.handleRevoke(entryA);
+        await h.flush();
+        h.current.beginEditExpiry(entryA);
+        await h.flush();
+        await h.current.handleUpdateExpiry(entryA, futureLocal2);
+        await h.flush();
+
+        assert.equal(revokeKeys.length, 2);
+        assert.equal(updateKeys.length, 2);
+        assert.ok(revokeKeys[0] && revokeKeys[1]);
+        assert.ok(updateKeys[0] && updateKeys[1]);
+        assert.notEqual(revokeKeys[1], revokeKeys[0]);
+        assert.notEqual(updateKeys[1], updateKeys[0]);
+        h.unmount();
+      }
+    );
+  }
+});
+
+test('R8 (R7 P2-01, P2-02, P3-01, P3-02): revoke draft isolation, unified 409+replay notices, stale target reload guard, and HTTP 200 downgrade notice pruning', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const futureLocal = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 16);
+
+  const makeEntry = (
+    id: string,
+    granteeId: string,
+    role: 'viewer' | 'editor',
+    version: number,
+    expiresAt: string | null = null
+  ) => ({
+    id,
+    targetType: 'folder' as const,
+    targetId: 'fld-r8',
+    granteeType: 'user' as const,
+    granteeId,
+    granteeName: granteeId,
+    granteeEmail: `${granteeId}@example.com`,
+    granteeUserType: 'member' as const,
+    role,
+    version,
+    expiresAt,
+    inherited: false,
+    sourceName: null,
+    grantedBy: 'usr-owner',
+    createdAt: '2026-12-01T00:00:00.000Z',
+  });
+
+  // (a) R7 P2-01 non-interference:
+  //     (i) revoking usr-d does NOT clear a draft for another user usr-e
+  //     (ii) selecting usr-d anew while revoke(perm-d) is in flight preserves the new draft while blocking pre-revoke handleGrant
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    let grantCalls = 0;
+    let resolveRevoke!: () => void;
+    const permD = makeEntry('perm-d', 'usr-d', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r8-p201-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r8a',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [permD],
+          }),
+          grantPermission: async () => {
+            grantCalls += 1;
+            return { ok: true, id: 'perm-new', version: 1 };
+          },
+          revokePermission: async () =>
+            new Promise<{ ok: boolean }>((res) => {
+              resolveRevoke = () => res({ ok: true });
+            }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r8a',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        // (i) Other user usr-e draft survives revoke(perm-d).
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-e',
+          name: 'User E',
+          email: 'e@example.com',
+          userType: 'member',
+        });
+        await h.flush();
+        const revokePromise1 = h.current.handleRevoke(permD);
+        await h.flush();
+        resolveRevoke();
+        await revokePromise1;
+        await h.flush();
+        assert.equal(h.current.selectedPrincipal?.id, 'usr-e');
+
+        // (ii) Pre-revoke stale handleGrant for usr-d is blocked, while a fresh usr-d draft selected
+        //      during in-flight revoke survives revoke completion.
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-d',
+          name: 'User D',
+          email: 'd@example.com',
+          userType: 'member',
+        });
+        await h.flush();
+        const preRevokeHandleGrant = h.current.handleGrant;
+        const revokePromise2 = h.current.handleRevoke(permD);
+        await h.flush();
+
+        // User explicitly creates a new draft for usr-d while revoke is in flight.
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-d',
+          name: 'User D',
+          email: 'd@example.com',
+          userType: 'member',
+        });
+        await h.flush();
+
+        resolveRevoke();
+        await revokePromise2;
+        await h.flush();
+
+        assert.equal(h.current.selectedPrincipal?.id, 'usr-d');
+        await preRevokeHandleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 0);
+
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantCalls, 1);
+        h.unmount();
+      }
+    );
+  }
+
+  // (b) R7 P2-02: concurrent update-expiry 409 (GET 200 bumps perm-b v1->v2) followed by grant deleted replay (GET 200)
+  //     MUST preserve ALL 3 notices (409 conflict, edit version-bump, grant deleted replay) until manual clear.
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    let permBVersion = 1;
+    let resolveGrantReplay!: (v: unknown) => void;
+    let rejectUpdate409!: (err: unknown) => void;
+    const permB1 = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r8-p202-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r8b',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [makeEntry('perm-b', 'usr-b', 'viewer', permBVersion)],
+          }),
+          grantPermission: async () =>
+            new Promise((res) => {
+              resolveGrantReplay = res;
+            }),
+          updatePermission: async () =>
+            new Promise((_res, rej) => {
+              rejectUpdate409 = rej;
+            }),
+          revokePermission: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r8b',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        h.current.beginEditExpiry(permB1);
+        await h.flush();
+
+        // Start grant and update-expiry concurrently.
+        const grantPromise = h.current.handleGrant(ev);
+        const updatePromise = h.current.handleUpdateExpiry(permB1, futureLocal);
+        await h.flush();
+
+        // update-expiry fails 409 -> GET 200 sees perm-b bumped v1 -> v2.
+        permBVersion = 2;
+        rejectUpdate409(new ApiClientError(409, 'conflict', 'VERSION_CONFLICT'));
+        await updatePromise;
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+
+        // grant completes with deleted replay -> GET 200 MUST keep ALL 3 notices!
+        resolveGrantReplay({
+          ok: true,
+          replayed: true,
+          currentState: 'deleted',
+          id: 'perm-a',
+          version: null,
+          permission: null,
+        });
+        await grantPromise;
+        await h.flush();
+        const notice = h.current.conflictNotice ?? '';
+        assert.match(notice, /他のユーザーによって権限が変更/);
+        assert.match(notice, /編集中の権限の有効期限が別の操作で更新/);
+        assert.match(notice, /この共有操作はすでに実行済みでしたが/);
+
+        // Manual clearPendingConflict clears all 3 cleanly.
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.equal(h.current.conflictNotice, null);
+        h.unmount();
+      }
+    );
+  }
+
+  // (c) R7 P3-01: stale target-A reloadPermissions({ clearPendingConflict: true }) MUST return false
+  //     and MUST NOT prune target-B's shown replay notice before target-B's concurrent replay finishes.
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    let resolveUpdateReplay!: (v: unknown) => void;
+    const permB = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r8-p301-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async (_type: string, targetId: string) => ({
+            targetType: 'folder',
+            targetId,
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: targetId === 'fld-B' ? [permB] : [],
+          }),
+          grantPermission: async () => ({
+            ok: true,
+            replayed: true,
+            currentState: 'deleted',
+            id: 'perm-a',
+            version: null,
+            permission: null,
+          }),
+          updatePermission: async () =>
+            new Promise((res) => {
+              resolveUpdateReplay = res;
+            }),
+          revokePermission: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          (props: { targetId: string }) =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: props.targetId,
+              effectiveRole: 'owner',
+            }),
+          { targetId: 'fld-A' },
+          reactRuntime
+        );
+        await h.flush();
+        const staleReloadTargetA = h.current.reloadPermissions;
+
+        // Switch to target B.
+        h.render({ targetId: 'fld-B' });
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.beginEditExpiry(permB);
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        await h.flush();
+
+        const updatePromise = h.current.handleUpdateExpiry(permB, futureLocal);
+        await h.flush();
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+
+        // Call stale target-A reloadPermissions({ clearPendingConflict: true }) -> MUST return false and NOT prune target B!
+        assert.equal(await staleReloadTargetA({ clearPendingConflict: true }), false);
+        await h.flush();
+
+        // Complete target B's concurrent update-expiry replay -> BOTH notices MUST remain visible!
+        resolveUpdateReplay({
+          ok: true,
+          replayed: true,
+          currentState: 'active',
+          id: 'perm-b',
+          version: 2,
+          permission: makeEntry('perm-b', 'usr-b', 'viewer', 2, '2030-01-01T00:00:00.000Z'),
+        });
+        await updatePromise;
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+        assert.match(h.current.conflictNotice ?? '', /有効期限の更新操作はすでに実行済みで/);
+        h.unmount();
+      }
+    );
+  }
+
+  // (d) R7 P3-02 & R8 P3-02: HTTP 200 downgrade selectively prunes grant vs manage notices
+  //     and does not resurrect them on re-promotion
+  {
+    const reactRuntime = createMockReact();
+    let canInviteNow = true;
+    let canManageNow = true;
+    let keySeq = 0;
+    let resolveUpdateReplay!: (v: unknown) => void;
+    const permB = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r8-p302-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r8d',
+            effectiveRole: canManageNow ? 'owner' : 'viewer',
+            capabilities: canManageNow
+              ? ['permission.view', 'permission.invite', 'permission.manage']
+              : canInviteNow
+                ? ['permission.view', 'permission.invite']
+                : ['permission.view'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: canManageNow,
+            canInvite: canInviteNow,
+            grantableRoles: canInviteNow
+              ? ['owner', 'co_owner', 'editor', 'viewer', 'previewer']
+              : [],
+            effectiveBreakdown: [],
+            permissions: [permB],
+          }),
+          grantPermission: async () => ({
+            ok: true,
+            replayed: true,
+            currentState: 'deleted',
+            id: 'perm-a',
+            version: null,
+            permission: null,
+          }),
+          updatePermission: async () =>
+            new Promise((res) => {
+              resolveUpdateReplay = res;
+            }),
+          revokePermission: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r8d',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        const createBothNotices = async () => {
+          h.current.setSelectedPrincipal({
+            type: 'user',
+            id: 'usr-a',
+            name: 'User A',
+            email: 'a@example.com',
+            userType: 'member',
+          });
+          h.current.setRole('viewer');
+          h.current.beginEditExpiry(permB);
+          await h.flush();
+          // Start concurrently so neither mutation's start prunes the other's confirmed notice.
+          const updatePromise = h.current.handleUpdateExpiry(permB, futureLocal);
+          await h.flush();
+          await h.current.handleGrant(ev);
+          await h.flush();
+          resolveUpdateReplay({
+            ok: true,
+            replayed: true,
+            currentState: 'active',
+            id: 'perm-b',
+            version: 2,
+            permission: makeEntry('perm-b', 'usr-b', 'viewer', 2, '2030-01-01T00:00:00.000Z'),
+          });
+          await updatePromise;
+          await h.flush();
+          assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+          assert.match(h.current.conflictNotice ?? '', /有効期限の更新操作はすでに実行済みで/);
+        };
+
+        // 1) Lose canInvite only -> grant notice removed, manage notice kept.
+        await createBothNotices();
+        canInviteNow = false;
+        canManageNow = true;
+        await h.current.reloadPermissions();
+        await h.flush();
+        assert.doesNotMatch(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+        assert.match(h.current.conflictNotice ?? '', /有効期限の更新操作はすでに実行済みで/);
+
+        // 2) Restore both, re-create both notices, lose canManage only -> manage notice removed, grant notice kept.
+        canInviteNow = true;
+        canManageNow = true;
+        await h.current.reloadPermissions();
+        await h.flush();
+        await createBothNotices();
+        canInviteNow = true;
+        canManageNow = false;
+        await h.current.reloadPermissions();
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+        assert.doesNotMatch(h.current.conflictNotice ?? '', /有効期限の更新操作はすでに実行済みで/);
+
+        // 3) Lose both -> conflictNotice === null; re-promote -> stays null.
+        canInviteNow = false;
+        canManageNow = false;
+        await h.current.reloadPermissions();
+        await h.flush();
+        assert.equal(h.current.conflictNotice, null);
+
+        canInviteNow = true;
+        canManageNow = true;
+        await h.current.reloadPermissions();
+        await h.flush();
+        assert.equal(h.current.conflictNotice, null);
+        h.unmount();
+      }
+    );
+  }
+});
+
+test('R9 (R8 P2-01, P2-02, P3-01): draft edits to expiry/role advance generation during revoke, idempotent transient reload failure preserves confirmed conflicts across 500s and identical 409s, and unconfirmed conflicts stay hidden before GET succeeds', async () => {
+  const { createMockReact, mountHook, withModuleMocks } = await import(
+    './helpers/react-hook-harness'
+  );
+  const futureLocal = new Date(Date.now() + 10 * 86_400_000).toISOString().slice(0, 16);
+  const makeEntry = (
+    id: string,
+    granteeId: string,
+    role: 'viewer' | 'editor',
+    version: number,
+    expiresAt: string | null = null
+  ) => ({
+    id,
+    targetType: 'folder' as const,
+    targetId: 'fld-r9',
+    granteeType: 'user' as const,
+    granteeId,
+    granteeName: granteeId,
+    granteeEmail: `${granteeId}@example.com`,
+    granteeUserType: 'member' as const,
+    role,
+    version,
+    expiresAt,
+    inherited: false,
+    sourceName: null,
+    grantedBy: 'usr-owner',
+    createdAt: '2026-12-01T00:00:00.000Z',
+  });
+
+  // (a) R8 P2-01: expiry-only edit, role-only edit, and lost-response retry during in-flight revoke(perm-d)
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    const grantKeys: string[] = [];
+    let loseNextGrant = false;
+    let resolveRevoke!: () => void;
+    const permD = makeEntry('perm-d', 'usr-d', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r9-p201-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => ({
+            targetType: 'folder',
+            targetId: 'fld-r9a',
+            effectiveRole: 'owner',
+            capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+            advancedRolesEnabled: false,
+            externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+            canManage: true,
+            canInvite: true,
+            grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+            effectiveBreakdown: [],
+            permissions: [permD],
+          }),
+          grantPermission: async (_payload: unknown, opts?: { idempotencyKey?: string }) => {
+            grantKeys.push(opts?.idempotencyKey ?? '');
+            if (loseNextGrant) {
+              loseNextGrant = false;
+              throw new TypeError('lost response');
+            }
+            return { ok: true, id: 'perm-new', version: 1 };
+          },
+          revokePermission: async () =>
+            new Promise<{ ok: boolean }>((res) => {
+              resolveRevoke = () => res({ ok: true });
+            }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r9a',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        const usrD = {
+          type: 'user' as const,
+          id: 'usr-d',
+          name: 'User D',
+          email: 'd@example.com',
+          userType: 'member' as const,
+        };
+
+        // (i) Expiry-only change during revoke preserves draft while blocking stale handleGrant.
+        h.current.setSelectedPrincipal(usrD);
+        h.current.setRole('viewer');
+        await h.flush();
+        const stale1 = h.current.handleGrant;
+        const rev1 = h.current.handleRevoke(permD);
+        await h.flush();
+        h.current.setGrantExpiresAtLocal(futureLocal);
+        await h.flush();
+        resolveRevoke();
+        await rev1;
+        await h.flush();
+        assert.equal(h.current.selectedPrincipal?.id, 'usr-d');
+        assert.equal(h.current.grantExpiresAtLocal, futureLocal);
+        await stale1(ev);
+        await h.flush();
+        assert.equal(grantKeys.length, 0);
+
+        // (ii) Role-only change during revoke preserves draft while blocking stale handleGrant.
+        h.current.setGrantExpiresAtLocal('');
+        await h.flush();
+        const stale2 = h.current.handleGrant;
+        const rev2 = h.current.handleRevoke(permD);
+        await h.flush();
+        h.current.setRole('editor');
+        await h.flush();
+        resolveRevoke();
+        await rev2;
+        await h.flush();
+        assert.equal(h.current.selectedPrincipal?.id, 'usr-d');
+        assert.equal(h.current.role, 'editor');
+        await stale2(ev);
+        await h.flush();
+        assert.equal(grantKeys.length, 0);
+
+        // (iii) Expiry edit + lost-response new grant while delayed revoke finishes preserves retry input & key.
+        const rev3 = h.current.handleRevoke(permD);
+        await h.flush();
+        h.current.setGrantExpiresAtLocal(futureLocal);
+        await h.flush();
+        loseNextGrant = true;
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantKeys.length, 1);
+        const retryKey = grantKeys[0];
+
+        resolveRevoke();
+        await rev3;
+        await h.flush();
+        assert.equal(h.current.selectedPrincipal?.id, 'usr-d');
+        assert.equal(h.current.grantExpiresAtLocal, futureLocal);
+
+        await h.current.handleGrant(ev);
+        await h.flush();
+        assert.equal(grantKeys.length, 2);
+        assert.equal(grantKeys[1], retryKey);
+        h.unmount();
+      }
+    );
+  }
+
+  // (b) R8 P2-02: idempotent transient reload failure preserves confirmed conflicts across
+  //     (i) concurrent 409 -> GET 500, (ii) consecutive GET 500s, (iii) identical-text consecutive revoke 409s
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    let permBVersion = 1;
+    let failNextListCount = 0;
+    let rejectGrant409!: (err: unknown) => void;
+    const permB1 = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r9-p202i-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            if (failNextListCount > 0) {
+              failNextListCount -= 1;
+              throw new ApiClientError(500, 'list down', 'INTERNAL_ERROR');
+            }
+            return {
+              targetType: 'folder',
+              targetId: 'fld-r9b1',
+              effectiveRole: 'owner',
+              capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+              advancedRolesEnabled: false,
+              externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+              canManage: true,
+              canInvite: true,
+              grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+              effectiveBreakdown: [],
+              permissions: [makeEntry('perm-b', 'usr-b', 'viewer', permBVersion)],
+            };
+          },
+          grantPermission: async () =>
+            new Promise((_res, rej) => {
+              rejectGrant409 = rej;
+            }),
+          updatePermission: async () => {
+            permBVersion = 2;
+            throw new ApiClientError(409, 'conflict', 'VERSION_CONFLICT');
+          },
+          revokePermission: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r9b1',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        h.current.beginEditExpiry(permB1);
+        await h.flush();
+
+        const grantPromise = h.current.handleGrant(ev);
+        await h.flush();
+        await h.current.handleUpdateExpiry(permB1, futureLocal);
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+
+        // Delayed grant 409 whose reload fails 500 MUST NOT wipe confirmed update-expiry conflicts!
+        failNextListCount = 1;
+        rejectGrant409(new ApiClientError(409, 'conflict', 'VERSION_CONFLICT'));
+        await grantPromise;
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+
+        // Recovery GET 200 keeps them; manual clear removes them.
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.equal(h.current.conflictNotice, null);
+        h.unmount();
+      }
+    );
+
+    // (ii) Consecutive 500s after replay keep all 3 notices alive until recovery 200 + manual clear.
+    const reactRuntime2 = createMockReact();
+    let seq2 = 0;
+    let permBVer2 = 1;
+    let failCount2 = 0;
+    let resolveGrantReplay2!: (v: unknown) => void;
+    const permB2 = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime2.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r9-p202ii-k-${++seq2}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            if (failCount2 > 0) {
+              failCount2 -= 1;
+              throw new ApiClientError(500, 'list down', 'INTERNAL_ERROR');
+            }
+            return {
+              targetType: 'folder',
+              targetId: 'fld-r9b2',
+              effectiveRole: 'owner',
+              capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+              advancedRolesEnabled: false,
+              externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+              canManage: true,
+              canInvite: true,
+              grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+              effectiveBreakdown: [],
+              permissions: [makeEntry('perm-b', 'usr-b', 'viewer', permBVer2)],
+            };
+          },
+          grantPermission: async () =>
+            new Promise((res) => {
+              resolveGrantReplay2 = res;
+            }),
+          updatePermission: async () => {
+            permBVer2 = 2;
+            throw new ApiClientError(409, 'conflict', 'VERSION_CONFLICT');
+          },
+          revokePermission: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r9b2',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime2
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        h.current.beginEditExpiry(permB2);
+        await h.flush();
+
+        // Start grant concurrently so update-expiry's confirmed conflicts aren't pruned on grant start.
+        const grantPromise2 = h.current.handleGrant(ev);
+        await h.flush();
+        await h.current.handleUpdateExpiry(permB2, futureLocal);
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+
+        failCount2 = 2; // Both follow-up GET and first recovery GET fail 500!
+        resolveGrantReplay2({
+          ok: true,
+          replayed: true,
+          currentState: 'deleted',
+          id: 'perm-a',
+          version: null,
+          permission: null,
+        });
+        await grantPromise2;
+        await h.flush();
+        // First 500: all 3 notices stay visible.
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+
+        // Second consecutive 500 on recovery click: all 3 notices STILL stay visible!
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+
+        // Recovery 200 succeeds -> all 3 remain visible -> manual clear clears all 3.
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /他のユーザーによって権限が変更/);
+        assert.match(h.current.conflictNotice ?? '', /編集中の権限の有効期限が別の操作で更新/);
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+        await h.current.reloadPermissions({ clearPendingConflict: true });
+        await h.flush();
+        assert.equal(h.current.conflictNotice, null);
+        h.unmount();
+      }
+    );
+
+    // (iii) Identical-text consecutive revoke 409: confirmed revoke #1 409 + concurrent revoke #2 409 -> GET 500
+    const reactRuntime3 = createMockReact();
+    let seq3 = 0;
+    let failCount3 = 0;
+    let rejectRev2!: (err: unknown) => void;
+    const p1 = makeEntry('perm-1', 'usr-1', 'viewer', 1);
+    const p2 = makeEntry('perm-2', 'usr-2', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime3.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r9-p202iii-k-${++seq3}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            if (failCount3 > 0) {
+              failCount3 -= 1;
+              throw new ApiClientError(500, 'list down', 'INTERNAL_ERROR');
+            }
+            return {
+              targetType: 'folder',
+              targetId: 'fld-r9b3',
+              effectiveRole: 'owner',
+              capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+              advancedRolesEnabled: false,
+              externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+              canManage: true,
+              canInvite: true,
+              grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+              effectiveBreakdown: [],
+              permissions: [p1, p2],
+            };
+          },
+          grantPermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          updatePermission: async () => ({ ok: true, id: 'x', version: 1 }),
+          revokePermission: async (id: string) => {
+            if (id === 'perm-1') {
+              throw new ApiClientError(409, 'conflict', 'VERSION_CONFLICT');
+            }
+            return new Promise((_res, rej) => {
+              rejectRev2 = rej;
+            });
+          },
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r9b3',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime3
+        );
+        await h.flush();
+
+        const rev2Promise = h.current.handleRevoke(p2);
+        await h.flush();
+        await h.current.handleRevoke(p1);
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /再度削除してください/);
+
+        failCount3 = 1;
+        rejectRev2(new ApiClientError(409, 'conflict', 'VERSION_CONFLICT'));
+        await rev2Promise;
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /再度削除してください/);
+        h.unmount();
+      }
+    );
+  }
+
+  // (c) R8 P3-01: unconfirmed conflict notice is NOT prematurely shown by a concurrent replay before any GET completes
+  {
+    const reactRuntime = createMockReact();
+    let keySeq = 0;
+    let listCalls = 0;
+    const rejectPendingLists: Array<(err: unknown) => void> = [];
+    let rejectUpdate409!: (err: unknown) => void;
+    let resolveGrantReplay!: (v: unknown) => void;
+    const permB = makeEntry('perm-b', 'usr-b', 'viewer', 1);
+
+    await withModuleMocks<typeof import('@/lib/use-permissions-modal')>(
+      {
+        react: reactRuntime.react,
+        '@/lib/files-api': {
+          ApiClientError,
+          createIdempotencyKey: () => `r9-p301-k-${++keySeq}`,
+          registerAuthPurgeHook: () => () => undefined,
+          listPermissions: async () => {
+            listCalls += 1;
+            if (listCalls === 1) {
+              return {
+                targetType: 'folder',
+                targetId: 'fld-r9c',
+                effectiveRole: 'owner',
+                capabilities: ['permission.view', 'permission.invite', 'permission.manage'],
+                advancedRolesEnabled: false,
+                externalShareExpiryPolicy: { mode: 'optional', maxDays: 90 },
+                canManage: true,
+                canInvite: true,
+                grantableRoles: ['owner', 'co_owner', 'editor', 'viewer', 'previewer'],
+                effectiveBreakdown: [],
+                permissions: [permB],
+              };
+            }
+            return new Promise((_res, rej) => {
+              rejectPendingLists.push(rej);
+            });
+          },
+          grantPermission: async () =>
+            new Promise((res) => {
+              resolveGrantReplay = res;
+            }),
+          updatePermission: async () =>
+            new Promise((_res, rej) => {
+              rejectUpdate409 = rej;
+            }),
+          revokePermission: async () => ({ ok: true }),
+          searchPrincipals: async () => ({ principals: [] }),
+          updateFolderInvitePolicy: async () => ({}),
+        },
+      },
+      path.resolve(__dirname, '../src/lib/use-permissions-modal.js'),
+      async (mod) => {
+        const h = mountHook(
+          () =>
+            mod.usePermissionsModal({
+              targetType: 'folder',
+              targetId: 'fld-r9c',
+              effectiveRole: 'owner',
+            }),
+          undefined,
+          reactRuntime
+        );
+        await h.flush();
+        const ev = { preventDefault: () => undefined } as React.FormEvent;
+
+        h.current.setSelectedPrincipal({
+          type: 'user',
+          id: 'usr-a',
+          name: 'User A',
+          email: 'a@example.com',
+          userType: 'member',
+        });
+        h.current.setRole('viewer');
+        h.current.beginEditExpiry(permB);
+        await h.flush();
+
+        const grantPromise = h.current.handleGrant(ev);
+        const updatePromise = h.current.handleUpdateExpiry(permB, futureLocal);
+        await h.flush();
+
+        // Update rejects 409 (its follow-up GET stays pending).
+        rejectUpdate409(new ApiClientError(409, 'conflict', 'VERSION_CONFLICT'));
+        await h.flush();
+        // Grant completes with deleted replay (its follow-up GET also stays pending).
+        resolveGrantReplay({
+          ok: true,
+          replayed: true,
+          currentState: 'deleted',
+          id: 'perm-a',
+          version: null,
+          permission: null,
+        });
+        await h.flush();
+
+        // Replay shows immediately; unconfirmed 409 reload claim MUST NOT show yet!
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+        assert.doesNotMatch(h.current.conflictNotice ?? '', /再読み込みしました/);
+
+        // Fail both pending GETs -> still ONLY replay notice.
+        for (const rej of rejectPendingLists) {
+          rej(new ApiClientError(500, 'list down', 'INTERNAL_ERROR'));
+        }
+        await Promise.all([grantPromise, updatePromise]);
+        await h.flush();
+        assert.match(h.current.conflictNotice ?? '', /この共有操作はすでに実行済みでしたが/);
+        assert.doesNotMatch(h.current.conflictNotice ?? '', /再読み込みしました/);
+        h.unmount();
+      }
+    );
   }
 });

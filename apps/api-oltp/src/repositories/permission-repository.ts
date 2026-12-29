@@ -34,6 +34,14 @@ import {
   type TargetMetadata,
 } from './authorization-repository.js';
 import {
+  attachHidden404Denial,
+  validateTargetId,
+} from '../security/denial-audit.js';
+import {
+  canonicalIdempotencyPayloadHash,
+} from '../security/idempotency.js';
+import {
+  lockIdempotencyKey,
   lockTenantFolderHierarchy,
   lockTenantSyncFeed,
   OltpDomainError,
@@ -360,6 +368,7 @@ async function recordPermissionAuditAndOutboxInTx(
   tx: Transaction<OltpDatabase>,
   deps: PermissionRepositoryDeps,
   input: {
+    operationId?: string;
     actor: PermissionAuditActorContext;
     action: string;
     targetType: 'folder' | 'file';
@@ -368,7 +377,7 @@ async function recordPermissionAuditAndOutboxInTx(
     metadata: Record<string, unknown>;
   }
 ): Promise<void> {
-  const operationId = `web-${crypto.randomUUID()}`;
+  const operationId = input.operationId ?? `web-${crypto.randomUUID()}`;
   const scope: AuditScopeSnapshot = {
     tenantId: input.actor.user.tenantId,
     targetType: input.targetType,
@@ -412,6 +421,231 @@ async function recordPermissionAuditAndOutboxInTx(
     deps.boss,
     { capacityPolicy: deps.auditCapacityPolicy }
   );
+}
+
+const IDEMPOTENCY_ACTION_PERMISSION_GRANT_OR_UPDATE = 'permission.grant_or_update';
+const IDEMPOTENCY_ACTION_PERMISSION_UPDATE = 'permission.update';
+const IDEMPOTENCY_ACTION_PERMISSION_REVOKE = 'permission.revoke';
+const IDEMPOTENCY_ACTION_SHARE_GRANT_REVOKE = 'share_grant.revoke';
+
+interface GrantOrUpdateIdempotencyRecord {
+  created: boolean;
+  permissionId: string;
+  version: number;
+  expiresAt: string | null;
+  wasOwnerChange: boolean;
+}
+
+interface UpdatePermissionIdempotencyRecord {
+  id: string;
+  targetType: 'folder' | 'file';
+  targetId: string;
+  granteeType: 'user' | 'group';
+  granteeId: string;
+  role: ResourceRole;
+  version: number;
+  expiresAt: string | null;
+  wasOwnerChange: boolean;
+}
+
+interface RevokePermissionIdempotencyRecord {
+  id: string;
+  targetType: 'folder' | 'file';
+  targetId: string;
+  folderId: string | null;
+  revokedRole: ResourceRole;
+}
+
+interface RevokeShareGrantIdempotencyRecord {
+  id: string;
+  fileId: string;
+  scope: 'external_partner';
+  revokedAt: string;
+}
+
+async function lockAndLoadLiveActorOnlyInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  actorUser: OltpAuthUser
+): Promise<OltpAuthUser> {
+  const actorRow = await sql<{
+    id: string;
+    tenant_id: string;
+    email: string;
+    role: OltpAuthUser['role'];
+    user_type: 'member' | 'guest';
+    status: OltpAuthUser['status'];
+  }>`
+    SELECT id, tenant_id, email, role, user_type, status
+      FROM users
+     WHERE tenant_id = ${tenantId}
+       AND id = ${actorUser.id}
+     FOR NO KEY UPDATE
+  `.execute(tx);
+  const liveRow = actorRow.rows[0];
+  if (!liveRow || liveRow.status !== 'active') {
+    throw new OltpDomainError('FORBIDDEN', 403, 'Active user required');
+  }
+  return {
+    ...actorUser,
+    id: liveRow.id,
+    tenantId: liveRow.tenant_id,
+    email: liveRow.email,
+    role: liveRow.role,
+    userType: liveRow.user_type,
+    status: liveRow.status,
+  };
+}
+
+async function lockTenantRowInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string
+): Promise<void> {
+  await sql`
+    SELECT 1
+      FROM tenants
+     WHERE id = ${tenantId}
+     FOR NO KEY UPDATE
+  `.execute(tx);
+}
+
+async function readIdempotencyRecordInTx(
+  tx: Transaction<OltpDatabase>,
+  tenantId: string,
+  idempotencyKey: string
+): Promise<{
+  actor_id: string;
+  action: string;
+  payload_hash: string;
+  result_json: Record<string, unknown>;
+} | undefined> {
+  return tx
+    .selectFrom('operation_idempotency')
+    .select(['actor_id', 'action', 'payload_hash', 'result_json'])
+    .where('tenant_id', '=', tenantId)
+    .where('idempotency_key', '=', idempotencyKey)
+    .executeTakeFirst();
+}
+
+function assertIdempotencyRecordMatches(
+  existingIdem: {
+    actor_id: string;
+    action: string;
+    payload_hash: string;
+  },
+  expected: {
+    actorId: string;
+    action: string;
+    payloadHash: string;
+  }
+): void {
+  if (existingIdem.actor_id !== expected.actorId) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_CONFLICT',
+      409,
+      'Idempotency key belongs to another actor'
+    );
+  }
+  if (
+    existingIdem.action !== expected.action ||
+    existingIdem.payload_hash !== expected.payloadHash
+  ) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_CONFLICT',
+      409,
+      `Idempotency key reused with different ${expected.action} payload`
+    );
+  }
+}
+
+export type GrantOrUpdatePermissionResult =
+  | {
+      created: boolean;
+      permissionId: string;
+      version: number;
+      expiresAt: string | null;
+      replayed: false;
+    }
+  | {
+      created: boolean;
+      permissionId: string;
+      version: number;
+      role: ResourceRole;
+      expiresAt: string | null;
+      replayed: true;
+      currentState: 'active';
+    }
+  | {
+      created: false;
+      permissionId: string;
+      version: null;
+      role: null;
+      expiresAt: null;
+      replayed: true;
+      currentState: 'deleted';
+    };
+
+export type UpdatePermissionByIdResult =
+  | {
+      id: string;
+      targetType: 'folder' | 'file';
+      targetId: string;
+      granteeType: 'user' | 'group';
+      granteeId: string;
+      role: ResourceRole;
+      version: number;
+      expiresAt: string | null;
+      replayed: false;
+    }
+  | {
+      id: string;
+      targetType: 'folder' | 'file';
+      targetId: string;
+      granteeType: 'user' | 'group';
+      granteeId: string;
+      role: ResourceRole;
+      version: number;
+      expiresAt: string | null;
+      replayed: true;
+      currentState: 'active';
+    }
+  | {
+      id: string;
+      targetType: 'folder' | 'file';
+      targetId: string;
+      granteeType: 'user' | 'group';
+      granteeId: string;
+      role: null;
+      version: null;
+      expiresAt: null;
+      replayed: true;
+      currentState: 'deleted';
+    };
+
+async function recordOperationIdempotencyInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    idempotencyKey: string;
+    actorId: string;
+    operationId: string;
+    action: string;
+    payloadHash: string;
+    resultJson: Record<string, unknown>;
+  }
+): Promise<void> {
+  await tx
+    .insertInto('operation_idempotency')
+    .values({
+      tenant_id: input.tenantId,
+      idempotency_key: input.idempotencyKey,
+      actor_id: input.actorId,
+      operation_id: input.operationId,
+      action: input.action,
+      payload_hash: input.payloadHash,
+      result_json: input.resultJson,
+    })
+    .execute();
 }
 
 function granteeKindLabel(
@@ -655,9 +889,10 @@ export async function grantOrUpdatePermission(
     expectedPermissionId?: string;
     expiresAtProvided: boolean;
     expiresAt: Date | null;
+    idempotencyKey?: string;
     now?: Date;
   }
-) {
+): Promise<GrantOrUpdatePermissionResult> {
   const { user } = actor;
   const { targetType, targetId, granteeType, granteeId, role: requestedRole } = input;
 
@@ -669,7 +904,22 @@ export async function grantOrUpdatePermission(
     );
   }
 
+  const payloadHash = canonicalIdempotencyPayloadHash({
+    targetType,
+    targetId,
+    granteeType,
+    granteeId,
+    role: requestedRole,
+    expectedVersion: input.expectedVersion === undefined ? 'omitted' : input.expectedVersion,
+    expectedPermissionId: input.expectedPermissionId ?? null,
+    expiresAtProvided: input.expiresAtProvided,
+    expiresAt: input.expiresAt ? input.expiresAt.toISOString() : null,
+  });
+
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    if (input.idempotencyKey) {
+      await lockIdempotencyKey(tx, user.tenantId, input.idempotencyKey);
+    }
     await lockTenantFolderHierarchy(tx, user.tenantId);
     const { liveActor, granteeUser, lockedGranteeUserIds } =
       await lockAndLoadLiveActorAndGranteesInTx(tx, user.tenantId, user, {
@@ -677,6 +927,9 @@ export async function grantOrUpdatePermission(
         granteeId,
       });
     const liveActorCtx: PermissionAuditActorContext = { ...actor, user: liveActor };
+
+    // Global lock order: oltp_idempotency -> oltp_folder_hierarchy -> users -> tenants -> permissions.
+    await lockTenantRowInTx(tx, liveActor.tenantId);
 
     // Lock the existing permission row BEFORE capturing the authoritative DB timestamp
     // and evaluating caller access so lock waits spanning an expiry boundary cannot mix
@@ -705,6 +958,81 @@ export async function grantOrUpdatePermission(
         'MANAGE_PERMISSION_REQUIRED',
         403,
         'Only co_owner or owner can manage permissions'
+      );
+    }
+
+    const callerCanGrantOwner =
+      access.effectiveRole === 'owner' ||
+      (isTenantAdmin(liveActor) &&
+        capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
+
+    const isOwnerChange = requestedRole === 'owner' || existing?.role === 'owner';
+    if (isOwnerChange && !callerCanGrantOwner) {
+      throw new OltpDomainError(
+        'FORBIDDEN',
+        403,
+        'Only owner can grant or modify owner permissions'
+      );
+    }
+
+    if (input.idempotencyKey) {
+      const existingIdem = await readIdempotencyRecordInTx(
+        tx,
+        liveActor.tenantId,
+        input.idempotencyKey
+      );
+      if (existingIdem) {
+        assertIdempotencyRecordMatches(existingIdem, {
+          actorId: liveActor.id,
+          action: IDEMPOTENCY_ACTION_PERMISSION_GRANT_OR_UPDATE,
+          payloadHash,
+        });
+        const replay = existingIdem.result_json as unknown as GrantOrUpdateIdempotencyRecord;
+        if (replay.wasOwnerChange && !callerCanGrantOwner) {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Only owner can grant or modify owner permissions'
+          );
+        }
+        const livePerm =
+          existing?.id === replay.permissionId
+            ? existing
+            : await tx
+                .selectFrom('permissions')
+                .select(['id', 'role', 'version', 'expires_at'])
+                .where('tenant_id', '=', liveActor.tenantId)
+                .where('id', '=', replay.permissionId)
+                .forUpdate()
+                .executeTakeFirst();
+        if (!livePerm) {
+          return {
+            created: false,
+            permissionId: replay.permissionId,
+            version: null,
+            role: null,
+            expiresAt: null,
+            replayed: true,
+            currentState: 'deleted',
+          };
+        }
+        return {
+          created: replay.created,
+          permissionId: livePerm.id,
+          version: Number(livePerm.version),
+          role: livePerm.role,
+          expiresAt: livePerm.expires_at ? new Date(livePerm.expires_at).toISOString() : null,
+          replayed: true,
+          currentState: 'active',
+        };
+      }
+    }
+
+    if (!input.idempotencyKey) {
+      throw new OltpDomainError(
+        'IDEMPOTENCY_KEY_REQUIRED',
+        400,
+        'Idempotency-Key is required'
       );
     }
 
@@ -759,19 +1087,6 @@ export async function grantOrUpdatePermission(
         tx,
         liveActor.tenantId,
         granteeId
-      );
-    }
-
-    const isOwnerChange = requestedRole === 'owner' || existing?.role === 'owner';
-    const callerCanGrantOwner =
-      access.effectiveRole === 'owner' ||
-      (isTenantAdmin(liveActor) &&
-        capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
-    if (isOwnerChange && !callerCanGrantOwner) {
-      throw new OltpDomainError(
-        'FORBIDDEN',
-        403,
-        'Only owner can grant or modify owner permissions'
       );
     }
 
@@ -948,7 +1263,9 @@ export async function grantOrUpdatePermission(
       })
       .execute();
 
+    const operationId = `web-${crypto.randomUUID()}`;
     await recordPermissionAuditAndOutboxInTx(tx, deps, {
+      operationId,
       actor: liveActorCtx,
       action: existing ? 'permission.updated' : 'permission.granted',
       targetType,
@@ -966,11 +1283,29 @@ export async function grantOrUpdatePermission(
       },
     });
 
-    return {
+    const resultRecord: GrantOrUpdateIdempotencyRecord = {
       created: !existing,
       permissionId,
       version: nextVersion,
       expiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : null,
+      wasOwnerChange: isOwnerChange,
+    };
+    await recordOperationIdempotencyInTx(tx, {
+      tenantId: liveActor.tenantId,
+      idempotencyKey: input.idempotencyKey,
+      actorId: liveActor.id,
+      operationId,
+      action: IDEMPOTENCY_ACTION_PERMISSION_GRANT_OR_UPDATE,
+      payloadHash,
+      resultJson: { ...resultRecord },
+    });
+
+    return {
+      created: resultRecord.created,
+      permissionId: resultRecord.permissionId,
+      version: resultRecord.version,
+      expiresAt: resultRecord.expiresAt,
+      replayed: false,
     };
   });
 }
@@ -985,9 +1320,10 @@ export async function updatePermissionById(
     expiresAtProvided: boolean;
     expiresAt: Date | null;
     expectedVersion?: number;
+    idempotencyKey?: string;
     now?: Date;
   }
-) {
+): Promise<UpdatePermissionByIdResult> {
   const { user } = actor;
   if (input.role === undefined && !input.expiresAtProvided) {
     throw new OltpDomainError(
@@ -997,7 +1333,18 @@ export async function updatePermissionById(
     );
   }
 
+  const payloadHash = canonicalIdempotencyPayloadHash({
+    permissionId: input.permissionId,
+    role: input.role ?? null,
+    expiresAtProvided: input.expiresAtProvided,
+    expiresAt: input.expiresAt ? input.expiresAt.toISOString() : null,
+    expectedVersion: input.expectedVersion === undefined ? 'omitted' : input.expectedVersion,
+  });
+
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    if (input.idempotencyKey) {
+      await lockIdempotencyKey(tx, user.tenantId, input.idempotencyKey);
+    }
     await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const permPeek = await tx
@@ -1007,17 +1354,76 @@ export async function updatePermissionById(
       .where('id', '=', input.permissionId)
       .executeTakeFirst();
     if (!permPeek) {
-      const actorRow = await tx
-        .selectFrom('users')
-        .select('status')
-        .where('tenant_id', '=', user.tenantId)
-        .where('id', '=', user.id)
-        .forShare()
-        .executeTakeFirst();
-      if (!actorRow || actorRow.status !== 'active') {
-        throw new OltpDomainError('FORBIDDEN', 403, 'Active user required');
+      const liveActor = await lockAndLoadLiveActorOnlyInTx(tx, user.tenantId, user);
+      if (!input.idempotencyKey) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
       }
-      throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      const existingIdem = await readIdempotencyRecordInTx(
+        tx,
+        liveActor.tenantId,
+        input.idempotencyKey
+      );
+      if (
+        !existingIdem ||
+        existingIdem.actor_id !== liveActor.id ||
+        existingIdem.action !== IDEMPOTENCY_ACTION_PERMISSION_UPDATE
+      ) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      }
+      const replay = existingIdem.result_json as unknown as UpdatePermissionIdempotencyRecord;
+      if (replay.id !== input.permissionId) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      }
+      const postLockNow = input.now ?? (await readDbClockTimestampInTx(tx));
+      const access = await resolveTargetAccess(
+        tx,
+        liveActor,
+        replay.targetType,
+        replay.targetId,
+        { asOf: postLockNow }
+      );
+      if (!access || !access.exists || access.deletedAt !== null) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
+      }
+      if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
+        throw new OltpDomainError(
+          'MANAGE_PERMISSION_REQUIRED',
+          403,
+          'Only co_owner or owner can update permissions'
+        );
+      }
+      if (replay.wasOwnerChange) {
+        const callerCanGrantOwner =
+          access.effectiveRole === 'owner' ||
+          (isTenantAdmin(liveActor) &&
+            capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
+        if (!callerCanGrantOwner) {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Only owner can grant or modify owner permissions'
+          );
+        }
+      }
+      if (existingIdem.payload_hash !== payloadHash) {
+        throw new OltpDomainError(
+          'IDEMPOTENCY_CONFLICT',
+          409,
+          `Idempotency key reused with different ${IDEMPOTENCY_ACTION_PERMISSION_UPDATE} payload`
+        );
+      }
+      return {
+        id: replay.id,
+        targetType: replay.targetType,
+        targetId: replay.targetId,
+        granteeType: replay.granteeType,
+        granteeId: replay.granteeId,
+        role: null,
+        version: null,
+        expiresAt: null,
+        replayed: true,
+        currentState: 'deleted',
+      };
     }
 
     const { liveActor, granteeUser, lockedGranteeUserIds } =
@@ -1026,6 +1432,9 @@ export async function updatePermissionById(
         granteeId: permPeek.grantee_id,
       });
     const liveActorCtx: PermissionAuditActorContext = { ...actor, user: liveActor };
+    // Global lock order: oltp_idempotency -> oltp_folder_hierarchy -> users -> tenants -> permissions.
+    await lockTenantRowInTx(tx, liveActor.tenantId);
+
     const perm = await tx
       .selectFrom('permissions')
       .select([
@@ -1061,6 +1470,66 @@ export async function updatePermissionById(
       );
     }
 
+    const callerCanGrantOwner =
+      access.effectiveRole === 'owner' ||
+      (isTenantAdmin(liveActor) &&
+        capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
+
+    const nextRole = input.role ?? perm.role;
+    const isOwnerChange = nextRole === 'owner' || perm.role === 'owner';
+    if ((input.role !== undefined || input.expiresAtProvided) && isOwnerChange) {
+      if (!callerCanGrantOwner) {
+        throw new OltpDomainError(
+          'FORBIDDEN',
+          403,
+          'Only owner can grant or modify owner permissions'
+        );
+      }
+    }
+
+    if (input.idempotencyKey) {
+      const existingIdem = await readIdempotencyRecordInTx(
+        tx,
+        liveActor.tenantId,
+        input.idempotencyKey
+      );
+      if (existingIdem) {
+        assertIdempotencyRecordMatches(existingIdem, {
+          actorId: liveActor.id,
+          action: IDEMPOTENCY_ACTION_PERMISSION_UPDATE,
+          payloadHash,
+        });
+        const replay = existingIdem.result_json as unknown as UpdatePermissionIdempotencyRecord;
+        if (replay.wasOwnerChange && !callerCanGrantOwner) {
+          throw new OltpDomainError(
+            'FORBIDDEN',
+            403,
+            'Only owner can grant or modify owner permissions'
+          );
+        }
+        return {
+          id: perm.id,
+          targetType: perm.target_type,
+          targetId: perm.target_id,
+          granteeType: perm.grantee_type,
+          granteeId: perm.grantee_id,
+          role: perm.role,
+          version: Number(perm.version),
+          expiresAt: perm.expires_at ? new Date(perm.expires_at).toISOString() : null,
+          replayed: true,
+          currentState: 'active',
+        };
+      }
+    }
+
+    if (!input.idempotencyKey) {
+      throw new OltpDomainError(
+        'IDEMPOTENCY_KEY_REQUIRED',
+        400,
+        'Idempotency-Key is required'
+      );
+    }
+
     if (input.expectedVersion === undefined) {
       throw new OltpDomainError(
         'EXPECTED_VERSION_REQUIRED',
@@ -1080,7 +1549,6 @@ export async function updatePermissionById(
       });
     }
 
-    const nextRole = input.role ?? perm.role;
     if (perm.target_type === 'file' && FILE_FORBIDDEN_ROLES.has(nextRole)) {
       throw new OltpDomainError(
         'INVALID_ROLE',
@@ -1122,21 +1590,6 @@ export async function updatePermissionById(
         liveActor.tenantId,
         perm.grantee_id
       );
-    }
-
-    const isOwnerChange = nextRole === 'owner' || perm.role === 'owner';
-    if ((input.role !== undefined || input.expiresAtProvided) && isOwnerChange) {
-      const callerCanGrantOwner =
-        access.effectiveRole === 'owner' ||
-        (isTenantAdmin(liveActor) &&
-          capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
-      if (!callerCanGrantOwner) {
-        throw new OltpDomainError(
-          'FORBIDDEN',
-          403,
-          'Only owner can grant or modify owner permissions'
-        );
-      }
     }
 
     const now = postLockNow;
@@ -1227,7 +1680,9 @@ export async function updatePermissionById(
       })
       .execute();
 
+    const operationId = `web-${crypto.randomUUID()}`;
     await recordPermissionAuditAndOutboxInTx(tx, deps, {
+      operationId,
       actor: liveActorCtx,
       action: 'permission.updated',
       targetType: perm.target_type,
@@ -1245,7 +1700,7 @@ export async function updatePermissionById(
       },
     });
 
-    return {
+    const resultRecord: UpdatePermissionIdempotencyRecord = {
       id: perm.id,
       targetType: perm.target_type,
       targetId: perm.target_id,
@@ -1254,6 +1709,28 @@ export async function updatePermissionById(
       role: nextRole,
       version: Number(updatedPerm.version),
       expiresAt: nextExpiresAt ? nextExpiresAt.toISOString() : null,
+      wasOwnerChange: isOwnerChange,
+    };
+    await recordOperationIdempotencyInTx(tx, {
+      tenantId: liveActor.tenantId,
+      idempotencyKey: input.idempotencyKey,
+      actorId: liveActor.id,
+      operationId,
+      action: IDEMPOTENCY_ACTION_PERMISSION_UPDATE,
+      payloadHash,
+      resultJson: { ...resultRecord },
+    });
+
+    return {
+      id: resultRecord.id,
+      targetType: resultRecord.targetType,
+      targetId: resultRecord.targetId,
+      granteeType: resultRecord.granteeType,
+      granteeId: resultRecord.granteeId,
+      role: resultRecord.role,
+      version: resultRecord.version,
+      expiresAt: resultRecord.expiresAt,
+      replayed: false,
     };
   });
 }
@@ -1265,11 +1742,20 @@ export async function revokePermissionById(
   input: {
     permissionId: string;
     expectedVersion?: number;
+    idempotencyKey?: string;
     now?: Date;
   }
-) {
+): Promise<{ id: string; replayed: boolean }> {
   const { user } = actor;
+  const payloadHash = canonicalIdempotencyPayloadHash({
+    permissionId: input.permissionId,
+    expectedVersion: input.expectedVersion === undefined ? 'omitted' : input.expectedVersion,
+  });
+
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    if (input.idempotencyKey) {
+      await lockIdempotencyKey(tx, user.tenantId, input.idempotencyKey);
+    }
     await lockTenantFolderHierarchy(tx, user.tenantId);
 
     const permPeek = await tx
@@ -1279,17 +1765,96 @@ export async function revokePermissionById(
       .where('id', '=', input.permissionId)
       .executeTakeFirst();
     if (!permPeek) {
-      const actorRow = await tx
-        .selectFrom('users')
-        .select('status')
-        .where('tenant_id', '=', user.tenantId)
-        .where('id', '=', user.id)
-        .forShare()
-        .executeTakeFirst();
-      if (!actorRow || actorRow.status !== 'active') {
-        throw new OltpDomainError('FORBIDDEN', 403, 'Active user required');
+      const liveActor = await lockAndLoadLiveActorOnlyInTx(tx, user.tenantId, user);
+      if (!input.idempotencyKey) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
       }
-      throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      const existingIdem = await readIdempotencyRecordInTx(
+        tx,
+        liveActor.tenantId,
+        input.idempotencyKey
+      );
+      if (
+        !existingIdem ||
+        existingIdem.actor_id !== liveActor.id ||
+        existingIdem.action !== IDEMPOTENCY_ACTION_PERMISSION_REVOKE
+      ) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      }
+      const replay = existingIdem.result_json as unknown as RevokePermissionIdempotencyRecord;
+      if (replay.id !== input.permissionId) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      }
+      const postLockNow = input.now ?? (await readDbClockTimestampInTx(tx));
+      const access = await resolveTargetAccess(
+        tx,
+        liveActor,
+        replay.targetType,
+        replay.targetId,
+        { asOf: postLockNow }
+      );
+      if (
+        !access ||
+        !access.exists ||
+        (replay.targetType === 'file' && access.uploadState !== 'active')
+      ) {
+        throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
+      }
+      const targetTrashed = access.deletedAt !== null;
+      let callerCanRevokeOwner: boolean;
+      if (!targetTrashed) {
+        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
+          throw new OltpDomainError(
+            'MANAGE_PERMISSION_REQUIRED',
+            403,
+            'Only co_owner or owner can revoke permissions'
+          );
+        }
+        callerCanRevokeOwner = access.effectiveRole === 'owner' || isTenantAdmin(liveActor);
+      } else {
+        const trashedManageRole = isTenantAdmin(liveActor)
+          ? 'owner'
+          : await resolveTrashedPermissionManageRoleInTx(
+              tx,
+              liveActor.tenantId,
+              liveActor.id,
+              {
+                targetType: replay.targetType,
+                targetId: replay.targetId,
+                folderId: access.folderId,
+              },
+              postLockNow
+            );
+        if (!trashedManageRole) {
+          const validIds = [replay.id, replay.targetId]
+            .map((raw) => validateTargetId(raw))
+            .filter((v): v is string => v !== null);
+          const err = new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
+          attachHidden404Denial(err, {
+            targetType: 'permission',
+            targetId: validateTargetId(replay.id),
+            targetIds: [...new Set(validIds)],
+            reason: 'not_authorized_hidden',
+          });
+          throw err;
+        }
+        callerCanRevokeOwner = trashedManageRole === 'owner';
+      }
+      if (replay.revokedRole === 'owner' && !callerCanRevokeOwner) {
+        throw new OltpDomainError(
+          'FORBIDDEN',
+          403,
+          'Only owner can revoke an owner permission'
+        );
+      }
+      if (existingIdem.payload_hash !== payloadHash) {
+        throw new OltpDomainError(
+          'IDEMPOTENCY_CONFLICT',
+          409,
+          `Idempotency key reused with different ${IDEMPOTENCY_ACTION_PERMISSION_REVOKE} payload`
+        );
+      }
+      return { id: replay.id, replayed: true };
     }
 
     const { liveActor, lockedGranteeUserIds } = await lockAndLoadLiveActorAndGranteesInTx(
@@ -1299,6 +1864,9 @@ export async function revokePermissionById(
       { granteeType: permPeek.grantee_type, granteeId: permPeek.grantee_id }
     );
     const liveActorCtx: PermissionAuditActorContext = { ...actor, user: liveActor };
+    // Global lock order: oltp_idempotency -> oltp_folder_hierarchy -> users -> tenants -> permissions.
+    await lockTenantRowInTx(tx, liveActor.tenantId);
+
     const perm = await tx
       .selectFrom('permissions')
       .select([
@@ -1367,6 +1935,34 @@ export async function revokePermissionById(
         'FORBIDDEN',
         403,
         'Only owner can revoke an owner permission'
+      );
+    }
+
+    if (input.idempotencyKey) {
+      const existingIdem = await readIdempotencyRecordInTx(
+        tx,
+        liveActor.tenantId,
+        input.idempotencyKey
+      );
+      if (existingIdem) {
+        assertIdempotencyRecordMatches(existingIdem, {
+          actorId: liveActor.id,
+          action: IDEMPOTENCY_ACTION_PERMISSION_REVOKE,
+          payloadHash,
+        });
+        throw new OltpDomainError(
+          'IDEMPOTENCY_CONFLICT',
+          409,
+          'Idempotency key conflicts with an active permission row'
+        );
+      }
+    }
+
+    if (!input.idempotencyKey) {
+      throw new OltpDomainError(
+        'IDEMPOTENCY_KEY_REQUIRED',
+        400,
+        'Idempotency-Key is required'
       );
     }
 
@@ -1445,7 +2041,9 @@ export async function revokePermissionById(
       })
       .execute();
 
+    const operationId = `web-${crypto.randomUUID()}`;
     await recordPermissionAuditAndOutboxInTx(tx, deps, {
+      operationId,
       actor: liveActorCtx,
       action: 'permission.revoked',
       targetType: perm.target_type,
@@ -1460,6 +2058,25 @@ export async function revokePermissionById(
         targetTrashed,
       },
     });
+
+    const resultRecord: RevokePermissionIdempotencyRecord = {
+      id: input.permissionId,
+      targetType: perm.target_type,
+      targetId: perm.target_id,
+      folderId: access.folderId,
+      revokedRole: perm.role,
+    };
+    await recordOperationIdempotencyInTx(tx, {
+      tenantId: liveActor.tenantId,
+      idempotencyKey: input.idempotencyKey,
+      actorId: liveActor.id,
+      operationId,
+      action: IDEMPOTENCY_ACTION_PERMISSION_REVOKE,
+      payloadHash,
+      resultJson: { ...resultRecord },
+    });
+
+    return { id: input.permissionId, replayed: false };
   });
 }
 
@@ -1509,6 +2126,7 @@ export async function revokeFileShareGrantById(
   actor: PermissionAuditActorContext,
   input: {
     grantId: string;
+    idempotencyKey?: string;
     now?: Date;
   }
 ): Promise<{
@@ -1516,12 +2134,20 @@ export async function revokeFileShareGrantById(
   fileId: string;
   scope: 'external_partner';
   revokedAt: string;
+  replayed: boolean;
 }> {
   const { user } = actor;
   if (user.apiToken) {
     throw new OltpDomainError('FORBIDDEN', 403, 'API tokens cannot revoke share grants');
   }
+  const payloadHash = canonicalIdempotencyPayloadHash({
+    grantId: input.grantId,
+  });
+
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    if (input.idempotencyKey) {
+      await lockIdempotencyKey(tx, user.tenantId, input.idempotencyKey);
+    }
     await lockTenantFolderHierarchy(tx, user.tenantId);
     const actorRow = await sql<{
       id: string;
@@ -1553,13 +2179,8 @@ export async function revokeFileShareGrantById(
     const liveActorCtx: PermissionAuditActorContext = { ...actor, user: liveActor };
 
     // Lock `tenants` before `file_share_grants` to enforce global lock order:
-    // oltp_folder_hierarchy -> users -> tenants -> file_share_grants.
-    await sql`
-      SELECT 1
-        FROM tenants
-       WHERE id = ${liveActor.tenantId}
-       FOR NO KEY UPDATE
-    `.execute(tx);
+    // oltp_idempotency -> oltp_folder_hierarchy -> users -> tenants -> file_share_grants.
+    await lockTenantRowInTx(tx, liveActor.tenantId);
 
     const grant = await tx
       .selectFrom('file_share_grants')
@@ -1604,6 +2225,37 @@ export async function revokeFileShareGrantById(
         'MANAGE_PERMISSION_REQUIRED',
         403,
         'Only co_owner, owner, or tenant admin can revoke share grants'
+      );
+    }
+
+    if (input.idempotencyKey) {
+      const existingIdem = await readIdempotencyRecordInTx(
+        tx,
+        liveActor.tenantId,
+        input.idempotencyKey
+      );
+      if (existingIdem) {
+        assertIdempotencyRecordMatches(existingIdem, {
+          actorId: liveActor.id,
+          action: IDEMPOTENCY_ACTION_SHARE_GRANT_REVOKE,
+          payloadHash,
+        });
+        const replay = existingIdem.result_json as unknown as RevokeShareGrantIdempotencyRecord;
+        return {
+          id: replay.id,
+          fileId: replay.fileId,
+          scope: replay.scope,
+          revokedAt: grant.revoked_at
+            ? new Date(grant.revoked_at).toISOString()
+            : replay.revokedAt,
+          replayed: true,
+        };
+      }
+    } else {
+      throw new OltpDomainError(
+        'IDEMPOTENCY_KEY_REQUIRED',
+        400,
+        'Idempotency-Key is required'
       );
     }
 
@@ -1660,7 +2312,9 @@ export async function revokeFileShareGrantById(
       })
       .execute();
 
+    const operationId = `web-${crypto.randomUUID()}`;
     await recordPermissionAuditAndOutboxInTx(tx, deps, {
+      operationId,
       actor: liveActorCtx,
       action: 'share_grant.revoked',
       targetType: 'file',
@@ -1674,11 +2328,25 @@ export async function revokeFileShareGrantById(
       },
     });
 
-    return {
+    const resultRecord: RevokeShareGrantIdempotencyRecord = {
       id: grant.id,
       fileId: grant.file_id,
       scope: 'external_partner',
       revokedAt: postLockNow.toISOString(),
+    };
+    await recordOperationIdempotencyInTx(tx, {
+      tenantId: liveActor.tenantId,
+      idempotencyKey: input.idempotencyKey,
+      actorId: liveActor.id,
+      operationId,
+      action: IDEMPOTENCY_ACTION_SHARE_GRANT_REVOKE,
+      payloadHash,
+      resultJson: { ...resultRecord },
+    });
+
+    return {
+      ...resultRecord,
+      replayed: false,
     };
   });
 }
