@@ -33,11 +33,26 @@ export function grantPermission(payload: {
   granteeType: 'user' | 'group';
   granteeId: string;
   role: ResourceRole;
+  expiresAt?: string | null;
   expectedVersion?: number;
   expectedPermissionId?: string;
 }): Promise<{ ok: boolean; version?: number }> {
   return apiFetch('/api/permissions', {
     method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePermission(
+  permissionId: string,
+  payload: {
+    role?: ResourceRole;
+    expiresAt?: string | null;
+    expectedVersion?: number;
+  }
+): Promise<{ ok: boolean; id: string; version: number }> {
+  return apiFetch(`/api/permissions/${encodeURIComponent(permissionId)}`, {
+    method: 'PATCH',
     body: JSON.stringify(payload),
   });
 }
@@ -55,6 +70,19 @@ export function revokePermission(
   });
 }
 
+export function revokeExternalShareGrant(grantId: string): Promise<{
+  shareGrant: {
+    id: string;
+    fileId: string;
+    scope: 'external_partner';
+    revokedAt: string;
+  };
+}> {
+  return apiFetch(`/api/share-grants/${encodeURIComponent(grantId)}/revoke`, {
+    method: 'POST',
+  });
+}
+
 export function searchPrincipals(
   q: string,
   kind: PrincipalSearchKind = 'all'
@@ -69,6 +97,7 @@ export function searchPrincipals(
       email: string | null;
       department?: string | null;
       userType?: 'member' | 'guest';
+      containsExternalGuests?: boolean;
       externalOrg?: string | null;
       expiresAt?: string | null;
       lastLoginAt?: string | null;
@@ -83,6 +112,9 @@ export function searchPrincipals(
       email: principal.email,
       department: principal.department ?? null,
       userType: principal.userType ?? 'member',
+      ...(principal.containsExternalGuests !== undefined
+        ? { containsExternalGuests: Boolean(principal.containsExternalGuests) }
+        : {}),
       externalOrg: principal.externalOrg ?? null,
       expiresAt: principal.expiresAt ?? null,
       lastLoginAt: principal.lastLoginAt ?? null,

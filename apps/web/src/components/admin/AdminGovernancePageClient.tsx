@@ -4,6 +4,7 @@ import { ArrowLeft, Loader2, ShieldAlert } from 'lucide-react';
 import Link from 'next/link';
 import { useEffect, useRef, useState } from 'react';
 import { AppShellRail } from '@/components/AppShellRail';
+import { AdminExternalShareExpirySection } from '@/components/admin/AdminExternalShareExpirySection';
 import { AdminGovernanceApprovalsSection } from '@/components/admin/AdminGovernanceApprovalsSection';
 import {
   ApiClientError,
@@ -194,6 +195,18 @@ export function AdminGovernancePageClient() {
         </header>
 
         <AdminGovernanceApprovalsSection
+          user={user}
+          onAuthRevoked={(reason) => {
+            if (reason === 'unauthenticated') {
+              setUser(null);
+            } else {
+              setAccessRevoked(true);
+            }
+          }}
+        />
+
+        <AdminExternalShareExpirySection
+          key={`${user.tenantId}:${user.id}:${user.role}:${user.userType}`}
           user={user}
           onAuthRevoked={(reason) => {
             if (reason === 'unauthenticated') {

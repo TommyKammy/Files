@@ -110,6 +110,7 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/admin/scim-tokens/:tokenId/revoke',
   '/api/admin/external-share-expiry',
   '/api/admin/external-share-expiry/preview',
+  '/api/admin/external-share-grants',
   '/api/share-grants/:grantId/revoke',
   '/api/api-tokens',
   '/api/api-tokens/:tokenId',
@@ -604,6 +605,9 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (pathOnly === '/api/admin/external-share-expiry/preview') {
     return '/api/admin/external-share-expiry/preview';
+  }
+  if (pathOnly === '/api/admin/external-share-grants') {
+    return '/api/admin/external-share-grants';
   }
   if (/^\/api\/share-grants\/[^/]+\/revoke$/.test(pathOnly)) {
     return '/api/share-grants/:grantId/revoke';

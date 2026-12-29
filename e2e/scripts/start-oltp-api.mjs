@@ -32,6 +32,7 @@ const TENANT_ID = 'tenant-default';
 const DEV_ADMIN_ID = 'dev-admin-001';
 const DEV_SEC_ID = 'dev-sec-001';
 const DEV_MEMBER_ID = 'dev-member-001';
+const DEV_GUEST_ID = 'dev-guest-001';
 const ROOT_SHARED_ID = 'root-shared-001';
 const ROOT_CONF_ID = 'root-conf-001';
 
@@ -247,6 +248,15 @@ async function seedDatabase(db, withTenantTransaction) {
           display_name: 'Dev Member',
           role: 'member',
           user_type: 'member',
+          status: 'active',
+        },
+        {
+          id: DEV_GUEST_ID,
+          tenant_id: TENANT_ID,
+          email: 'guest-partner@partner.example',
+          display_name: 'External Guest Partner',
+          role: 'member',
+          user_type: 'guest',
           status: 'active',
         },
       ])

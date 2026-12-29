@@ -1,3 +1,10 @@
+import type {
+  ActiveExternalShareGrantsListDto,
+  ExternalShareExpiryMode,
+  ExternalShareExpiryPolicyDto,
+  ExternalShareExpiryPreviewDto,
+  ExternalShareExpiryUpdateResponse,
+} from '@/types/files';
 import { ApiClientError, apiFetch } from './core';
 
 export type GovernanceApprovalStatus =
@@ -423,4 +430,45 @@ export function decideGovernanceApproval(
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function getExternalShareExpiryPolicy(): Promise<ExternalShareExpiryPolicyDto> {
+  return apiFetch('/api/admin/external-share-expiry');
+}
+
+export function previewExternalShareExpiryPolicy(payload: {
+  mode: ExternalShareExpiryMode;
+  maxDays: number | null;
+  limit?: number;
+  cursor?: string;
+}): Promise<ExternalShareExpiryPreviewDto> {
+  return apiFetch('/api/admin/external-share-expiry/preview', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateExternalShareExpiryPolicy(payload: {
+  mode: ExternalShareExpiryMode;
+  maxDays: number | null;
+  reason?: string | null;
+  backfillExpiresAt?: string | null;
+  expectedVersion: string;
+  expectedImpactDigest?: string;
+}): Promise<ExternalShareExpiryUpdateResponse> {
+  return apiFetch('/api/admin/external-share-expiry', {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listActiveExternalShareGrants(options?: {
+  limit?: number;
+  cursor?: string;
+}): Promise<ActiveExternalShareGrantsListDto> {
+  const params = new URLSearchParams();
+  if (options?.limit !== undefined) params.set('limit', String(options.limit));
+  if (options?.cursor) params.set('cursor', options.cursor);
+  const qs = params.toString();
+  return apiFetch(`/api/admin/external-share-grants${qs ? `?${qs}` : ''}`);
 }
