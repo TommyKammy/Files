@@ -30,6 +30,19 @@ function futureLocalInput(daysAhead: number): string {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
 }
 
+async function futureLocalInputInPage(
+  page: Page,
+  daysAhead: number
+): Promise<{ localValue: string; epochMs: number }> {
+  return page.evaluate((days) => {
+    const dt = new Date(Date.now() + days * 86_400_000);
+    dt.setSeconds(0, 0);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const localValue = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    return { localValue, epochMs: dt.getTime() };
+  }, daysAhead);
+}
+
 interface ActorSession {
   context: BrowserContext;
   page: Page;
@@ -521,8 +534,8 @@ test.describe('Issue #46 PR 2/2: External share expiry policy & PermissionsModal
       expect(guestPerm?.expiresAt).toBeTruthy();
       const beforeExpiresMs = Date.parse(guestPerm!.expiresAt!);
 
-      const target14Local = futureLocalInput(14);
-      const expected14Ms = Date.parse(target14Local);
+      const { localValue: target14Local, epochMs: expected14Ms } =
+        await futureLocalInputInPage(admin.page, 14);
       await guestRow.getByTestId(`permission-edit-expiry-${guestPerm!.id}`).click();
       await guestRow
         .getByTestId(`permission-expiry-input-${guestPerm!.id}`)
