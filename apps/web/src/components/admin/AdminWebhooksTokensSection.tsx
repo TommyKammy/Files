@@ -34,6 +34,7 @@ import {
   type WebhookDeliveryItem,
   type WebhookEventType,
 } from '@/lib/files-api';
+import { useIdempotentIntent } from '@/lib/use-idempotent-intent';
 import { formatAuditDateTime } from '@/lib/formatters';
 import type { AuthUser } from '@/types/files';
 
@@ -75,6 +76,9 @@ export function AdminWebhooksTokensSection({ user }: { user: AuthUser | null }) 
     token: string;
   } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const tokenIntent = useIdempotentIntent(
+    JSON.stringify([tokName.trim(), [...tokScopes].sort(), tokExpiresDays.trim()])
+  );
 
   const loadWebhooks = useCallback(async () => {
     setWhLoading(true);
@@ -284,17 +288,35 @@ export function AdminWebhooksTokensSection({ user }: { user: AuthUser | null }) 
     setTokCreating(true);
     setTokError(null);
     setTokNotice(null);
+    const trimmedName = tokName.trim();
+    const idempotencyKey = tokenIntent.begin();
     try {
-      const res = await createApiToken({
-        name: tokName.trim(),
-        scopes: tokScopes,
-        ...(parsedDays !== undefined ? { expiresInDays: parsedDays } : {}),
-      });
-      setOneTimeToken({ name: res.apiToken.name, token: res.token });
+      const res = await createApiToken(
+        {
+          name: trimmedName,
+          scopes: tokScopes,
+          ...(parsedDays !== undefined ? { expiresInDays: parsedDays } : {}),
+        },
+        { idempotencyKey }
+      );
+      tokenIntent.markSuccess();
+      if (res.replayed && !res.token) {
+        setOneTimeToken(null);
+        setTokNotice(
+          res.currentState === 'revoked' ||
+            res.currentState === 'expired' ||
+            res.currentState === 'deleted'
+            ? 'この API トークン発行操作はすでに処理済みで、現在は失効・期限切れ、または削除されています。必要であれば新しく発行してください。'
+            : 'この API トークン発行操作はすでに処理済みです。セキュリティのため秘密鍵は再表示されません。'
+        );
+      } else if (res.apiToken && res.token) {
+        setOneTimeToken({ name: res.apiToken.name, token: res.token });
+        setTokNotice(`API トークン「${res.apiToken.name}」を発行しました。`);
+      }
       setTokName('');
-      setTokNotice(`API トークン「${res.apiToken.name}」を発行しました。`);
       await loadTokens();
     } catch (err) {
+      tokenIntent.markError(err);
       setTokError(
         err instanceof ApiClientError
           ? err.message

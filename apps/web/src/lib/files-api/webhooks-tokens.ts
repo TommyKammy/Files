@@ -1,4 +1,5 @@
 import { apiFetch } from './core';
+import { createIdempotencyKey } from './sharing';
 
 export const WEBHOOK_EVENT_TYPES = [
   'file.uploaded',
@@ -84,8 +85,10 @@ export interface ApiTokenListResponse {
 
 export interface ApiTokenCreateResponse {
   ok: true;
-  token: string;
-  apiToken: ApiTokenItem;
+  token: string | null;
+  apiToken: ApiTokenItem | null;
+  replayed?: boolean;
+  currentState?: 'active' | 'revoked' | 'expired' | 'deleted';
 }
 
 export interface CreateWebhookInput {
@@ -163,10 +166,13 @@ export function fetchApiTokens(): Promise<ApiTokenListResponse> {
 }
 
 export function createApiToken(
-  input: CreateApiTokenInput
+  input: CreateApiTokenInput,
+  options?: { idempotencyKey?: string }
 ): Promise<ApiTokenCreateResponse> {
+  const idempotencyKey = options?.idempotencyKey ?? createIdempotencyKey();
   return apiFetch('/api/api-tokens', {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(input),
   });
 }

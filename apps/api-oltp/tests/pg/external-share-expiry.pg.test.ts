@@ -8559,6 +8559,7 @@ describe.skipIf(!ADMIN_URL)(
                 'X-Oltp-User-Id': attCtx.memberId,
                 'Content-Type': 'image/png',
                 'X-File-Name': 'delayed.png',
+                'Idempotency-Key': `att-${crypto.randomUUID()}`,
               },
               body: minimalPng,
             })

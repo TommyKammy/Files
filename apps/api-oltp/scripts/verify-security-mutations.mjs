@@ -257,7 +257,7 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/ai-governance.pg.test.ts');
   } else if (base === 'repositories/api-token-repository.ts') {
     unit.push('tests/unit/api-tokens.test.ts');
-    pgTests.push('tests/pg/api-tokens.pg.test.ts');
+    pgTests.push('tests/pg/api-tokens.pg.test.ts', 'tests/pg/idempotency-routes.pg.test.ts');
   } else if (base === 'repositories/audit-repository.ts') {
     pgTests.push('tests/pg/retraced-otel.pg.test.ts');
   } else if (base === 'repositories/auth-session-repository.ts') {
@@ -265,7 +265,7 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/oidc-scim.pg.test.ts', 'tests/pg/web-bff.pg.test.ts');
   } else if (base === 'repositories/scim-repository.ts') {
     unit.push('tests/unit/oidc-scim.test.ts');
-    pgTests.push('tests/pg/oidc-scim.pg.test.ts');
+    pgTests.push('tests/pg/oidc-scim.pg.test.ts', 'tests/pg/idempotency-routes.pg.test.ts');
   } else if (base === 'repositories/delivery-repository.ts') {
     unit.push('tests/unit/data-plane-ticket.test.ts');
     pgTests.push('tests/pg/data-plane-gateway.pg.test.ts', 'tests/pg/web-bff.pg.test.ts', 'tests/pg/api-tokens.pg.test.ts');
@@ -294,10 +294,10 @@ function mapStage1Tests(relPath) {
       'tests/pg/external-share-expiry.pg.test.ts'
     );
   } else if (base === 'repositories/legal-hold-repository.ts') {
-    pgTests.push('tests/pg/tenant-cas.pg.test.ts');
+    pgTests.push('tests/pg/tenant-cas.pg.test.ts', 'tests/pg/idempotency-routes.pg.test.ts');
   } else if (base === 'repositories/note-repository.ts') {
     unit.push('tests/unit/nobita-note.test.ts');
-    pgTests.push('tests/pg/nobita-notes.pg.test.ts');
+    pgTests.push('tests/pg/nobita-notes.pg.test.ts', 'tests/pg/idempotency-routes.pg.test.ts');
   } else if (base === 'repositories/sync-repository.ts') {
     unit.push('tests/unit/sync-engine.test.ts');
     pgTests.push(

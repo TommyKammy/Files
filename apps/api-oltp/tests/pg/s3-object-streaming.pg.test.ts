@@ -509,6 +509,7 @@ describePg(
             'X-Oltp-User-Id': ownerId,
             'Content-Type': 'image/png',
             'X-File-Name': 'diagram.png',
+            'Idempotency-Key': `att-${crypto.randomUUID()}`,
           },
           body: pngBytes,
         });

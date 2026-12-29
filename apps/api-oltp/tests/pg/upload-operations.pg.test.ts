@@ -144,7 +144,7 @@ describe.skipIf(!ADMIN_URL)(
     ): Promise<{ id: string; token: string }> {
       const res = await apiReq('/v1/oltp/api-tokens', {
         method: 'POST',
-        headers: testHeaderAuth(owner),
+        headers: { ...testHeaderAuth(owner), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
         body: JSON.stringify({
           name: `tok-${crypto.randomUUID().slice(0, 6)}`,
           scopes,

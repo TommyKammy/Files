@@ -239,7 +239,10 @@ test.describe('Phase 5 Item 1b: apps/web -> apps/api-oltp cutover E2E', () => {
     await expectRootFolders(adminPage, true);
 
     const tokRes = await adminPage.request.post('/api/admin/scim-tokens', {
-      headers: { Origin: WEB_ORIGIN },
+      headers: {
+        Origin: WEB_ORIGIN,
+        'Idempotency-Key': `e2e-scim-token-${shortToken()}`,
+      },
       data: { name: `e2e-scim-${shortToken()}`, idpIssuer: IDP_ORIGIN },
     });
     expect(tokRes.status()).toBe(201);

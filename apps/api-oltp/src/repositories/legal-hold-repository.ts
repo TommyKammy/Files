@@ -17,8 +17,18 @@ import {
   recordAuditLog,
   type OutboxCapacityPolicy,
 } from '../outbox/outbox-service.js';
+import { canonicalIdempotencyPayloadHash } from '../security/idempotency.js';
 import type { OltpAuthUser } from './authorization-repository.js';
-import { lockTenantFolderHierarchy, OltpDomainError } from './folder-repository.js';
+import {
+  lockIdempotencyKey,
+  lockTenantFolderHierarchy,
+  OltpDomainError,
+} from './folder-repository.js';
+import {
+  assertIdempotencyRecordMatches,
+  insertIdempotencyRecordInTx,
+  readIdempotencyRecordInTx,
+} from './idempotency-repository.js';
 
 const MS_PER_DAY = 86_400_000;
 const VALID_CLASSIFICATIONS = new Set<ClassificationLabel>([
@@ -129,6 +139,42 @@ function assertTenantAdmin(user: OltpAuthUser): void {
       'Forbidden: tenant admin role required for legal hold and retention management'
     );
   }
+}
+
+async function requireActiveTenantAdminInTx(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser
+): Promise<OltpAuthUser> {
+  const row = await tx
+    .selectFrom('users')
+    .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', user.id)
+    .forShare()
+    .executeTakeFirst();
+  if (
+    !row ||
+    row.status !== 'active' ||
+    !isTenantAdmin({
+      role: row.role,
+      userType: row.user_type,
+      status: row.status,
+    })
+  ) {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Forbidden: active tenant admin role required for legal hold and retention management'
+    );
+  }
+  return {
+    id: row.id,
+    tenantId: row.tenant_id,
+    email: row.email,
+    role: row.role,
+    userType: row.user_type,
+    status: row.status,
+  };
 }
 
 export function formatPurgeProtectionMessage(result: PurgeProtectionResult): string {
@@ -1175,7 +1221,7 @@ export async function listLegalHoldsInTx(
   return rows.map(toLegalHoldDto);
 }
 
-export async function createLegalHoldInTx(
+export async function createLegalHoldWithIdempotencyInTx(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   input: {
@@ -1183,14 +1229,20 @@ export async function createLegalHoldInTx(
     reason?: unknown;
     targetType: unknown;
     targetId: unknown;
+    idempotencyKey?: string;
+    requireIdempotencyKey?: boolean;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<LegalHoldDto> {
+): Promise<
+  | { legalHold: LegalHoldDto; replayed: false; currentState: 'active' }
+  | { legalHold: LegalHoldDto | null; replayed: true; currentState: LegalHoldStatus | 'deleted' }
+> {
   assertTenantAdmin(user);
 
+  const idempotencyKey = input.idempotencyKey?.trim() || undefined;
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   if (!name || name.length > 255) {
     throw new OltpDomainError('INVALID_REQUEST', 400, 'name must be 1..255 characters');
@@ -1219,15 +1271,51 @@ export async function createLegalHoldInTx(
     throw new OltpDomainError('INVALID_REQUEST', 400, 'targetId is required');
   }
 
-  // Serialize hold creation with concurrent purgeTrashedFileInTx / moveFolderSubtree.
+  // Global lock order: oltp_idempotency -> oltp_folder_hierarchy -> users (FOR SHARE).
+  if (idempotencyKey) {
+    await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+  }
   await lockTenantFolderHierarchy(tx, user.tenantId);
+  const activeUser = await requireActiveTenantAdminInTx(tx, user);
 
-  // Verify target exists within tenant
+  const payloadHash = canonicalIdempotencyPayloadHash({
+    name,
+    reason,
+    targetType,
+    targetId,
+  });
+  const existingIdem = idempotencyKey
+    ? await readIdempotencyRecordInTx(tx, activeUser.tenantId, idempotencyKey)
+    : undefined;
+  if (
+    existingIdem &&
+    existingIdem.actor_id === activeUser.id &&
+    existingIdem.action === 'legal_hold.create' &&
+    existingIdem.payload_hash === payloadHash
+  ) {
+    const holdId =
+      typeof existingIdem.result_json.id === 'string' ? existingIdem.result_json.id : '';
+    const live = holdId
+      ? await tx
+          .selectFrom('legal_holds')
+          .selectAll()
+          .where('tenant_id', '=', activeUser.tenantId)
+          .where('id', '=', holdId)
+          .executeTakeFirst()
+      : undefined;
+    return {
+      legalHold: live ? toLegalHoldDto(live) : null,
+      replayed: true,
+      currentState: live ? live.status : 'deleted',
+    };
+  }
+
+  // Verify target exists within tenant BEFORE key-required / key-conflict errors
   if (targetType === 'file') {
     const exists = await tx
       .selectFrom('files')
       .select('id')
-      .where('tenant_id', '=', user.tenantId)
+      .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', targetId)
       .executeTakeFirst();
     if (!exists) {
@@ -1237,7 +1325,7 @@ export async function createLegalHoldInTx(
     const exists = await tx
       .selectFrom('folders')
       .select('id')
-      .where('tenant_id', '=', user.tenantId)
+      .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', targetId)
       .executeTakeFirst();
     if (!exists) {
@@ -1247,7 +1335,7 @@ export async function createLegalHoldInTx(
     const exists = await tx
       .selectFrom('users')
       .select('id')
-      .where('tenant_id', '=', user.tenantId)
+      .where('tenant_id', '=', activeUser.tenantId)
       .where('id', '=', targetId)
       .executeTakeFirst();
     if (!exists) {
@@ -1255,18 +1343,33 @@ export async function createLegalHoldInTx(
     }
   }
 
+  if (input.requireIdempotencyKey && !idempotencyKey) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_KEY_REQUIRED',
+      400,
+      'Idempotency-Key header or idempotencyKey body field is required'
+    );
+  }
+  if (existingIdem) {
+    assertIdempotencyRecordMatches(existingIdem, {
+      actorId: activeUser.id,
+      action: 'legal_hold.create',
+      payloadHash,
+    });
+  }
+
   const id = crypto.randomUUID();
   const inserted = await tx
     .insertInto('legal_holds')
     .values({
       id,
-      tenant_id: user.tenantId,
+      tenant_id: activeUser.tenantId,
       name,
       reason,
       target_type: targetType,
       target_id: targetId,
       status: 'active',
-      created_by: user.id,
+      created_by: activeUser.id,
       released_by: null,
       released_at: null,
     })
@@ -1275,17 +1378,17 @@ export async function createLegalHoldInTx(
 
   const operationId = crypto.randomUUID();
   const scopeSnapshot = {
-    tenantId: user.tenantId,
+    tenantId: activeUser.tenantId,
     targetType: 'legal_hold',
     targetId: id,
-    actorId: user.id,
+    actorId: activeUser.id,
     capturedAt: new Date().toISOString(),
   };
   await recordAuditLog(tx, {
-    tenantId: user.tenantId,
+    tenantId: activeUser.tenantId,
     operationId,
-    actorId: user.id,
-    actorEmail: user.email,
+    actorId: activeUser.id,
+    actorEmail: activeUser.email,
     actorIp: input.actorIp,
     action: 'legal_hold.create',
     targetType: 'legal_hold',
@@ -1298,13 +1401,13 @@ export async function createLegalHoldInTx(
   await enqueueOutboxEvent(
     tx,
     {
-      tenantId: user.tenantId,
+      tenantId: activeUser.tenantId,
       operationId,
       eventType: 'legal_hold.created',
       sink: 'retraced',
       scopeSnapshot,
       payload: {
-        actorId: user.id,
+        actorId: activeUser.id,
         holdId: id,
         targetType,
         targetId,
@@ -1315,7 +1418,45 @@ export async function createLegalHoldInTx(
     { capacityPolicy: input.auditCapacityPolicy }
   );
 
-  return toLegalHoldDto(inserted);
+  if (idempotencyKey) {
+    await insertIdempotencyRecordInTx(tx, {
+      tenantId: activeUser.tenantId,
+      idempotencyKey,
+      actorId: activeUser.id,
+      operationId,
+      action: 'legal_hold.create',
+      payloadHash,
+      resultJson: { id },
+    });
+  }
+
+  return {
+    legalHold: toLegalHoldDto(inserted),
+    replayed: false,
+    currentState: 'active',
+  };
+}
+
+export async function createLegalHoldInTx(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  input: {
+    name: unknown;
+    reason?: unknown;
+    targetType: unknown;
+    targetId: unknown;
+    idempotencyKey?: string;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<LegalHoldDto> {
+  const res = await createLegalHoldWithIdempotencyInTx(tx, user, input, boss);
+  if (!res.legalHold) {
+    throw new OltpDomainError('LEGAL_HOLD_NOT_FOUND', 404, 'Legal hold not found');
+  }
+  return res.legalHold;
 }
 
 export async function releaseLegalHoldInTx(
@@ -1448,7 +1589,7 @@ async function validateRetentionTarget(
   }
 }
 
-export async function createRetentionPolicyInTx(
+export async function createRetentionPolicyWithIdempotencyInTx(
   tx: Transaction<OltpDatabase>,
   user: OltpAuthUser,
   input: {
@@ -1457,14 +1598,20 @@ export async function createRetentionPolicyInTx(
     targetValue: unknown;
     retentionDays: unknown;
     enabled?: unknown;
+    idempotencyKey?: string;
+    requireIdempotencyKey?: boolean;
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   },
   boss?: PgBoss
-): Promise<RetentionPolicyDto> {
+): Promise<
+  | { retentionPolicy: RetentionPolicyDto; replayed: false; currentState: 'active' }
+  | { retentionPolicy: RetentionPolicyDto | null; replayed: true; currentState: 'active' | 'deleted' }
+> {
   assertTenantAdmin(user);
 
+  const idempotencyKey = input.idempotencyKey?.trim() || undefined;
   const name = typeof input.name === 'string' ? input.name.trim() : '';
   if (!name || name.length > 255) {
     throw new OltpDomainError('INVALID_REQUEST', 400, 'name must be 1..255 characters');
@@ -1499,40 +1646,93 @@ export async function createRetentionPolicyInTx(
   }
   const enabled = input.enabled === undefined ? true : input.enabled;
 
-  // Serialize retention policy creation with concurrent purgeTrashedFileInTx / moveFolderSubtree.
+  // Global lock order: oltp_idempotency -> oltp_folder_hierarchy -> users (FOR SHARE).
+  if (idempotencyKey) {
+    await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+  }
   await lockTenantFolderHierarchy(tx, user.tenantId);
+  const activeUser = await requireActiveTenantAdminInTx(tx, user);
 
-  await validateRetentionTarget(tx, user.tenantId, targetType, targetValue);
+  const payloadHash = canonicalIdempotencyPayloadHash({
+    name,
+    targetType,
+    targetValue,
+    retentionDays,
+    enabled,
+  });
+  const existingIdem = idempotencyKey
+    ? await readIdempotencyRecordInTx(tx, activeUser.tenantId, idempotencyKey)
+    : undefined;
+  if (
+    existingIdem &&
+    existingIdem.actor_id === activeUser.id &&
+    existingIdem.action === 'retention_policy.create' &&
+    existingIdem.payload_hash === payloadHash
+  ) {
+    const policyId =
+      typeof existingIdem.result_json.id === 'string' ? existingIdem.result_json.id : '';
+    const live = policyId
+      ? await tx
+          .selectFrom('retention_policies')
+          .selectAll()
+          .where('tenant_id', '=', activeUser.tenantId)
+          .where('id', '=', policyId)
+          .executeTakeFirst()
+      : undefined;
+    return {
+      retentionPolicy: live ? toRetentionPolicyDto(live) : null,
+      replayed: true,
+      currentState: live ? 'active' : 'deleted',
+    };
+  }
+
+  // Validate target existence / classification BEFORE key-required / key-conflict errors
+  await validateRetentionTarget(tx, activeUser.tenantId, targetType, targetValue);
+
+  if (input.requireIdempotencyKey && !idempotencyKey) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_KEY_REQUIRED',
+      400,
+      'Idempotency-Key header or idempotencyKey body field is required'
+    );
+  }
+  if (existingIdem) {
+    assertIdempotencyRecordMatches(existingIdem, {
+      actorId: activeUser.id,
+      action: 'retention_policy.create',
+      payloadHash,
+    });
+  }
 
   const id = crypto.randomUUID();
   const inserted = await tx
     .insertInto('retention_policies')
     .values({
       id,
-      tenant_id: user.tenantId,
+      tenant_id: activeUser.tenantId,
       name,
       target_type: targetType,
       target_value: targetValue,
       retention_days: retentionDays,
       enabled,
-      created_by: user.id,
+      created_by: activeUser.id,
     })
     .returningAll()
     .executeTakeFirstOrThrow();
 
   const operationId = crypto.randomUUID();
   const scopeSnapshot = {
-    tenantId: user.tenantId,
+    tenantId: activeUser.tenantId,
     targetType: 'retention_policy',
     targetId: id,
-    actorId: user.id,
+    actorId: activeUser.id,
     capturedAt: new Date().toISOString(),
   };
   await recordAuditLog(tx, {
-    tenantId: user.tenantId,
+    tenantId: activeUser.tenantId,
     operationId,
-    actorId: user.id,
-    actorEmail: user.email,
+    actorId: activeUser.id,
+    actorEmail: activeUser.email,
     actorIp: input.actorIp,
     action: 'retention_policy.create',
     targetType: 'retention_policy',
@@ -1545,13 +1745,13 @@ export async function createRetentionPolicyInTx(
   await enqueueOutboxEvent(
     tx,
     {
-      tenantId: user.tenantId,
+      tenantId: activeUser.tenantId,
       operationId,
       eventType: 'retention_policy.created',
       sink: 'retraced',
       scopeSnapshot,
       payload: {
-        actorId: user.id,
+        actorId: activeUser.id,
         policyId: id,
         targetType,
         targetValue,
@@ -1563,7 +1763,46 @@ export async function createRetentionPolicyInTx(
     { capacityPolicy: input.auditCapacityPolicy }
   );
 
-  return toRetentionPolicyDto(inserted);
+  if (idempotencyKey) {
+    await insertIdempotencyRecordInTx(tx, {
+      tenantId: activeUser.tenantId,
+      idempotencyKey,
+      actorId: activeUser.id,
+      operationId,
+      action: 'retention_policy.create',
+      payloadHash,
+      resultJson: { id },
+    });
+  }
+
+  return {
+    retentionPolicy: toRetentionPolicyDto(inserted),
+    replayed: false,
+    currentState: 'active',
+  };
+}
+
+export async function createRetentionPolicyInTx(
+  tx: Transaction<OltpDatabase>,
+  user: OltpAuthUser,
+  input: {
+    name: unknown;
+    targetType: unknown;
+    targetValue: unknown;
+    retentionDays: unknown;
+    enabled?: unknown;
+    idempotencyKey?: string;
+    actorIp?: string;
+    correlationId?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+  },
+  boss?: PgBoss
+): Promise<RetentionPolicyDto> {
+  const res = await createRetentionPolicyWithIdempotencyInTx(tx, user, input, boss);
+  if (!res.retentionPolicy) {
+    throw new OltpDomainError('RETENTION_POLICY_NOT_FOUND', 404, 'Retention policy not found');
+  }
+  return res.retentionPolicy;
 }
 
 export async function updateRetentionPolicyInTx(

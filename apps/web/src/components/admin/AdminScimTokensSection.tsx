@@ -30,6 +30,7 @@ import {
   revokeAdminScimToken,
   rotateAdminScimToken,
 } from '@/lib/files-api';
+import { useIdempotentIntent } from '@/lib/use-idempotent-intent';
 import { formatAuditDateTime } from '@/lib/formatters';
 import type {
   AdminScimTokenListResponse,
@@ -80,6 +81,9 @@ export function AdminScimTokensSection({ user }: { user: AuthUser | null }) {
   const [createIssuer, setCreateIssuer] = useState('');
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const createIntent = useIdempotentIntent(
+    JSON.stringify([createName.trim(), createIssuer.trim()])
+  );
 
   const [oneTime, setOneTime] = useState<OneTimeToken | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>(
@@ -124,6 +128,7 @@ export function AdminScimTokensSection({ user }: { user: AuthUser | null }) {
 
   function openCreate() {
     if (!canManage) return;
+    createIntent.reset();
     setCreateOpen(true);
     setCreateName('');
     setCreateIssuer('');
@@ -133,6 +138,7 @@ export function AdminScimTokensSection({ user }: { user: AuthUser | null }) {
 
   function closeCreate() {
     if (createBusy) return;
+    createIntent.reset();
     setCreateOpen(false);
     setCreateError(null);
   }
@@ -149,20 +155,37 @@ export function AdminScimTokensSection({ user }: { user: AuthUser | null }) {
       setCreateError('IdP Issuer を入力してください。');
       return;
     }
+    const idempotencyKey = createIntent.begin();
     setCreateBusy(true);
     setCreateError(null);
     try {
-      const response = await createAdminScimToken({ name, idpIssuer });
+      const response = await createAdminScimToken(
+        { name, idpIssuer },
+        { idempotencyKey }
+      );
+      createIntent.markSuccess();
       setCreateOpen(false);
-      setNotice(response.notice);
-      setOneTime({
-        token: response.token ?? '',
-        name: response.scimToken.name,
-        action: 'create',
-      });
+      if (response.replayed && !response.token) {
+        setNotice(
+          response.currentState === 'revoked' || response.currentState === 'deleted'
+            ? 'この SCIM トークン発行操作はすでに処理済みで、現在は失効または削除されています。必要であれば新しく発行してください。'
+            : 'この SCIM トークン発行操作はすでに処理済みです。セキュリティのため秘密鍵は再表示されません。'
+        );
+        setOneTime(null);
+      } else {
+        setNotice(response.notice ?? 'SCIM トークンを発行しました。');
+        if (response.token && response.scimToken) {
+          setOneTime({
+            token: response.token,
+            name: response.scimToken.name,
+            action: 'create',
+          });
+        }
+      }
       setCopyState('idle');
       void loadTokens();
     } catch (err) {
+      createIntent.markError(err);
       setCreateError(
         err instanceof ApiClientError
           ? err.message

@@ -13,13 +13,23 @@ import {
   type ScimUserDbRow,
   type ScimUserPatchUpdates,
 } from '../domain/scim.js';
+import { canonicalIdempotencyPayloadHash } from '../security/idempotency.js';
 import type { OltpAuthUser } from './authorization-repository.js';
 import {
   recordAuthAuditAndOutboxInTx,
   revokeAllUserSessionsInTx,
   type AuthRepositoryDeps,
 } from './auth-session-repository.js';
-import { lockTenantFolderHierarchy, OltpDomainError } from './folder-repository.js';
+import {
+  lockIdempotencyKey,
+  lockTenantFolderHierarchy,
+  OltpDomainError,
+} from './folder-repository.js';
+import {
+  assertIdempotencyRecordMatches,
+  insertIdempotencyRecordInTx,
+  readIdempotencyRecordInTx,
+} from './idempotency-repository.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
 
 const LAST_USED_THROTTLE_MS = 60 * 60 * 1000;
@@ -77,6 +87,7 @@ async function requireActiveSysAdminMemberInTx(
     .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status'])
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', user.id)
+    .forShare()
     .executeTakeFirst();
   if (!row || row.status !== 'active' || row.user_type !== 'member' || row.role !== 'sys_admin') {
     throw new OltpDomainError(
@@ -159,19 +170,76 @@ export async function listScimTokens(
   });
 }
 
-export async function createScimToken(
+export async function createScimTokenIdempotent(
   db: Kysely<OltpDatabase>,
   user: OltpAuthUser,
-  input: { name: unknown; idpIssuer: unknown; ipAddress?: string | null; correlationId?: string },
+  input: {
+    name: unknown;
+    idpIssuer: unknown;
+    idempotencyKey?: string;
+    requireIdempotencyKey?: boolean;
+    ipAddress?: string | null;
+    correlationId?: string;
+  },
   deps: AuthRepositoryDeps = {}
-): Promise<{ token: string; scimToken: AdminScimTokenDto }> {
-  const name = normalizeTokenName(input.name);
-  const idpIssuer = normalizeIdpIssuer(input.idpIssuer);
-  const plaintext = `scim_${generateRandomToken(32)}`;
-  const tokenHash = await sha256Hex(plaintext);
-
+): Promise<
+  | { token: string; scimToken: AdminScimTokenDto; replayed: false; currentState: 'active' }
+  | {
+      token: null;
+      scimToken: AdminScimTokenDto | null;
+      replayed: true;
+      currentState: 'active' | 'revoked' | 'deleted';
+    }
+> {
+  const idempotencyKey = input.idempotencyKey?.trim() || undefined;
   return withTenantTransaction(db, user.tenantId, async (tx) => {
+    // Global lock order: oltp_idempotency -> users (FOR SHARE in requireActiveSysAdminMemberInTx).
+    if (idempotencyKey) {
+      await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+    }
     const active = await requireActiveSysAdminMemberInTx(tx, user);
+    const name = normalizeTokenName(input.name);
+    const idpIssuer = normalizeIdpIssuer(input.idpIssuer);
+    if (input.requireIdempotencyKey && !idempotencyKey) {
+      throw new OltpDomainError(
+        'IDEMPOTENCY_KEY_REQUIRED',
+        400,
+        'Idempotency-Key header or idempotencyKey body field is required'
+      );
+    }
+    const payloadHash = canonicalIdempotencyPayloadHash({ name, idpIssuer });
+
+    if (idempotencyKey) {
+      const existingIdem = await readIdempotencyRecordInTx(tx, active.tenantId, idempotencyKey);
+      if (existingIdem) {
+        assertIdempotencyRecordMatches(existingIdem, {
+          actorId: active.id,
+          action: 'scim_token.create',
+          payloadHash,
+        });
+        const replayTokenId =
+          typeof existingIdem.result_json.tokenId === 'string'
+            ? existingIdem.result_json.tokenId
+            : '';
+        const liveRow = replayTokenId
+          ? await tx
+              .selectFrom('scim_tokens')
+              .select(['id', 'name', 'idp_issuer', 'last_used_at', 'revoked_at', 'created_at'])
+              .where('tenant_id', '=', active.tenantId)
+              .where('id', '=', replayTokenId)
+              .executeTakeFirst()
+          : undefined;
+        return {
+          token: null,
+          scimToken: liveRow ? toAdminScimTokenDto(liveRow) : null,
+          replayed: true,
+          currentState: liveRow ? (liveRow.revoked_at ? 'revoked' : 'active') : 'deleted',
+        };
+      }
+    }
+
+    const plaintext = `scim_${generateRandomToken(32)}`;
+    const tokenHash = await sha256Hex(plaintext);
     const id = crypto.randomUUID();
     const inserted = await tx
       .insertInto('scim_tokens')
@@ -188,12 +256,14 @@ export async function createScimToken(
       .returning(['id', 'name', 'idp_issuer', 'last_used_at', 'revoked_at', 'created_at'])
       .executeTakeFirstOrThrow();
 
+    const operationId = `auth-${crypto.randomUUID()}`;
     await recordAuthAuditAndOutboxInTx(tx, deps, {
       tenantId: active.tenantId,
       actorId: active.id,
       actorEmail: active.email,
       actorIp: input.ipAddress,
       correlationId: input.correlationId,
+      operationId,
       action: 'scim.token_created',
       targetType: 'scim_token',
       targetId: id,
@@ -204,11 +274,49 @@ export async function createScimToken(
       },
     });
 
+    if (idempotencyKey) {
+      // Never store plaintext secrets or hashes in operation_idempotency.
+      await insertIdempotencyRecordInTx(tx, {
+        tenantId: active.tenantId,
+        idempotencyKey,
+        actorId: active.id,
+        operationId,
+        action: 'scim_token.create',
+        payloadHash,
+        resultJson: { tokenId: id },
+      });
+    }
+
     return {
       token: plaintext,
       scimToken: toAdminScimTokenDto(inserted),
+      replayed: false,
+      currentState: 'active',
     };
   });
+}
+
+export async function createScimToken(
+  db: Kysely<OltpDatabase>,
+  user: OltpAuthUser,
+  input: {
+    name: unknown;
+    idpIssuer: unknown;
+    idempotencyKey?: string;
+    ipAddress?: string | null;
+    correlationId?: string;
+  },
+  deps: AuthRepositoryDeps = {}
+): Promise<{ token: string; scimToken: AdminScimTokenDto }> {
+  const res = await createScimTokenIdempotent(db, user, input, deps);
+  if (res.token === null || res.scimToken === null) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_CONFLICT',
+      409,
+      'SCIM token creation was already committed for this idempotency key'
+    );
+  }
+  return { token: res.token, scimToken: res.scimToken };
 }
 
 export async function rotateScimToken(

@@ -61,7 +61,7 @@ import {
 } from './repositories/permission-repository.js';
 import {
   authenticateApiToken,
-  createApiToken,
+  createApiTokenIdempotent,
   getApiToken,
   listApiTokens,
   listFileVersions,
@@ -158,7 +158,7 @@ import {
   formatPurgeProtectionMessage,
 } from './repositories/legal-hold-repository.js';
 import {
-  createScimToken,
+  createScimTokenIdempotent,
   listScimTokens,
   revokeScimToken,
   rotateScimToken,
@@ -176,8 +176,8 @@ import {
   getFilesNote,
   listNoteVersions,
   NoteVersionConflictError,
-  registerNoteAttachment,
   restoreNoteVersion,
+  uploadNoteAttachmentWithStore,
   saveFilesNote,
   softDeleteFilesNote,
   type FilesNoteSnapshot,
@@ -8187,51 +8187,49 @@ export function registerWebBffRoutes(
       bytes = bounded.bytes;
     }
 
-    let writtenObjectKey: string | undefined;
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeader(c.req.header('idempotency-key'));
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
+
     try {
-      const record = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const created = await registerNoteAttachment(
-          tx,
-          user,
-          {
-            fileId,
-            fileName,
-            declaredMimeType,
-            bytes,
-            actorIp: ipAddress,
-            correlationId: c.get('correlationId'),
-            auditCapacityPolicy,
-          },
-          boss
-        );
-        if ('denied' in created) {
-          return created;
-        }
-        await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
-        writtenObjectKey = created.objectKey;
-        return created;
-      });
+      const record = await uploadNoteAttachmentWithStore(
+        db,
+        noteAttachmentStore,
+        user,
+        {
+          fileId,
+          fileName,
+          declaredMimeType,
+          bytes,
+          idempotencyKey: parsedIdem.value,
+          requireIdempotencyKey: true,
+          actorIp: ipAddress,
+          correlationId: c.get('correlationId'),
+          auditCapacityPolicy,
+        },
+        boss
+      );
       if ('denied' in record) {
         return recordWebNoteDenial(c, user, ipAddress, record.denied);
       }
-      return c.json(
-        {
-          id: record.id,
-          attachmentId: record.id,
-          fileId: record.fileId,
-          fileName: record.fileName,
-          mimeType: record.mimeType,
-          sizeBytes: record.sizeBytes,
-          contentSha256: record.contentSha256,
-          url: `/api/notes/${encodeURIComponent(record.fileId)}/attachments/${record.id}`,
-          createdAt: record.createdAt,
-        },
-        201
-      );
-    } catch (err) {
-      if (writtenObjectKey) {
-        await noteAttachmentStore.deleteObject?.(writtenObjectKey).catch(() => undefined);
+      const responseDto = {
+        id: record.id,
+        attachmentId: record.id,
+        fileId: record.fileId,
+        fileName: record.fileName,
+        mimeType: record.mimeType,
+        sizeBytes: record.sizeBytes,
+        contentSha256: record.contentSha256,
+        url: `/api/notes/${encodeURIComponent(record.fileId)}/attachments/${record.id}`,
+        createdAt: record.createdAt,
+      };
+      if (record.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json({ ...responseDto, replayed: true, currentState: 'active' }, 200);
       }
+      return c.json(responseDto, 201);
+    } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
@@ -8881,20 +8879,34 @@ export function registerWebBffRoutes(
     const body = (await c.req.json().catch(() => null)) as {
       name?: unknown;
       idpIssuer?: unknown;
+      idempotencyKey?: unknown;
     } | null;
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      body?.idempotencyKey
+    );
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
     try {
-      const res = await createScimToken(
+      const res = await createScimTokenIdempotent(
         db,
         auth.session.user,
         {
           name: body?.name,
           idpIssuer: body?.idpIssuer,
+          idempotencyKey: parsedIdem.value,
+          requireIdempotencyKey: true,
           ipAddress: auth.session.ipAddress,
           correlationId: c.get('correlationId'),
         },
         { boss, auditCapacityPolicy }
       );
-      return c.json(res, 201);
+      if (res.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json(res, 200);
+      }
+      return c.json({ token: res.token, scimToken: res.scimToken }, 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409);
@@ -8993,18 +9005,35 @@ export function registerWebBffRoutes(
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
     const body = await c.req.json().catch(() => null);
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null;
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      bodyObj?.idempotencyKey
+    );
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
     try {
-      const res = await createApiToken(
+      const res = await createApiTokenIdempotent(
         db,
         auth.session.user,
         body,
         {
+          idempotencyKey: parsedIdem.value,
+          requireIdempotencyKey: true,
           ipAddress: auth.session.ipAddress,
           correlationId: c.get('correlationId'),
         },
         { boss, auditCapacityPolicy }
       );
-      return c.json({ ok: true, ...res }, 201);
+      if (res.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json({ ok: true, ...res }, 200);
+      }
+      return c.json({ ok: true, token: res.token, apiToken: res.apiToken }, 201);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {

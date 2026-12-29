@@ -46,6 +46,10 @@ import {
   lockTenantSyncFeed,
   OltpDomainError,
 } from './folder-repository.js';
+import {
+  assertIdempotencyRecordMatches,
+  readIdempotencyRecordInTx,
+} from './idempotency-repository.js';
 
 const FILE_FORBIDDEN_ROLES = new Set<ResourceRole>([
   'uploader',
@@ -509,54 +513,7 @@ async function lockTenantRowInTx(
   `.execute(tx);
 }
 
-async function readIdempotencyRecordInTx(
-  tx: Transaction<OltpDatabase>,
-  tenantId: string,
-  idempotencyKey: string
-): Promise<{
-  actor_id: string;
-  action: string;
-  payload_hash: string;
-  result_json: Record<string, unknown>;
-} | undefined> {
-  return tx
-    .selectFrom('operation_idempotency')
-    .select(['actor_id', 'action', 'payload_hash', 'result_json'])
-    .where('tenant_id', '=', tenantId)
-    .where('idempotency_key', '=', idempotencyKey)
-    .executeTakeFirst();
-}
 
-function assertIdempotencyRecordMatches(
-  existingIdem: {
-    actor_id: string;
-    action: string;
-    payload_hash: string;
-  },
-  expected: {
-    actorId: string;
-    action: string;
-    payloadHash: string;
-  }
-): void {
-  if (existingIdem.actor_id !== expected.actorId) {
-    throw new OltpDomainError(
-      'IDEMPOTENCY_CONFLICT',
-      409,
-      'Idempotency key belongs to another actor'
-    );
-  }
-  if (
-    existingIdem.action !== expected.action ||
-    existingIdem.payload_hash !== expected.payloadHash
-  ) {
-    throw new OltpDomainError(
-      'IDEMPOTENCY_CONFLICT',
-      409,
-      `Idempotency key reused with different ${expected.action} payload`
-    );
-  }
-}
 
 export type GrantOrUpdatePermissionResult =
   | {

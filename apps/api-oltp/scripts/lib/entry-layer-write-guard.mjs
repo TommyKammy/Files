@@ -205,7 +205,6 @@ export const VERIFIED_EXEMPTIONS = [
  * declaration targets on `db_builder_transform`).
  */
 export const LEGACY_ENTRY_WRITE_BASELINE = [
-  {"relPath":"app.ts","scope":"POST /v1/oltp/notes/:fileId/attachments","kind":"store_putObject","target":"noteAttachmentStore","signature":"sha256:09f0e954ea7ad6f43f0bb1ca839597c9987ce7e6a594591e68c0377f06de5ecc","expectedCount":1,"domain":"note_attachments","issue":"#69"},
   {"relPath":"app.ts","scope":"POST /v1/oltp/sync/uploads/init","kind":"store_deleteSessionChunks","target":"syncObjectStore","signature":"sha256:2251bf1823be613e10c2b0376b4d2fedcef094dc50d6e103bf8649eb113899b7","expectedCount":1,"domain":"uploads","issue":"#69"},
   {"relPath":"app.ts","scope":"PUT /v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex","kind":"store_deleteSessionChunks","target":"syncObjectStore","signature":"sha256:ed8309d7a7588101472f39a04157b0a2e42e2a4f07ec2dff6b2279baf278ca0c","expectedCount":1,"domain":"uploads","issue":"#69"},
   {"relPath":"app.ts","scope":"PUT /v1/oltp/sync/uploads/:sessionId/chunks/:chunkIndex","kind":"db_updateTable","target":"sync_upload_sessions","signature":"sha256:202e68a959a63f30b0bf94f0334550ea87e1771fbe45612c349206dde4f5ca78","expectedCount":1,"domain":"uploads","issue":"#69"},
@@ -259,8 +258,6 @@ export const LEGACY_ENTRY_WRITE_BASELINE = [
   {"relPath":"web-bff-routes.ts","scope":"PATCH /api/files/:fileId","kind":"db_updateTable","target":"files","signature":"sha256:398697f43f6501226135b363b271b207ee969946742a454ec121703209574ae6","expectedCount":1,"domain":"files","issue":"#69"},
   {"relPath":"web-bff-routes.ts","scope":"DELETE /api/files/:fileId","kind":"db_updateTable","target":"files","signature":"sha256:245db2bfce2243fc67f715cfbf6c57c5f396bbf101cd10d40e09439a3c06813e","expectedCount":1,"domain":"files","issue":"#69"},
   {"relPath":"web-bff-routes.ts","scope":"DELETE /api/files/:fileId","kind":"db_insertInto","target":"sync_changes","signature":"sha256:fbd4680467c7cf116b478a25ca2929ab0f2d32bf3746f050d5bc380695d3485f","expectedCount":1,"domain":"files","issue":"#69"},
-  {"relPath":"web-bff-routes.ts","scope":"POST /api/notes/:fileId/attachments","kind":"store_putObject","target":"noteAttachmentStore","signature":"sha256:09f0e954ea7ad6f43f0bb1ca839597c9987ce7e6a594591e68c0377f06de5ecc","expectedCount":1,"domain":"note_attachments","issue":"#69"},
-  {"relPath":"web-bff-routes.ts","scope":"POST /api/notes/:fileId/attachments","kind":"store_deleteObject","target":"noteAttachmentStore","signature":"sha256:448dc6e773addb961812fba5c1c5647a3ac6e1b59db805cdf0ae003f9724da1e","expectedCount":1,"domain":"note_attachments","issue":"#69"},
 ];
 
 export function isEntryLayerFile(relPath) {

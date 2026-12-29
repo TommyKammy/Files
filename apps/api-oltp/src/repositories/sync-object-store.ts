@@ -296,7 +296,12 @@ export function createFsNoteAttachmentStore(rootDir: string): NoteAttachmentStor
       const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
       await writeAtomic(absPath, rootReal, bytes);
       const metaBytes = Buffer.from(JSON.stringify({ mimeType }), 'utf8');
-      await writeAtomic(metaPath, rootReal, metaBytes);
+      try {
+        await writeAtomic(metaPath, rootReal, metaBytes);
+      } catch (err) {
+        await fs.unlink(absPath).catch(() => undefined);
+        throw err;
+      }
     },
 
     async getObject(objectKey: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {

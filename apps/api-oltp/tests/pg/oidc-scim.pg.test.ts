@@ -582,6 +582,7 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
         Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
         Origin: APP_ORIGIN,
         'Content-Type': 'application/json',
+        'Idempotency-Key': `scim-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({ name: 'Okta SCIM', idpIssuer: IDP_ISSUER }),
     });
@@ -1040,6 +1041,7 @@ describePg('Phase 5 Item 1a: OIDC Authorization Code + PKCE, Sessions, & SCIM 2.
         Cookie: `__Host-files_session=${encodeURIComponent(adminSession)}`,
         Origin: APP_ORIGIN,
         'Content-Type': 'application/json',
+        'Idempotency-Key': `scim-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({ name: 'Revoke Audit Check', idpIssuer: IDP_ISSUER }),
     });

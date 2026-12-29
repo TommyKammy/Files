@@ -1,5 +1,6 @@
 import type { Doc } from '@nobita/core';
 import { ApiClientError, apiFetch } from './core';
+import { createIdempotencyKey } from './sharing';
 import type { Capability, FileItem, ResourceRole } from '@/types/files';
 
 export interface FilesNoteRecord {
@@ -85,14 +86,16 @@ export function saveFilesNote(
 export function uploadNoteAttachment(
   fileId: string,
   file: File,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; idempotencyKey?: string }
 ): Promise<NoteAttachmentUploadResponse> {
   const formData = new FormData();
   formData.append('file', file);
+  const idempotencyKey = options?.idempotencyKey ?? createIdempotencyKey();
   return apiFetch<NoteAttachmentUploadResponse>(
     `/api/notes/${encodeURIComponent(fileId)}/attachments`,
     {
       method: 'POST',
+      headers: { 'Idempotency-Key': idempotencyKey },
       body: formData,
       signal: options?.signal,
     }
