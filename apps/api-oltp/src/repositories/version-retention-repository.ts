@@ -39,11 +39,13 @@ import {
 } from '../outbox/outbox-service.js';
 import {
   compileTenantAccessKitBundle,
-  formatAccessEpoch,
   toPrincipalSnapshot,
 } from '../security/accesskit-policy.js';
 import { verifyApiTokenLiveInTx } from './api-token-repository.js';
 import {
+  permissionNotExpiredSql,
+  readDbClockTimestampInTx,
+  resolveAuthzEpoch,
   resolveTargetAccess,
   signOpaqueCursorPayload,
   verifyOpaqueCursorSignature,
@@ -129,6 +131,11 @@ export interface VersionRetentionDeps {
    * Test-only synchronization hook invoked right after acquiring verification locks.
    */
   onAfterMcpVerifyLock?: () => Promise<void>;
+  /**
+   * Test-only synchronization hook invoked inside the MCP allowed-audit savepoint
+   * right after audit/outbox writes and before final post-audit freshness rechecks.
+   */
+  onAfterMcpAllowedAuditWrite?: () => Promise<void>;
 }
 
 function sha256EqualsConstantTime(a: string, b: string): boolean {
@@ -185,7 +192,8 @@ export async function hasTrashedFolderPurgeGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,
-  folderId: string
+  folderId: string,
+  asOf?: Date
 ): Promise<boolean> {
   const res = await sql<{ allowed: boolean }>`
     SELECT EXISTS (
@@ -198,6 +206,7 @@ export async function hasTrashedFolderPurgeGrantInTx(
        WHERE fc.tenant_id = ${tenantId}
          AND fc.descendant_id = ${folderId}
          AND p.role IN ('owner', 'co_owner')
+         AND ${permissionNotExpiredSql('p', asOf)}
          AND (
            (p.grantee_type = 'user' AND p.grantee_id = ${userId})
            OR (
@@ -220,7 +229,7 @@ async function loadLiveUserAndEpochInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,
-  opts?: { lockUser?: boolean; lockTenant?: boolean }
+  opts?: { lockUser?: boolean; lockTenant?: boolean; asOf?: Date }
 ): Promise<{ user: OltpAuthUser; epoch: string }> {
   // Use single-table `FOR SHARE` when requested so concurrent `scimUpdateUser` / `scimDeleteUser`
   // (`FOR NO KEY UPDATE` on `users`) serialize with destructive mutations without blocking
@@ -246,7 +255,8 @@ async function loadLiveUserAndEpochInTx(
     .selectFrom('tenants')
     .select(['authz_epoch'])
     .where('id', '=', tenantId);
-  const tenantRow = await (opts?.lockTenant ? tenantQuery.forShare() : tenantQuery).executeTakeFirstOrThrow();
+  await (opts?.lockTenant ? tenantQuery.forShare() : tenantQuery).executeTakeFirstOrThrow();
+  const epoch = await resolveAuthzEpoch(tx, tenantId, userId, { asOf: opts?.asOf });
   return {
     user: {
       id: row.id,
@@ -256,7 +266,7 @@ async function loadLiveUserAndEpochInTx(
       userType: row.user_type,
       status: row.status,
     },
-    epoch: formatAccessEpoch(tenantRow.authz_epoch, row.permission_epoch),
+    epoch,
   };
 }
 
@@ -1519,11 +1529,13 @@ export async function verifyAndAuditMcpDelivery(
     if (deps?.onAfterHierarchyLock) {
       await deps.onAfterHierarchyLock();
     }
+    const postLockNow =
+      deps?.nowFn || deps?.now ? getNow() : await readDbClockTimestampInTx(tx);
     const { user: liveUser, epoch } = await loadLiveUserAndEpochInTx(
       tx,
       caller.tenantId,
       caller.id,
-      { lockUser: true, lockTenant: true }
+      { lockUser: true, lockTenant: true, asOf: postLockNow }
     );
     const effectiveUser: OltpAuthUser = { ...liveUser, apiToken: caller.apiToken };
     const tokenId = caller.apiToken!.id;
@@ -1727,7 +1739,9 @@ export async function verifyAndAuditMcpDelivery(
           ? persistDenied('TOKEN_FOLDER_OUT_OF_SCOPE', 404, 'RESOURCE_NOT_FOUND', RESOURCE_NOT_FOUND_MSG)
           : persistDenied(liveToken.code, 403, 'FORBIDDEN', FORBIDDEN_MSG);
       }
-      const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id);
+      const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id, {
+        asOf: postLockNow,
+      });
       if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
         return persistDenied('FILE_ACL_NO_VISIBILITY', 404, 'RESOURCE_NOT_FOUND', RESOURCE_NOT_FOUND_MSG);
       }
@@ -1894,7 +1908,9 @@ export async function verifyAndAuditMcpDelivery(
           if (!fToken.ok) {
             return persistDenied('LISTED_FILE_TOKEN_REVOKED', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
           }
-          const access = await resolveTargetAccess(tx, effectiveUser, 'file', fRow.id);
+          const access = await resolveTargetAccess(tx, effectiveUser, 'file', fRow.id, {
+            asOf: postLockNow,
+          });
           if (
             !access ||
             !access.exists ||
@@ -1910,11 +1926,13 @@ export async function verifyAndAuditMcpDelivery(
 
     // 5. Final epoch reread FIRST, then token-expiry recheck BEFORE and AFTER allowed audit writes
     // using a savepoint so expiry during the audit/outbox writes rolls back cleanly (`R4-P1-02`).
+    const finalNow =
+      deps?.nowFn || deps?.now ? getNow() : await readDbClockTimestampInTx(tx);
     const { epoch: finalEpoch } = await loadLiveUserAndEpochInTx(
       tx,
       effectiveUser.tenantId,
       effectiveUser.id,
-      { lockUser: false, lockTenant: false }
+      { lockUser: false, lockTenant: false, asOf: finalNow }
     );
     if (finalEpoch !== input.expectedAccessEpoch) {
       return persistDenied('EPOCH_DRIFT_BEFORE_COMMIT', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
@@ -1974,10 +1992,26 @@ export async function verifyAndAuditMcpDelivery(
       deps?.boss,
       { capacityPolicy: deps?.auditCapacityPolicy }
     );
+    if (deps?.onAfterMcpAllowedAuditWrite) {
+      await deps.onAfterMcpAllowedAuditWrite();
+    }
     if (lockedTokenExpiresAtMs <= getNow().getTime()) {
       await sql`ROLLBACK TO SAVEPOINT mcp_allowed_audit`.execute(tx);
       await sql`RELEASE SAVEPOINT mcp_allowed_audit`.execute(tx);
       return persistDenied('TOKEN_EXPIRED_BEFORE_COMMIT', 403, 'FORBIDDEN', FORBIDDEN_MSG);
+    }
+    const postAuditNow =
+      deps?.nowFn || deps?.now ? getNow() : await readDbClockTimestampInTx(tx);
+    const { epoch: postAuditEpoch } = await loadLiveUserAndEpochInTx(
+      tx,
+      effectiveUser.tenantId,
+      effectiveUser.id,
+      { lockUser: false, lockTenant: false, asOf: postAuditNow }
+    );
+    if (postAuditEpoch !== input.expectedAccessEpoch) {
+      await sql`ROLLBACK TO SAVEPOINT mcp_allowed_audit`.execute(tx);
+      await sql`RELEASE SAVEPOINT mcp_allowed_audit`.execute(tx);
+      return persistDenied('EPOCH_DRIFT_AFTER_AUDIT', 409, 'STALE_CONTEXT', STALE_CONTEXT_MSG);
     }
     await sql`RELEASE SAVEPOINT mcp_allowed_audit`.execute(tx);
 
@@ -1997,7 +2031,7 @@ async function loadFolderAccessScopeSummaryInTx(
   inheritedAndDirectPermissionCount: number;
   activeShareLinkCount: number;
 }> {
-  const now = opts?.now ?? new Date();
+  const now = opts?.now ?? (await readDbClockTimestampInTx(tx));
   const folderRow = await tx
     .selectFrom('folders')
     .select(['id', 'name', 'classification'])
@@ -2009,6 +2043,7 @@ async function loadFolderAccessScopeSummaryInTx(
     SELECT COUNT(*)::text AS cnt
       FROM permissions p
      WHERE p.tenant_id = ${tenantId}
+       AND ${permissionNotExpiredSql('p', now)}
        AND (
          (
            p.target_type = 'folder'
@@ -2114,15 +2149,17 @@ async function computeExpandsSharingScopeInTx(
   folderId: string | null,
   trashedAt: Date | null,
   fileId?: string,
-  options?: { includeSubtree?: boolean }
+  options?: { includeSubtree?: boolean; now?: Date }
 ): Promise<boolean> {
   if (!trashedAt || (!folderId && !fileId)) return false;
   const includeSubtree = Boolean(folderId && options?.includeSubtree);
+  const refNow = options?.now ?? (await readDbClockTimestampInTx(tx));
   const newerAccess = await sql<{ found: boolean }>`
     SELECT EXISTS (
       SELECT 1
         FROM permissions p
        WHERE p.tenant_id = ${tenantId}
+         AND ${permissionNotExpiredSql('p', refNow)}
          AND (
            ${
              folderId
@@ -2200,6 +2237,7 @@ async function computeExpandsSharingScopeInTx(
          )
          AND (
            p.created_at > ${trashedAt}
+           OR (p.reactivated_at IS NOT NULL AND p.reactivated_at > ${trashedAt})
            OR (
              p.grantee_type = 'group'
              AND EXISTS (
@@ -2238,6 +2276,7 @@ async function computeExpandsSharingScopeInTx(
             ON p.tenant_id = fc_above.tenant_id
            AND p.target_type = 'folder'
            AND p.target_id = fc_above.ancestor_id
+           AND ${permissionNotExpiredSql('p', refNow)}
          WHERE fc_item.tenant_id = ${tenantId}
            AND fc_item.descendant_id = ${folderId}
       ) AS found
@@ -2256,8 +2295,8 @@ export async function previewFileVersionRestore(
   opts?: { now?: Date }
 ) {
   assertNoApiToken(caller, 'version restore preview');
-  const now = opts?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const now = opts?.now ?? (await readDbClockTimestampInTx(tx));
     const { user, epoch } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
     const fileRow = await tx
       .selectFrom('files')
@@ -2279,7 +2318,7 @@ export async function previewFileVersionRestore(
       throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
     }
 
-    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id, { asOf: now });
     if (!access || !access.exists || access.deletedAt !== null || access.accessMode !== 'full') {
       throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
     }
@@ -2739,7 +2778,10 @@ export async function restoreFileVersion(
       throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
     }
 
-    const accessNow = await resolveTargetAccess(tx, user, 'file', fileNow.id);
+    const postLockNow = deps?.now ?? (await readDbClockTimestampInTx(tx));
+    const accessNow = await resolveTargetAccess(tx, user, 'file', fileNow.id, {
+      asOf: postLockNow,
+    });
     if (!accessNow || !accessNow.exists || accessNow.deletedAt !== null || accessNow.accessMode !== 'full') {
       throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
     }
@@ -3046,7 +3088,8 @@ export async function hasTrashedTrashRestoreGrantInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   userId: string,
-  target: { targetType: 'file' | 'folder'; targetId: string; folderId: string | null }
+  target: { targetType: 'file' | 'folder'; targetId: string; folderId: string | null },
+  asOf?: Date
 ): Promise<boolean> {
   if (target.targetType === 'file') {
     const directFile = await sql<{ allowed: boolean }>`
@@ -3057,6 +3100,7 @@ export async function hasTrashedTrashRestoreGrantInTx(
            AND p.target_type = 'file'
            AND p.target_id = ${target.targetId}
            AND p.role IN ('owner', 'co_owner', 'editor')
+           AND ${permissionNotExpiredSql('p', asOf)}
            AND (
              (p.grantee_type = 'user' AND p.grantee_id = ${userId})
              OR (
@@ -3089,6 +3133,7 @@ export async function hasTrashedTrashRestoreGrantInTx(
        WHERE fc.tenant_id = ${tenantId}
          AND fc.descendant_id = ${lookupFolderId}
          AND p.role IN ('owner', 'co_owner', 'editor')
+         AND ${permissionNotExpiredSql('p', asOf)}
          AND (
            (p.grantee_type = 'user' AND p.grantee_id = ${userId})
            OR (
@@ -3141,8 +3186,8 @@ export async function previewTrashRestore(
   opts?: { now?: Date }
 ) {
   assertNoApiToken(caller, 'trash restore preview');
-  const now = opts?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const now = opts?.now ?? (await readDbClockTimestampInTx(tx));
     const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id);
     const isAdmin = isTenantAdmin(user);
 
@@ -3158,11 +3203,17 @@ export async function previewTrashRestore(
       }
       const allowed =
         isAdmin ||
-        (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
-          targetType: 'file',
-          targetId: fileRow.id,
-          folderId: fileRow.folder_id,
-        }));
+        (await hasTrashedTrashRestoreGrantInTx(
+          tx,
+          user.tenantId,
+          user.id,
+          {
+            targetType: 'file',
+            targetId: fileRow.id,
+            folderId: fileRow.folder_id,
+          },
+          now
+        ));
       if (!allowed) {
         // Return 404 before checking trash state to avoid existence oracles (`SEC-01`).
         throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
@@ -3208,7 +3259,8 @@ export async function previewTrashRestore(
         user.tenantId,
         destFolderId,
         fileRow.deleted_at,
-        fileRow.id
+        fileRow.id,
+        { now }
       );
       return {
         targetType: 'file' as const,
@@ -3234,11 +3286,17 @@ export async function previewTrashRestore(
     }
     const allowed =
       isAdmin ||
-      (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
-        targetType: 'folder',
-        targetId: folderRow.id,
-        folderId: folderRow.id,
-      }));
+      (await hasTrashedTrashRestoreGrantInTx(
+        tx,
+        user.tenantId,
+        user.id,
+        {
+          targetType: 'folder',
+          targetId: folderRow.id,
+          folderId: folderRow.id,
+        },
+        now
+      ));
     if (!allowed) {
       throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
     }
@@ -3284,7 +3342,7 @@ export async function previewTrashRestore(
       folderRow.id,
       folderRow.deleted_at,
       undefined,
-      { includeSubtree: true }
+      { includeSubtree: true, now }
     );
     return {
       targetType: 'folder' as const,
@@ -3320,7 +3378,6 @@ export async function restoreFromTrash(
   expandsSharingScope: boolean;
 }> {
   assertNoApiToken(caller, 'trash restore');
-  const now = deps?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
     // Acquire hierarchy lock BEFORE locking `users FOR SHARE` to match ACL update lock ordering.
     await lockTenantFolderHierarchy(tx, caller.tenantId);
@@ -3350,13 +3407,20 @@ export async function restoreFromTrash(
       if (!fileRow) {
         throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
       }
+      const now = deps?.now ?? (await readDbClockTimestampInTx(tx));
       const allowed =
         isAdmin ||
-        (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
-          targetType: 'file',
-          targetId: fileRow.id,
-          folderId: fileRow.folder_id,
-        }));
+        (await hasTrashedTrashRestoreGrantInTx(
+          tx,
+          user.tenantId,
+          user.id,
+          {
+            targetType: 'file',
+            targetId: fileRow.id,
+            folderId: fileRow.folder_id,
+          },
+          now
+        ));
       if (!allowed) {
         throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
       }
@@ -3502,7 +3566,8 @@ export async function restoreFromTrash(
         user.tenantId,
         fileRow.folder_id,
         fileRow.deleted_at,
-        fileRow.id
+        fileRow.id,
+        { now }
       );
 
       await tx
@@ -3601,13 +3666,20 @@ export async function restoreFromTrash(
     if (!folderRow) {
       throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
     }
+    const now = deps?.now ?? (await readDbClockTimestampInTx(tx));
     const allowed =
       isAdmin ||
-      (await hasTrashedTrashRestoreGrantInTx(tx, user.tenantId, user.id, {
-        targetType: 'folder',
-        targetId: folderRow.id,
-        folderId: folderRow.id,
-      }));
+      (await hasTrashedTrashRestoreGrantInTx(
+        tx,
+        user.tenantId,
+        user.id,
+        {
+          targetType: 'folder',
+          targetId: folderRow.id,
+          folderId: folderRow.id,
+        },
+        now
+      ));
     if (!allowed) {
       throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
     }
@@ -3679,7 +3751,7 @@ export async function restoreFromTrash(
       folderRow.id,
       folderRow.deleted_at,
       undefined,
-      { includeSubtree: true }
+      { includeSubtree: true, now }
     );
 
     try {
@@ -3805,14 +3877,12 @@ export async function pruneOldFileVersions(
   skippedCount: number;
 }> {
   assertNoApiToken(caller, 'version prune');
-  const now = deps?.now ?? new Date();
   return withTenantTransaction(db, caller.tenantId, async (tx) => {
     // Acquire hierarchy lock BEFORE locking `users FOR SHARE` to match ACL update lock ordering.
     await lockTenantFolderHierarchy(tx, caller.tenantId);
     const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
       lockUser: true,
     });
-
     const fileRow = await tx
       .selectFrom('files')
       .select([
@@ -3832,12 +3902,13 @@ export async function pruneOldFileVersions(
       throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
     }
 
-    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id);
+    const now = deps?.now ?? (await readDbClockTimestampInTx(tx));
+    const access = await resolveTargetAccess(tx, user, 'file', fileRow.id, { asOf: now });
     const isAdmin = isTenantAdmin(user);
     const isTrashed = fileRow.deleted_at !== null || (access?.deletedAt ?? null) !== null;
     const hasFolderTrashPurge =
       isTrashed && !isAdmin && fileRow.folder_id !== null
-        ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id)
+        ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, fileRow.folder_id, now)
         : false;
     const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
     if (!hasVisibility) {
@@ -4099,7 +4170,6 @@ export async function executeBulkOrFolderPurge(
   if (!opId || opId.length > 128) {
     throw new OltpDomainError('INVALID_REQUEST', 400, 'operationId must be 1..128 characters');
   }
-  const now = deps?.now ?? new Date();
   const dryRun = Boolean(input.dryRun);
   const maxItemsPerPass =
     input.maxItemsPerPass && input.maxItemsPerPass > 0
@@ -4112,6 +4182,7 @@ export async function executeBulkOrFolderPurge(
     const { user } = await loadLiveUserAndEpochInTx(tx, caller.tenantId, caller.id, {
       lockUser: true,
     });
+    const now = deps?.now ?? (await readDbClockTimestampInTx(tx));
     const isAdmin = isTenantAdmin(user);
     if ((input.jobKind === 'scheduled_trash_purge' || input.requireTenantAdmin) && !isAdmin) {
       throw new OltpDomainError('FORBIDDEN', 403, 'Tenant administrator role required');
@@ -4182,24 +4253,26 @@ export async function executeBulkOrFolderPurge(
         )
       : null;
 
-    // Authorize `folder_purge` BEFORE checking `deleted_at` or reading `subFiles` (C-1).
-    let folderRowForPurge: { id: string; classification: ClassificationLabel; deleted_at: Date | null } | undefined;
-    if (input.jobKind === 'folder_purge') {
-      folderRowForPurge = await tx
-        .selectFrom('folders')
-        .select(['id', 'classification', 'deleted_at'])
-        .where('tenant_id', '=', user.tenantId)
-        .where('id', '=', input.targetFolderId!)
-        .executeTakeFirst();
-      if (!folderRowForPurge) {
-        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
-      }
-      const access = await resolveTargetAccess(tx, user, 'folder', folderRowForPurge.id);
+    // Shared helper so post-lock and pre-delete folder purge checks stay identical
+    // without duplicating unreachable C-12d AST mutation targets (`R9-P1-01`).
+    const assertFolderPurgeAccessInTx = async (
+      folderId: string,
+      asOf: Date
+    ): Promise<void> => {
+      const access = await resolveTargetAccess(tx, user, 'folder', folderId, {
+        asOf,
+      });
       const isTrashed =
-        folderRowForPurge.deleted_at !== null || (access?.deletedAt ?? null) !== null;
+        folderRowForPurge!.deleted_at !== null || (access?.deletedAt ?? null) !== null;
       const hasFolderTrashPurge =
         isTrashed && !isAdmin
-          ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, folderRowForPurge.id)
+          ? await hasTrashedFolderPurgeGrantInTx(
+              tx,
+              user.tenantId,
+              user.id,
+              folderId,
+              asOf
+            )
           : false;
       const hasVisibility = isAdmin || access?.accessMode === 'full' || hasFolderTrashPurge;
       if (!hasVisibility) {
@@ -4219,6 +4292,23 @@ export async function executeBulkOrFolderPurge(
           'Folder must be moved to trash before permanent purge'
         );
       }
+    };
+
+    // Authorize `folder_purge` BEFORE checking `deleted_at` or reading `subFiles` (C-1).
+    let folderRowForPurge: { id: string; classification: ClassificationLabel; deleted_at: Date | null } | undefined;
+    if (input.jobKind === 'folder_purge') {
+      folderRowForPurge = await tx
+        .selectFrom('folders')
+        .select(['id', 'classification', 'deleted_at'])
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', input.targetFolderId!)
+        .forUpdate()
+        .executeTakeFirst();
+      if (!folderRowForPurge) {
+        throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Folder not found');
+      }
+      const folderAuthzNow = deps?.now ?? (await readDbClockTimestampInTx(tx));
+      await assertFolderPurgeAccessInTx(folderRowForPurge.id, folderAuthzNow);
       if (effectiveTrashCutoff !== null) {
         const folderExpiredRes = await sql<{ id: string }>`
           SELECT f.id
@@ -4349,12 +4439,20 @@ export async function executeBulkOrFolderPurge(
           processedSet.add(fileId);
           continue;
         }
-        const fileAccess = await resolveTargetAccess(tx, user, 'file', existsFile.id);
+        const fileAccess = await resolveTargetAccess(tx, user, 'file', existsFile.id, {
+          asOf: now,
+        });
         const fileTrashed =
           existsFile.deleted_at !== null || (fileAccess?.deletedAt ?? null) !== null;
         const hasFileFolderPurge =
           fileTrashed && !isAdmin && existsFile.folder_id !== null
-            ? await hasTrashedFolderPurgeGrantInTx(tx, user.tenantId, user.id, existsFile.folder_id)
+            ? await hasTrashedFolderPurgeGrantInTx(
+                tx,
+                user.tenantId,
+                user.id,
+                existsFile.folder_id,
+                now
+              )
             : false;
         const canSeeFile = isAdmin || fileAccess?.accessMode === 'full' || hasFileFolderPurge;
         if (!canSeeFile) {
@@ -4456,7 +4554,8 @@ export async function executeBulkOrFolderPurge(
             fileId,
             actorIp: input.actorIp,
             correlationId: input.correlationId,
-            now,
+            now: deps?.now,
+            retentionNow: now,
             auditCapacityPolicy: deps?.auditCapacityPolicy,
           },
           deps?.boss
@@ -4517,6 +4616,9 @@ export async function executeBulkOrFolderPurge(
              AND fc.ancestor_id = ${targetFolderId}
         `.execute(tx);
         if (Number(remainingFiles.rows[0]?.cnt ?? 0) === 0) {
+          const finalFolderAuthzNow = deps?.now ?? (await readDbClockTimestampInTx(tx));
+          await assertFolderPurgeAccessInTx(targetFolderId, finalFolderAuthzNow);
+
           await assertAuditCapacityAvailable(
             tx,
             user.tenantId,

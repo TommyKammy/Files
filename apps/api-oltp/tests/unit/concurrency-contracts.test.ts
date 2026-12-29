@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ROUTE_CONCURRENCY_CONTRACTS,
@@ -27,7 +30,7 @@ describe('ROUTE_CONCURRENCY_CONTRACTS (C-06d / Issue #47)', () => {
     const mappedKeys = [...ROUTE_CONCURRENCY_CONTRACTS.keys()].sort();
 
     expect(mappedKeys).toEqual(mutatingKeys);
-    expect(mutatingKeys.length).toBe(95);
+    expect(mutatingKeys.length).toBe(102);
 
     let versionRequiredCount = 0;
     let preconditionFixedCount = 0;
@@ -49,29 +52,63 @@ describe('ROUTE_CONCURRENCY_CONTRACTS (C-06d / Issue #47)', () => {
         createOrAppendCount += 1;
       }
     }
-    expect(versionRequiredCount).toBe(34);
-    expect(preconditionFixedCount).toBe(26);
-    expect(txLatestOnlyCount).toBe(11);
+    expect(versionRequiredCount).toBe(37);
+    expect(preconditionFixedCount).toBe(28);
+    expect(txLatestOnlyCount).toBe(13);
     expect(createOrAppendCount).toBe(24);
+    expect(ROUTE_CONCURRENCY_CONTRACTS.get('POST /v1/oltp/governance/share-grants/:grantId/revoke')?.category).toBe('precondition_fixed');
+    expect(ROUTE_CONCURRENCY_CONTRACTS.get('POST /api/share-grants/:grantId/revoke')?.category).toBe('precondition_fixed');
     expect(ROUTE_CONCURRENCY_CONTRACTS.get('POST /api/permissions')?.category).toBe('version_required');
+    expect(ROUTE_CONCURRENCY_CONTRACTS.get('PATCH /api/permissions/:permissionId')?.category).toBe('version_required');
     expect(ROUTE_CONCURRENCY_CONTRACTS.get('DELETE /api/permissions/:permissionId')?.category).toBe('version_required');
+  });
+
+  it('matches documented route rows in oltp-optimistic-concurrency-contract.md 1-to-1 (R6-P3-01)', () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const runbookPath = path.resolve(
+      here,
+      '../../../../docs/runbooks/oltp-optimistic-concurrency-contract.md'
+    );
+    const md = fs.readFileSync(runbookPath, 'utf8');
+    const section3Start = md.indexOf('## 3.');
+    expect(section3Start).toBeGreaterThan(-1);
+    const section3 = md.slice(section3Start);
+    const nextSection = section3.slice(5).search(/\n## /);
+    const tableBlock = nextSection > -1 ? section3.slice(0, nextSection + 5) : section3;
+    const docRoutes = [...tableBlock.matchAll(/^\|\s*`((?:POST|PUT|PATCH|DELETE) [^`]+)`\s*\|/gm)]
+      .map((m) => m[1]!)
+      .sort();
+    const registryRoutes = [...ROUTE_CONCURRENCY_CONTRACTS.keys()].sort();
+    expect(docRoutes).toEqual(registryRoutes);
   });
 
   it('prevents create_or_append classification on unversioned permissions mutations', async () => {
     const fs = await import('node:fs');
     const path = await import('node:path');
-    const webBffSrc = fs.readFileSync(
-      path.resolve(import.meta.dirname, '../../src/web-bff-routes.ts'),
+    const permRepoSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, '../../src/repositories/permission-repository.ts'),
       'utf8'
     );
-    const permPostIdx = webBffSrc.indexOf("app.post('/api/permissions'");
-    const permDelIdx = webBffSrc.indexOf("app.delete('/api/permissions/:permissionId'");
-    expect(permPostIdx).toBeGreaterThan(0);
-    expect(permDelIdx).toBeGreaterThan(permPostIdx);
-    const permPostBody = webBffSrc.slice(permPostIdx, permDelIdx);
-    expect(permPostBody).toContain('EXPECTED_VERSION_REQUIRED');
-    expect(permPostBody).toContain('updatePermissionRoleOptimisticallyInTx');
-    expect(permPostBody).toContain('expectedVersion: existing.version');
+    const grantStart = permRepoSrc.indexOf('export async function grantOrUpdatePermission');
+    const updateStart = permRepoSrc.indexOf('export async function updatePermissionById');
+    const revokeStart = permRepoSrc.indexOf('export async function revokePermissionById');
+    expect(grantStart).toBeGreaterThan(0);
+    expect(updateStart).toBeGreaterThan(grantStart);
+    expect(revokeStart).toBeGreaterThan(updateStart);
+
+    const grantBody = permRepoSrc.slice(grantStart, updateStart);
+    const updateBody = permRepoSrc.slice(updateStart, revokeStart);
+    const revokeBody = permRepoSrc.slice(revokeStart);
+
+    expect(grantBody).toContain('EXPECTED_VERSION_REQUIRED');
+    expect(grantBody).toContain('updatePermissionRoleOptimisticallyInTx');
+    expect(grantBody).toContain('expectedVersion: existing.version');
+    expect(updateBody).toContain('EXPECTED_VERSION_REQUIRED');
+    expect(updateBody).toContain('updatePermissionRoleOptimisticallyInTx');
+    expect(updateBody).toContain('expectedVersion: perm.version');
+    expect(revokeBody).toContain('EXPECTED_VERSION_REQUIRED');
+    expect(revokeBody).toContain('deletePermissionRowOptimisticallyInTx');
+    expect(revokeBody).toContain('expectedVersion: perm.version');
     expect(ROUTE_CONCURRENCY_CONTRACTS.get('POST /api/permissions')?.category).not.toBe('create_or_append');
   });
 

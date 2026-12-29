@@ -18,6 +18,7 @@ import {
 } from '../outbox/outbox-service.js';
 import { validateTargetId } from '../security/denial-audit.js';
 import {
+  readDbClockTimestampInTx,
   resolveAuthzEpoch,
   resolveTargetAccess,
   type OltpAuthUser,
@@ -178,7 +179,7 @@ export async function issueDeliveryTicket(
   },
   boss?: PgBoss
 ): Promise<IssuedDeliveryTicketResult | DeliveryDeniedResult> {
-  const now = new Date();
+  const now = await readDbClockTimestampInTx(tx);
   const requiredCap = input.intent === 'download' ? 'item.download' : 'item.preview';
 
   const fileRow = await tx
@@ -215,7 +216,9 @@ export async function issueDeliveryTicket(
     effectiveUser = { ...user, apiToken: liveToken.token };
   }
 
-  const access = await resolveTargetAccess(tx, effectiveUser, 'file', input.fileId);
+  const access = await resolveTargetAccess(tx, effectiveUser, 'file', input.fileId, {
+    asOf: now,
+  });
   if (
     !access ||
     !access.exists ||
@@ -390,7 +393,7 @@ export async function issueDeliveryTicket(
   const fileVersion = String(objRow.file_version);
   const pinnedVersionId = input.versionId ? objRow.version_id : undefined;
 
-  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, { asOf: now });
   const ttl = Math.min(
     Math.max(input.ttlSeconds ?? DEFAULT_DELIVERY_TICKET_TTL_SECONDS, 1),
     MAX_DELIVERY_TICKET_TTL_SECONDS
@@ -493,7 +496,7 @@ export async function reauthorizeDelivery(
   },
   boss?: PgBoss
 ): Promise<ReauthzAllowedDecision | ReauthzDeniedDecision> {
-  const now = new Date();
+  const now = await readDbClockTimestampInTx(tx);
   const deny = async (
     status: 403 | 404 | 409 | 422,
     code: string,
@@ -541,7 +544,7 @@ export async function reauthorizeDelivery(
     status: userRow.status,
   };
 
-  const liveEpoch = await resolveAuthzEpoch(tx, input.tenantId, user.id);
+  const liveEpoch = await resolveAuthzEpoch(tx, input.tenantId, user.id, { asOf: now });
   if (liveEpoch !== input.authzEpoch) {
     return deny(
       409,
@@ -602,7 +605,9 @@ export async function reauthorizeDelivery(
     );
   }
 
-  const access = await resolveTargetAccess(tx, effectiveUser, 'file', input.fileId);
+  const access = await resolveTargetAccess(tx, effectiveUser, 'file', input.fileId, {
+    asOf: now,
+  });
   const requiredCap = input.intent === 'download' ? 'item.download' : 'item.preview';
   if (
     !access ||

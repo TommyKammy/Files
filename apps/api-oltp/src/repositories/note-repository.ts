@@ -29,6 +29,7 @@ import {
   recordAuditLog,
 } from '../outbox/outbox-service.js';
 import {
+  readDbClockTimestampInTx,
   resolveAuthzEpoch,
   resolveTargetAccess,
   type OltpAuthUser,
@@ -227,7 +228,10 @@ async function reauthorizeIdempotentNoteReplay(
   cached: FilesNoteSnapshot,
   mode: 'create' | 'save'
 ): Promise<FilesNoteSnapshot | NoteDeniedResult> {
-  const access = await resolveTargetAccess(tx, user, 'file', cached.file.id);
+  const replayNow = await readDbClockTimestampInTx(tx);
+  const access = await resolveTargetAccess(tx, user, 'file', cached.file.id, {
+    asOf: replayNow,
+  });
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
@@ -253,7 +257,7 @@ async function reauthorizeIdempotentNoteReplay(
   if (!liveFile) {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
-  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, { asOf: replayNow });
   return {
     ...cached,
     permissions: buildPermissionsSummary(
@@ -317,8 +321,18 @@ export async function createFilesNote(
   }
 
   await lockTenantFolderHierarchy(tx, user.tenantId);
+  await tx
+    .selectFrom('folders')
+    .select('id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.folderId)
+    .forKeyShare()
+    .executeTakeFirst();
+  const postLockNow = await readDbClockTimestampInTx(tx);
 
-  const folderAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+  const folderAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId, {
+    asOf: postLockNow,
+  });
   if (!folderAccess || folderAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
   }
@@ -366,7 +380,7 @@ export async function createFilesNote(
     expectedTitle: title,
   });
   const docJsonRecord = boundValidated.doc as unknown as Record<string, unknown>;
-  const now = new Date();
+  const now = postLockNow;
   const versionId = crypto.randomUUID();
   const operationId = crypto.randomUUID();
 
@@ -511,8 +525,10 @@ export async function createFilesNote(
     })
     .execute();
 
-  const fileAccess = await resolveTargetAccess(tx, user, 'file', fileId);
-  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const fileAccess = await resolveTargetAccess(tx, user, 'file', fileId, {
+    asOf: postLockNow,
+  });
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, { asOf: postLockNow });
   const effectiveRole = fileAccess?.effectiveRole ?? folderAccess.effectiveRole;
   const capabilities = fileAccess?.capabilities ?? folderAccess.capabilities;
 
@@ -738,7 +754,10 @@ export async function saveFilesNote(
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
 
-  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  const postLockNow = await readDbClockTimestampInTx(tx);
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId, {
+    asOf: postLockNow,
+  });
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
@@ -783,7 +802,7 @@ export async function saveFilesNote(
 
   const nextVersionNum = noteRow.current_version_num + 1;
   const nextFileVersion = String(Number.parseInt(String(fileRow.version), 10) + 1);
-  const now = new Date();
+  const now = postLockNow;
   const nextVersionId = crypto.randomUUID();
   const boundDoc: Doc = { ...validated.doc, id: input.fileId };
   const docJsonRecord = boundDoc as unknown as Record<string, unknown>;
@@ -933,7 +952,7 @@ export async function saveFilesNote(
     })
     .execute();
 
-  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, { asOf: postLockNow });
   const snapshot: FilesNoteSnapshot = {
     file: {
       id: fileRow.id,
@@ -1060,7 +1079,8 @@ export async function restoreNoteVersion(
   boss?: PgBoss
 ): Promise<FilesNoteSnapshot | NoteDeniedResult> {
   // Authorize and confirm note existence BEFORE reading note_versions to prevent existence/version oracles.
-  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  const asOfNow = await readDbClockTimestampInTx(tx);
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId, { asOf: asOfNow });
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
@@ -1155,7 +1175,10 @@ export async function softDeleteFilesNote(
     .forUpdate()
     .executeTakeFirst();
 
-  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  const postLockNow = await readDbClockTimestampInTx(tx);
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId, {
+    asOf: postLockNow,
+  });
   if (
     !fileRow ||
     !noteDoc ||
@@ -1198,7 +1221,7 @@ export async function softDeleteFilesNote(
     );
   }
 
-  const now = new Date();
+  const now = postLockNow;
   await tx
     .updateTable('files')
     .set({
@@ -1307,7 +1330,23 @@ export async function registerNoteAttachment(
     );
   }
 
-  const access = await resolveTargetAccess(tx, user, 'file', input.fileId);
+  await tx
+    .selectFrom('files')
+    .select('id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', input.fileId)
+    .forKeyShare()
+    .executeTakeFirst();
+  await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .forKeyShare()
+    .executeTakeFirst();
+
+  const asOfNow = await readDbClockTimestampInTx(tx);
+  const access = await resolveTargetAccess(tx, user, 'file', input.fileId, { asOf: asOfNow });
   if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
     throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
   }
@@ -1338,7 +1377,7 @@ export async function registerNoteAttachment(
   const safeName = normalizeAttachmentFileName(input.fileName);
   const sha256 = crypto.createHash('sha256').update(input.bytes).digest('hex');
   const objectKey = `tenants/${user.tenantId}/note-attachments/${input.fileId}/${attachmentId}`;
-  const now = new Date();
+  const now = asOfNow;
 
   await tx
     .insertInto('note_attachments')

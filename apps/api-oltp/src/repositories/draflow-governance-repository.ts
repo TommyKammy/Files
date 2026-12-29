@@ -16,6 +16,8 @@ import { sql, type Transaction } from 'kysely';
 import type { PgBoss } from 'pg-boss';
 import { AuditCapacityExceededError } from '../observability/audit-types.js';
 import { validateTargetId } from '../security/denial-audit.js';
+import { PUBLIC_LINK_GRANTEE_LABEL } from '../domain/external-share-expiry.js';
+import { validateShareGrantExpiryPolicyInTx } from './permission-repository.js';
 import { lockTenantSyncFeed } from './sync-repository.js';
 import {
   checkDetachedClassificationRetentionInTx,
@@ -64,6 +66,7 @@ import {
   recordAuditLog,
 } from '../outbox/outbox-service.js';
 import {
+  readDbClockTimestampInTx,
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
@@ -384,11 +387,17 @@ function scopeForTenant(
 
 function needsHierarchyLock(
   purpose: GovernancePurpose,
-  _actionPayload: GovernanceActionPayload
+  actionPayload: GovernanceActionPayload
 ): boolean {
   // Always hold exclusive hierarchy lock for quarantine (including in-place quarantine)
   // to stay deadlock-free with MCP shared-hierarchy verification (`R3-P1-02` Cycle B).
-  return purpose === 'move' || purpose === 'quarantine';
+  // Also serialize external_partner share_allow commits with tenant external share expiry
+  // policy updates (`Issue #46` P1-03).
+  if (purpose === 'move' || purpose === 'quarantine') return true;
+  if (purpose === 'share_allow') {
+    return (actionPayload as { scope?: string } | null)?.scope === 'external_partner';
+  }
+  return false;
 }
 
 function isPgUniqueViolation(err: unknown): boolean {
@@ -441,7 +450,8 @@ async function checkActiveDestinationFolder(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
   actor: OltpAuthUser,
-  folderId: string
+  folderId: string,
+  asOf?: Date
 ): Promise<{ ok: true } | { ok: false; code: string; reason: string }> {
   const folder = await tx
     .selectFrom('folders')
@@ -474,7 +484,7 @@ async function checkActiveDestinationFolder(
     };
   }
   if (!GOVERNANCE_ADMIN_ROLES.has(actor.role)) {
-    const destAccess = await resolveTargetAccess(tx, actor, 'folder', folderId);
+    const destAccess = await resolveTargetAccess(tx, actor, 'folder', folderId, { asOf });
     if (
       !destAccess ||
       !destAccess.exists ||
@@ -511,9 +521,10 @@ async function checkRequesterPurposeAccess(
   tenantId: string,
   requester: OltpAuthUser,
   fileId: string,
-  purpose: GovernancePurpose
+  purpose: GovernancePurpose,
+  asOf?: Date
 ): Promise<{ ok: true } | { ok: false; status: 403 | 404; code: string; reason: string }> {
-  const access = await resolveTargetAccess(tx, requester, 'file', fileId);
+  const access = await resolveTargetAccess(tx, requester, 'file', fileId, { asOf });
   if (
     !access ||
     !access.exists ||
@@ -1240,7 +1251,8 @@ async function executeHostBusinessCommitInTx(
     tenantId,
     requester,
     operation.target_id,
-    operation.purpose
+    operation.purpose,
+    now
   );
   if (!reqAccess.ok) {
     return {
@@ -1259,7 +1271,8 @@ async function executeHostBusinessCommitInTx(
         tx,
         tenantId,
         requester,
-        targetFolderId
+        targetFolderId,
+        now
       );
       if (!destCheck.ok) {
         return {
@@ -1437,6 +1450,8 @@ async function executeHostBusinessCommitInTx(
       const expiresAt = expiresInHours
         ? new Date(now.getTime() + expiresInHours * 3600 * 1000)
         : null;
+      const expiryCheck = await validateShareGrantExpiryPolicyInTx(tx, tenantId, { scope, expiresAt, now });
+      if (!expiryCheck.ok) return { status: 'refused', reason: `${expiryCheck.code}: ${expiryCheck.message}` };
       const grantId = crypto.randomUUID();
       await tx
         .insertInto('file_share_grants')
@@ -1459,6 +1474,7 @@ async function executeHostBusinessCommitInTx(
         fileId: operation.target_id,
         grantId,
         scope,
+        ...(scope === 'external_partner' ? { granteeLabel: PUBLIC_LINK_GRANTEE_LABEL } : {}),
         expiresAt: expiresAt ? expiresAt.toISOString() : null,
       };
       break;
@@ -1473,7 +1489,8 @@ async function executeHostBusinessCommitInTx(
           tx,
           tenantId,
           requester,
-          targetFolderId
+          targetFolderId,
+          now
         );
         if (!destCheck.ok) {
           return {
@@ -1858,14 +1875,30 @@ export async function triggerGovernanceEvent(
     };
   }
 
-  const accessCheck = await checkRequesterPurposeAccess(
-    tx,
-    user.tenantId,
-    requester,
-    targetFileId,
-    purpose
-  );
-  if (!accessCheck.ok) {
+  const verifyRequesterAccessInTx = async (
+    activeRequester: OltpAuthUser,
+    asOf?: Date
+  ): Promise<
+    | {
+        denied: true;
+        status: 403;
+        code: string;
+        message: string;
+        auditRecorded: true;
+      }
+    | null
+  > => {
+    const accessCheck = await checkRequesterPurposeAccess(
+      tx,
+      user.tenantId,
+      activeRequester,
+      targetFileId,
+      purpose,
+      asOf
+    );
+    if (accessCheck.ok) {
+      return null;
+    }
     if (accessCheck.status === 404) {
       throw new OltpDomainError(accessCheck.code, 404, accessCheck.reason);
     }
@@ -1873,14 +1906,14 @@ export async function triggerGovernanceEvent(
     try {
       await recordAuditLog(tx, {
         tenantId: user.tenantId,
-        actorId: requester.id,
-        actorEmail: requester.email,
+        actorId: activeRequester.id,
+        actorEmail: activeRequester.email,
         actorIp: input.actorIp,
         action: 'governance.operation.denied',
         targetType: 'file',
         targetId: safeTargetFileId,
         status: 'blocked',
-        scopeSnapshot: scopeForFile(user.tenantId, safeTargetFileId, requester.id),
+        scopeSnapshot: scopeForFile(user.tenantId, safeTargetFileId, activeRequester.id),
         correlationId: input.correlationId ?? null,
         metadata: { purpose, reason: accessCheck.reason, targetIds: eventTargetIds },
       });
@@ -1897,34 +1930,17 @@ export async function triggerGovernanceEvent(
       message: accessCheck.reason,
       auditRecorded: true,
     };
+  };
+
+  const preLockDeny = await verifyRequesterAccessInTx(requester);
+  if (preLockDeny) {
+    return preLockDeny;
   }
 
   // Serialize moves/quarantine-moves with concurrent folder hierarchy changes
   // (`moveFolderSubtree`, `createFolder`, `createFilesNote`) BEFORE acquiring file locks.
   if (needsHierarchyLock(purpose, actionPayload)) {
     await lockTenantFolderHierarchy(tx, user.tenantId);
-  }
-
-  if (purpose === 'move') {
-    const destCheck = await checkActiveDestinationFolder(
-      tx,
-      user.tenantId,
-      requester,
-      (actionPayload as { targetFolderId: string }).targetFolderId
-    );
-    if (!destCheck.ok) {
-      throw new OltpDomainError(destCheck.code, destCheck.code === 'DESTINATION_FORBIDDEN' ? 403 : 404, destCheck.reason);
-    }
-  } else if (purpose === 'quarantine' && (actionPayload as { targetFolderId?: string }).targetFolderId) {
-    const destCheck = await checkActiveDestinationFolder(
-      tx,
-      user.tenantId,
-      requester,
-      (actionPayload as { targetFolderId: string }).targetFolderId
-    );
-    if (!destCheck.ok) {
-      throw new OltpDomainError(destCheck.code, destCheck.code === 'DESTINATION_FORBIDDEN' ? 403 : 404, destCheck.reason);
-    }
   }
 
   // Lock file row to pin authoritative target_version
@@ -1937,6 +1953,48 @@ export async function triggerGovernanceEvent(
     .executeTakeFirst();
   if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'Target file not found');
+  }
+
+  const postLockNow = await readDbClockTimestampInTx(tx);
+
+  // R9-P2-03: Re-verify active requester and purpose access AFTER hierarchy/file locks
+  // so expired permissions cannot persist pending operations, workflow runs, or approvals.
+  const liveRequester = await loadActiveMemberUser(tx, user.tenantId, user.id);
+  if (!liveRequester) {
+    return {
+      denied: true,
+      status: 403,
+      code: 'FORBIDDEN',
+      message: 'Active non-guest member required to trigger governance events',
+    };
+  }
+  const postLockDeny = await verifyRequesterAccessInTx(liveRequester, postLockNow);
+  if (postLockDeny) {
+    return postLockDeny;
+  }
+
+  if (purpose === 'move') {
+    const destCheck = await checkActiveDestinationFolder(
+      tx,
+      user.tenantId,
+      requester,
+      (actionPayload as { targetFolderId: string }).targetFolderId,
+      postLockNow
+    );
+    if (!destCheck.ok) {
+      throw new OltpDomainError(destCheck.code, destCheck.code === 'DESTINATION_FORBIDDEN' ? 403 : 404, destCheck.reason);
+    }
+  } else if (purpose === 'quarantine' && (actionPayload as { targetFolderId?: string }).targetFolderId) {
+    const destCheck = await checkActiveDestinationFolder(
+      tx,
+      user.tenantId,
+      requester,
+      (actionPayload as { targetFolderId: string }).targetFolderId,
+      postLockNow
+    );
+    if (!destCheck.ok) {
+      throw new OltpDomainError(destCheck.code, destCheck.code === 'DESTINATION_FORBIDDEN' ? 403 : 404, destCheck.reason);
+    }
   }
 
   if (
@@ -1999,7 +2057,7 @@ export async function triggerGovernanceEvent(
     );
   }
 
-  const now = new Date();
+  const now = postLockNow;
   const operationId = crypto.randomUUID();
   const runId = crypto.randomUUID();
   const pinnedTargetVersion = String(fileRow.version);
@@ -2268,7 +2326,7 @@ export async function triggerGovernanceEvent(
       requireApprovalReceipt: false,
       actorIp: input.actorIp,
       correlationId: input.correlationId,
-      now,
+      now: postLockNow,
       boss,
       auditCapacityPolicy: input.auditCapacityPolicy,
     });
@@ -2635,7 +2693,7 @@ export async function decideGovernanceApproval(
     .executeTakeFirstOrThrow()) as DbWorkflowRow;
   const workflow = workflowRow.workflow_json as unknown as Workflow;
 
-  const now = new Date();
+  const now = await readDbClockTimestampInTx(tx);
   const scopeSnapshot = scopeForFile(user.tenantId, operation.target_id, admin.id);
 
   // Expiry check: commit expired transition cleanly so HTTP returns 409 APPROVAL_EXPIRED
@@ -2940,6 +2998,7 @@ export async function decideGovernanceApproval(
     );
   }
 
+  const postLockNow = await readDbClockTimestampInTx(tx);
   const commandOutcome = await executeHostBusinessCommitInTx(tx, {
     tenantId: user.tenantId,
     operation,
@@ -2947,7 +3006,7 @@ export async function decideGovernanceApproval(
     requireApprovalReceipt: true,
     actorIp: input.actorIp,
     correlationId: input.correlationId,
-    now,
+    now: postLockNow,
     boss,
     auditCapacityPolicy: input.auditCapacityPolicy,
   });
@@ -2988,7 +3047,7 @@ export async function decideGovernanceApproval(
       checkpoint_json: null,
       run_data_json: finalStep.runResult.runData as unknown as Record<string, unknown>,
       error_message: finalStep.runResult.error?.message ?? null,
-      updated_at: now,
+      updated_at: postLockNow,
     })
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', runRow.id)
@@ -3006,8 +3065,8 @@ export async function decideGovernanceApproval(
       failure_code:
         commandOutcome.status === 'refused' ? parseFailureCode(commandOutcome.reason) : null,
       failure_reason: commandOutcome.status === 'refused' ? commandOutcome.reason : null,
-      committed_at: commandOutcome.status === 'succeeded' ? now : null,
-      updated_at: now,
+      committed_at: commandOutcome.status === 'succeeded' ? postLockNow : null,
+      updated_at: postLockNow,
     })
     .where('tenant_id', '=', user.tenantId)
     .where('id', '=', operation.id)
@@ -3078,7 +3137,7 @@ export async function decideGovernanceApproval(
         : `ホスト再検証によりガバナンス処理を拒否しました (${parseFailureCode(commandOutcome.reason)})`,
     sourceName: 'draflow',
     sourceEventId: `operation_result:${operation.id}`,
-    occurredAt: now,
+    occurredAt: postLockNow,
   });
 
   return {
@@ -3194,7 +3253,7 @@ export async function cancelGovernanceOperation(
     );
   }
 
-  const now = new Date();
+  const now = await readDbClockTimestampInTx(tx);
   let updatedApproval: DbApprovalRow | null = approval ?? null;
   let finalRun = runRow;
 

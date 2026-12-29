@@ -9,6 +9,7 @@ import type {
 export type OutboxStatus = 'pending' | 'processing' | 'delivered' | 'dead_letter';
 export type UploadState = 'pending' | 'active' | 'failed';
 export type AuditStatus = 'allowed' | 'blocked' | 'failed';
+export type ExternalShareExpiryMode = 'required' | 'optional' | 'disabled';
 
 export interface TenantsTable {
   id: string;
@@ -28,6 +29,8 @@ export interface TenantPoliciesTable {
   max_link_expiration_days: Generated<number>;
   trash_retention_days: Generated<number>;
   cas_gc_grace_seconds: Generated<number>;
+  external_share_expiry_mode: Generated<ExternalShareExpiryMode>;
+  external_share_max_expiry_days: Generated<number | null>;
   version: Generated<string>;
   siem_hmac_key_encrypted: string | null;
   ai_classification_mode: Generated<'disabled' | 'metadata_only' | 'content_excerpt'>;
@@ -127,6 +130,8 @@ export interface PermissionsTable {
   grantee_id: string;
   role: ResourceRole;
   version: Generated<string>;
+  expires_at: Date | null;
+  reactivated_at: Generated<Date | null>;
   granted_by: string;
   created_at: Generated<Date>;
   updated_at: Generated<Date>;
@@ -820,9 +825,26 @@ export interface PurgeJobsTable {
   completed_at: Date | null;
 }
 
+export interface TenantPolicyChangeHistoryTable {
+  id: string;
+  tenant_id: string;
+  operation_id: string;
+  actor_id: string;
+  actor_email: string | null;
+  policy_field: string;
+  previous_mode: ExternalShareExpiryMode;
+  new_mode: ExternalShareExpiryMode;
+  previous_max_days: number | null;
+  new_max_days: number | null;
+  reason: string | null;
+  affected_share_count: Generated<number>;
+  created_at: Generated<Date>;
+}
+
 export interface OltpDatabase {
   tenants: TenantsTable;
   tenant_policies: TenantPoliciesTable;
+  tenant_policy_change_history: TenantPolicyChangeHistoryTable;
   users: UsersTable;
   groups: GroupsTable;
   group_members: GroupMembersTable;

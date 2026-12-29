@@ -108,6 +108,9 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/api/admin/scim-tokens',
   '/api/admin/scim-tokens/:tokenId/rotate',
   '/api/admin/scim-tokens/:tokenId/revoke',
+  '/api/admin/external-share-expiry',
+  '/api/admin/external-share-expiry/preview',
+  '/api/share-grants/:grantId/revoke',
   '/api/api-tokens',
   '/api/api-tokens/:tokenId',
   '/api/api-tokens/:tokenId/rotate',
@@ -164,6 +167,9 @@ const KNOWN_ROUTE_TEMPLATES = new Set([
   '/v1/oltp/timeline/comments/:entryId',
   '/v1/oltp/timeline/submissions/:submissionId',
   '/v1/oltp/governance/tenant-policy',
+  '/v1/oltp/governance/tenant-policy/external-share-expiry',
+  '/v1/oltp/governance/tenant-policy/external-share-expiry/preview',
+  '/v1/oltp/governance/share-grants/:grantId/revoke',
   '/v1/oltp/governance/dlp-rules/:ruleId',
   '/v1/oltp/governance/legal-holds',
   '/v1/oltp/governance/legal-holds/:holdId/release',
@@ -359,6 +365,15 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (pathOnly === '/v1/oltp/governance/tenant-policy') {
     return '/v1/oltp/governance/tenant-policy';
+  }
+  if (pathOnly === '/v1/oltp/governance/tenant-policy/external-share-expiry') {
+    return '/v1/oltp/governance/tenant-policy/external-share-expiry';
+  }
+  if (pathOnly === '/v1/oltp/governance/tenant-policy/external-share-expiry/preview') {
+    return '/v1/oltp/governance/tenant-policy/external-share-expiry/preview';
+  }
+  if (/^\/v1\/oltp\/governance\/share-grants\/[^/]+\/revoke$/.test(pathOnly)) {
+    return '/v1/oltp/governance/share-grants/:grantId/revoke';
   }
   if (/^\/v1\/oltp\/governance\/dlp-rules\/[^/]+$/.test(pathOnly)) {
     return '/v1/oltp/governance/dlp-rules/:ruleId';
@@ -583,6 +598,15 @@ export function normalizeHttpRoute(_method: string, rawPath: string): string {
   }
   if (/^\/api\/admin\/scim-tokens\/[^/]+\/revoke$/.test(pathOnly)) {
     return '/api/admin/scim-tokens/:tokenId/revoke';
+  }
+  if (pathOnly === '/api/admin/external-share-expiry') {
+    return '/api/admin/external-share-expiry';
+  }
+  if (pathOnly === '/api/admin/external-share-expiry/preview') {
+    return '/api/admin/external-share-expiry/preview';
+  }
+  if (/^\/api\/share-grants\/[^/]+\/revoke$/.test(pathOnly)) {
+    return '/api/share-grants/:grantId/revoke';
   }
   if (pathOnly === '/api/admin/folder-ai-policies') {
     return '/api/admin/folder-ai-policies';

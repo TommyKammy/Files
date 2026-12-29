@@ -1087,4 +1087,95 @@ describe('Phase 2 Issue 2.3: AccessKit vendored contract, negative authz, protec
       expect(json.storageBucket).toBeUndefined();
     }
   });
+
+  it('R3-P2-04: defines external_share_expiry_policy AccessKit contract (sys_admin r/w, sec_admin r/o, member/guest denied, hardProhibitedFields blocked)', () => {
+    const bundle = compileTenantAccessKitBundle('tenant-1', { bypassCache: true });
+    const resource = {
+      type: 'external_share_expiry_policy',
+      id: 'tenant-1',
+      tenantId: 'tenant-1',
+      version: '1',
+      attributes: { locked: false },
+    };
+
+    const sysRead = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sys_admin'] }),
+      resource,
+      action: 'external_share_expiry_policy_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(sysRead.outcome).toBe('allow');
+
+    const sysWrite = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sys_admin'] }),
+      resource,
+      action: 'external_share_expiry_policy_update',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(sysWrite.outcome).toBe('allow');
+
+    const secRead = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sec_admin'] }),
+      resource,
+      action: 'external_share_expiry_policy_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(secRead.outcome).toBe('allow');
+
+    const secWrite = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['sec_admin'] }),
+      resource,
+      action: 'external_share_expiry_policy_update',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(secWrite.outcome).toBe('deny');
+
+    const memberRead = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['member'] }),
+      resource,
+      action: 'external_share_expiry_policy_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(memberRead.outcome).toBe('deny');
+
+    const guestRead = authorize(bundle.compiled, {
+      principal: makePrincipal({ roles: ['guest'] }),
+      resource,
+      action: 'external_share_expiry_policy_read',
+      expectedAccessEpoch: '1:1',
+    });
+    expect(guestRead.outcome).toBe('deny');
+
+    if (sysRead.outcome === 'allow') {
+      const protectedRes = protectRead(bundle.externalShareExpiryPolicyReadProtection, sysRead, {
+        type: 'external_share_expiry_policy',
+        id: 'tenant-1',
+        tenantId: 'tenant-1',
+        version: '1',
+        values: {
+          tenantId: 'tenant-1',
+          mode: 'required',
+          maxDays: 30,
+          version: '1',
+          updatedBy: 'user-1',
+          updatedAt: '2026-12-28T00:00:00.000Z',
+          recentHistoryJson: '[]',
+          siemHmacKeyEncrypted: 'SECRET-NEVER-LEAK',
+        },
+      });
+      expect(protectedRes.status).toBe('protected');
+      if (protectedRes.status === 'protected') {
+        const parsed = JSON.parse(
+          Buffer.from(protectedRes.response.copyBytes()).toString('utf8')
+        ) as Record<string, unknown>;
+        expect(parsed.mode).toBe('required');
+        expect(parsed.maxDays).toBe(30);
+        expect(parsed.siemHmacKeyEncrypted).toBeUndefined();
+      }
+    }
+
+    // R5-P3-03: Catalog and tenant governance policy revisions bumped to 3 for external_share_expiry_policy
+    expect(bundle.catalogRef.revision).toBe(3);
+    expect(bundle.policyRef.revision).toBe(3);
+  });
 });

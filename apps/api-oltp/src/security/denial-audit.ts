@@ -16,6 +16,7 @@ export type Hidden404Kind =
   | 'upload_operation'
   | 'permission_create'
   | 'permission_id'
+  | 'permission_delete_id'
   | 'permission_query'
   | 'note'
   | 'note_create'
@@ -30,7 +31,8 @@ export type Hidden404Kind =
   | 'purge_job'
   | 'trash_restore'
   | 'trash_bulk_purge'
-  | 'file_or_folder_deleted';
+  | 'file_or_folder_deleted'
+  | 'share_grant';
 
 export interface RouteDenialOperation {
   readonly action: string;
@@ -623,7 +625,7 @@ export function emitSecurityOperationalLog(
 }
 
 // ---------------------------------------------------------------------------
-// Complete Denial Operation Registry (1-to-1 with REQUEST_CONTRACTS: 171 routes)
+// Complete Denial Operation Registry (1-to-1 with REQUEST_CONTRACTS: 180 routes)
 // ---------------------------------------------------------------------------
 
 const op = (
@@ -726,7 +728,12 @@ export const ROUTE_DENIAL_OPERATIONS: ReadonlyMap<string, RouteDenialOperation> 
   // Permissions / Sharing
   ['GET /api/permissions', op('permission.read_denied', 'read', 'permission', 'permission_query')],
   ['POST /api/permissions', op('permission.share_denied', 'write', 'permission', 'permission_create')],
-  ['DELETE /api/permissions/:permissionId', op('permission.delete_denied', 'write', 'permission', 'permission_id')],
+  ['PATCH /api/permissions/:permissionId', op('permission.share_denied', 'write', 'permission', 'permission_id')],
+  ['DELETE /api/permissions/:permissionId', op('permission.delete_denied', 'write', 'permission', 'permission_delete_id')],
+  ['POST /api/share-grants/:grantId/revoke', op('permission.delete_denied', 'write', 'share_grant', 'share_grant')],
+  ['GET /api/admin/external-share-expiry', op('governance.read_denied', 'read', 'tenant_policy')],
+  ['POST /api/admin/external-share-expiry/preview', op('governance.read_denied', 'read', 'tenant_policy')],
+  ['PATCH /api/admin/external-share-expiry', op('governance.write_denied', 'write', 'tenant_policy')],
 
   // Timeline & comments
   ['GET /api/items/:itemType/:itemId/timeline', op('timeline.read_denied', 'read', 'timeline', 'timeline_item')],
@@ -784,6 +791,10 @@ export const ROUTE_DENIAL_OPERATIONS: ReadonlyMap<string, RouteDenialOperation> 
   ['GET /api/governance/retention-guarantees', op('governance.read_denied', 'read', 'retention_policy')],
   ['POST /api/governance/version-retentions/backfill', op('governance.write_denied', 'write', 'version_retention')],
   ['GET /v1/oltp/governance/tenant-policy', op('governance.read_denied', 'read', 'tenant_policy')],
+  ['GET /v1/oltp/governance/tenant-policy/external-share-expiry', op('governance.read_denied', 'read', 'tenant_policy')],
+  ['POST /v1/oltp/governance/tenant-policy/external-share-expiry/preview', op('governance.read_denied', 'read', 'tenant_policy')],
+  ['PATCH /v1/oltp/governance/tenant-policy/external-share-expiry', op('governance.write_denied', 'write', 'tenant_policy')],
+  ['POST /v1/oltp/governance/share-grants/:grantId/revoke', op('permission.delete_denied', 'write', 'share_grant', 'share_grant')],
   ['PATCH /v1/oltp/governance/tenant-policy', op('governance.write_denied', 'write', 'tenant_policy')],
   ['GET /v1/oltp/governance/dlp-rules/:ruleId', op('governance.read_denied', 'read', 'dlp_rule', 'dlp_rule')],
   ['PATCH /v1/oltp/governance/dlp-rules/:ruleId', op('governance.write_denied', 'write', 'dlp_rule', 'dlp_rule')],

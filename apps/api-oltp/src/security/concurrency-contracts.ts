@@ -2,7 +2,7 @@
  * Optimistic Concurrency & Precondition Contract Registry (`C-06d` / Issue #47).
  *
  * Classifies every mutating (`POST`/`PUT`/`PATCH`/`DELETE`) route in
- * `REQUEST_CONTRACTS` (all 95 routes) into one of the four Composable Core
+ * `REQUEST_CONTRACTS` (all 102 routes) into one of the four Composable Core
  * Standard v1.0 categories and provides strict, fail-closed version parsers.
  */
 
@@ -248,6 +248,15 @@ export const ROUTE_CONCURRENCY_CONTRACTS: ReadonlyMap<string, RouteConcurrencyCo
       ),
     ],
     [
+      'PATCH /api/permissions/:permissionId',
+      ver(
+        'expectedVersion',
+        'body',
+        'permissions.version',
+        'Requires integer expectedVersion >= 1 matching locked permissions.version with active caller share-management authority and external share expiry policy validation (bumps authz_epoch).'
+      ),
+    ],
+    [
       'DELETE /api/permissions/:permissionId',
       ver(
         'expectedVersion',
@@ -439,6 +448,40 @@ export const ROUTE_CONCURRENCY_CONTRACTS: ReadonlyMap<string, RouteConcurrencyCo
         'tenant_policies.version',
         'Requires positive integer expectedVersion matching locked tenant_policies.version; stripped before AccessKit field enforcement.'
       ),
+    ],
+    [
+      'POST /v1/oltp/governance/tenant-policy/external-share-expiry/preview',
+      txLatest('Read-only impact preview computed inside a single REPEATABLE READ tenant transaction snapshot returning paginated inventory and SHA-256 impactDigest.'),
+    ],
+    [
+      'PATCH /v1/oltp/governance/tenant-policy/external-share-expiry',
+      ver(
+        'expectedVersion',
+        'body',
+        'tenant_policies.version',
+        'Requires positive integer expectedVersion matching locked tenant_policies.version (and expectedImpactDigest from preview when existing external shares will be mutated; 409 IMPACT_CHANGED on mismatch) under oltp_folder_hierarchy -> users -> tenants -> tenant_policies lock order.'
+      ),
+    ],
+    [
+      'POST /v1/oltp/governance/share-grants/:grantId/revoke',
+      fixed("External partner share grant (scope = 'external_partner') must have revoked_at IS NULL under oltp_folder_hierarchy -> users -> tenants -> file_share_grants FOR UPDATE lock; already-revoked returns 409 SHARE_GRANT_ALREADY_REVOKED."),
+    ],
+    [
+      'POST /api/admin/external-share-expiry/preview',
+      txLatest('Read-only impact preview computed inside a single REPEATABLE READ tenant transaction snapshot returning paginated inventory and SHA-256 impactDigest.'),
+    ],
+    [
+      'PATCH /api/admin/external-share-expiry',
+      ver(
+        'expectedVersion',
+        'body',
+        'tenant_policies.version',
+        'Requires positive integer expectedVersion matching locked tenant_policies.version (and expectedImpactDigest from preview when existing external shares will be mutated; 409 IMPACT_CHANGED on mismatch) under oltp_folder_hierarchy -> users -> tenants -> tenant_policies lock order.'
+      ),
+    ],
+    [
+      'POST /api/share-grants/:grantId/revoke',
+      fixed("External partner share grant (scope = 'external_partner') must have revoked_at IS NULL under oltp_folder_hierarchy -> users -> tenants -> file_share_grants FOR UPDATE lock; already-revoked returns 409 SHARE_GRANT_ALREADY_REVOKED."),
     ],
     [
       'PATCH /v1/oltp/governance/dlp-rules/:ruleId',

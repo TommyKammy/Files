@@ -30,6 +30,7 @@ import * as migration0017 from './migrations/0017_upload_operations.js';
 import * as migration0018 from './migrations/0018_folder_ai_policies.js';
 import * as migration0019 from './migrations/0019_version_retention_restore.js';
 import * as migration0020 from './migrations/0020_concurrency_versions.js';
+import * as migration0021 from './migrations/0021_external_share_expiry.js';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 2026121701;
 
@@ -56,6 +57,7 @@ class StaticMigrationProvider implements MigrationProvider {
       '0018_folder_ai_policies': migration0018,
       '0019_version_retention_restore': migration0019,
       '0020_concurrency_versions': migration0020,
+      '0021_external_share_expiry': migration0021,
     };
   }
 }

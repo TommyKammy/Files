@@ -38,8 +38,26 @@ import {
   parseOptionalExpectedTargetVersion,
   parseOptionalExpectedVersion,
   parseOptionalExpectedVersionFromQueryOrBody,
+  parseOptionalExpectedVersionString,
   parseOptionalNonNegativeExpectedVersion,
 } from './security/concurrency-contracts.js';
+import {
+  isExternalShareExpiryMode,
+  parseExternalShareMaxExpiryDays,
+  parseOptionalShareExpiresAt,
+} from './domain/external-share-expiry.js';
+import {
+  getExternalShareExpiryPolicy,
+  previewExternalShareExpiryPolicyChange,
+  updateExternalShareExpiryPolicy,
+} from './repositories/governance-repository.js';
+import {
+  grantOrUpdatePermission,
+  listTargetPermissions,
+  revokeFileShareGrantById,
+  revokePermissionById,
+  updatePermissionById,
+} from './repositories/permission-repository.js';
 import {
   authenticateApiToken,
   createApiToken,
@@ -86,16 +104,14 @@ import {
   recordOidcFailureAudit,
 } from './repositories/auth-session-repository.js';
 import {
-  countEffectiveOwners,
   decodeKeysetCursor,
-  deletePermissionRowOptimisticallyInTx,
-  insertPermissionRowInTx,
   listAndSearchAuthorizedFiles,
   listAuthorizedFolders,
+  permissionNotExpiredSql,
+  readDbClockTimestampInTx,
   resolveAuthzEpoch,
   resolveTargetAccess,
   StaleCursorError,
-  updatePermissionRoleOptimisticallyInTx,
   type AuthorizedFileItem,
   type AuthorizedFolderItem,
   type DirectorySortBy,
@@ -123,6 +139,7 @@ import {
   createFolder,
   lockTenantFolderHierarchy,
   lookupIdempotentOperation,
+  lockMoveFoldersInTx,
   moveFolderSubtree,
   OltpDomainError,
   type CreateFolderResult,
@@ -168,6 +185,7 @@ import {
   commitSyncUpload,
   lockTenantSyncFeed,
   MAX_SYNC_CHUNK_BYTES,
+  rebindSyncUploadSessionInTx,
   UploadClassificationRejectedError,
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
@@ -1873,6 +1891,7 @@ export function registerWebBffRoutes(
                   .where('p.tenant_id', '=', user.tenantId)
                   .where('p.target_type', '=', 'folder')
                   .where('fc.ancestor_id', '=', row.entity_id)
+                  .where(permissionNotExpiredSql('p'))
                   .where((eb) =>
                     eb.or([
                       eb.and([
@@ -2308,7 +2327,10 @@ export function registerWebBffRoutes(
           }),
         });
         if (replayed) {
-          const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId);
+          const replayNow = await readDbClockTimestampInTx(tx);
+          const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId, {
+            asOf: replayNow,
+          });
           if (!access || !access.exists || access.deletedAt !== null) {
             throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
           }
@@ -2334,6 +2356,16 @@ export function registerWebBffRoutes(
           };
         }
         await lockTenantFolderHierarchy(tx, user.tenantId);
+        if (parentId !== null) {
+          await tx
+            .selectFrom('folders')
+            .select('id')
+            .where('tenant_id', '=', user.tenantId)
+            .where('id', '=', parentId)
+            .forUpdate()
+            .executeTakeFirst();
+        }
+        const postLockNow = await readDbClockTimestampInTx(tx);
         if (parentId === null) {
           if (!isTenantAdmin(user)) {
             throw new OltpDomainError(
@@ -2343,7 +2375,9 @@ export function registerWebBffRoutes(
             );
           }
         } else {
-          const access = await resolveTargetAccess(tx, user, 'folder', parentId);
+          const access = await resolveTargetAccess(tx, user, 'folder', parentId, {
+            asOf: postLockNow,
+          });
           if (!access || !access.exists || access.deletedAt !== null) {
             throw new OltpDomainError('PARENT_NOT_FOUND', 404, 'Parent folder not found');
           }
@@ -2448,7 +2482,10 @@ export function registerWebBffRoutes(
         if (!existing || existing.deleted_at !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
-        const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+        const postLockNow = await readDbClockTimestampInTx(tx);
+        const access = await resolveTargetAccess(tx, user, 'folder', folderId, {
+          asOf: postLockNow,
+        });
         if (
           !access ||
           !access.exists ||
@@ -2875,7 +2912,10 @@ export function registerWebBffRoutes(
           }),
         });
         if (replayed) {
-          const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId);
+          const replayNow = await readDbClockTimestampInTx(tx);
+          const access = await resolveTargetAccess(tx, user, 'folder', replayed.replay.folderId, {
+            asOf: replayNow,
+          });
           if (!access || !access.exists || access.deletedAt !== null) {
             throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
           }
@@ -2912,6 +2952,8 @@ export function registerWebBffRoutes(
           };
         }
         await lockTenantFolderHierarchy(tx, user.tenantId);
+        await lockMoveFoldersInTx(tx, user.tenantId, folderId, targetParentId);
+        const postLockNow = await readDbClockTimestampInTx(tx);
         const before = await tx
           .selectFrom('folders')
           .select(['id', 'parent_id'])
@@ -2920,7 +2962,9 @@ export function registerWebBffRoutes(
           .executeTakeFirst();
         const fromParentId = before?.parent_id ?? null;
 
-        const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId);
+        const srcAccess = await resolveTargetAccess(tx, user, 'folder', folderId, {
+          asOf: postLockNow,
+        });
         if (
           !srcAccess ||
           !srcAccess.exists ||
@@ -2931,7 +2975,9 @@ export function registerWebBffRoutes(
           throw new OltpDomainError('FORBIDDEN', 403, 'Forbidden: folder.move required');
         }
         if (targetParentId !== null) {
-          const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId);
+          const dstAccess = await resolveTargetAccess(tx, user, 'folder', targetParentId, {
+            asOf: postLockNow,
+          });
           if (
             !dstAccess ||
             !dstAccess.exists ||
@@ -3061,7 +3107,10 @@ export function registerWebBffRoutes(
         if (!row || row.deleted_at !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
-        const access = await resolveTargetAccess(tx, user, 'folder', folderId);
+        const now = await readDbClockTimestampInTx(tx);
+        const access = await resolveTargetAccess(tx, user, 'folder', folderId, {
+          asOf: now,
+        });
         if (!access || !access.exists || access.deletedAt !== null || access.accessMode === null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'Folder not found');
         }
@@ -3078,7 +3127,6 @@ export function registerWebBffRoutes(
           });
         }
 
-        const now = new Date();
         const updated = await tx
           .updateTable('folders')
           .set({ deleted_at: now, updated_at: now, version: sql<string>`version + 1` })
@@ -3287,7 +3335,7 @@ export function registerWebBffRoutes(
       ).catch(() => undefined);
 
       const initRes = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const { user: liveUser, epoch: liveEpochFromDb } = await loadLiveUserAndEpochInTx(
+        const { user: liveUser } = await loadLiveUserAndEpochInTx(
           tx,
           user.tenantId,
           user.id
@@ -3306,7 +3354,7 @@ export function registerWebBffRoutes(
             .where('operation_id', '=', operationId)
             .forUpdate()
             .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
-          if (existingOp && existingOp.retention_until.getTime() <= Date.now()) {
+          if (existingOp && existingOp.retention_until.getTime() <= (await readDbClockTimestampInTx(tx)).getTime()) {
             await tx
               .deleteFrom('upload_operations')
               .where('tenant_id', '=', effectiveUser.tenantId)
@@ -3352,11 +3400,19 @@ export function registerWebBffRoutes(
                 throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
               }
             }
+            const now = await readDbClockTimestampInTx(tx);
+            const liveEpoch = await resolveAuthzEpoch(
+              tx,
+              effectiveUser.tenantId,
+              effectiveUser.id,
+              { asOf: now }
+            );
             const opFolderAccess = await resolveTargetAccess(
               tx,
               effectiveUser,
               'folder',
-              existingOp.folder_id
+              existingOp.folder_id,
+              { asOf: now }
             );
             const opRequiredCap = existingOp.target_file_id
               ? 'item.upload_version'
@@ -3379,7 +3435,8 @@ export function registerWebBffRoutes(
                 tx,
                 effectiveUser,
                 'file',
-                existingOp.target_file_id
+                existingOp.target_file_id,
+                { asOf: now }
               );
               if (
                 !opFileAccess ||
@@ -3406,9 +3463,6 @@ export function registerWebBffRoutes(
                 'operationId has already been used with different upload parameters'
               );
             }
-
-            const now = new Date();
-            const liveEpoch = liveEpochFromDb;
 
             if (existingOp.status === 'completed') {
               const dto = projectUploadOperationDto(liveUser, liveEpoch, existingOp);
@@ -3545,16 +3599,13 @@ export function registerWebBffRoutes(
                 // just passed live token/ACL verification and matched the request fingerprint.
                 const nextTokenId = effectiveUser.apiToken?.id ?? null;
                 if (sessionRow.api_token_id !== nextTokenId) {
-                  await tx
-                    .updateTable('sync_upload_sessions')
-                    .set({
-                      api_token_id: nextTokenId,
-                      authz_epoch: liveEpoch,
-                      updated_at: now,
-                    })
-                    .where('tenant_id', '=', effectiveUser.tenantId)
-                    .where('id', '=', sessionRow.id)
-                    .execute();
+                  await rebindSyncUploadSessionInTx(tx, {
+                    tenantId: effectiveUser.tenantId,
+                    sessionId: sessionRow.id,
+                    apiTokenId: nextTokenId,
+                    authzEpoch: liveEpoch,
+                    updatedAt: now,
+                  });
                 }
                 const dto = projectUploadOperationDto(liveUser, liveEpoch, existingOp);
                 return {
@@ -3623,7 +3674,17 @@ export function registerWebBffRoutes(
           }
         }
 
-        const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId);
+        await sql`
+          SELECT id
+            FROM folders
+           WHERE tenant_id = ${effectiveUser.tenantId}
+             AND id = ${folderId}
+           FOR KEY SHARE
+        `.execute(tx);
+        const now = await readDbClockTimestampInTx(tx);
+        const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', folderId, {
+          asOf: now,
+        });
         if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) {
           throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder not found');
         }
@@ -3710,7 +3771,9 @@ export function registerWebBffRoutes(
                 'Native note cannot be updated via binary upload API'
               );
             }
-            const fileAccess = await resolveTargetAccess(tx, effectiveUser, 'file', existing.id);
+            const fileAccess = await resolveTargetAccess(tx, effectiveUser, 'file', existing.id, {
+              asOf: now,
+            });
             if (
               !fileAccess ||
               !fileAccess.exists ||
@@ -3819,7 +3882,7 @@ export function registerWebBffRoutes(
             targetType: 'folder',
             targetId: folderId,
             actorId: effectiveUser.id,
-            capturedAt: new Date().toISOString(),
+            capturedAt: now.toISOString(),
           };
           await recordAuditLog(tx, {
             tenantId: effectiveUser.tenantId,
@@ -3883,8 +3946,12 @@ export function registerWebBffRoutes(
         const chunkSizeBytes = Math.min(DEFAULT_SINGLE_UPLOAD_CHUNK_BYTES, MAX_SYNC_CHUNK_BYTES);
         const chunkCount = Math.max(1, Math.ceil(sizeBytes / chunkSizeBytes));
         const sessionId = crypto.randomUUID();
-        const liveEpoch = liveEpochFromDb;
-        const now = new Date();
+        const liveEpoch = await resolveAuthzEpoch(
+          tx,
+          effectiveUser.tenantId,
+          effectiveUser.id,
+          { asOf: now }
+        );
         const expiresAt = new Date(now.getTime() + SINGLE_UPLOAD_SESSION_TTL_MS);
 
         await tx
@@ -4134,7 +4201,8 @@ export function registerWebBffRoutes(
         if (session.status !== 'open') {
           throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
         }
-        if (session.expires_at.getTime() <= Date.now()) {
+        const preCheckNow = await readDbClockTimestampInTx(tx);
+        if (session.expires_at.getTime() <= preCheckNow.getTime()) {
           throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
         }
         const totalSize = Number(session.total_size_bytes);
@@ -4223,9 +4291,6 @@ export function registerWebBffRoutes(
         if (session.status !== 'open') {
           throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
         }
-        if (session.expires_at.getTime() <= Date.now()) {
-          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
-        }
         if (user.apiToken) {
           const requiredScope = session.file_id ? 'files:version:create' : 'files:create';
           const liveToken = await verifyApiTokenLiveInTx(tx, {
@@ -4240,11 +4305,19 @@ export function registerWebBffRoutes(
             throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
           }
         }
-        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+        const postLockNow = await readDbClockTimestampInTx(tx);
+        if (session.expires_at.getTime() <= postLockNow.getTime()) {
+          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
+        }
+        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, {
+          asOf: postLockNow,
+        });
         if (liveEpoch !== session.authz_epoch) {
           throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
         }
-        const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+        const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id, {
+          asOf: postLockNow,
+        });
         const requiredCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
         if (
           !folderAccess ||
@@ -4460,9 +4533,6 @@ export function registerWebBffRoutes(
         if (session.status !== 'open') {
           throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is not open');
         }
-        if (session.expires_at.getTime() <= Date.now()) {
-          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
-        }
         if (user.apiToken) {
           const requiredScope = session.file_id ? 'files:version:create' : 'files:create';
           const liveToken = await verifyApiTokenLiveInTx(tx, {
@@ -4477,11 +4547,19 @@ export function registerWebBffRoutes(
             throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
           }
         }
-        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+        const postLockNow = await readDbClockTimestampInTx(tx);
+        if (session.expires_at.getTime() <= postLockNow.getTime()) {
+          throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session expired');
+        }
+        const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, {
+          asOf: postLockNow,
+        });
         if (liveEpoch !== session.authz_epoch) {
           throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
         }
-        const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+        const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id, {
+          asOf: postLockNow,
+        });
         const requiredCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
         if (
           !folderAccess ||
@@ -4742,7 +4820,7 @@ export function registerWebBffRoutes(
     let resolvedSessionId: string = sessionId;
     try {
       const committed = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const { user: liveUser, epoch: liveEpoch } = await loadLiveUserAndEpochInTx(
+        const { user: liveUser } = await loadLiveUserAndEpochInTx(
           tx,
           user.tenantId,
           user.id
@@ -4817,7 +4895,10 @@ export function registerWebBffRoutes(
               throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
             }
           }
-          const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', opRow.folder_id);
+          const replayNow = await readDbClockTimestampInTx(tx);
+          const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', opRow.folder_id, {
+            asOf: replayNow,
+          });
           const requiredCap = opRow.target_file_id ? 'item.upload_version' : 'item.upload_new';
           if (
             !folderAccess ||
@@ -4867,7 +4948,9 @@ export function registerWebBffRoutes(
             fileRow.deleted_at === null &&
             fileRow.folder_id === opRow.folder_id
           ) {
-            const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id);
+            const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileRow.id, {
+              asOf: replayNow,
+            });
             if (access && access.exists && access.deletedAt === null && access.accessMode === 'full') {
               filePayload = toFileItem(fileRow, {
                 effectiveRole: access.effectiveRole,
@@ -4875,7 +4958,13 @@ export function registerWebBffRoutes(
               });
             }
           }
-          const dto = projectUploadOperationDto(liveUser, liveEpoch, opRow);
+          const replayEpoch = await resolveAuthzEpoch(
+            tx,
+            effectiveUser.tenantId,
+            effectiveUser.id,
+            { asOf: replayNow }
+          );
+          const dto = projectUploadOperationDto(liveUser, replayEpoch, opRow);
           let replayJobId: string | null = null;
           if (opRow.file_id && opRow.version_num) {
             const jobRow = await tx
@@ -4952,7 +5041,20 @@ export function registerWebBffRoutes(
             }
             throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
           }
-          const folderAccess = await resolveTargetAccess(tx, effectiveUser, 'folder', opRow.folder_id);
+          const rebindNow = await readDbClockTimestampInTx(tx);
+          const rebindEpoch = await resolveAuthzEpoch(
+            tx,
+            effectiveUser.tenantId,
+            effectiveUser.id,
+            { asOf: rebindNow }
+          );
+          const folderAccess = await resolveTargetAccess(
+            tx,
+            effectiveUser,
+            'folder',
+            opRow.folder_id,
+            { asOf: rebindNow }
+          );
           const requiredCap = opRow.target_file_id ? 'item.upload_version' : 'item.upload_new';
           if (
             !folderAccess ||
@@ -4964,7 +5066,13 @@ export function registerWebBffRoutes(
             throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
           }
           if (opRow.target_file_id) {
-            const fileAccess = await resolveTargetAccess(tx, effectiveUser, 'file', opRow.target_file_id);
+            const fileAccess = await resolveTargetAccess(
+              tx,
+              effectiveUser,
+              'file',
+              opRow.target_file_id,
+              { asOf: rebindNow }
+            );
             if (
               !fileAccess ||
               !fileAccess.exists ||
@@ -4993,20 +5101,17 @@ export function registerWebBffRoutes(
           ) {
             reboundFromTokenId = previousSessionTokenRow.api_token_id;
           }
-          await tx
-            .updateTable('sync_upload_sessions')
-            .set({
-              api_token_id: effectiveUser.apiToken.id,
-              authz_epoch: liveEpoch,
-              updated_at: new Date(),
-            })
-            .where('tenant_id', '=', effectiveUser.tenantId)
-            .where('id', '=', effectiveSessionId)
-            .where('actor_id', '=', effectiveUser.id)
-            .where('operation_id', '=', opRow.operation_id)
-            .where('status', '=', 'open')
-            .where(sql<boolean>`api_token_id IS DISTINCT FROM ${effectiveUser.apiToken.id}`)
-            .execute();
+          await rebindSyncUploadSessionInTx(tx, {
+            tenantId: effectiveUser.tenantId,
+            sessionId: effectiveSessionId,
+            apiTokenId: effectiveUser.apiToken.id,
+            authzEpoch: rebindEpoch,
+            updatedAt: rebindNow,
+            actorId: effectiveUser.id,
+            operationId: opRow.operation_id,
+            requireOpen: true,
+            onlyIfTokenDistinct: true,
+          });
         }
 
         const outcome = await commitSyncUpload(tx, effectiveUser, syncObjectStore, boss, {
@@ -5055,7 +5160,14 @@ export function registerWebBffRoutes(
             .where('operation_id', '=', opRow.operation_id)
             .executeTakeFirst()) as unknown as UploadOperationRow | undefined;
           if (updatedOp) {
-            operationDto = projectUploadOperationDto(liveUser, liveEpoch, updatedOp);
+            const postCommitNow = await readDbClockTimestampInTx(tx);
+            const postCommitEpoch = await resolveAuthzEpoch(
+              tx,
+              effectiveUser.tenantId,
+              effectiveUser.id,
+              { asOf: postCommitNow }
+            );
+            operationDto = projectUploadOperationDto(liveUser, postCommitEpoch, updatedOp);
           }
         }
         return {
@@ -5121,8 +5233,8 @@ export function registerWebBffRoutes(
           }
           if (resolvedOperationId && resolvedSessionId) {
             await withTenantTransaction(db, user.tenantId, async (tx) => {
-              const now = new Date();
               await lockUploadOperationInTx(tx, user.tenantId, user.id, resolvedOperationId!);
+              const now = await readDbClockTimestampInTx(tx);
               await tx
                 .updateTable('upload_operations')
                 .set({
@@ -5896,7 +6008,8 @@ export function registerWebBffRoutes(
         if (!existing || existing.deleted_at !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
-        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        const now = await readDbClockTimestampInTx(tx);
+        const access = await resolveTargetAccess(tx, user, 'file', fileId, { asOf: now });
         if (!access || !access.exists || access.deletedAt !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
@@ -5924,7 +6037,6 @@ export function registerWebBffRoutes(
           });
         }
 
-        const now = new Date();
         let row: {
           id: string;
           folder_id: string | null;
@@ -6127,7 +6239,8 @@ export function registerWebBffRoutes(
         if (!row || row.deleted_at !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
-        const access = await resolveTargetAccess(tx, user, 'file', fileId);
+        const now = await readDbClockTimestampInTx(tx);
+        const access = await resolveTargetAccess(tx, user, 'file', fileId, { asOf: now });
         if (!access || !access.exists || access.deletedAt !== null) {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
@@ -6145,7 +6258,6 @@ export function registerWebBffRoutes(
             details: { currentVersion: Number(row.version) },
           });
         }
-        const now = new Date();
         const prevVersion = String(row.version);
         const nextVersion = String(Number(row.version) + 1);
         await tx
@@ -6788,98 +6900,8 @@ export function registerWebBffRoutes(
 
   // -------------------------------------------------------------------------
   // Permissions Web BFF Routes (host-authorized RBAC mutations + epoch bumps)
+  // Delegated to repositories/permission-repository.ts (`C-02b`).
   // -------------------------------------------------------------------------
-  const bumpAffectedPermissionEpochs = async (
-    tx: Transaction<OltpDatabase>,
-    tenantId: string,
-    granteeType: 'user' | 'group',
-    granteeId: string,
-    now: Date
-  ): Promise<void> => {
-    // Deterministic lock ordering: `users` sorted by `id ASC` before `tenants`.
-    const userIds: string[] = [];
-    if (granteeType === 'user') {
-      userIds.push(granteeId);
-    } else {
-      const memberRows = await tx
-        .selectFrom('group_members')
-        .select('user_id')
-        .where('tenant_id', '=', tenantId)
-        .where('group_id', '=', granteeId)
-        .orderBy('user_id', 'asc')
-        .execute();
-      for (const m of memberRows) {
-        userIds.push(m.user_id);
-      }
-    }
-    const sortedUserIds = [...new Set(userIds)].sort((a, b) => a.localeCompare(b));
-    for (const uid of sortedUserIds) {
-      await tx
-        .updateTable('users')
-        .set({
-          permission_epoch: sql<string>`permission_epoch + 1`,
-          updated_at: now,
-        })
-        .where('tenant_id', '=', tenantId)
-        .where('id', '=', uid)
-        .execute();
-    }
-    await tx
-      .updateTable('tenants')
-      .set({
-        authz_epoch: sql<string>`authz_epoch + 1`,
-        updated_at: now,
-      })
-      .where('id', '=', tenantId)
-      .execute();
-  };
-
-  const computeGrantableRolesForCaller = (input: {
-    targetType: 'folder' | 'file';
-    callerCapabilities: Capability[];
-    callerRole: ResourceRole | null;
-    isAdmin: boolean;
-    canInvite: boolean;
-    advancedRolesEnabled: boolean;
-  }): ResourceRole[] => {
-    if (!input.canInvite) return [];
-    const candidates: ResourceRole[] =
-      input.targetType === 'file'
-        ? ['owner', 'co_owner', 'editor', 'viewer', 'previewer']
-        : [
-            'owner',
-            'co_owner',
-            'editor',
-            'viewer_uploader',
-            'previewer_uploader',
-            'viewer',
-            'previewer',
-            'uploader',
-          ];
-    const callerCapSet = new Set(input.callerCapabilities);
-    return candidates.filter((role) => {
-      if (isAdvancedResourceRole(role) && !input.advancedRolesEnabled) {
-        return false;
-      }
-      if (role === 'owner' && input.callerRole !== 'owner' && !input.isAdmin) {
-        return false;
-      }
-      return capabilitiesForRole(role).every((cap) => callerCapSet.has(cap));
-    });
-  };
-
-  const loadAdvancedRolesEnabled = async (
-    tx: Transaction<OltpDatabase>,
-    tenantId: string
-  ): Promise<boolean> => {
-    const policy = await tx
-      .selectFrom('tenant_policies')
-      .select('advanced_roles_enabled')
-      .where('tenant_id', '=', tenantId)
-      .executeTakeFirst();
-    return Boolean(policy?.advanced_roles_enabled);
-  };
-
   app.get('/api/permissions', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const auth = await requireWebSession(c);
@@ -6893,191 +6915,13 @@ export function registerWebBffRoutes(
     }
 
     try {
-      const payload = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const access = await resolveTargetAccess(tx, user, targetType, targetId);
-        if (!access || !access.exists || access.deletedAt !== null) {
-          throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
-        }
-        const canManage = can(access.capabilities, 'permission.manage');
-        const canInvite = can(access.capabilities, 'permission.invite');
-        const canView = can(access.capabilities, 'permission.view');
-        if (access.accessMode !== 'full' || (!canView && !canInvite)) {
-          throw new OltpDomainError(
-            'FORBIDDEN',
-            403,
-            'Forbidden: permission.view required'
-          );
-        }
-
-        const advancedRolesEnabled = await loadAdvancedRolesEnabled(tx, user.tenantId);
-
-        const rows =
-          targetType === 'folder'
-            ? await sql<{
-                id: string;
-                target_type: 'folder' | 'file';
-                target_id: string;
-                grantee_type: 'user' | 'group';
-                grantee_id: string;
-                role: ResourceRole;
-                version: string;
-                granted_by: string;
-                created_at: Date;
-                user_display_name: string | null;
-                user_email: string | null;
-                group_name: string | null;
-                source_name: string | null;
-                is_inherited: boolean;
-              }>`
-                SELECT p.id,
-                       p.target_type,
-                       p.target_id,
-                       p.grantee_type,
-                       p.grantee_id,
-                       p.role,
-                       p.version,
-                       p.granted_by,
-                       p.created_at,
-                       u.display_name AS user_display_name,
-                       u.email AS user_email,
-                       g.name AS group_name,
-                       anc.name AS source_name,
-                       (p.target_id <> ${targetId}) AS is_inherited
-                  FROM folder_closures fc
-                  JOIN folders anc
-                    ON anc.tenant_id = fc.tenant_id
-                   AND anc.id = fc.ancestor_id
-                   AND anc.deleted_at IS NULL
-                  JOIN permissions p
-                    ON p.tenant_id = fc.tenant_id
-                   AND p.target_type = 'folder'
-                   AND p.target_id = fc.ancestor_id
-                  LEFT JOIN users u
-                    ON p.grantee_type = 'user'
-                   AND u.tenant_id = p.tenant_id
-                   AND u.id = p.grantee_id
-                  LEFT JOIN groups g
-                    ON p.grantee_type = 'group'
-                   AND g.tenant_id = p.tenant_id
-                   AND g.id = p.grantee_id
-                 WHERE fc.tenant_id = ${user.tenantId}
-                   AND fc.descendant_id = ${targetId}
-                 ORDER BY is_inherited ASC, p.created_at ASC
-              `.execute(tx)
-            : await sql<{
-                id: string;
-                target_type: 'folder' | 'file';
-                target_id: string;
-                grantee_type: 'user' | 'group';
-                grantee_id: string;
-                role: ResourceRole;
-                version: string;
-                granted_by: string;
-                created_at: Date;
-                user_display_name: string | null;
-                user_email: string | null;
-                group_name: string | null;
-                source_name: string | null;
-                is_inherited: boolean;
-              }>`
-                SELECT p.id,
-                       p.target_type,
-                       p.target_id,
-                       p.grantee_type,
-                       p.grantee_id,
-                       p.role,
-                       p.version,
-                       p.granted_by,
-                       p.created_at,
-                       u.display_name AS user_display_name,
-                       u.email AS user_email,
-                       g.name AS group_name,
-                       CASE WHEN p.target_type = 'file' THEN NULL ELSE anc.name END AS source_name,
-                       (p.target_type <> 'file') AS is_inherited
-                  FROM permissions p
-                  LEFT JOIN folders anc
-                    ON p.target_type = 'folder'
-                   AND anc.tenant_id = p.tenant_id
-                   AND anc.id = p.target_id
-                   AND anc.deleted_at IS NULL
-                  LEFT JOIN users u
-                    ON p.grantee_type = 'user'
-                   AND u.tenant_id = p.tenant_id
-                   AND u.id = p.grantee_id
-                  LEFT JOIN groups g
-                    ON p.grantee_type = 'group'
-                   AND g.tenant_id = p.tenant_id
-                   AND g.id = p.grantee_id
-                 WHERE p.tenant_id = ${user.tenantId}
-                   AND (
-                     (p.target_type = 'file' AND p.target_id = ${targetId})
-                     OR (
-                       p.target_type = 'folder'
-                       AND ${access.folderId}::text IS NOT NULL
-                       AND anc.id IS NOT NULL
-                       AND p.target_id IN (
-                         SELECT fc.ancestor_id
-                           FROM folder_closures fc
-                          WHERE fc.tenant_id = ${user.tenantId}
-                            AND fc.descendant_id = ${access.folderId ?? ''}
-                       )
-                     )
-                   )
-                 ORDER BY is_inherited ASC, p.created_at ASC
-              `.execute(tx);
-
-        const grantableRoles = computeGrantableRolesForCaller({
-          targetType,
-          callerCapabilities: access.capabilities,
-          callerRole: access.effectiveRole,
-          isAdmin: isTenantAdmin(user),
-          canInvite,
-          advancedRolesEnabled,
-        });
-
-        return {
-          targetType,
-          targetId,
-          accessMode: access.accessMode,
-          effectiveRole: access.effectiveRole,
-          capabilities: access.capabilities,
-          grantedRoles: access.effectiveRole ? [access.effectiveRole] : [],
-          advancedRolesEnabled,
-          canManage,
-          canInvite,
-          grantableRoles,
-          effectiveBreakdown: [],
-          permissions: rows.rows.map((row) => ({
-            id: row.id,
-            targetType: row.target_type,
-            targetId: row.target_id,
-            granteeType: row.grantee_type,
-            granteeId: row.grantee_id,
-            granteeName:
-              row.grantee_type === 'user'
-                ? row.user_display_name ?? row.grantee_id
-                : row.group_name ?? row.grantee_id,
-            granteeEmail:
-              user.userType === 'guest'
-                ? null
-                : row.grantee_type === 'user'
-                  ? (row.user_email ?? null)
-                  : null,
-            role: row.role,
-            version: Number(row.version),
-            inherited: Boolean(row.is_inherited),
-            sourceName: row.source_name ?? null,
-            grantedBy: row.granted_by,
-            createdAt: new Date(row.created_at).toISOString(),
-          })),
-        };
-      });
+      const payload = await listTargetPermissions(db, user, targetType, targetId);
       return c.json(payload, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
         );
       }
       throw err;
@@ -7088,7 +6932,7 @@ export function registerWebBffRoutes(
     c.header('Cache-Control', 'private, no-store');
     const auth = await requireWebSession(c);
     if (!auth.ok) return auth.response;
-    const { user, displayName, ipAddress } = auth.session;
+    const { user, ipAddress } = auth.session;
 
     const body = (await c.req.json().catch(() => null)) as {
       targetType?: unknown;
@@ -7096,6 +6940,7 @@ export function registerWebBffRoutes(
       granteeType?: unknown;
       granteeId?: unknown;
       role?: unknown;
+      expiresAt?: unknown;
       expectedVersion?: unknown;
       expectedPermissionId?: unknown;
     } | null;
@@ -7116,6 +6961,10 @@ export function registerWebBffRoutes(
     const parsedVersion = parseOptionalNonNegativeExpectedVersion(body.expectedVersion);
     if (!parsedVersion.ok) {
       return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
+    const parsedExpiresAt = parseOptionalShareExpiresAt(body.expiresAt);
+    if (!parsedExpiresAt.ok) {
+      return c.json({ error: parsedExpiresAt.message, code: parsedExpiresAt.code }, 400);
     }
     let expectedPermissionId: string | undefined;
     if (
@@ -7143,253 +6992,23 @@ export function registerWebBffRoutes(
     const granteeId = body.granteeId.trim();
     const requestedRole = body.role;
 
-    if (targetType === 'file' && FILE_FORBIDDEN_ROLES.has(requestedRole)) {
-      return c.json(
-        { error: 'Uploader roles cannot be granted on files', code: 'INVALID_ROLE' },
-        400
-      );
-    }
-
     try {
-      const outcome = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        await lockTenantFolderHierarchy(tx, user.tenantId);
-
-        const access = await resolveTargetAccess(tx, user, targetType, targetId);
-        if (!access || !access.exists || access.deletedAt !== null) {
-          throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
-        }
-        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
-          throw new OltpDomainError(
-            'MANAGE_PERMISSION_REQUIRED',
-            403,
-            'Only co_owner or owner can manage permissions'
-          );
-        }
-
-        if (isAdvancedResourceRole(requestedRole)) {
-          const advancedRolesEnabled = await loadAdvancedRolesEnabled(tx, user.tenantId);
-          if (!advancedRolesEnabled) {
-            throw new OltpDomainError(
-              'ADVANCED_ROLES_DISABLED',
-              403,
-              'Advanced roles are disabled for this tenant'
-            );
-          }
-        }
-
-        if (granteeType === 'user') {
-          const granteeUser = await tx
-            .selectFrom('users')
-            .select(['id', 'status', 'user_type'])
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', '=', granteeId)
-            .executeTakeFirst();
-          if (!granteeUser) {
-            throw new OltpDomainError('NOT_FOUND', 404, 'Target user not found in tenant');
-          }
-          if (granteeUser.status !== 'active') {
-            throw new OltpDomainError(
-              'SUSPENDED_USER_BLOCKED',
-              400,
-              'Cannot grant permissions to a suspended user'
-            );
-          }
-          if (
-            granteeUser.user_type === 'guest' &&
-            (requestedRole === 'owner' || requestedRole === 'co_owner' || isAdvancedResourceRole(requestedRole))
-          ) {
-            throw new OltpDomainError(
-              'GUEST_ROLE_RESTRICTED',
-              403,
-              'Requested role is not allowed for guest accounts'
-            );
-          }
-        } else {
-          const granteeGroup = await tx
-            .selectFrom('groups')
-            .select('id')
-            .where('tenant_id', '=', user.tenantId)
-            .where('id', '=', granteeId)
-            .executeTakeFirst();
-          if (!granteeGroup) {
-            throw new OltpDomainError('NOT_FOUND', 404, 'Target group not found in tenant');
-          }
-        }
-
-        const existing = await tx
-          .selectFrom('permissions')
-          .select(['id', 'role', 'version'])
-          .where('tenant_id', '=', user.tenantId)
-          .where('target_type', '=', targetType)
-          .where('target_id', '=', targetId)
-          .where('grantee_type', '=', granteeType)
-          .where('grantee_id', '=', granteeId)
-          .forUpdate()
-          .executeTakeFirst();
-
-        const isOwnerChange = requestedRole === 'owner' || existing?.role === 'owner';
-        const callerCanGrantOwner =
-          access.effectiveRole === 'owner' ||
-          (isTenantAdmin(user) && capabilitiesForRole('owner').every((cap) => can(access.capabilities, cap)));
-        if (isOwnerChange && !callerCanGrantOwner) {
-          throw new OltpDomainError(
-            'FORBIDDEN',
-            403,
-            'Only owner can grant or modify owner permissions'
-          );
-        }
-
-        if (existing) {
-          if (parsedVersion.value === 0) {
-            throw new OltpDomainError(
-              'VERSION_CONFLICT',
-              409,
-              'Permission already exists (expectedVersion >= 1 and expectedPermissionId required to update)',
-              {
-                details: {
-                  currentVersion: Number(existing.version),
-                  currentRole: existing.role,
-                  currentPermissionId: existing.id,
-                },
-              }
-            );
-          }
-          if (parsedVersion.value === undefined || expectedPermissionId === undefined) {
-            throw new OltpDomainError(
-              'EXPECTED_VERSION_REQUIRED',
-              400,
-              'expectedVersion and expectedPermissionId are required when updating an existing permission'
-            );
-          }
-          if (
-            expectedPermissionId !== existing.id ||
-            parsedVersion.value !== Number(existing.version)
-          ) {
-            throw new OltpDomainError(
-              'VERSION_CONFLICT',
-              409,
-              'Permission version conflict',
-              {
-                details: {
-                  currentVersion: Number(existing.version),
-                  currentRole: existing.role,
-                  currentPermissionId: existing.id,
-                },
-              }
-            );
-          }
-        } else if (
-          (parsedVersion.value !== undefined && parsedVersion.value !== 0) ||
-          expectedPermissionId !== undefined
-        ) {
-          throw new OltpDomainError(
-            'VERSION_CONFLICT',
-            409,
-            'Permission does not exist yet (omit expectedPermissionId/expectedVersion or pass expectedVersion: 0 to create)',
-            { details: { currentVersion: 0, currentPermissionId: null } }
-          );
-        }
-
-        if (existing?.role === 'owner' && requestedRole !== 'owner') {
-          const remainingOwners = await countEffectiveOwners(
-            tx,
-            user.tenantId,
-            targetType,
-            targetId,
-            access.folderId,
-            existing.id
-          );
-          if (remainingOwners < 1) {
-            throw new OltpDomainError(
-              'LAST_OWNER_LOCKOUT',
-              409,
-              'Cannot remove the last owner of this resource'
-            );
-          }
-        }
-
-        const now = new Date();
-        const permissionId = existing?.id ?? crypto.randomUUID();
-        let nextVersion = 1;
-        if (existing) {
-          const updatedPerm = await updatePermissionRoleOptimisticallyInTx(tx, {
-            tenantId: user.tenantId,
-            id: existing.id,
-            expectedVersion: existing.version,
-            role: requestedRole,
-            grantedBy: user.id,
-            updatedAt: now,
-          });
-          if (!updatedPerm) {
-            throw new OltpDomainError('VERSION_CONFLICT', 409, 'Permission version conflict');
-          }
-          nextVersion = Number(updatedPerm.version);
-        } else {
-          await insertPermissionRowInTx(tx, {
-            id: permissionId,
-            tenant_id: user.tenantId,
-            target_type: targetType,
-            target_id: targetId,
-            grantee_type: granteeType,
-            grantee_id: granteeId,
-            role: requestedRole,
-            version: '1',
-            granted_by: user.id,
-            created_at: now,
-            updated_at: now,
-          });
-        }
-
-        await bumpAffectedPermissionEpochs(tx, user.tenantId, granteeType, granteeId, now);
-
-        const syncFolderId = targetType === 'folder' ? targetId : access.folderId;
-        await lockTenantSyncFeed(tx, user.tenantId);
-        await tx
-          .insertInto('sync_changes')
-          .values({
-            tenant_id: user.tenantId,
-            entity_type: 'permission',
-            entity_id: permissionId,
-            folder_id: syncFolderId,
-            action: existing && existing.role !== requestedRole ? 'permission.revoke' : 'permission.grant',
-            payload_json: {
-              permissionId,
-              targetType,
-              targetId,
-              granteeType,
-              granteeId,
-              role: requestedRole,
-              previousRole: existing?.role ?? null,
-            },
-          })
-          .execute();
-
-        await recordWebBffAuditAndOutboxInTx(tx, deps, {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: ipAddress,
-          correlationId: c.get('correlationId'),
-          action: existing ? 'permission.updated' : 'permission.granted',
+      const outcome = await grantOrUpdatePermission(
+        db,
+        { boss: deps.boss, auditCapacityPolicy: deps.auditCapacityPolicy },
+        { user, ipAddress, correlationId: c.get('correlationId') },
+        {
           targetType,
           targetId,
-          classification: access.classification,
-          status: 'allowed',
-          metadata: {
-            permissionId,
-            granteeType,
-            granteeId,
-            role: requestedRole,
-            previousRole: existing?.role ?? null,
-          },
-        });
-
-        return {
-          created: !existing,
-          permissionId,
-          version: nextVersion,
-        };
-      });
+          granteeType,
+          granteeId,
+          role: requestedRole,
+          expectedVersion: parsedVersion.value,
+          expectedPermissionId,
+          expiresAtProvided: parsedExpiresAt.provided,
+          expiresAt: parsedExpiresAt.value,
+        }
+      );
 
       return c.json(
         {
@@ -7404,15 +7023,79 @@ export function registerWebBffRoutes(
             granteeId,
             role: requestedRole,
             version: outcome.version,
+            expiresAt: outcome.expiresAt,
           },
         },
         outcome.created ? 201 : 200
       );
     } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code, ...(err.details ?? {}) },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/permissions/:permissionId', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user, ipAddress } = auth.session;
+    const permissionId = c.req.param('permissionId');
+
+    const body = (await c.req.json().catch(() => null)) as {
+      role?: unknown;
+      expiresAt?: unknown;
+      expectedVersion?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+
+    let role: ResourceRole | undefined;
+    if (body.role !== undefined) {
+      if (!isResourceRole(body.role)) {
+        return c.json({ error: 'Invalid role', code: 'INVALID_REQUEST' }, 400);
+      }
+      role = body.role;
+    }
+    const parsedExpiresAt = parseOptionalShareExpiresAt(body.expiresAt);
+    if (!parsedExpiresAt.ok) {
+      return c.json({ error: parsedExpiresAt.message, code: parsedExpiresAt.code }, 400);
+    }
+    const parsedVersion = parseOptionalExpectedVersion(body.expectedVersion);
+    if (!parsedVersion.ok) {
+      return c.json({ error: parsedVersion.message, code: parsedVersion.code }, 400);
+    }
+
+    try {
+      const updated = await updatePermissionById(
+        db,
+        { boss: deps.boss, auditCapacityPolicy: deps.auditCapacityPolicy },
+        { user, ipAddress, correlationId: c.get('correlationId') },
+        {
+          permissionId,
+          role,
+          expiresAtProvided: parsedExpiresAt.provided,
+          expiresAt: parsedExpiresAt.value,
+          expectedVersion: parsedVersion.value,
+        }
+      );
+      return c.json({ ok: true, id: updated.id, version: updated.version, permission: updated }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
         );
       }
       throw err;
@@ -7438,146 +7121,236 @@ export function registerWebBffRoutes(
     }
 
     try {
-      await withTenantTransaction(db, user.tenantId, async (tx) => {
-        await lockTenantFolderHierarchy(tx, user.tenantId);
-
-        const perm = await tx
-          .selectFrom('permissions')
-          .select(['id', 'target_type', 'target_id', 'grantee_type', 'grantee_id', 'role', 'version'])
-          .where('tenant_id', '=', user.tenantId)
-          .where('id', '=', permissionId)
-          .forUpdate()
-          .executeTakeFirst();
-        if (!perm) {
-          throw new OltpDomainError('NOT_FOUND', 404, 'Permission not found');
+      await revokePermissionById(
+        db,
+        { boss: deps.boss, auditCapacityPolicy: deps.auditCapacityPolicy },
+        { user, ipAddress, correlationId: c.get('correlationId') },
+        {
+          permissionId,
+          expectedVersion: parsedVersion.value,
         }
-
-        const access = await resolveTargetAccess(tx, user, perm.target_type, perm.target_id);
-        if (!access || !access.exists || access.deletedAt !== null) {
-          throw new OltpDomainError('NOT_FOUND', 404, 'Target resource not found');
-        }
-        if (access.accessMode !== 'full' || !can(access.capabilities, 'permission.manage')) {
-          throw new OltpDomainError(
-            'MANAGE_PERMISSION_REQUIRED',
-            403,
-            'Only co_owner or owner can revoke permissions'
-          );
-        }
-
-        if (perm.role === 'owner') {
-          if (access.effectiveRole !== 'owner' && !isTenantAdmin(user)) {
-            throw new OltpDomainError(
-              'FORBIDDEN',
-              403,
-              'Only owner can revoke an owner permission'
-            );
-          }
-        }
-
-        if (parsedVersion.value === undefined) {
-          throw new OltpDomainError(
-            'EXPECTED_VERSION_REQUIRED',
-            400,
-            'expectedVersion is required'
-          );
-        }
-        if (Number(perm.version) !== parsedVersion.value) {
-          throw new OltpDomainError(
-            'VERSION_CONFLICT',
-            409,
-            'Permission version conflict',
-            {
-              details: {
-                currentVersion: Number(perm.version),
-                currentRole: perm.role,
-              },
-            }
-          );
-        }
-
-        if (perm.role === 'owner') {
-          const remainingOwners = await countEffectiveOwners(
-            tx,
-            user.tenantId,
-            perm.target_type,
-            perm.target_id,
-            access.folderId,
-            permissionId
-          );
-          if (remainingOwners < 1) {
-            throw new OltpDomainError(
-              'LAST_OWNER_LOCKOUT',
-              409,
-              'Cannot remove the last owner of this resource'
-            );
-          }
-        }
-
-        const now = new Date();
-        const deletedPerm = await deletePermissionRowOptimisticallyInTx(tx, {
-          tenantId: user.tenantId,
-          id: permissionId,
-          expectedVersion: perm.version,
-        });
-        if (!deletedPerm) {
-          throw new OltpDomainError('VERSION_CONFLICT', 409, 'Permission version conflict');
-        }
-
-        await bumpAffectedPermissionEpochs(
-          tx,
-          user.tenantId,
-          perm.grantee_type,
-          perm.grantee_id,
-          now
-        );
-
-        const syncFolderId = perm.target_type === 'folder' ? perm.target_id : access.folderId;
-        await lockTenantSyncFeed(tx, user.tenantId);
-        await tx
-          .insertInto('sync_changes')
-          .values({
-            tenant_id: user.tenantId,
-            entity_type: 'permission',
-            entity_id: permissionId,
-            folder_id: syncFolderId,
-            action: 'permission.revoke',
-            payload_json: {
-              permissionId,
-              targetType: perm.target_type,
-              targetId: perm.target_id,
-              granteeType: perm.grantee_type,
-              granteeId: perm.grantee_id,
-              revokedRole: perm.role,
-            },
-          })
-          .execute();
-
-        await recordWebBffAuditAndOutboxInTx(tx, deps, {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: ipAddress,
-          correlationId: c.get('correlationId'),
-          action: 'permission.revoked',
-          targetType: perm.target_type,
-          targetId: perm.target_id,
-          classification: access.classification,
-          status: 'allowed',
-          metadata: {
-            permissionId,
-            granteeType: perm.grantee_type,
-            granteeId: perm.grantee_id,
-            revokedRole: perm.role,
-          },
-        });
-      });
-
+      );
       return c.json({ ok: true, id: permissionId }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // External Share Expiry Policy Admin BFF Routes (`C-03b` / Issue #46)
+  // -------------------------------------------------------------------------
+  app.get('/api/admin/external-share-expiry', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    try {
+      const policy = await getExternalShareExpiryPolicy(db, { user });
+      return c.json(policy, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(
           { error: err.message, code: err.code, ...(err.details ?? {}) },
-          err.status as 400 | 403 | 404 | 409 | 500
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/admin/external-share-expiry/preview', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = rawBody as { mode?: unknown; maxDays?: unknown; limit?: unknown; cursor?: unknown };
+    if (!isExternalShareExpiryMode(body.mode)) {
+      return c.json(
+        { error: 'mode must be one of required, optional, disabled', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const parsedMaxDays =
+      body.maxDays === undefined
+        ? { ok: true as const, value: null }
+        : parseExternalShareMaxExpiryDays(body.maxDays);
+    if (!parsedMaxDays.ok) {
+      return c.json({ error: parsedMaxDays.message, code: parsedMaxDays.code }, 400);
+    }
+    let limit: number | undefined;
+    if (body.limit !== undefined) {
+      if (typeof body.limit !== 'number' || !Number.isSafeInteger(body.limit)) {
+        return c.json({ error: 'limit must be an integer between 1 and 200', code: 'INVALID_REQUEST' }, 400);
+      }
+      limit = body.limit;
+    }
+    let cursor: string | undefined;
+    if (body.cursor !== undefined && body.cursor !== null && body.cursor !== '') {
+      if (typeof body.cursor !== 'string') {
+        return c.json({ error: 'cursor must be a string', code: 'INVALID_REQUEST' }, 400);
+      }
+      cursor = body.cursor;
+    }
+    try {
+      const preview = await previewExternalShareExpiryPolicyChange(db, {
+        user,
+        mode: body.mode,
+        maxDays: parsedMaxDays.value,
+        limit,
+        cursor,
+      });
+      return c.json(preview, 200);
+    } catch (err) {
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.patch('/api/admin/external-share-expiry', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const rawBody = await c.req.json().catch(() => null);
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
+    }
+    const body = rawBody as {
+      mode?: unknown;
+      maxDays?: unknown;
+      reason?: unknown;
+      backfillExpiresAt?: unknown;
+      expectedVersion?: unknown;
+      expectedImpactDigest?: unknown;
+    };
+    if (!isExternalShareExpiryMode(body.mode)) {
+      return c.json(
+        { error: 'mode must be one of required, optional, disabled', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    const parsedMaxDays =
+      body.maxDays === undefined
+        ? { ok: true as const, value: null }
+        : parseExternalShareMaxExpiryDays(body.maxDays);
+    if (!parsedMaxDays.ok) {
+      return c.json({ error: parsedMaxDays.message, code: parsedMaxDays.code }, 400);
+    }
+    const parsedBackfill = parseOptionalShareExpiresAt(body.backfillExpiresAt);
+    if (!parsedBackfill.ok) {
+      return c.json({ error: parsedBackfill.message, code: parsedBackfill.code }, 400);
+    }
+    if (
+      body.reason !== undefined &&
+      body.reason !== null &&
+      typeof body.reason !== 'string'
+    ) {
+      return c.json(
+        { error: 'reason must be a string or null', code: 'INVALID_REQUEST' },
+        400
+      );
+    }
+    let expectedVersion: string | undefined;
+    if (
+      body.expectedVersion !== undefined &&
+      body.expectedVersion !== null &&
+      body.expectedVersion !== ''
+    ) {
+      const parsedVer = parseOptionalExpectedVersionString(body.expectedVersion);
+      if (!parsedVer.ok) {
+        return c.json({ error: parsedVer.message, code: parsedVer.code }, 400);
+      }
+      expectedVersion = parsedVer.value;
+    }
+    let expectedImpactDigest: string | undefined;
+    if (
+      body.expectedImpactDigest !== undefined &&
+      body.expectedImpactDigest !== null &&
+      body.expectedImpactDigest !== ''
+    ) {
+      if (typeof body.expectedImpactDigest !== 'string') {
+        return c.json(
+          { error: 'expectedImpactDigest must be a string', code: 'INVALID_REQUEST' },
+          400
+        );
+      }
+      expectedImpactDigest = body.expectedImpactDigest.trim();
+    }
+    try {
+      const updated = await updateExternalShareExpiryPolicy(db, {
+        user,
+        expectedVersion,
+        expectedImpactDigest,
+        mode: body.mode,
+        maxDays: parsedMaxDays.value,
+        reason: body.reason,
+        backfillExpiresAt: parsedBackfill.value,
+        boss: deps.boss,
+        correlationId: c.get('correlationId'),
+        auditCapacityPolicy: deps.auditCapacityPolicy,
+      });
+      return c.json(updated, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
+        );
+      }
+      throw err;
+    }
+  });
+
+  app.post('/api/share-grants/:grantId/revoke', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    const auth = await requireWebSession(c);
+    if (!auth.ok) return auth.response;
+    const { user } = auth.session;
+    const grantId = validateTargetId(c.req.param('grantId'));
+    if (!grantId) {
+      return c.json({ error: 'Invalid grantId', code: 'INVALID_REQUEST' }, 400);
+    }
+    try {
+      const revoked = await revokeFileShareGrantById(
+        db,
+        { boss: deps.boss, auditCapacityPolicy: deps.auditCapacityPolicy },
+        {
+          user,
+          ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() || '127.0.0.1',
+          correlationId: c.get('correlationId'),
+        },
+        { grantId }
+      );
+      return c.json({ shareGrant: revoked }, 200);
+    } catch (err) {
+      if (err instanceof AuditCapacityExceededError) {
+        return c.json({ error: err.message, code: err.code }, 503);
+      }
+      if (err instanceof OltpDomainError) {
+        return c.json(
+          { error: err.message, code: err.code, ...(err.details ?? {}) },
+          err.status as 400 | 403 | 404 | 409 | 500 | 503
         );
       }
       throw err;
@@ -7644,15 +7417,26 @@ export function registerWebBffRoutes(
       `.execute(tx);
 
       const groupsRes = includeMembers
-        ? await sql<{ id: string; name: string }>`
-            SELECT id, name
-              FROM groups
-             WHERE tenant_id = ${user.tenantId}
-               AND name ILIKE ${pattern} ESCAPE '\\'
-             ORDER BY name ASC
+        ? await sql<{ id: string; name: string; contains_external_guests: boolean }>`
+            SELECT g.id,
+                   g.name,
+                   EXISTS (
+                     SELECT 1
+                       FROM group_members gm
+                       JOIN users gu
+                         ON gu.tenant_id = gm.tenant_id
+                        AND gu.id = gm.user_id
+                      WHERE gm.tenant_id = g.tenant_id
+                        AND gm.group_id = g.id
+                        AND gu.user_type = 'guest'
+                   ) AS contains_external_guests
+              FROM groups g
+             WHERE g.tenant_id = ${user.tenantId}
+               AND g.name ILIKE ${pattern} ESCAPE '\\'
+             ORDER BY g.name ASC
              LIMIT 10
           `.execute(tx)
-        : { rows: [] as Array<{ id: string; name: string }> };
+        : { rows: [] as Array<{ id: string; name: string; contains_external_guests: boolean }> };
 
       return {
         principals: [
@@ -7669,6 +7453,7 @@ export function registerWebBffRoutes(
               email: u.email,
               department: u.department,
               userType: u.user_type,
+              containsExternalGuests: false,
               externalOrg: null,
               expiresAt: null,
               lastLoginAt: null,
@@ -7683,6 +7468,7 @@ export function registerWebBffRoutes(
                 email: null,
                 department: null,
                 userType: 'member' as const,
+                containsExternalGuests: Boolean(g.contains_external_guests),
                 externalOrg: null,
                 expiresAt: null,
                 lastLoginAt: null,

@@ -11,10 +11,11 @@ import {
   type OutboxCapacityPolicy,
 } from '../outbox/outbox-service.js';
 import {
-  isFolderInTokenScopeInTx,
+  readDbClockTimestampInTx,
   resolveAuthzEpoch,
   resolveTargetAccess,
   type OltpAuthUser,
+  type TargetMetadata,
 } from './authorization-repository.js';
 import {
   createFolder,
@@ -435,15 +436,17 @@ function buildSyncInspectionCacheKey(input: {
 export async function cleanupExpiredSyncUploadSessions(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
-  limit = 32
+  limit = 32,
+  now?: Date
 ): Promise<string[]> {
   const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 128);
+  const effectiveNow = now ?? (await readDbClockTimestampInTx(tx));
   const expiredRows = await tx
     .selectFrom('sync_upload_sessions')
     .select('id')
     .where('tenant_id', '=', tenantId)
     .where('status', '=', 'open')
-    .where('expires_at', '<=', new Date())
+    .where('expires_at', '<=', effectiveNow)
     .orderBy('expires_at', 'asc')
     .limit(safeLimit)
     .forUpdate()
@@ -457,7 +460,7 @@ export async function cleanupExpiredSyncUploadSessions(
   const ids = expiredRows.map((r) => r.id);
   await tx
     .updateTable('sync_upload_sessions')
-    .set({ status: 'aborted', updated_at: new Date() })
+    .set({ status: 'aborted', updated_at: effectiveNow })
     .where('tenant_id', '=', tenantId)
     .where('id', 'in', ids)
     .execute();
@@ -969,16 +972,10 @@ export type InitSyncUploadResult =
       currentSha256: string | null;
     };
 
-export async function initSyncUpload(
-  tx: Transaction<OltpDatabase>,
-  caller: OltpAuthUser,
-  input: InitSyncUploadInput,
-  boss?: PgBoss
-): Promise<InitSyncUploadResult> {
-  const user = await ensureActiveUser(tx, caller);
-  // Authorize access on the sync root BEFORE validating request fields/path depth so
-  // unauthorized callers cannot probe path/depth constraints via 400 responses.
-  const rootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId);
+function assertSyncRootAccess(
+  user: OltpAuthUser,
+  rootAccess: TargetMetadata | null
+): void {
   if (!rootAccess || !rootAccess.exists || rootAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Sync root folder not found');
   }
@@ -1005,6 +1002,37 @@ export async function initSyncUpload(
       'Forbidden: folder.list and item.download capabilities required on sync root'
     );
   }
+}
+
+async function assertSyncSessionFreshInTx(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId'>,
+  session: { expires_at: Date; authz_epoch: string },
+  asOf: Date
+): Promise<void> {
+  if (session.expires_at.getTime() <= asOf.getTime()) {
+    throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
+  }
+  const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, { asOf });
+  if (liveEpoch !== session.authz_epoch) {
+    throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
+  }
+}
+
+export async function initSyncUpload(
+  tx: Transaction<OltpDatabase>,
+  caller: OltpAuthUser,
+  input: InitSyncUploadInput,
+  boss?: PgBoss
+): Promise<InitSyncUploadResult> {
+  const user = await ensureActiveUser(tx, caller);
+  // Authorize access on the sync root BEFORE validating request fields/path depth so
+  // unauthorized callers cannot probe path/depth constraints via 400 responses.
+  const preLockNow = await readDbClockTimestampInTx(tx);
+  const preRootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId, {
+    asOf: preLockNow,
+  });
+  assertSyncRootAccess(user, preRootAccess);
   const parsedPath = validateSyncRelativePath(input.relativePath);
   if (user.apiToken && !user.apiToken.includeSubfolders && parsedPath.dirSegments.length > 0) {
     throw new OltpDomainError(
@@ -1069,6 +1097,11 @@ export async function initSyncUpload(
 
   // Serialize hierarchy/policy reads with concurrent subtree moves (M-8).
   await lockTenantFolderHierarchy(tx, user.tenantId);
+  let postLockNow = await readDbClockTimestampInTx(tx);
+  const refreshedRootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId, {
+    asOf: postLockNow,
+  });
+  assertSyncRootAccess(user, refreshedRootAccess);
 
   // Pre-evaluate ancestor folder classification policy on the deepest existing prefix folder
   // BEFORE creating any intermediate subfolders (M-3).
@@ -1156,23 +1189,10 @@ export async function initSyncUpload(
       .where('deleted_at', 'is', null)
       .executeTakeFirst();
     if (existingSub) {
-      if (user.apiToken) {
-        const subAllowed = await isFolderInTokenScopeInTx(
-          tx,
-          user.tenantId,
-          existingSub.id,
-          user.apiToken
-        );
-        if (!subAllowed) {
-          throw new OltpDomainError(
-            'TOKEN_FOLDER_OUT_OF_SCOPE',
-            403,
-            'Target subfolder is outside API token scope or deleted'
-          );
-        }
-      }
       if (existingSub.name !== seg) {
-        const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+        const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId, {
+          asOf: postLockNow,
+        });
         const requireDownload = !user.apiToken;
         if (
           !parentAccess ||
@@ -1199,7 +1219,17 @@ export async function initSyncUpload(
       }
       targetFolderId = existingSub.id;
     } else {
-      const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+      await tx
+        .selectFrom('folders')
+        .select('id')
+        .where('tenant_id', '=', user.tenantId)
+        .where('id', '=', targetFolderId)
+        .forUpdate()
+        .executeTakeFirst();
+      postLockNow = await readDbClockTimestampInTx(tx);
+      const parentAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId, {
+        asOf: postLockNow,
+      });
       const requireDownload = !user.apiToken;
       if (
         !parentAccess ||
@@ -1264,7 +1294,26 @@ export async function initSyncUpload(
       throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
     }
   }
-  const targetAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId);
+  // Lock target folder with FOR KEY SHARE (matching the FK lock taken by
+  // INSERT INTO sync_upload_sessions) BEFORE capturing postLockNow and running
+  // final authorization checks so FK lock waits cannot outlive expiry (`R9-P2-02`).
+  await sql`
+    SELECT id
+      FROM folders
+     WHERE tenant_id = ${user.tenantId}
+       AND id = ${targetFolderId}
+     FOR KEY SHARE
+  `.execute(tx);
+  postLockNow = await readDbClockTimestampInTx(tx);
+  if (targetFolderId !== input.folderId) {
+    const finalRootAccess = await resolveTargetAccess(tx, user, 'folder', input.folderId, {
+      asOf: postLockNow,
+    });
+    assertSyncRootAccess(user, finalRootAccess);
+  }
+  const targetAccess = await resolveTargetAccess(tx, user, 'folder', targetFolderId, {
+    asOf: postLockNow,
+  });
   const requireDownloadOnInit = !user.apiToken;
   if (
     !targetAccess ||
@@ -1288,7 +1337,9 @@ export async function initSyncUpload(
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined and cannot be modified');
     }
     await assertNotNativeNoteTargetInTx(tx, user.tenantId, existingFile.id, existingFile.mime_type);
-    const fileAccess = await resolveTargetAccess(tx, user, 'file', existingFile.id);
+    const fileAccess = await resolveTargetAccess(tx, user, 'file', existingFile.id, {
+      asOf: postLockNow,
+    });
     if (
       !fileAccess ||
       !fileAccess.exists ||
@@ -1386,9 +1437,11 @@ export async function initSyncUpload(
 
   await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy, 'retraced');
 
-  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
+  const authzEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id, {
+    asOf: postLockNow,
+  });
   const sessionId = crypto.randomUUID();
-  const expiresAt = new Date(Date.now() + SYNC_SESSION_TTL_MS);
+  const expiresAt = new Date(postLockNow.getTime() + SYNC_SESSION_TTL_MS);
   const mimeType =
     input.mimeType && input.mimeType.trim().length > 0 && input.mimeType.length <= 128
       ? input.mimeType.trim()
@@ -1522,9 +1575,6 @@ export async function uploadSyncChunk(
   if (session.status !== 'open') {
     throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is no longer open');
   }
-  if (session.expires_at.getTime() <= Date.now()) {
-    throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
-  }
 
   // Serialize upload epoch validation and destination classification read with concurrent
   // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
@@ -1544,12 +1594,12 @@ export async function uploadSyncChunk(
       throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
     }
   }
-  const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
-  if (liveEpoch !== session.authz_epoch) {
-    throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
-  }
+  const postLockNow = await readDbClockTimestampInTx(tx);
+  await assertSyncSessionFreshInTx(tx, user, session, postLockNow);
 
-  const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+  const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id, {
+    asOf: postLockNow,
+  });
   const requiredFolderCap = session.file_id ? 'item.upload_version' : 'item.upload_new';
   const requireDownloadOnChunk = !user.apiToken;
   if (
@@ -1572,7 +1622,9 @@ export async function uploadSyncChunk(
     if (await isFileQuarantinedInTx(tx, user.tenantId, session.file_id)) {
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
     }
-    const fileAccess = await resolveTargetAccess(tx, user, 'file', session.file_id);
+    const fileAccess = await resolveTargetAccess(tx, user, 'file', session.file_id, {
+      asOf: postLockNow,
+    });
     if (
       !fileAccess ||
       !fileAccess.exists ||
@@ -1740,9 +1792,6 @@ export async function commitSyncUpload(
   if (session.status !== 'open') {
     throw new OltpDomainError('UPLOAD_SESSION_CLOSED', 409, 'Upload session is no longer open');
   }
-  if (session.expires_at.getTime() <= Date.now()) {
-    throw new OltpDomainError('UPLOAD_SESSION_EXPIRED', 409, 'Upload session has expired');
-  }
 
   // Serialize upload epoch validation and destination classification read with concurrent
   // subtree moves (`moveFolderSubtree` / `createFilesNote`) until commit.
@@ -1762,10 +1811,8 @@ export async function commitSyncUpload(
       throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
     }
   }
-  const liveEpoch = await resolveAuthzEpoch(tx, user.tenantId, user.id);
-  if (liveEpoch !== session.authz_epoch) {
-    throw new OltpDomainError('AUTHZ_EPOCH_STALE', 409, 'Authorization generation changed');
-  }
+  const postLockNow = await readDbClockTimestampInTx(tx);
+  await assertSyncSessionFreshInTx(tx, user, session, postLockNow);
 
   const folderRow = await tx
     .selectFrom('folders')
@@ -1776,7 +1823,9 @@ export async function commitSyncUpload(
   if (!folderRow || folderRow.deleted_at !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
   }
-  const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id);
+  const folderAccess = await resolveTargetAccess(tx, user, 'folder', session.folder_id, {
+    asOf: postLockNow,
+  });
   if (!folderAccess || !folderAccess.exists || folderAccess.deletedAt !== null) {
     throw new OltpDomainError('FOLDER_NOT_FOUND', 404, 'Target folder no longer exists');
   }
@@ -1826,10 +1875,10 @@ export async function commitSyncUpload(
     throw new OltpDomainError('FILE_HASH_MISMATCH', 422, 'Assembled file SHA-256 mismatch');
   }
 
-  const now = new Date();
+  let now = postLockNow;
   const cleanupSessionKey = `${user.tenantId}/${session.id}`;
 
-  const failLinkedOperationOnConflict = async (reason: string): Promise<void> => {
+  const failLinkedOperationOnConflict = async (reason: string, eventNow: Date = now): Promise<void> => {
     if (!session.operation_id) return;
     await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
     const updated = await tx
@@ -1838,7 +1887,7 @@ export async function commitSyncUpload(
         status: 'failed',
         retryable: false,
         failure_code: 'FILE_CONFLICT',
-        updated_at: now,
+        updated_at: eventNow,
       })
       .where('tenant_id', '=', user.tenantId)
       .where('actor_id', '=', session.actor_id)
@@ -1854,7 +1903,7 @@ export async function commitSyncUpload(
       targetType: 'upload_operation',
       targetId: session.operation_id,
       actorId: user.id,
-      capturedAt: now.toISOString(),
+      capturedAt: eventNow.toISOString(),
     };
     await recordAuditLog(tx, {
       tenantId: user.tenantId,
@@ -1985,6 +2034,8 @@ export async function commitSyncUpload(
       .forUpdate()
       .executeTakeFirst();
     const conflictTarget = occupant ?? currentFile;
+    const conflictNow = await readDbClockTimestampInTx(tx);
+    await assertSyncSessionFreshInTx(tx, user, session, conflictNow);
     const conflictObj = await tx
       .selectFrom('file_objects')
       .select('content_sha256')
@@ -1994,11 +2045,11 @@ export async function commitSyncUpload(
       .executeTakeFirst();
     await tx
       .updateTable('sync_upload_sessions')
-      .set({ status: 'aborted', updated_at: now })
+      .set({ status: 'aborted', updated_at: conflictNow })
       .where('tenant_id', '=', user.tenantId)
       .where('id', '=', session.id)
       .execute();
-    await failLinkedOperationOnConflict('target_moved_or_renamed');
+    await failLinkedOperationOnConflict('target_moved_or_renamed', conflictNow);
     return {
       result: {
         status: 'conflict',
@@ -2018,13 +2069,21 @@ export async function commitSyncUpload(
     );
   }
 
+  // Re-capture authoritative DB timestamp AFTER acquiring path advisory lock
+  // and target file `FOR UPDATE` lock so lock waits spanning an expiry boundary
+  // fail closed before committing (`R7-P1-02`).
+  now = await readDbClockTimestampInTx(tx);
+  await assertSyncSessionFreshInTx(tx, user, session, now);
+
   let previousVersionId: string | null = null;
   if (currentFile) {
     if (await isFileQuarantinedInTx(tx, user.tenantId, currentFile.id)) {
       throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
     }
     await assertNotNativeNoteTargetInTx(tx, user.tenantId, currentFile.id, currentFile.mime_type);
-    const fileAccess = await resolveTargetAccess(tx, user, 'file', currentFile.id);
+    const fileAccess = await resolveTargetAccess(tx, user, 'file', currentFile.id, {
+      asOf: now,
+    });
     if (!fileAccess || !fileAccess.exists || fileAccess.deletedAt !== null) {
       throw new OltpDomainError('FILE_VERSION_MISMATCH', 409, 'Target file is no longer active');
     }
@@ -2808,4 +2867,44 @@ export async function downloadSyncChunk(
     chunkSha256: sha256Hex(bytes),
     mimeType: fileRow.mime_type,
   };
+}
+
+export async function rebindSyncUploadSessionInTx(
+  tx: Transaction<OltpDatabase>,
+  params: {
+    tenantId: string;
+    sessionId: string;
+    apiTokenId: string | null;
+    authzEpoch: string;
+    updatedAt: Date;
+    actorId?: string;
+    operationId?: string;
+    requireOpen?: boolean;
+    onlyIfTokenDistinct?: boolean;
+  }
+): Promise<void> {
+  let query = tx
+    .updateTable('sync_upload_sessions')
+    .set({
+      api_token_id: params.apiTokenId,
+      authz_epoch: params.authzEpoch,
+      updated_at: params.updatedAt,
+    })
+    .where('tenant_id', '=', params.tenantId)
+    .where('id', '=', params.sessionId);
+
+  if (params.actorId !== undefined) {
+    query = query.where('actor_id', '=', params.actorId);
+  }
+  if (params.operationId !== undefined) {
+    query = query.where('operation_id', '=', params.operationId);
+  }
+  if (params.requireOpen) {
+    query = query.where('status', '=', 'open');
+  }
+  if (params.onlyIfTokenDistinct) {
+    query = query.where(sql<boolean>`api_token_id IS DISTINCT FROM ${params.apiTokenId}`);
+  }
+
+  await query.execute();
 }
