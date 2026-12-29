@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `e14af02`, `2026-12-29`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `3682b5d`, `2026-12-29`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#85 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#87 完了）
 
-### 完了済み（PR #24〜#85）
+### 完了済み（PR #24〜#87）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -269,9 +269,13 @@
   - `0021_external_share_expiry.ts`（`tenant_policies.external_share_expiry_mode`［既定 `'required'`］/`external_share_max_expiry_days`・`permissions.expires_at`/`reactivated_at` を非破壊追加、`tenant_policy_change_history` を新設し **`FORCE RLS` 47 → 48 テーブル**、新規依存 **0 件**）および契約 Runbook [oltp-external-share-expiry-contract.md](runbooks/oltp-external-share-expiry-contract.md) を追加。
   - `required`/`optional`/`disabled` 3 モード・`permissionNotExpiredSql` 全入口強制・`REQUEST_CONTRACTS` **180 契約**・`concurrency-contracts` **102 ルート**・緩和理由の `audit_logs` 分離永続化・ゴミ箱内権限の早期失効・`reactivated_at` 復元再有効化検知・`POST /api/share-grants/:grantId/revoke` を実装。`apps/web` 管理・共有 UI は PR 2/2（`Closes #46`）へ分離。
   - **検証（PR #86 / `e14af02`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R17 **`LGTM`**（0 P0 / 0 P1 / 0 P2 / P3×1）、GitHub Codex レビュー **`has_any_findings: false`**、`@files/api-oltp` 単体 **31 ファイル / 319 テスト**・PG 18 統合 **24 ファイル / 149 テスト**・`oltp:verify:entry-writes --summary --check-base` **58/58**（`64 → 58` 単調減少、`regressions=0`）・`C-12d` AST **722 件**（`audit: 134 / authz: 416 / worker_cli_guard: 172`、除外 9 件、診断 0）・PR #86 変更対象 16 ファイル隔離ミューテーション **436/436 KILLED**（未変更 `denial-audit-repository.ts` の PR #83 由来 6 件は既存残債として明記）。
+- [x] **Issue #46 PR 2/2 — `apps/web` テナント社外共有期限方針 UI・`PermissionsModal` 期限/再有効化フロー・有効グラント一覧＆早期失効・厳格 CSP Chromium E2E（PR #87 / `3682b5d`、`Closes #46`・Wave 1 Step 4 完了）**
+  - `/admin/governance` にテナント社外共有期限方針設定・影響プレビュー・一括適用・変更履歴・有効な `external_partner` 社外共有グラント一覧＆早期失効 UI（`GET /api/admin/external-share-grants` 追加、`REQUEST_CONTRACTS` **181 契約** / Web 専用 `/api/*` **73 ルート** / `concurrency-contracts` **102 ルート**）を追加し、`PermissionsModal` に期限入力・再有効化ワークフローを統合（変更 **22 ファイル**・新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` **48 テーブル維持**・`apps/api` 変更 **0 件**）。
+  - `e2e/oltp-external-share-expiry.spec.ts`（3 シナリオ、CI `TZ=UTC` vs Chromium `Asia/Tokyo` の時差補正修正 `d431277` 含む）を追加。非ブロッキング P3 1 件（R8）は残余リスクとして記録。
+  - **検証（PR #87 / `3682b5d`）**: CI **4/4 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e` **14/14 PASS**）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R8 **`0 P0 / 0 P1 / 0 P2 / 1 P3`**、GitHub Codex レビュー **`has_any_findings: false`**、`@files/web` 単体 **417/417 PASS**・`@files/api-oltp` 単体 **31 ファイル / 319 テスト**・PG 18 統合 **24 ファイル / 150 テスト**・`oltp:verify:entry-writes --summary --check-base` **58/58**（`regressions=0`）・`C-12d` AST **726 件**（`audit: 134 / authz: 420 / worker_cli_guard: 172`、除外 9 件、診断 0）・変更対象 `governance-repository.ts` 隔離ミューテーション **104/104 KILLED**。
 
 ### 未完了バックログ（残課題）
 
-- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`58 → 0`）**: GitHub Issues にて管理（Wave 1: `#46` PR 2/2 [`apps/web` 管理・共有 UI] / `#63`〜）。
+- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`58 → 0`）**: GitHub Issues にて管理（Wave 1: `#63`〜）。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
