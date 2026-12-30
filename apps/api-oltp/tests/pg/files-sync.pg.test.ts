@@ -2339,9 +2339,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
 
     // L2413 — active apiToken scoped to otherId on file in rootId -> masked as 404 FILE_NOT_FOUND
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        downloadSyncChunk(tx, withTok(adminUser, dlOtherTok), localStore, { fileId: existingFileId, offset: 0, length: 4 })
-      )
+      downloadSyncChunk(dbHandle.db, withTok(adminUser, dlOtherTok), localStore, { fileId: existingFileId, offset: 0, length: 4 })
     ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
 
     // L2403 & L2412 — revoked DB token with stale in-memory apiToken -> 401
@@ -2354,23 +2352,17 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         .execute()
     );
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        downloadSyncChunk(tx, withTok(viewerU, dlRootTok), localStore, { fileId: existingFileId, offset: 0, length: 4 })
-      )
+      downloadSyncChunk(dbHandle.db, withTok(viewerU, dlRootTok), localStore, { fileId: existingFileId, offset: 0, length: 4 })
     ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
 
     // L2422 — outsider with no ACL -> 404 FILE_NOT_FOUND
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        downloadSyncChunk(tx, outsiderU, localStore, { fileId: existingFileId, offset: 0, length: 4 })
-      )
+      downloadSyncChunk(dbHandle.db, outsiderU, localStore, { fileId: existingFileId, offset: 0, length: 4 })
     ).rejects.toMatchObject({ status: 404, code: 'FILE_NOT_FOUND' });
 
     // L2431 — previewer has accessMode 'full' but no item.download -> 403 FORBIDDEN
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        downloadSyncChunk(tx, previewerU, localStore, { fileId: existingFileId, offset: 0, length: 4 })
-      )
+      downloadSyncChunk(dbHandle.db, previewerU, localStore, { fileId: existingFileId, offset: 0, length: 4 })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     // L756 — getSyncDelta hasDirectFileDownloadGrant concurrent READ COMMITTED hard-delete + folder downgrade

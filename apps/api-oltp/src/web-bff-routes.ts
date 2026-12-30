@@ -42,6 +42,10 @@ import {
   parseOptionalNonNegativeExpectedVersion,
 } from './security/concurrency-contracts.js';
 import {
+  defaultDeliveryIoLimiter,
+  type DeliveryIoLimiter,
+} from './security/delivery-io-limiter.js';
+import {
   isExternalShareExpiryMode,
   parseExternalShareMaxExpiryDays,
   parseOptionalShareExpiresAt,
@@ -183,6 +187,7 @@ import {
 } from './repositories/note-repository.js';
 import type { NoteAttachmentStore, SyncObjectStore } from './repositories/sync-object-store.js';
 import {
+  buildDlpPolicyFingerprint,
   cleanupExpiredSyncUploadSessions,
   completeWebUploadWithStore,
   lockTenantSyncFeed,
@@ -315,6 +320,7 @@ export interface WebBffDeps {
   auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
   syncObjectStore?: SyncObjectStore;
   syncContentInspector?: SyncContentInspector;
+  deliveryIoLimiter?: DeliveryIoLimiter;
   noteAttachmentStore?: NoteAttachmentStore;
   aiRuntime?: AiModelRuntime;
   dataPlane?: {
@@ -1077,6 +1083,7 @@ export function registerWebBffRoutes(
     auditCapacityPolicy,
     syncObjectStore,
     syncContentInspector,
+    deliveryIoLimiter,
     noteAttachmentStore,
     aiRuntime,
     dataPlane,
@@ -5122,7 +5129,11 @@ export function registerWebBffRoutes(
     }
 
     try {
-      const delivery = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const authorizeWebDirectContentInTx = async (tx: Transaction<OltpDatabase>) => {
+        const { user: liveUser } = await loadLiveUserAndEpochInTx(tx, user.tenantId, user.id);
+        const callerWithLiveStatus: OltpAuthUser = user.apiToken
+          ? { ...liveUser, apiToken: user.apiToken }
+          : liveUser;
         const fileRow = await tx
           .selectFrom('files')
           .select([
@@ -5136,20 +5147,20 @@ export function registerWebBffRoutes(
             'upload_state',
             'deleted_at',
           ])
-          .where('tenant_id', '=', user.tenantId)
+          .where('tenant_id', '=', callerWithLiveStatus.tenantId)
           .where('id', '=', fileId)
           .executeTakeFirst();
         if (!fileRow || fileRow.deleted_at !== null || fileRow.upload_state !== 'active') {
           throw new OltpDomainError('NOT_FOUND', 404, 'File not found');
         }
-        // Re-verify API token live under `FOR SHARE` lock held through the fallback
-        // direct-delivery tx so concurrent revocation/rotation serializes cleanly.
-        let effectiveUser: OltpAuthUser = user;
-        if (user.apiToken) {
+        // Re-verify API token live under `FOR SHARE` lock during Phase 1 and Phase 3 so
+        // concurrent revocation/rotation serializes cleanly with authorization & audit commit.
+        let effectiveUser: OltpAuthUser = callerWithLiveStatus;
+        if (callerWithLiveStatus.apiToken) {
           const liveToken = await verifyApiTokenLiveInTx(tx, {
-            tenantId: user.tenantId,
-            tokenId: user.apiToken.id,
-            userId: user.id,
+            tenantId: callerWithLiveStatus.tenantId,
+            tokenId: callerWithLiveStatus.apiToken.id,
+            userId: callerWithLiveStatus.id,
             requiredScope: 'files:content:read',
             folderId: fileRow.folder_id,
             lockMode: 'share',
@@ -5160,7 +5171,7 @@ export function registerWebBffRoutes(
             }
             throw new OltpDomainError(liveToken.code, liveToken.status, liveToken.message);
           }
-          effectiveUser = { ...user, apiToken: liveToken.token };
+          effectiveUser = { ...callerWithLiveStatus, apiToken: liveToken.token };
         }
         const access = await resolveTargetAccess(tx, effectiveUser, 'file', fileId);
         if (!access || !access.exists || access.deletedAt !== null || access.accessMode === null) {
@@ -5170,7 +5181,7 @@ export function registerWebBffRoutes(
         if (access.accessMode !== 'full' || !can(access.capabilities, requiredCap)) {
           throw new OltpDomainError('FORBIDDEN', 403, `Forbidden: ${requiredCap} required`);
         }
-        if (await isFileQuarantinedInTx(tx, user.tenantId, fileId)) {
+        if (await isFileQuarantinedInTx(tx, effectiveUser.tenantId, fileId)) {
           throw new OltpDomainError('FILE_QUARANTINED', 403, 'File is quarantined');
         }
 
@@ -5178,7 +5189,7 @@ export function registerWebBffRoutes(
         const policyRow = await tx
           .selectFrom('tenant_policies')
           .select('require_watermark_confidential')
-          .where('tenant_id', '=', user.tenantId)
+          .where('tenant_id', '=', effectiveUser.tenantId)
           .executeTakeFirst();
         const requireWatermarkConfidential = policyRow?.require_watermark_confidential ?? true;
         const canDownload = can(access.capabilities, 'item.download');
@@ -5197,7 +5208,7 @@ export function registerWebBffRoutes(
         const activeDlpRows = await tx
           .selectFrom('dlp_rules')
           .select(['id', 'name', 'pattern', 'action'])
-          .where('tenant_id', '=', user.tenantId)
+          .where('tenant_id', '=', effectiveUser.tenantId)
           .where('enabled', '=', true)
           .where('deleted_at', 'is', null)
           .execute();
@@ -5230,14 +5241,14 @@ export function registerWebBffRoutes(
           ? await tx
               .selectFrom('file_objects')
               .select(['object_key', 'content_sha256', 'size_bytes', 'file_version', 'version_id', 'mime_type'])
-              .where('tenant_id', '=', user.tenantId)
+              .where('tenant_id', '=', effectiveUser.tenantId)
               .where('file_id', '=', fileRow.id)
               .where('version_id', '=', pinnedVersionId)
               .executeTakeFirst()
           : await tx
               .selectFrom('file_objects')
               .select(['object_key', 'content_sha256', 'size_bytes', 'file_version', 'version_id', 'mime_type'])
-              .where('tenant_id', '=', user.tenantId)
+              .where('tenant_id', '=', effectiveUser.tenantId)
               .where('file_id', '=', fileRow.id)
               .where('file_version', '=', fileRow.version)
               .executeTakeFirst();
@@ -5251,29 +5262,57 @@ export function registerWebBffRoutes(
           );
         }
 
-        const expectedLen = Number(objRow.size_bytes);
-        const bytes = await syncObjectStore.getObjectSlice(objRow.object_key, 0, expectedLen);
-        if (!bytes || bytes.byteLength !== expectedLen) {
+        return {
+          effectiveUser,
+          fileRow,
+          objRow,
+          expectedLen: Number(objRow.size_bytes),
+          activeDlpRows,
+          requiresInspection,
+          dlpPolicyFingerprint: buildDlpPolicyFingerprint(activeDlpRows),
+        };
+      };
+
+      // Phase 1 (short read TX): authorize, snapshot file/object/DLP state, and fail closed on
+      // audit backlog capacity BEFORE any storage read or external inspection (`C-07a`).
+      const phase1 = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const authz = await authorizeWebDirectContentInTx(tx);
+        await assertAuditCapacityAvailable(
+          tx,
+          authz.effectiveUser.tenantId,
+          auditCapacityPolicy,
+          'retraced'
+        );
+        return authz;
+      });
+
+      const limiter = deliveryIoLimiter ?? defaultDeliveryIoLimiter;
+      const releaseIoPermit = await limiter.acquire(phase1.expectedLen);
+      let delivery: { bytes: Uint8Array; mimeType: string; name: string };
+      try {
+        // Phase 2 (outside TX — zero DB connections held): load bytes, verify integrity, inspect.
+        const bytes = await syncObjectStore.getObjectSlice(phase1.objRow.object_key, 0, phase1.expectedLen);
+        if (!bytes || bytes.byteLength !== phase1.expectedLen) {
           throw new OltpDomainError('INTEGRITY_ERROR', 502, 'Stored file payload missing or truncated');
         }
-        if (!hexEqualConstantTime(sha256Hex(bytes), objRow.content_sha256)) {
+        if (!hexEqualConstantTime(sha256Hex(bytes), phase1.objRow.content_sha256)) {
           throw new OltpDomainError('INTEGRITY_ERROR', 502, 'Stored file checksum mismatch');
         }
 
-        if (requiresInspection && syncContentInspector) {
+        if (phase1.requiresInspection && syncContentInspector) {
           let verdict: { allowed: boolean; code?: string; message?: string };
           try {
             verdict = await syncContentInspector.inspect({
-              tenantId: user.tenantId,
-              fileId: fileRow.id,
-              fileVersion: String(objRow.file_version),
-              fileName: fileRow.name,
-              mimeType: objRow.mime_type || fileRow.mime_type,
-              classification: fileRow.classification,
+              tenantId: phase1.effectiveUser.tenantId,
+              fileId: phase1.fileRow.id,
+              fileVersion: String(phase1.objRow.file_version),
+              fileName: phase1.fileRow.name,
+              mimeType: phase1.objRow.mime_type || phase1.fileRow.mime_type,
+              classification: phase1.fileRow.classification,
               // `bytes` are already loaded & SHA-256 verified above; omit `objectKey` to avoid double fetch.
-              expectedSha256: objRow.content_sha256,
+              expectedSha256: phase1.objRow.content_sha256,
               bytes,
-              dlpRules: activeDlpRows,
+              dlpRules: phase1.activeDlpRows,
             });
           } catch {
             throw new OltpDomainError(
@@ -5291,30 +5330,64 @@ export function registerWebBffRoutes(
           }
         }
 
-        await recordWebBffAuditAndOutboxInTx(tx, deps, {
-          tenantId: user.tenantId,
-          actorId: user.id,
-          actorEmail: user.email,
-          actorIp: ipAddress,
-          correlationId: c.get('correlationId'),
-          action: intent === 'download' ? 'file.downloaded' : 'file.previewed',
-          targetType: 'file',
-          targetId: fileRow.id,
-          classification: fileRow.classification,
-          status: 'allowed',
-          metadata: {
-            version: objRow.file_version,
-            versionId: objRow.version_id,
-            sizeBytes: expectedLen,
-          },
-        });
+        // Phase 3 (short final re-authorization + audit/outbox TX — BEFORE returning Response).
+        delivery = await withTenantTransaction(db, user.tenantId, async (tx) => {
+          const phase3 = await authorizeWebDirectContentInTx(tx);
+          if (
+            phase3.objRow.version_id !== phase1.objRow.version_id ||
+            phase3.objRow.object_key !== phase1.objRow.object_key ||
+            phase3.objRow.content_sha256.toLowerCase() !== phase1.objRow.content_sha256.toLowerCase() ||
+            phase3.expectedLen !== phase1.expectedLen
+          ) {
+            throw new OltpDomainError(
+              'FILE_VERSION_CHANGED',
+              409,
+              'File version changed during delivery; please retry'
+            );
+          }
+          const phase1EffectiveMime = phase1.objRow.mime_type || phase1.fileRow.mime_type;
+          const phase3EffectiveMime = phase3.objRow.mime_type || phase3.fileRow.mime_type;
+          if (
+            phase3.requiresInspection !== phase1.requiresInspection ||
+            phase3.dlpPolicyFingerprint !== phase1.dlpPolicyFingerprint ||
+            phase3.fileRow.classification !== phase1.fileRow.classification ||
+            phase3.fileRow.name !== phase1.fileRow.name ||
+            phase3EffectiveMime !== phase1EffectiveMime
+          ) {
+            throw new OltpDomainError(
+              'OBJECT_VERSION_CHANGED',
+              409,
+              'Content inspection policy changed during delivery; please retry'
+            );
+          }
 
-        return {
-          bytes,
-          mimeType: objRow.mime_type || fileRow.mime_type || 'application/octet-stream',
-          name: fileRow.name,
-        };
-      });
+          await recordWebBffAuditAndOutboxInTx(tx, deps, {
+            tenantId: phase3.effectiveUser.tenantId,
+            actorId: phase3.effectiveUser.id,
+            actorEmail: phase3.effectiveUser.email,
+            actorIp: ipAddress,
+            correlationId: c.get('correlationId'),
+            action: intent === 'download' ? 'file.downloaded' : 'file.previewed',
+            targetType: 'file',
+            targetId: phase3.fileRow.id,
+            classification: phase3.fileRow.classification,
+            status: 'allowed',
+            metadata: {
+              version: phase3.objRow.file_version,
+              versionId: phase3.objRow.version_id,
+              sizeBytes: phase3.expectedLen,
+            },
+          });
+
+          return {
+            bytes,
+            mimeType: phase3.objRow.mime_type || phase3.fileRow.mime_type || 'application/octet-stream',
+            name: phase3.fileRow.name,
+          };
+        });
+      } finally {
+        releaseIoPermit();
+      }
 
       const disposition = intent === 'download' ? 'attachment' : 'inline';
       return new Response(Buffer.from(delivery.bytes), {

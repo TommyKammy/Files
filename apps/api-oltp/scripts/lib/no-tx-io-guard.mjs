@@ -23,62 +23,10 @@ export const FORBIDDEN_TX_IO_METHODS = new Set([
 export const FORBIDDEN_TX_IO_FUNCTIONS = new Set(['fetch', 'fetchFn', 'oidcFetch']);
 
 /**
- * Transitional allowlist strictly pinned to exact call signatures in the delivery paths
- * scheduled for Issue #44 PR 2/2. Zero new entries are permitted. PR 2/2 empties this array.
+ * Transitional allowlist cleared in Issue #44 PR 2/2 after migrating all delivery paths
+ * outside PostgreSQL transactions. Zero entries are permitted.
  */
-export const TRANSITIONAL_TX_IO_ALLOWLIST = [
-  {
-    relPath: 'repositories/sync-repository.ts',
-    scope: 'downloadSyncChunk',
-    method: 'getObjectSlice',
-    signature: 'store.getObjectSlice(objRow.object_key, 0, totalSizeBytes)',
-    expectedCount: 1,
-    targetIssue: '#44 PR 2/2',
-  },
-  {
-    relPath: 'repositories/sync-repository.ts',
-    scope: 'downloadSyncChunk',
-    method: 'getObjectSlice',
-    signature:
-      'store.getObjectSlice(objRow.object_key, input.offset, input.length, delegateByObjectKey ? { ifMatchEtag: verdict.inspectedObjectEtag } : undefined)',
-    expectedCount: 1,
-    targetIssue: '#44 PR 2/2',
-  },
-  {
-    relPath: 'repositories/sync-repository.ts',
-    scope: 'downloadSyncChunk',
-    method: 'getObjectSlice',
-    signature: 'store.getObjectSlice(objRow.object_key, input.offset, input.length)',
-    expectedCount: 1,
-    targetIssue: '#44 PR 2/2',
-  },
-  {
-    relPath: 'repositories/sync-repository.ts',
-    scope: 'downloadSyncChunk',
-    method: 'inspect',
-    signature:
-      'inspector.inspect({ tenantId: user.tenantId, fileId: fileRow.id, fileVersion: String(fileRow.version), fileName: fileRow.name, mimeType: fileRow.mime_type, classification: fileRow.classification, objectKey: objRow.object_key, expectedSha256: objRow.content_sha256, bytes: fullBytes, dlpRules: activeDlpRows, })',
-    expectedCount: 1,
-    targetIssue: '#44 PR 2/2',
-  },
-  {
-    relPath: 'web-bff-routes.ts',
-    scope: 'handleFileContent',
-    method: 'getObjectSlice',
-    signature: 'syncObjectStore.getObjectSlice(objRow.object_key, 0, expectedLen)',
-    expectedCount: 1,
-    targetIssue: '#44 PR 2/2',
-  },
-  {
-    relPath: 'web-bff-routes.ts',
-    scope: 'handleFileContent',
-    method: 'inspect',
-    signature:
-      'syncContentInspector.inspect({ tenantId: user.tenantId, fileId: fileRow.id, fileVersion: String(objRow.file_version), fileName: fileRow.name, mimeType: objRow.mime_type || fileRow.mime_type, classification: fileRow.classification, expectedSha256: objRow.content_sha256, bytes, dlpRules: activeDlpRows, })',
-    expectedCount: 1,
-    targetIssue: '#44 PR 2/2',
-  },
-];
+export const TRANSITIONAL_TX_IO_ALLOWLIST = [];
 
 const MAX_REF_DEPTH = 16;
 

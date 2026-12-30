@@ -38,12 +38,15 @@ import {
   cleanupExpiredSyncUploadSessions,
   commitSyncUpload,
   completeWebUploadWithStore,
+  downloadSyncChunk,
   handleSyncChunkUploadError,
   handleSyncCommitError,
   initSyncUpload,
   UploadClassificationRejectedError,
   uploadSyncChunk,
+  type SyncContentInspector,
 } from '../../src/repositories/sync-repository.js';
+import { DeliveryIoLimiter } from '../../src/security/delivery-io-limiter.js';
 
 const ADMIN_PG_URL = process.env.OLTP_PG_ADMIN_URL;
 const APP_ORIGIN = 'http://127.0.0.1:3000';
@@ -3024,6 +3027,1198 @@ describe.skipIf(!ADMIN_PG_URL)(
         })
       ).rejects.toMatchObject({ status: 503, code: 'AUDIT_CAPACITY_HALT' });
       expect(spy.writtenNoteKeys).toHaveLength(0);
+    });
+
+    it('PR 2/2: rejects fs.sync.getObjectSlice inside withTenantTransaction', async () => {
+      await expect(
+        withTenantTransaction(dbHandle.db, tenantId, async () => {
+          await baseSyncStore.getObjectSlice('tenants/any/object', 0, 4);
+        })
+      ).rejects.toBeInstanceOf(StorageIoInsideTransactionError);
+    });
+
+    it('PR 2/2: observes zero idle-in-transaction DB sessions during stalled downloadSyncChunk and Web /api/files/:fileId/content', async () => {
+      const payload = Buffer.from(`dl-iso-${crypto.randomUUID()}`, 'utf8');
+      const sha = sha256Hex(payload);
+      const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        initSyncUpload(tx, adminUser, {
+          folderId: rootFolderId,
+          relativePath: `dl-iso-${crypto.randomUUID().slice(0, 6)}.txt`,
+          expectedSha256: sha,
+          totalSizeBytes: payload.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      );
+      if (init.status !== 'open') throw new Error('expected open');
+      await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+        sessionId: init.sessionId,
+        chunkIndex: 0,
+        bytes: payload,
+        chunkSha256: sha,
+      });
+      const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+        sessionId: init.sessionId,
+      });
+      if (committed.result.status !== 'committed') throw new Error('expected committed');
+      const fileId = committed.result.fileId;
+
+      // 1) downloadSyncChunk stalled inside getObjectSlice
+      const syncSliceEntered = createDeferred();
+      const syncSliceRelease = createDeferred();
+      const stallingSyncStore: SyncObjectStore = {
+        ...baseSyncStore,
+        async getObjectSlice(key, offset, length, opts) {
+          syncSliceEntered.resolve();
+          await syncSliceRelease.promise;
+          return baseSyncStore.getObjectSlice(key, offset, length, opts);
+        },
+      };
+      const syncDlPromise = downloadSyncChunk(dbHandle.db, adminUser, stallingSyncStore, {
+        fileId,
+        offset: 0,
+        length: payload.byteLength,
+      });
+      await syncSliceEntered.promise;
+      expect(await countIdleInTransaction()).toBe(0);
+      syncSliceRelease.resolve();
+      const syncRes = await syncDlPromise;
+      expect(Buffer.from(syncRes.bytes).toString('utf8')).toBe(payload.toString('utf8'));
+
+      // 2) downloadSyncChunk stalled inside inspect + Web BFF /api/files/:fileId/content stalled inside getObjectSlice + inspect
+      const syncInspectEntered = createDeferred();
+      const syncInspectRelease = createDeferred();
+      const webSliceEntered = createDeferred();
+      const webSliceRelease = createDeferred();
+      const webInspectEntered = createDeferred();
+      const webInspectRelease = createDeferred();
+      const stallingWebStore: SyncObjectStore = {
+        ...baseSyncStore,
+        async getObjectSlice(key, offset, length, opts) {
+          webSliceEntered.resolve();
+          await webSliceRelease.promise;
+          return baseSyncStore.getObjectSlice(key, offset, length, opts);
+        },
+      };
+      const syncBlockingInspector: SyncContentInspector = {
+        async inspect() {
+          syncInspectEntered.resolve();
+          await syncInspectRelease.promise;
+          return { allowed: true };
+        },
+      };
+      const blockingInspector: SyncContentInspector = {
+        async inspect() {
+          webInspectEntered.resolve();
+          await webInspectRelease.promise;
+          return { allowed: true };
+        },
+      };
+      const dlpRuleId = crypto.randomUUID();
+      await adminPool.query(
+        `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+         VALUES ($1, $2, 'iso-rule', 'SECRET_NEVER_MATCH_XYZ', 'block', 'high', true, $3)`,
+        [dlpRuleId, tenantId, adminId]
+      );
+      try {
+        const syncInspectPromise = downloadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+          fileId,
+          offset: 0,
+          length: payload.byteLength,
+          contentInspector: syncBlockingInspector,
+        });
+        await syncInspectEntered.promise;
+        expect(await countIdleInTransaction()).toBe(0);
+        syncInspectRelease.resolve();
+        const syncInspectRes = await syncInspectPromise;
+        expect(Buffer.from(syncInspectRes.bytes).toString('utf8')).toBe(payload.toString('utf8'));
+
+        const app = createOltpApp({
+          db: dbHandle.db,
+          syncObjectStore: stallingWebStore,
+          noteAttachmentStore: baseNoteStore,
+          syncContentInspector: blockingInspector,
+          allowDevAuth: true,
+          devAuthTenantId: tenantId,
+          oidc: {
+            appOrigin: APP_ORIGIN,
+            stateCookieKey: crypto.randomBytes(32).toString('base64'),
+            allowInsecureLocalCookies: true,
+            providers: [],
+          },
+        });
+        const loginAdmin = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+          method: 'POST',
+          headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: adminId }),
+        });
+        const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(loginAdmin, 'files_session_local')!)}`;
+
+        const webPromise = app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+          method: 'GET',
+          headers: { cookie: adminCookie, origin: APP_ORIGIN },
+        });
+        await webSliceEntered.promise;
+        expect(await countIdleInTransaction()).toBe(0);
+        webSliceRelease.resolve();
+
+        await webInspectEntered.promise;
+        expect(await countIdleInTransaction()).toBe(0);
+        webInspectRelease.resolve();
+
+        const webRes = await webPromise;
+        expect(webRes.status).toBe(200);
+        expect(await webRes.text()).toBe(payload.toString('utf8'));
+      } finally {
+        await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+          tenantId,
+          dlpRuleId,
+        ]);
+      }
+    });
+
+    it('PR 2/2: re-authorizes in Phase 3 for downloadSyncChunk and Web /api/files/:fileId/content on mid-flight revocation, quarantine, DLP change, and object swap', async () => {
+      const makeCommittedFile = async (tag: string) => {
+        const payload = Buffer.from(`${tag}-${crypto.randomUUID()}`, 'utf8');
+        const sha = sha256Hex(payload);
+        const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          initSyncUpload(tx, adminUser, {
+            folderId: rootFolderId,
+            relativePath: `${tag}-${crypto.randomUUID().slice(0, 6)}.txt`,
+            expectedSha256: sha,
+            totalSizeBytes: payload.byteLength,
+            chunkSizeBytes: 4096,
+            chunkCount: 1,
+          })
+        );
+        if (init.status !== 'open') throw new Error('expected open');
+        await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+          sessionId: init.sessionId,
+          chunkIndex: 0,
+          bytes: payload,
+          chunkSha256: sha,
+        });
+        const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+          sessionId: init.sessionId,
+        });
+        if (committed.result.status !== 'committed') throw new Error('expected committed');
+        return { fileId: committed.result.fileId, payload };
+      };
+
+      const runWithPause = async (
+        fn: (store: SyncObjectStore) => Promise<void>,
+        mutateMidFlight: () => Promise<void>
+      ) => {
+        const entered = createDeferred();
+        const release = createDeferred();
+        const pausedStore: SyncObjectStore = {
+          ...baseSyncStore,
+          async getObjectSlice(key, offset, length, opts) {
+            const bytes = await baseSyncStore.getObjectSlice(key, offset, length, opts);
+            entered.resolve();
+            await release.promise;
+            return bytes;
+          },
+        };
+        const p = fn(pausedStore);
+        await entered.promise;
+        await mutateMidFlight();
+        release.resolve();
+        await p;
+      };
+
+      // A) downloadSyncChunk: API token revoked mid-flight -> 401, 0 allowed audits
+      {
+        const { fileId, payload } = await makeCommittedFile('sync-mid-tok');
+        const minted = await createApiToken(
+          dbHandle.db,
+          adminUser,
+          {
+            name: `mid-dl-${crypto.randomUUID().slice(0, 6)}`,
+            scopes: ['files:content:read'],
+            folderIds: [rootFolderId],
+            includeSubfolders: true,
+            expiresInDays: 7,
+          },
+          {}
+        );
+        const tokUser: OltpAuthUser = {
+          ...adminUser,
+          apiToken: {
+            id: minted.apiToken.id,
+            tokenPrefix: minted.token.slice(0, 12),
+            scopes: ['files:content:read'],
+            folderIds: [rootFolderId],
+            includeSubfolders: true,
+            expiresAt: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+          },
+        };
+        await runWithPause(
+          async (pausedStore) => {
+            await expect(
+              downloadSyncChunk(dbHandle.db, tokUser, pausedStore, {
+                fileId,
+                offset: 0,
+                length: payload.byteLength,
+              })
+            ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
+          },
+          async () => {
+            await adminPool.query(
+              `UPDATE api_tokens SET revoked_at = now() WHERE tenant_id = $1 AND id = $2`,
+              [tenantId, minted.apiToken.id]
+            );
+          }
+        );
+        const audits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed' AND target_id = $2`,
+          [tenantId, fileId]
+        );
+        expect(audits.rows).toHaveLength(0);
+      }
+
+      // B) downloadSyncChunk: object SHA changed mid-flight -> 409 FILE_VERSION_MISMATCH, 0 audits, 0 outbox
+      {
+        const { fileId, payload } = await makeCommittedFile('sync-mid-sha');
+        await runWithPause(
+          async (pausedStore) => {
+            await expect(
+              downloadSyncChunk(dbHandle.db, adminUser, pausedStore, {
+                fileId,
+                offset: 0,
+                length: payload.byteLength,
+              })
+            ).rejects.toMatchObject({ status: 409, code: 'FILE_VERSION_MISMATCH' });
+          },
+          async () => {
+            await adminPool.query(
+              `UPDATE file_objects SET content_sha256 = $3 WHERE tenant_id = $1 AND file_id = $2`,
+              [tenantId, fileId, 'f'.repeat(64)]
+            );
+          }
+        );
+        const audits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed' AND target_id = $2`,
+          [tenantId, fileId]
+        );
+        expect(audits.rows).toHaveLength(0);
+        const outbox = await adminPool.query<{ id: string }>(
+          `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+          [tenantId, fileId]
+        );
+        expect(outbox.rows).toHaveLength(0);
+      }
+
+      // C) downloadSyncChunk: blocking DLP rule added mid-flight -> 409 OBJECT_VERSION_CHANGED
+      {
+        const { fileId, payload } = await makeCommittedFile('sync-mid-dlp');
+        const ruleId = crypto.randomUUID();
+        try {
+          await runWithPause(
+            async (pausedStore) => {
+              await expect(
+                downloadSyncChunk(dbHandle.db, adminUser, pausedStore, {
+                  fileId,
+                  offset: 0,
+                  length: payload.byteLength,
+                  contentInspector: { async inspect() { return { allowed: true }; } },
+                })
+              ).rejects.toMatchObject({ status: 409, code: 'OBJECT_VERSION_CHANGED' });
+            },
+            async () => {
+              await adminPool.query(
+                `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+                 VALUES ($1, $2, 'mid-sync-dlp', 'BLOCK_ME', 'block', 'high', true, $3)`,
+                [ruleId, tenantId, adminId]
+              );
+            }
+          );
+          const audits = await adminPool.query<{ id: string }>(
+            `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed' AND target_id = $2`,
+            [tenantId, fileId]
+          );
+          expect(audits.rows).toHaveLength(0);
+        } finally {
+          await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+            tenantId,
+            ruleId,
+          ]);
+        }
+      }
+
+      // C2) downloadSyncChunk: blocking DLP rule removed (required -> not required) mid-flight -> 409 OBJECT_VERSION_CHANGED
+      {
+        const { fileId, payload } = await makeCommittedFile('sync-mid-dlp-drop');
+        const ruleId = crypto.randomUUID();
+        await adminPool.query(
+          `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+           VALUES ($1, $2, 'mid-sync-dlp-drop', 'BLOCK_ME', 'block', 'high', true, $3)`,
+          [ruleId, tenantId, adminId]
+        );
+        try {
+          await runWithPause(
+            async (pausedStore) => {
+              await expect(
+                downloadSyncChunk(dbHandle.db, adminUser, pausedStore, {
+                  fileId,
+                  offset: 0,
+                  length: payload.byteLength,
+                  contentInspector: { async inspect() { return { allowed: true }; } },
+                })
+              ).rejects.toMatchObject({ status: 409, code: 'OBJECT_VERSION_CHANGED' });
+            },
+            async () => {
+              await adminPool.query(
+                `UPDATE dlp_rules SET enabled = false WHERE tenant_id = $1 AND id = $2`,
+                [tenantId, ruleId]
+              );
+            }
+          );
+          const audits = await adminPool.query<{ id: string }>(
+            `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed' AND target_id = $2`,
+            [tenantId, fileId]
+          );
+          expect(audits.rows).toHaveLength(0);
+          const outbox = await adminPool.query<{ id: string }>(
+            `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+            [tenantId, fileId]
+          );
+          expect(outbox.rows).toHaveLength(0);
+        } finally {
+          await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+            tenantId,
+            ruleId,
+          ]);
+        }
+      }
+
+      // C3) downloadSyncChunk: object size_bytes changed mid-flight -> 409 FILE_VERSION_MISMATCH
+      {
+        const { fileId, payload } = await makeCommittedFile('sync-mid-size');
+        await runWithPause(
+          async (pausedStore) => {
+            await expect(
+              downloadSyncChunk(dbHandle.db, adminUser, pausedStore, {
+                fileId,
+                offset: 0,
+                length: payload.byteLength,
+              })
+            ).rejects.toMatchObject({ status: 409, code: 'FILE_VERSION_MISMATCH' });
+          },
+          async () => {
+            await adminPool.query(
+              `UPDATE file_objects SET size_bytes = $3 WHERE tenant_id = $1 AND file_id = $2`,
+              [tenantId, fileId, String(payload.byteLength + 1)]
+            );
+          }
+        );
+        const audits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed' AND target_id = $2`,
+          [tenantId, fileId]
+        );
+        expect(audits.rows).toHaveLength(0);
+        const outbox = await adminPool.query<{ id: string }>(
+          `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+          [tenantId, fileId]
+        );
+        expect(outbox.rows).toHaveLength(0);
+      }
+
+      // D) Web BFF /api/files/:fileId/content: quarantine, object swap, and DLP added mid-flight
+      const makeWebAppForStore = async (store: SyncObjectStore, inspector?: SyncContentInspector) => {
+        const app = createOltpApp({
+          db: dbHandle.db,
+          syncObjectStore: store,
+          noteAttachmentStore: baseNoteStore,
+          syncContentInspector: inspector,
+          allowDevAuth: true,
+          devAuthTenantId: tenantId,
+          oidc: {
+            appOrigin: APP_ORIGIN,
+            stateCookieKey: crypto.randomBytes(32).toString('base64'),
+            allowInsecureLocalCookies: true,
+            providers: [],
+          },
+        });
+        const loginAdmin = await app.request(`${API_ORIGIN}/auth/dev-login`, {
+          method: 'POST',
+          headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: adminId }),
+        });
+        const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(loginAdmin, 'files_session_local')!)}`;
+        return { app, adminCookie };
+      };
+
+      // D1) Quarantine mid-flight -> 403 FILE_QUARANTINED, 0 bytes, 0 allowed audits
+      {
+        const { fileId } = await makeCommittedFile('web-mid-quar');
+        await runWithPause(
+          async (pausedStore) => {
+            const { app, adminCookie } = await makeWebAppForStore(pausedStore);
+            const res = await app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+              method: 'GET',
+              headers: { cookie: adminCookie, origin: APP_ORIGIN },
+            });
+            expect(res.status).toBe(403);
+            expect((await res.json()) as { code: string }).toMatchObject({ code: 'FILE_QUARANTINED' });
+          },
+          async () => {
+            await adminPool.query(
+              `INSERT INTO file_tags (tenant_id, file_id, tag, applied_by) VALUES ($1, $2, 'quarantined', $3)`,
+              [tenantId, fileId, adminId]
+            );
+          }
+        );
+        const audits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'file.downloaded' AND target_id = $2`,
+          [tenantId, fileId]
+        );
+        expect(audits.rows).toHaveLength(0);
+      }
+
+      // D2) Object version_id swapped mid-flight -> 409 FILE_VERSION_CHANGED, 0 audits, 0 outbox
+      {
+        const { fileId } = await makeCommittedFile('web-mid-ver');
+        await runWithPause(
+          async (pausedStore) => {
+            const { app, adminCookie } = await makeWebAppForStore(pausedStore);
+            const res = await app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+              method: 'GET',
+              headers: { cookie: adminCookie, origin: APP_ORIGIN },
+            });
+            expect(res.status).toBe(409);
+            expect((await res.json()) as { code: string }).toMatchObject({ code: 'FILE_VERSION_CHANGED' });
+          },
+          async () => {
+            await adminPool.query(
+              `UPDATE file_objects SET version_id = $3 WHERE tenant_id = $1 AND file_id = $2`,
+              [tenantId, fileId, crypto.randomUUID()]
+            );
+          }
+        );
+        const audits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'file.downloaded' AND target_id = $2`,
+          [tenantId, fileId]
+        );
+        expect(audits.rows).toHaveLength(0);
+        const outbox = await adminPool.query<{ id: string }>(
+          `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+          [tenantId, fileId]
+        );
+        expect(outbox.rows).toHaveLength(0);
+      }
+
+      // D3) Blocking DLP rule added mid-flight -> 409 OBJECT_VERSION_CHANGED
+      {
+        const { fileId } = await makeCommittedFile('web-mid-dlp');
+        const ruleId = crypto.randomUUID();
+        try {
+          await runWithPause(
+            async (pausedStore) => {
+              const { app, adminCookie } = await makeWebAppForStore(pausedStore, {
+                async inspect() {
+                  return { allowed: true };
+                },
+              });
+              const res = await app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+                method: 'GET',
+                headers: { cookie: adminCookie, origin: APP_ORIGIN },
+              });
+              expect(res.status).toBe(409);
+              expect((await res.json()) as { code: string }).toMatchObject({
+                code: 'OBJECT_VERSION_CHANGED',
+              });
+            },
+            async () => {
+              await adminPool.query(
+                `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+                 VALUES ($1, $2, 'mid-web-dlp', 'BLOCK_ME', 'block', 'high', true, $3)`,
+                [ruleId, tenantId, adminId]
+              );
+            }
+          );
+          const audits = await adminPool.query<{ id: string }>(
+            `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'file.downloaded' AND target_id = $2`,
+            [tenantId, fileId]
+          );
+          expect(audits.rows).toHaveLength(0);
+        } finally {
+          await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+            tenantId,
+            ruleId,
+          ]);
+        }
+      }
+
+      // D4) Web BFF pinned-version route: file renamed mid-flight (P2-02) -> 409 OBJECT_VERSION_CHANGED, 0 audits, 0 outbox
+      {
+        const { fileId } = await makeCommittedFile('web-mid-pinned-rename');
+        const verRow = await adminPool.query<{ version_id: string }>(
+          `SELECT version_id FROM file_objects WHERE tenant_id = $1 AND file_id = $2`,
+          [tenantId, fileId]
+        );
+        const versionId = verRow.rows[0]!.version_id;
+        const ruleId = crypto.randomUUID();
+        await adminPool.query(
+          `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+           VALUES ($1, $2, 'mid-web-pinned-rename-dlp', 'BLOCK_ME', 'block', 'high', true, $3)`,
+          [ruleId, tenantId, adminId]
+        );
+        try {
+          await runWithPause(
+            async (pausedStore) => {
+              const { app, adminCookie } = await makeWebAppForStore(pausedStore, {
+                async inspect() {
+                  return { allowed: true };
+                },
+              });
+              const res = await app.request(
+                `${API_ORIGIN}/api/files/${fileId}/versions/${versionId}/content?intent=download`,
+                {
+                  method: 'GET',
+                  headers: { cookie: adminCookie, origin: APP_ORIGIN },
+                }
+              );
+              expect(res.status).toBe(409);
+              expect((await res.json()) as { code: string }).toMatchObject({
+                code: 'OBJECT_VERSION_CHANGED',
+              });
+            },
+            async () => {
+              await adminPool.query(
+                `UPDATE files SET name = 'renamed-mid-flight.exe' WHERE tenant_id = $1 AND id = $2`,
+                [tenantId, fileId]
+              );
+            }
+          );
+          const audits = await adminPool.query<{ id: string }>(
+            `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'file.downloaded' AND target_id = $2`,
+            [tenantId, fileId]
+          );
+          expect(audits.rows).toHaveLength(0);
+          const outbox = await adminPool.query<{ id: string }>(
+            `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+            [tenantId, fileId]
+          );
+          expect(outbox.rows).toHaveLength(0);
+        } finally {
+          await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+            tenantId,
+            ruleId,
+          ]);
+        }
+      }
+
+      // D5) Web BFF: blocking DLP rule removed (required -> not required) mid-flight -> 409 OBJECT_VERSION_CHANGED
+      {
+        const { fileId } = await makeCommittedFile('web-mid-dlp-drop');
+        const ruleId = crypto.randomUUID();
+        await adminPool.query(
+          `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+           VALUES ($1, $2, 'mid-web-dlp-drop', 'BLOCK_ME', 'block', 'high', true, $3)`,
+          [ruleId, tenantId, adminId]
+        );
+        try {
+          await runWithPause(
+            async (pausedStore) => {
+              const { app, adminCookie } = await makeWebAppForStore(pausedStore, {
+                async inspect() {
+                  return { allowed: true };
+                },
+              });
+              const res = await app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+                method: 'GET',
+                headers: { cookie: adminCookie, origin: APP_ORIGIN },
+              });
+              expect(res.status).toBe(409);
+              expect((await res.json()) as { code: string }).toMatchObject({
+                code: 'OBJECT_VERSION_CHANGED',
+              });
+            },
+            async () => {
+              await adminPool.query(
+                `UPDATE dlp_rules SET enabled = false WHERE tenant_id = $1 AND id = $2`,
+                [tenantId, ruleId]
+              );
+            }
+          );
+          const audits = await adminPool.query<{ id: string }>(
+            `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'file.downloaded' AND target_id = $2`,
+            [tenantId, fileId]
+          );
+          expect(audits.rows).toHaveLength(0);
+          const outbox = await adminPool.query<{ id: string }>(
+            `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+            [tenantId, fileId]
+          );
+          expect(outbox.rows).toHaveLength(0);
+        } finally {
+          await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+            tenantId,
+            ruleId,
+          ]);
+        }
+      }
+    });
+
+    it('PR 2/2: fails closed on AUDIT_CAPACITY_HALT in Phase 1 with 0 getObjectSlice and 0 inspect calls', async () => {
+      const payload = Buffer.from(`dl-halt-${crypto.randomUUID()}`, 'utf8');
+      const sha = sha256Hex(payload);
+      const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        initSyncUpload(tx, adminUser, {
+          folderId: rootFolderId,
+          relativePath: `dl-halt-${crypto.randomUUID().slice(0, 6)}.txt`,
+          expectedSha256: sha,
+          totalSizeBytes: payload.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      );
+      if (init.status !== 'open') throw new Error('expected open');
+      await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+        sessionId: init.sessionId,
+        chunkIndex: 0,
+        bytes: payload,
+        chunkSha256: sha,
+      });
+      const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+        sessionId: init.sessionId,
+      });
+      if (committed.result.status !== 'committed') throw new Error('expected committed');
+      const fileId = committed.result.fileId;
+
+      let sliceCalls = 0;
+      let inspectCalls = 0;
+      const countingStore: SyncObjectStore = {
+        ...baseSyncStore,
+        async getObjectSlice(key, offset, length, opts) {
+          sliceCalls += 1;
+          return baseSyncStore.getObjectSlice(key, offset, length, opts);
+        },
+      };
+      const countingInspector: SyncContentInspector = {
+        async inspect() {
+          inspectCalls += 1;
+          return { allowed: true };
+        },
+      };
+
+      const dlpRuleId = crypto.randomUUID();
+      await adminPool.query(
+        `INSERT INTO dlp_rules (id, tenant_id, name, pattern, action, severity, enabled, owner_id)
+         VALUES ($1, $2, 'dl-halt-dlp', 'SECRET_NEVER_MATCH_XYZ', 'block', 'high', true, $3)`,
+        [dlpRuleId, tenantId, adminId]
+      );
+      try {
+        // P3-R2-02: Obtain session cookie without hitting download (cold inspection cache),
+        // then run halted Sync & Web calls FIRST so cached verdicts cannot mask Phase 1 gating.
+        const normalApp = createOltpApp({
+          db: dbHandle.db,
+          syncObjectStore: countingStore,
+          noteAttachmentStore: baseNoteStore,
+          syncContentInspector: countingInspector,
+          allowDevAuth: true,
+          devAuthTenantId: tenantId,
+          oidc: {
+            appOrigin: APP_ORIGIN,
+            stateCookieKey: crypto.randomBytes(32).toString('base64'),
+            allowInsecureLocalCookies: true,
+            providers: [],
+          },
+        });
+        const loginAdmin = await normalApp.request(`${API_ORIGIN}/auth/dev-login`, {
+          method: 'POST',
+          headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userId: adminId }),
+        });
+        const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(loginAdmin, 'files_session_local')!)}`;
+
+        await expect(
+          downloadSyncChunk(dbHandle.db, adminUser, countingStore, {
+            fileId,
+            offset: 0,
+            length: payload.byteLength,
+            contentInspector: countingInspector,
+            auditCapacityPolicy: { maxPendingCount: 0, enforceWriteHalt: true },
+          })
+        ).rejects.toMatchObject({ status: 503, code: 'AUDIT_CAPACITY_HALT' });
+        expect(sliceCalls).toBe(0);
+        expect(inspectCalls).toBe(0);
+
+        const app = createOltpApp({
+          db: dbHandle.db,
+          syncObjectStore: countingStore,
+          noteAttachmentStore: baseNoteStore,
+          syncContentInspector: countingInspector,
+          auditCapacityPolicy: { maxPendingCount: 0, enforceWriteHalt: true },
+          allowDevAuth: true,
+          devAuthTenantId: tenantId,
+          oidc: {
+            appOrigin: APP_ORIGIN,
+            stateCookieKey: crypto.randomBytes(32).toString('base64'),
+            allowInsecureLocalCookies: true,
+            providers: [],
+          },
+        });
+        const webRes = await app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+          method: 'GET',
+          headers: { cookie: adminCookie, origin: APP_ORIGIN },
+        });
+        expect(webRes.status).toBe(503);
+        expect((await webRes.json()) as { code: string }).toMatchObject({ code: 'AUDIT_CAPACITY_HALT' });
+        expect(sliceCalls).toBe(0);
+        expect(inspectCalls).toBe(0);
+
+        // Positive control without audit halt: prove inspection is actually active for both Sync & Web.
+        const normalSync = await downloadSyncChunk(dbHandle.db, adminUser, countingStore, {
+          fileId,
+          offset: 0,
+          length: payload.byteLength,
+          contentInspector: countingInspector,
+        });
+        expect(Buffer.from(normalSync.bytes).toString('utf8')).toBe(payload.toString('utf8'));
+        expect(inspectCalls).toBe(1);
+
+        const normalWebRes = await normalApp.request(
+          `${API_ORIGIN}/api/files/${fileId}/content?intent=download`,
+          {
+            method: 'GET',
+            headers: { cookie: adminCookie, origin: APP_ORIGIN },
+          }
+        );
+        expect(normalWebRes.status).toBe(200);
+        expect(inspectCalls).toBe(2);
+      } finally {
+        await adminPool.query(`DELETE FROM dlp_rules WHERE tenant_id = $1 AND id = $2`, [
+          tenantId,
+          dlpRuleId,
+        ]);
+      }
+    });
+
+    it('PR 2/2 (C-12d L5147): Web /api/files/:fileId/content rejects non-active upload_state with 404', async () => {
+      const payload = Buffer.from(`nonactive-${crypto.randomUUID()}`, 'utf8');
+      const sha = sha256Hex(payload);
+      const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        initSyncUpload(tx, adminUser, {
+          folderId: rootFolderId,
+          relativePath: `nonactive-${crypto.randomUUID().slice(0, 6)}.txt`,
+          expectedSha256: sha,
+          totalSizeBytes: payload.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      );
+      if (init.status !== 'open') throw new Error('expected open');
+      await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+        sessionId: init.sessionId,
+        chunkIndex: 0,
+        bytes: payload,
+        chunkSha256: sha,
+      });
+      const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+        sessionId: init.sessionId,
+      });
+      if (committed.result.status !== 'committed') throw new Error('expected committed');
+      const fileId = committed.result.fileId;
+
+      await adminPool.query(
+        `UPDATE files SET upload_state = 'pending' WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, fileId]
+      );
+      const { app, adminCookie } = await makeAuthedApp(baseSyncStore, baseNoteStore);
+      const res = await app.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+        method: 'GET',
+        headers: { cookie: adminCookie, origin: APP_ORIGIN },
+      });
+      expect(res.status).toBe(404);
+      expect((await res.json()) as { code: string }).toMatchObject({ code: 'NOT_FOUND' });
+    });
+
+    it('P2-R2-01: records exactly 1 denial audit on mid-flight API token revocation (HTTP 401) for both Sync and Web routes', async () => {
+      const makeCommittedFile = async (tag: string) => {
+        const payload = Buffer.from(`${tag}-${crypto.randomUUID()}`, 'utf8');
+        const sha = sha256Hex(payload);
+        const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+          initSyncUpload(tx, adminUser, {
+            folderId: rootFolderId,
+            relativePath: `${tag}-${crypto.randomUUID().slice(0, 6)}.txt`,
+            expectedSha256: sha,
+            totalSizeBytes: payload.byteLength,
+            chunkSizeBytes: 4096,
+            chunkCount: 1,
+          })
+        );
+        if (init.status !== 'open') throw new Error('expected open');
+        await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+          sessionId: init.sessionId,
+          chunkIndex: 0,
+          bytes: payload,
+          chunkSha256: sha,
+        });
+        const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+          sessionId: init.sessionId,
+        });
+        if (committed.result.status !== 'committed') throw new Error('expected committed');
+        return { fileId: committed.result.fileId, payload };
+      };
+
+      const runCase = async (
+        tag: string,
+        pathFor: (fileId: string, payloadLen: number) => string,
+        allowedAction: string,
+        outboxEventType: string
+      ) => {
+        const { fileId, payload } = await makeCommittedFile(tag);
+        const minted = await createApiToken(
+          dbHandle.db,
+          adminUser,
+          {
+            name: `${tag}-tok-${crypto.randomUUID().slice(0, 6)}`,
+            scopes: ['files:content:read'],
+            folderIds: [rootFolderId],
+            includeSubfolders: true,
+            expiresInDays: 7,
+          },
+          {}
+        );
+
+        const entered = createDeferred();
+        const release = createDeferred();
+        const pausedStore: SyncObjectStore = {
+          ...baseSyncStore,
+          async getObjectSlice(key, offset, length, opts) {
+            const bytes = await baseSyncStore.getObjectSlice(key, offset, length, opts);
+            entered.resolve();
+            await release.promise;
+            return bytes;
+          },
+        };
+        const app = createOltpApp({
+          db: dbHandle.db,
+          syncObjectStore: pausedStore,
+          noteAttachmentStore: baseNoteStore,
+          allowDevAuth: true,
+          devAuthTenantId: tenantId,
+          oidc: {
+            appOrigin: APP_ORIGIN,
+            stateCookieKey: crypto.randomBytes(32).toString('base64'),
+            allowInsecureLocalCookies: true,
+            providers: [],
+          },
+        });
+
+        const reqPromise = app.request(`${API_ORIGIN}${pathFor(fileId, payload.byteLength)}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${minted.token}` },
+        });
+        await entered.promise;
+        await adminPool.query(
+          `UPDATE api_tokens SET revoked_at = now() WHERE tenant_id = $1 AND id = $2`,
+          [tenantId, minted.apiToken.id]
+        );
+        release.resolve();
+
+        const res = await reqPromise;
+        expect(res.status).toBe(401);
+        expect((await res.json()) as { code: string }).toMatchObject({
+          code: 'TOKEN_EXPIRED_OR_REVOKED',
+        });
+
+        const deniedAudits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs
+            WHERE tenant_id = $1
+              AND status = 'blocked'
+              AND target_id = $2
+              AND metadata_json->>'reason' = 'TOKEN_EXPIRED_OR_REVOKED'`,
+          [tenantId, fileId]
+        );
+        expect(deniedAudits.rows).toHaveLength(1);
+
+        const allowedAudits = await adminPool.query<{ id: string }>(
+          `SELECT id FROM audit_logs
+            WHERE tenant_id = $1
+              AND action = $2
+              AND target_id = $3`,
+          [tenantId, allowedAction, fileId]
+        );
+        expect(allowedAudits.rows).toHaveLength(0);
+
+        const outbox = await adminPool.query<{ id: string }>(
+          `SELECT id FROM outbox_events
+            WHERE tenant_id = $1
+              AND event_type = $2
+              AND scope_snapshot_json->>'targetId' = $3`,
+          [tenantId, outboxEventType, fileId]
+        );
+        expect(outbox.rows).toHaveLength(0);
+      };
+
+      await runCase(
+        'r2-401-sync',
+        (fileId, len) => `/v1/oltp/sync/files/${fileId}/chunks?offset=0&length=${len}`,
+        'sync.download.allowed',
+        'sync.file.downloaded'
+      );
+      await runCase(
+        'r2-401-web',
+        (fileId) => `/api/files/${fileId}/content?intent=download`,
+        'file.downloaded',
+        'file.downloaded'
+      );
+    });
+
+    it('P2-R2-02: bounds concurrent outside-TX delivery reads via DeliveryIoLimiter while keeping unrelated DB requests responsive', async () => {
+      const payload = Buffer.from(`limit-${crypto.randomUUID()}`, 'utf8');
+      const sha = sha256Hex(payload);
+      const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        initSyncUpload(tx, adminUser, {
+          folderId: rootFolderId,
+          relativePath: `limit-${crypto.randomUUID().slice(0, 6)}.txt`,
+          expectedSha256: sha,
+          totalSizeBytes: payload.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      );
+      if (init.status !== 'open') throw new Error('expected open');
+      await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+        sessionId: init.sessionId,
+        chunkIndex: 0,
+        bytes: payload,
+        chunkSha256: sha,
+      });
+      const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+        sessionId: init.sessionId,
+      });
+      if (committed.result.status !== 'committed') throw new Error('expected committed');
+      const fileId = committed.result.fileId;
+
+      let activeSlices = 0;
+      let maxObservedSlices = 0;
+      let enteredCount = 0;
+      const twoEntered = createDeferred();
+      const releaseSlices = createDeferred();
+      const boundedStore: SyncObjectStore = {
+        ...baseSyncStore,
+        async getObjectSlice(key, offset, length, opts) {
+          activeSlices += 1;
+          enteredCount += 1;
+          maxObservedSlices = Math.max(maxObservedSlices, activeSlices);
+          if (enteredCount === 2) twoEntered.resolve();
+          try {
+            await releaseSlices.promise;
+            return await baseSyncStore.getObjectSlice(key, offset, length, opts);
+          } finally {
+            activeSlices -= 1;
+          }
+        },
+      };
+      // Sub-case A (Overflow + unrelated DB responsiveness): long acquire timeout guarantees
+      // web4 fails deterministically from queue overflow while sync3 stays queued.
+      const overflowLimiter = new DeliveryIoLimiter({
+        maxConcurrent: 2,
+        maxInFlightBytes: 1024 * 1024,
+        maxQueued: 1,
+        acquireTimeoutMs: 5_000,
+      });
+      const overflowApp = createOltpApp({
+        db: dbHandle.db,
+        syncObjectStore: boundedStore,
+        noteAttachmentStore: baseNoteStore,
+        deliveryIoLimiter: overflowLimiter,
+        allowDevAuth: true,
+        devAuthTenantId: tenantId,
+        oidc: {
+          appOrigin: APP_ORIGIN,
+          stateCookieKey: crypto.randomBytes(32).toString('base64'),
+          allowInsecureLocalCookies: true,
+          providers: [],
+        },
+      });
+      const loginAdmin = await overflowApp.request(`${API_ORIGIN}/auth/dev-login`, {
+        method: 'POST',
+        headers: { Origin: APP_ORIGIN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId: adminId }),
+      });
+      const adminCookie = `files_session_local=${encodeURIComponent(extractCookie(loginAdmin, 'files_session_local')!)}`;
+
+      // Start 2 active deliveries (1 Sync + 1 Web) and wait until both hold permits & stall in Phase 2.
+      const sync1 = overflowApp.request(
+        `${API_ORIGIN}/v1/oltp/sync/files/${fileId}/chunks?offset=0&length=${payload.byteLength}`,
+        { method: 'GET', headers: { cookie: adminCookie } }
+      );
+      const web1 = overflowApp.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+        method: 'GET',
+        headers: { cookie: adminCookie, origin: APP_ORIGIN },
+      });
+      await twoEntered.promise;
+      expect(maxObservedSlices).toBe(2);
+      expect(await countIdleInTransaction()).toBe(0);
+
+      // 3rd request queues (maxQueued=1); wait until queued so 4th deterministically overflows with 503.
+      const sync3 = overflowApp.request(
+        `${API_ORIGIN}/v1/oltp/sync/files/${fileId}/chunks?offset=0&length=${payload.byteLength}`,
+        { method: 'GET', headers: { cookie: adminCookie } }
+      );
+      const waitDeadline = Date.now() + 2_000;
+      while (overflowLimiter.getStats().queued < 1 && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(overflowLimiter.getStats().queued).toBe(1);
+      const web4 = await overflowApp.request(`${API_ORIGIN}/api/files/${fileId}/content?intent=download`, {
+        method: 'GET',
+        headers: { cookie: adminCookie, origin: APP_ORIGIN },
+      });
+      expect(web4.status).toBe(503);
+      expect((await web4.json()) as { code: string }).toMatchObject({
+        code: 'DELIVERY_CAPACITY_EXCEEDED',
+      });
+      // P3-R3-02: prove sync3 is still queued (so web4 failed via overflow, not timeout).
+      expect(overflowLimiter.getStats().queued).toBe(1);
+
+      // Unrelated DB request remains immediately responsive while deliveries stall.
+      const rootsT0 = Date.now();
+      const rootsRes = await overflowApp.request(`${API_ORIGIN}/api/folders/roots`, {
+        method: 'GET',
+        headers: { cookie: adminCookie },
+      });
+      expect(rootsRes.status).toBe(200);
+      expect(Date.now() - rootsT0).toBeLessThan(1_000);
+
+      releaseSlices.resolve();
+      const [res1, res2, res3] = await Promise.all([sync1, web1, sync3]);
+      expect(res1.status).toBe(200);
+      expect(res2.status).toBe(200);
+      expect(res3.status).toBe(200);
+      expect(maxObservedSlices).toBe(2);
+      expect(overflowLimiter.getStats()).toEqual({ active: 0, inFlightBytes: 0, queued: 0 });
+
+      // Sub-case B (Acquire timeout): separate short-timeout limiter proves queued waiter expires with 503.
+      const timeoutEntered = createDeferred();
+      const timeoutRelease = createDeferred();
+      const timeoutStore: SyncObjectStore = {
+        ...baseSyncStore,
+        async getObjectSlice(key, offset, length, opts) {
+          timeoutEntered.resolve();
+          await timeoutRelease.promise;
+          return baseSyncStore.getObjectSlice(key, offset, length, opts);
+        },
+      };
+      const timeoutLimiter = new DeliveryIoLimiter({
+        maxConcurrent: 1,
+        maxInFlightBytes: 1024 * 1024,
+        maxQueued: 1,
+        acquireTimeoutMs: 120,
+      });
+      const timeoutApp = createOltpApp({
+        db: dbHandle.db,
+        syncObjectStore: timeoutStore,
+        noteAttachmentStore: baseNoteStore,
+        deliveryIoLimiter: timeoutLimiter,
+        allowDevAuth: true,
+        devAuthTenantId: tenantId,
+        oidc: {
+          appOrigin: APP_ORIGIN,
+          stateCookieKey: crypto.randomBytes(32).toString('base64'),
+          allowInsecureLocalCookies: true,
+          providers: [],
+        },
+      });
+      const activeReq = timeoutApp.request(
+        `${API_ORIGIN}/v1/oltp/sync/files/${fileId}/chunks?offset=0&length=${payload.byteLength}`,
+        { method: 'GET', headers: { cookie: adminCookie } }
+      );
+      await timeoutEntered.promise;
+      // P3-R4-01: prove the 2nd request actually enters the queue before expiring with 503.
+      const timedOutReq = timeoutApp.request(
+        `${API_ORIGIN}/api/files/${fileId}/content?intent=download`,
+        { method: 'GET', headers: { cookie: adminCookie, origin: APP_ORIGIN } }
+      );
+      const timeoutQueueDeadline = Date.now() + 2_000;
+      while (timeoutLimiter.getStats().queued < 1 && Date.now() < timeoutQueueDeadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(timeoutLimiter.getStats().queued).toBe(1);
+      const timedOutRes = await timedOutReq;
+      expect(timedOutRes.status).toBe(503);
+      expect((await timedOutRes.json()) as { code: string }).toMatchObject({
+        code: 'DELIVERY_CAPACITY_EXCEEDED',
+      });
+      expect(timeoutLimiter.getStats()).toEqual({
+        active: 1,
+        inFlightBytes: payload.byteLength,
+        queued: 0,
+      });
+      timeoutRelease.resolve();
+      const activeRes = await activeReq;
+      expect(activeRes.status).toBe(200);
+      expect(timeoutLimiter.getStats()).toEqual({ active: 0, inFlightBytes: 0, queued: 0 });
+    });
+
+    it('P3-R2-01: downloadSyncChunk returns 409 FILE_VERSION_MISMATCH when object shrinks below requested offset mid-flight', async () => {
+      const payload = Buffer.from('0123456789abcdef', 'utf8'); // 16 bytes
+      const sha = sha256Hex(payload);
+      const init = await withTenantTransaction(dbHandle.db, tenantId, (tx) =>
+        initSyncUpload(tx, adminUser, {
+          folderId: rootFolderId,
+          relativePath: `shrink-${crypto.randomUUID().slice(0, 6)}.txt`,
+          expectedSha256: sha,
+          totalSizeBytes: payload.byteLength,
+          chunkSizeBytes: 4096,
+          chunkCount: 1,
+        })
+      );
+      if (init.status !== 'open') throw new Error('expected open');
+      await uploadSyncChunk(dbHandle.db, adminUser, baseSyncStore, {
+        sessionId: init.sessionId,
+        chunkIndex: 0,
+        bytes: payload,
+        chunkSha256: sha,
+      });
+      const committed = await commitSyncUpload(dbHandle.db, adminUser, baseSyncStore, undefined, {
+        sessionId: init.sessionId,
+      });
+      if (committed.result.status !== 'committed') throw new Error('expected committed');
+      const fileId = committed.result.fileId;
+
+      const entered = createDeferred();
+      const release = createDeferred();
+      const pausedStore: SyncObjectStore = {
+        ...baseSyncStore,
+        async getObjectSlice(key, offset, length, opts) {
+          const bytes = await baseSyncStore.getObjectSlice(key, offset, length, opts);
+          entered.resolve();
+          await release.promise;
+          return bytes;
+        },
+      };
+      const dlPromise = downloadSyncChunk(dbHandle.db, adminUser, pausedStore, {
+        fileId,
+        offset: 8,
+        length: 8,
+      });
+      await entered.promise;
+      await adminPool.query(
+        `UPDATE file_objects SET size_bytes = '7' WHERE tenant_id = $1 AND file_id = $2`,
+        [tenantId, fileId]
+      );
+      release.resolve();
+
+      await expect(dlPromise).rejects.toMatchObject({
+        status: 409,
+        code: 'FILE_VERSION_MISMATCH',
+      });
+      const audits = await adminPool.query<{ id: string }>(
+        `SELECT id FROM audit_logs WHERE tenant_id = $1 AND action = 'sync.download.allowed' AND target_id = $2`,
+        [tenantId, fileId]
+      );
+      expect(audits.rows).toHaveLength(0);
+      const outbox = await adminPool.query<{ id: string }>(
+        `SELECT id FROM outbox_events WHERE tenant_id = $1 AND event_type = 'sync.file.downloaded' AND scope_snapshot_json->>'targetId' = $2`,
+        [tenantId, fileId]
+      );
+      expect(outbox.rows).toHaveLength(0);
     });
   }
 );

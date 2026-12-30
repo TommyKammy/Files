@@ -1443,15 +1443,30 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
       },
     };
 
+    // Issue #44 PR 2/2: downloadSyncChunk runs storage I/O outside PostgreSQL transactions
+    // (short Phase 1 & Phase 3 transactions with FOR SHARE token verification inside each tx).
+    // The withTenantTransaction block below verifies verifyApiTokenLiveInTx(..., lockMode: 'share')
+    // serialization against revokeApiToken; mid-flight delivery re-authorization is covered in
+    // storage-tx-isolation.pg.test.ts.
+    const chunk = await downloadSyncChunk(dbHandle.db, dlUser, syncStore, {
+      fileId: fileAId,
+      offset: 0,
+      length: 64,
+    });
+    expect(chunk.bytes.byteLength).toBeGreaterThan(0);
+
     let dlRevokeDone = false;
     let dlRevokePromise!: Promise<unknown>;
     await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
-      const chunk = await downloadSyncChunk(tx, dlUser, syncStore, {
-        fileId: fileAId,
-        offset: 0,
-        length: 64,
+      const liveCheck = await verifyApiTokenLiveInTx(tx, {
+        tenantId: tenantA,
+        tokenId: dlTokId,
+        userId: userAdminA.id,
+        requiredScope: 'files:content:read',
+        folderId: folderAId,
+        lockMode: 'share',
       });
-      expect(chunk.bytes.byteLength).toBeGreaterThan(0);
+      expect(liveCheck.ok).toBe(true);
       dlRevokePromise = revokeApiToken(dbHandle.db, userAdminA, dlTokId, {}).then((r) => {
         dlRevokeDone = true;
         return r;
@@ -1473,9 +1488,7 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
     });
     expect(deniedDirect.status).toBe(401);
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        downloadSyncChunk(tx, dlUser, syncStore, { fileId: fileAId, offset: 0, length: 64 })
-      )
+      downloadSyncChunk(dbHandle.db, dlUser, syncStore, { fileId: fileAId, offset: 0, length: 64 })
     ).rejects.toMatchObject({ code: 'TOKEN_EXPIRED_OR_REVOKED' });
   });
 

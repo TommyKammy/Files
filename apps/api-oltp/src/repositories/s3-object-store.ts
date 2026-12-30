@@ -616,7 +616,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       length: number,
       options?: ObjectSliceOptions
     ): Promise<Uint8Array | null> {
-      // TODO(Issue #44 PR 2/2): Add assertOutsideDbTransaction('s3.sync.getObjectSlice') once delivery paths move outside tx.
+      assertOutsideDbTransaction('s3.sync.getObjectSlice');
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -628,8 +628,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       const safeKey = validateObjectKey(objectKey);
       const ifMatch = options?.ifMatchEtag?.trim() || undefined;
       if (length === 0) {
-        // TODO(Issue #44 PR 2/2): switch back to guarded headObject once delivery paths move outside tx.
-        const meta = await headObjectInternal(safeKey, ifMatch);
+        const meta = await headObject(safeKey, ifMatch);
         if (!meta || offset > meta.sizeBytes) return null;
         if (ifMatch && !meta.etag) {
           throw new ObjectStorePreconditionError(
@@ -655,8 +654,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       }
       if (res.status === 416) {
         await cancelBody(res);
-        // TODO(Issue #44 PR 2/2): switch back to guarded headObject once delivery paths move outside tx.
-        const meta = await headObjectInternal(safeKey, ifMatch);
+        const meta = await headObject(safeKey, ifMatch);
         if (!meta) {
           return null;
         }

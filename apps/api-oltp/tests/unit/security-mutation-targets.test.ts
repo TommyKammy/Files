@@ -1252,12 +1252,12 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const live = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
     const hasAuthz = (rel: string, line: number) =>
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
-    expect(hasAuthz('repositories/sync-repository.ts', 1616)).toBe(true);
-    expect(hasAuthz('repositories/sync-repository.ts', 2001)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4202)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4205)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4292)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4534)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 1629)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 2014)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4209)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4212)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4299)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4541)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -2261,13 +2261,16 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     // (3 `if (!aborted) return null;` inside `.catch(() => null)` + 1 `if (!outcome.webSnapshot)`
     // before destructuring; 429 -> 425 active authz targets; 9 -> 13 audited exclusions; all 134 audit
     // and 172 worker_cli_guard targets preserved).
-    expect(byCat).toEqual({ audit: 134, authz: 425, worker_cli_guard: 172 });
+    // Issue #44 PR 2/2 (C-07a): extracted authorizeSyncDownloadInTx & authorizeWebDirectContentInTx
+    // for 3-phase outside-TX delivery and added Phase 3 object/versionId/DLP/classification stability
+    // guards (425 -> 433 active authz targets; 134 audit and 172 worker_cli_guard preserved).
+    expect(byCat).toEqual({ audit: 134, authz: 433, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&
         t.relPath === 'web-bff-routes.ts' &&
         t.line >= 2480 &&
-        t.line <= 2565
+        t.line <= 2575
     );
     expect(folderPatchAuthz).toHaveLength(4);
     expect(folderPatchAuthz.filter((t) => t.snippet.includes("'folder.rename'"))).toHaveLength(2);
