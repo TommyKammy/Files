@@ -1,4 +1,5 @@
 import { apiFetch } from './core';
+import { createIdempotencyKey } from './sharing';
 
 export type LegalHoldTargetType = 'folder' | 'file' | 'user';
 export type LegalHoldStatus = 'active' | 'released';
@@ -38,14 +39,24 @@ export function fetchAdminLegalHolds(
   return apiFetch(`/api/admin/legal-holds${query}`);
 }
 
-export function createAdminLegalHold(input: {
-  name: string;
-  reason?: string | null;
-  targetType: LegalHoldTargetType;
-  targetId: string;
-}): Promise<{ ok: boolean; legalHold: LegalHoldRecord }> {
+export function createAdminLegalHold(
+  input: {
+    name: string;
+    reason?: string | null;
+    targetType: LegalHoldTargetType;
+    targetId: string;
+  },
+  options?: { idempotencyKey?: string }
+): Promise<{
+  ok?: boolean;
+  legalHold: LegalHoldRecord | null;
+  replayed?: boolean;
+  currentState?: LegalHoldStatus | 'deleted';
+}> {
+  const idempotencyKey = options?.idempotencyKey ?? createIdempotencyKey();
   return apiFetch('/api/admin/legal-holds', {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(input),
   });
 }
@@ -64,15 +75,25 @@ export function fetchAdminRetentionPolicies(): Promise<{
   return apiFetch('/api/admin/retention-policies');
 }
 
-export function createAdminRetentionPolicy(input: {
-  name: string;
-  targetType: RetentionTargetType;
-  targetValue: string;
-  retentionDays: number;
-  enabled?: boolean;
-}): Promise<{ ok: boolean; retentionPolicy: RetentionPolicyRecord }> {
+export function createAdminRetentionPolicy(
+  input: {
+    name: string;
+    targetType: RetentionTargetType;
+    targetValue: string;
+    retentionDays: number;
+    enabled?: boolean;
+  },
+  options?: { idempotencyKey?: string }
+): Promise<{
+  ok?: boolean;
+  retentionPolicy: RetentionPolicyRecord | null;
+  replayed?: boolean;
+  currentState?: 'active' | 'deleted';
+}> {
+  const idempotencyKey = options?.idempotencyKey ?? createIdempotencyKey();
   return apiFetch('/api/admin/retention-policies', {
     method: 'POST',
+    headers: { 'Idempotency-Key': idempotencyKey },
     body: JSON.stringify(input),
   });
 }

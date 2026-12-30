@@ -359,7 +359,12 @@ test.describe('Phase 5 Item 1c-2: <nobita-editor> apps/web <-> apps/api-oltp E2E
       const attRes = await admin.api.post(
         `/api/notes/${encodeURIComponent(created.file.id)}/attachments`,
         {
-          headers: { Origin: WEB_ORIGIN, 'Content-Type': 'image/png', 'X-File-Name': 'tiny.png' },
+          headers: {
+            Origin: WEB_ORIGIN,
+            'Content-Type': 'image/png',
+            'X-File-Name': 'tiny.png',
+            'Idempotency-Key': `e2e-note-att-${shortId()}`,
+          },
           data: PNG_1X1,
         }
       );

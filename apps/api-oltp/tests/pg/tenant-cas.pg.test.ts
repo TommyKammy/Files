@@ -637,7 +637,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     // 1. Direct file legal hold -> 423 LEGAL_HOLD_ACTIVE + audit persisted
     const createFileHold = await app.request('/v1/oltp/governance/legal-holds', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `lh-${crypto.randomUUID()}` },
       body: JSON.stringify({ name: 'Matter #101', targetType: 'file', targetId: up.fileId }),
     });
     expect(createFileHold.status).toBe(201);
@@ -670,7 +670,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     // 2. Ancestor folder legal hold -> 423
     const createFolderHold = await app.request('/v1/oltp/governance/legal-holds', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `lh-${crypto.randomUUID()}` },
       body: JSON.stringify({ name: 'Folder Hold', targetType: 'folder', targetId: folderA1 }),
     });
     const folderHoldId = ((await createFolderHold.json()) as { legalHold: { id: string } }).legalHold.id;
@@ -685,7 +685,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     // 3. Creator user legal hold -> 423
     const createUserHold = await app.request('/v1/oltp/governance/legal-holds', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `lh-${crypto.randomUUID()}` },
       body: JSON.stringify({ name: 'User Hold', targetType: 'user', targetId: ownerA.id }),
     });
     const userHoldId = ((await createUserHold.json()) as { legalHold: { id: string } }).legalHold.id;
@@ -700,7 +700,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     // 4. Retention policy (classification) -> 423 RETENTION_POLICY_ACTIVE
     const createRet = await app.request('/v1/oltp/governance/retention-policies', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `rp-${crypto.randomUUID()}` },
       body: JSON.stringify({
         name: 'Internal 30d',
         targetType: 'classification',
@@ -1076,7 +1076,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     });
     const holdRes = await app.request('/v1/oltp/governance/legal-holds', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `lh-${crypto.randomUUID()}` },
       body: JSON.stringify({ name: 'Parent Hold', targetType: 'folder', targetId: heldParentId }),
     });
     const holdId = ((await holdRes.json()) as { legalHold: { id: string } }).legalHold.id;
@@ -1268,7 +1268,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       (
         await app.request('/v1/oltp/governance/retention-policies', {
           method: 'POST',
-          headers: authHeaders(adminA),
+          headers: { ...authHeaders(adminA), 'Idempotency-Key': `rp-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'Bad Bool',
             targetType: 'classification',
@@ -1283,7 +1283,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       (
         await app.request('/v1/oltp/governance/legal-holds', {
           method: 'POST',
-          headers: authHeaders(adminA),
+          headers: { ...authHeaders(adminA), 'Idempotency-Key': `lh-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'Bad Reason',
             reason: 12345,
@@ -1497,7 +1497,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const dfFile = await uploadFileViaSync(adminA, protectedDir, 'df-protected.txt', Buffer.from('df-held-' + crypto.randomUUID()));
     const dfHoldRes = await app.request('/v1/oltp/governance/legal-holds', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `lh-${crypto.randomUUID()}` },
       body: JSON.stringify({ name: 'Draflow Hold', targetType: 'folder', targetId: protectedDir }),
     });
     const dfHoldId = ((await dfHoldRes.json()) as { legalHold: { id: string } }).legalHold.id;
@@ -1640,7 +1640,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
 
     const intPolicyRes = await app.request('/v1/oltp/governance/retention-policies', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `rp-${crypto.randomUUID()}` },
       body: JSON.stringify({
         name: 'Internal 365d',
         targetType: 'classification',
@@ -1803,7 +1803,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
       // 6. Once confidential has an equal-or-longer enabled policy (365d), upgrading succeeds
       const confPolicyRes = await app.request('/v1/oltp/governance/retention-policies', {
         method: 'POST',
-        headers: authHeaders(adminA),
+        headers: { ...authHeaders(adminA), 'Idempotency-Key': `rp-${crypto.randomUUID()}` },
         body: JSON.stringify({
           name: 'Confidential 365d',
           targetType: 'classification',
@@ -2040,7 +2040,7 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
 
     const policyRes = await app.request('/v1/oltp/governance/retention-policies', {
       method: 'POST',
-      headers: authHeaders(adminA),
+      headers: { ...authHeaders(adminA), 'Idempotency-Key': `rp-${crypto.randomUUID()}` },
       body: JSON.stringify({
         name: 'Folder 30d',
         targetType: 'folder',

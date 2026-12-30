@@ -3876,6 +3876,7 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
           Origin: APP_ORIGIN,
           'Content-Type': 'image/png',
           'X-File-Name': 'diagram.png',
+          'Idempotency-Key': `att-${crypto.randomUUID()}`,
         },
         body: pngBytes,
       }
@@ -3898,7 +3899,11 @@ describe.skipIf(!ADMIN_URL)('Phase 5 Item 1b: Web BFF routes & Closure Table PG 
       `${API_ORIGIN}/api/notes/${encodeURIComponent(fileId)}/attachments`,
       {
         method: 'POST',
-        headers: { Cookie: adminCookie, Origin: APP_ORIGIN },
+        headers: {
+          Cookie: adminCookie,
+          Origin: APP_ORIGIN,
+          'Idempotency-Key': `att-${crypto.randomUUID()}`,
+        },
         body: form,
       }
     );

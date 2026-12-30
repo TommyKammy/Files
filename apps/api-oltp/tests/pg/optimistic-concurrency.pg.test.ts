@@ -981,7 +981,7 @@ describe.skipIf(!ADMIN_URL)(
 
       const retCreateRes = await app.request('/v1/oltp/governance/retention-policies', {
         method: 'POST',
-        headers: oltpHeaders(sysAdminId),
+        headers: oltpHeaders(sysAdminId, { 'Idempotency-Key': `rp-${crypto.randomUUID()}` }),
         body: JSON.stringify({ name: 'RetPol', targetType: 'folder', targetValue: rootFolder.folderId, retentionDays: 7, enabled: true }),
       });
       expect(retCreateRes.status).toBe(201);
@@ -1215,7 +1215,7 @@ describe.skipIf(!ADMIN_URL)(
 
       const holdRes = await app.request('/v1/oltp/governance/legal-holds', {
         method: 'POST',
-        headers: oltpHeaders(sysAdminId),
+        headers: oltpHeaders(sysAdminId, { 'Idempotency-Key': `lh-${crypto.randomUUID()}` }),
         body: JSON.stringify({ name: 'RaceHold', targetType: 'folder', targetId: dstFolder.folderId }),
       });
       expect(holdRes.status).toBe(201);
@@ -1295,7 +1295,7 @@ describe.skipIf(!ADMIN_URL)(
 
       const tokCreate = await app.request('/v1/oltp/api-tokens', {
         method: 'POST',
-        headers: oltpHeaders(sysAdminId),
+        headers: oltpHeaders(sysAdminId, { 'Idempotency-Key': `tok-${crypto.randomUUID()}` }),
         body: JSON.stringify({ name: 'RaceTok', purpose: 'c06d', scopes: ['files:metadata:read'], folderIds: [rootFolder.folderId], includeSubfolders: false, expiresInDays: 7 }),
       });
       expect(tokCreate.status).toBe(201);
@@ -1319,7 +1319,7 @@ describe.skipIf(!ADMIN_URL)(
       // SCIM token rotate & revoke races (/v1/oltp + /api/admin)
       const scimCreate = await app.request('/v1/oltp/admin/scim-tokens', {
         method: 'POST',
-        headers: oltpHeaders(sysAdminId),
+        headers: oltpHeaders(sysAdminId, { 'Idempotency-Key': `scim-${crypto.randomUUID()}` }),
         body: JSON.stringify({ name: 'RaceScim', idpIssuer: 'https://idp.example.test' }),
       });
       expect(scimCreate.status).toBe(201);

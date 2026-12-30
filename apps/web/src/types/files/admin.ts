@@ -1149,11 +1149,22 @@ export interface AdminScimTokenListResponse {
 
 export interface AdminScimTokenMutationResponse {
   ok: boolean;
-  token?: string;
+  token?: string | null;
   scimToken: AdminScimTokenRow;
   revokedTokenId?: string;
   alreadyRevoked?: boolean;
+  replayed?: boolean;
+  currentState?: 'active' | 'revoked' | 'deleted';
   notice: string;
+}
+
+export interface AdminScimTokenCreateResponse {
+  ok?: boolean;
+  token: string | null;
+  scimToken: AdminScimTokenRow | null;
+  replayed?: boolean;
+  currentState?: 'active' | 'revoked' | 'deleted';
+  notice?: string;
 }
 
 export interface AdminScimTokenCreateInput {

@@ -17,4 +17,5 @@ export * from './files-api/search';
 export * from './files-api/favorites-recents';
 export * from './files-api/webhooks-tokens';
 export * from './files-api/legal-holds';
+export * from './files-api/idempotency-intent';
 export * from './files-api/governance';

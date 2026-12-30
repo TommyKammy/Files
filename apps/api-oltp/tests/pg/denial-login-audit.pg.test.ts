@@ -340,7 +340,7 @@ describe.skipIf(!ADMIN_URL)(
       const tokenRes = await app.fetch(
         new Request(`${APP_ORIGIN}/api/api-tokens`, {
           method: 'POST',
-          headers: webHeaders(ownerCookie),
+          headers: { ...webHeaders(ownerCookie), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'ReadOnlyFoldersToken',
             purpose: 'Testing pre-lookup scope denial',
@@ -720,7 +720,7 @@ describe.skipIf(!ADMIN_URL)(
       const viewerMintRes = await app.fetch(
         new Request(`${APP_ORIGIN}/api/api-tokens`, {
           method: 'POST',
-          headers: webHeaders(viewerCookie),
+          headers: { ...webHeaders(viewerCookie), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'Viewer token for rotate check',
             purpose: 'Testing owner-only rotate denial audit',
@@ -864,7 +864,7 @@ describe.skipIf(!ADMIN_URL)(
       const metaTokRes = await app.fetch(
         new Request(`${APP_ORIGIN}/api/api-tokens`, {
           method: 'POST',
-          headers: webHeaders(ownerCookie),
+          headers: { ...webHeaders(ownerCookie), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'AncestorDelTokenCheck',
             purpose: 'Verify deleted ancestor precedes token scope check',
@@ -1182,7 +1182,7 @@ describe.skipIf(!ADMIN_URL)(
       const verOnlyTokRes = await app.fetch(
         new Request(`${APP_ORIGIN}/api/api-tokens`, {
           method: 'POST',
-          headers: webHeaders(ownerCookie),
+          headers: { ...webHeaders(ownerCookie), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'VersionOnlyUploadToken',
             purpose: 'Verify upload_init uses item.upload_version for new_version policy',

@@ -33,6 +33,7 @@ export async function recordAuthAuditAndOutboxInTx(
     actorEmail: string | null;
     actorIp?: string | null;
     correlationId?: string;
+    operationId?: string;
     action: string;
     targetType: 'user' | 'group' | 'session' | 'scim_token' | 'tenant';
     targetId: string;
@@ -40,7 +41,7 @@ export async function recordAuthAuditAndOutboxInTx(
     metadata: Record<string, unknown>;
   }
 ): Promise<void> {
-  const operationId = `auth-${crypto.randomUUID()}`;
+  const operationId = input.operationId ?? `auth-${crypto.randomUUID()}`;
   const scope: AuditScopeSnapshot = {
     tenantId: input.tenantId,
     targetType: input.targetType,

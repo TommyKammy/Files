@@ -81,7 +81,7 @@ const BINARY_NO_QUERY: RouteRequestContract = {
 const API_TOKEN_CREATE_CONTRACT: RouteRequestContract = {
   allowedQueryParams: EMPTY_SET,
   bodyKind: 'json',
-  body: { allowedKeys: API_TOKEN_CREATE_KEYS },
+  body: { allowedKeys: keys(...API_TOKEN_CREATE_KEYS, 'idempotencyKey') },
   unknownFieldStatus: 400,
   unknownFieldCode: 'UNKNOWN_FIELD',
 };
@@ -89,7 +89,7 @@ const API_TOKEN_CREATE_CONTRACT: RouteRequestContract = {
 const SCIM_TOKEN_CREATE_CONTRACT: RouteRequestContract = {
   allowedQueryParams: EMPTY_SET,
   bodyKind: 'json',
-  body: { allowedKeys: keys('name', 'idpIssuer') },
+  body: { allowedKeys: keys('name', 'idpIssuer', 'idempotencyKey') },
 };
 
 const FOLDER_AI_POLICY_PUT_CONTRACT: RouteRequestContract = {
@@ -522,7 +522,7 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
     {
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
-      body: { allowedKeys: keys('name', 'reason', 'targetType', 'targetId') },
+      body: { allowedKeys: keys('name', 'reason', 'targetType', 'targetId', 'idempotencyKey') },
     },
   ],
   ['POST /v1/oltp/governance/legal-holds/:holdId/release', NO_PARAMS_NO_BODY],
@@ -532,7 +532,9 @@ export const REQUEST_CONTRACTS: ReadonlyMap<string, RouteRequestContract> = new 
     {
       allowedQueryParams: EMPTY_SET,
       bodyKind: 'json',
-      body: { allowedKeys: keys('name', 'targetType', 'targetValue', 'retentionDays', 'enabled') },
+      body: {
+        allowedKeys: keys('name', 'targetType', 'targetValue', 'retentionDays', 'enabled', 'idempotencyKey'),
+      },
     },
   ],
   [

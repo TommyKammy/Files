@@ -1030,7 +1030,7 @@ describe.skipIf(!ADMIN_URL)(
 
         const mintTokRes = await fetch(`${cpBaseUrl}/v1/oltp/api-tokens`, {
           method: 'POST',
-          headers: headersFor(tenantA, ownerA),
+          headers: { ...headersFor(tenantA, ownerA), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
           body: JSON.stringify({
             name: 'Live Gateway Delivery Token',
             scopes: ['files:content:read'],

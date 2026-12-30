@@ -314,7 +314,7 @@ describe.skipIf(!ADMIN_URL)('Issue #1: Scoped API tokens (0016_api_tokens, FORCE
   ): Promise<{ status: number; json: Record<string, unknown> }> {
     const res = await app.request('/v1/oltp/api-tokens', {
       method: 'POST',
-      headers: sessionHeaders(issuer),
+      headers: { ...sessionHeaders(issuer), 'Idempotency-Key': `tok-${crypto.randomUUID()}` },
       body: JSON.stringify(body),
     });
     return {

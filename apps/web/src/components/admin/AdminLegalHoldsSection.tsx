@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { ApiClientError } from '@/lib/files-api/core';
+import { useIdempotentIntent } from '@/lib/use-idempotent-intent';
 import {
   createAdminLegalHold,
   createAdminRetentionPolicy,
@@ -72,6 +73,22 @@ export function AdminLegalHoldsSection({
   const [policyDays, setPolicyDays] = useState('365');
   const [creatingPolicy, setCreatingPolicy] = useState(false);
   const [busyPolicyId, setBusyPolicyId] = useState<string | null>(null);
+  const holdIntent = useIdempotentIntent(
+    JSON.stringify([
+      holdName.trim(),
+      holdTargetType,
+      holdTargetId.trim(),
+      holdReason.trim() || null,
+    ])
+  );
+  const policyIntent = useIdempotentIntent(
+    JSON.stringify([
+      policyName.trim(),
+      policyTargetType,
+      policyTargetValue.trim(),
+      policyDays.trim(),
+    ])
+  );
 
   async function reloadAll() {
     setLoading(true);
@@ -102,19 +119,41 @@ export function AdminLegalHoldsSection({
     setCreatingHold(true);
     setError(null);
     setNotice(null);
+    const trimmedName = holdName.trim();
+    const trimmedTargetId = holdTargetId.trim();
+    const normalizedReason = holdReason.trim() || null;
+    const idempotencyKey = holdIntent.begin();
     try {
-      const res = await createAdminLegalHold({
-        name: holdName.trim(),
-        targetType: holdTargetType,
-        targetId: holdTargetId.trim(),
-        reason: holdReason.trim() || null,
-      });
-      setHolds((prev) => [res.legalHold, ...prev]);
+      const res = await createAdminLegalHold(
+        {
+          name: trimmedName,
+          targetType: holdTargetType,
+          targetId: trimmedTargetId,
+          reason: normalizedReason,
+        },
+        { idempotencyKey }
+      );
+      holdIntent.markSuccess();
+      if (res.legalHold) {
+        const created = res.legalHold;
+        setHolds((prev) =>
+          prev.some((item) => item.id === created.id)
+            ? prev.map((item) => (item.id === created.id ? created : item))
+            : [created, ...prev]
+        );
+        setNotice(
+          res.replayed
+            ? `法的保持「${created.name}」はすでに作成済みです`
+            : `法的保持「${created.name}」を作成しました`
+        );
+      } else {
+        setNotice('この法的保持の作成操作はすでに処理済みで、現在は削除されています');
+      }
       setHoldName('');
       setHoldTargetId('');
       setHoldReason('');
-      setNotice(`法的保持「${res.legalHold.name}」を作成しました`);
     } catch (err) {
+      holdIntent.markError(err);
       setError(errorText(err, '法的保持の作成に失敗しました'));
     } finally {
       setCreatingHold(false);
@@ -150,21 +189,42 @@ export function AdminLegalHoldsSection({
     setCreatingPolicy(true);
     setError(null);
     setNotice(null);
+    const trimmedName = policyName.trim();
+    const trimmedTargetValue = policyTargetValue.trim();
+    const idempotencyKey = policyIntent.begin();
     try {
-      const res = await createAdminRetentionPolicy({
-        name: policyName.trim(),
-        targetType: policyTargetType,
-        targetValue: policyTargetValue.trim(),
-        retentionDays: days,
-        enabled: true,
-      });
-      setPolicies((prev) => [res.retentionPolicy, ...prev]);
+      const res = await createAdminRetentionPolicy(
+        {
+          name: trimmedName,
+          targetType: policyTargetType,
+          targetValue: trimmedTargetValue,
+          retentionDays: days,
+          enabled: true,
+        },
+        { idempotencyKey }
+      );
+      policyIntent.markSuccess();
+      if (res.retentionPolicy) {
+        const created = res.retentionPolicy;
+        setPolicies((prev) =>
+          prev.some((item) => item.id === created.id)
+            ? prev.map((item) => (item.id === created.id ? created : item))
+            : [created, ...prev]
+        );
+        setNotice(
+          res.replayed
+            ? `保持ポリシー「${created.name}」はすでに作成済みです`
+            : `保持ポリシー「${created.name}」を作成しました`
+        );
+      } else {
+        setNotice('この保持ポリシーの作成操作はすでに処理済みで、現在は削除されています');
+      }
       setPolicyName('');
       if (policyTargetType === 'folder') {
         setPolicyTargetValue('');
       }
-      setNotice(`保持ポリシー「${res.retentionPolicy.name}」を作成しました`);
     } catch (err) {
+      policyIntent.markError(err);
       setError(errorText(err, '保持ポリシーの作成に失敗しました'));
     } finally {
       setCreatingPolicy(false);

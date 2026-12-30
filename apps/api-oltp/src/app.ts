@@ -38,7 +38,7 @@ import {
 } from './domain/api-tokens.js';
 import {
   authenticateApiToken,
-  createApiToken,
+  createApiTokenIdempotent,
   getApiToken,
   listApiTokens,
   listFileVersions,
@@ -134,7 +134,10 @@ import {
   type MoveFolderResult,
 } from './repositories/folder-repository.js';
 import { revokeFileShareGrantById } from './repositories/permission-repository.js';
-import { parseOptionalIdempotencyKeyFromHeader } from './security/idempotency.js';
+import {
+  parseOptionalIdempotencyKeyFromHeader,
+  parseOptionalIdempotencyKeyFromHeaderOrBody,
+} from './security/idempotency.js';
 import {
   isExternalShareExpiryMode,
   parseExternalShareMaxExpiryDays,
@@ -173,8 +176,8 @@ import {
   runTenantCasGcCycle,
 } from './repositories/cas-repository.js';
 import {
-  createLegalHoldInTx,
-  createRetentionPolicyInTx,
+  createLegalHoldWithIdempotencyInTx,
+  createRetentionPolicyWithIdempotencyInTx,
   deleteRetentionPolicyInTx,
   listLegalHoldsInTx,
   listRetentionPoliciesInTx,
@@ -187,10 +190,10 @@ import {
   getFilesNote,
   listNoteVersions,
   NoteVersionConflictError,
-  registerNoteAttachment,
   restoreNoteVersion,
   saveFilesNote,
   softDeleteFilesNote,
+  uploadNoteAttachmentWithStore,
 } from './repositories/note-repository.js';
 import {
   deleteTimelineComment,
@@ -249,7 +252,7 @@ import {
 } from './repositories/auth-session-repository.js';
 import {
   authenticateScimBearerToken,
-  createScimToken,
+  createScimTokenIdempotent,
   listScimTokens,
   revokeScimToken,
   rotateScimToken,
@@ -2507,18 +2510,35 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
   app.post('/v1/oltp/api-tokens', async (c) => {
     c.header('Cache-Control', 'private, no-store');
     const body = await c.req.json().catch(() => null);
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as Record<string, unknown>)
+        : null;
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      bodyObj?.idempotencyKey
+    );
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
     try {
-      const res = await createApiToken(
+      const res = await createApiTokenIdempotent(
         db,
         c.get('authUser'),
         body,
         {
+          idempotencyKey: parsedIdem.value,
+          requireIdempotencyKey: true,
           ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
           correlationId: c.get('correlationId'),
         },
         { boss, auditCapacityPolicy }
       );
-      return c.json({ ok: true, ...res }, 201);
+      if (res.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json({ ok: true, ...res }, 200);
+      }
+      return c.json({ ok: true, token: res.token, apiToken: res.apiToken }, 201);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) throw err;
       if (err instanceof OltpDomainError) {
@@ -3212,20 +3232,34 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     const body = (await c.req.json().catch(() => null)) as {
       name?: unknown;
       idpIssuer?: unknown;
+      idempotencyKey?: unknown;
     } | null;
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      body?.idempotencyKey
+    );
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
     try {
-      const res = await createScimToken(
+      const res = await createScimTokenIdempotent(
         db,
         c.get('authUser'),
         {
           name: body?.name,
           idpIssuer: body?.idpIssuer,
+          idempotencyKey: parsedIdem.value,
+          requireIdempotencyKey: true,
           ipAddress: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
           correlationId: c.get('correlationId'),
         },
         { boss, auditCapacityPolicy }
       );
-      return c.json(res, 201);
+      if (res.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json(res, 200);
+      }
+      return c.json({ token: res.token, scimToken: res.scimToken }, 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json({ error: err.message, code: err.code }, err.status as 400 | 403 | 404 | 409 | 500);
@@ -4875,13 +4909,21 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       reason?: unknown;
       targetType?: unknown;
       targetId?: unknown;
+      idempotencyKey?: unknown;
     } | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
     }
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      body.idempotencyKey
+    );
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
     try {
-      const legalHold = await withTenantTransaction(db, user.tenantId, (tx) =>
-        createLegalHoldInTx(
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        createLegalHoldWithIdempotencyInTx(
           tx,
           user,
           {
@@ -4889,6 +4931,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             reason: body.reason,
             targetType: body.targetType,
             targetId: body.targetId,
+            idempotencyKey: parsedIdem.value,
+            requireIdempotencyKey: true,
             actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -4896,7 +4940,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           boss
         )
       );
-      return c.json({ legalHold }, 201);
+      if (result.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json(result, 200);
+      }
+      return c.json({ legalHold: result.legalHold }, 201);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) {
         throw err;
@@ -4972,13 +5020,21 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       targetValue?: unknown;
       retentionDays?: unknown;
       enabled?: unknown;
+      idempotencyKey?: unknown;
     } | null;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'JSON object payload required', code: 'INVALID_REQUEST' }, 400);
     }
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeaderOrBody(
+      c.req.header('idempotency-key'),
+      body.idempotencyKey
+    );
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
     try {
-      const retentionPolicy = await withTenantTransaction(db, user.tenantId, (tx) =>
-        createRetentionPolicyInTx(
+      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
+        createRetentionPolicyWithIdempotencyInTx(
           tx,
           user,
           {
@@ -4987,6 +5043,8 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             targetValue: body.targetValue,
             retentionDays: body.retentionDays,
             enabled: body.enabled,
+            idempotencyKey: parsedIdem.value,
+            requireIdempotencyKey: true,
             actorIp: c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? undefined,
             correlationId: c.get('correlationId'),
             auditCapacityPolicy,
@@ -4994,7 +5052,11 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           boss
         )
       );
-      return c.json({ retentionPolicy }, 201);
+      if (result.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json(result, 200);
+      }
+      return c.json({ retentionPolicy: result.retentionPolicy }, 201);
     } catch (err) {
       if (err instanceof AuditCapacityExceededError) {
         throw err;
@@ -5679,32 +5741,38 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       bytes = new Uint8Array(buf);
     }
 
+    const parsedIdem = parseOptionalIdempotencyKeyFromHeader(c.req.header('idempotency-key'));
+    if (!parsedIdem.ok) {
+      return c.json({ error: parsedIdem.message, code: parsedIdem.code }, 400);
+    }
+
     try {
-      const record = await withTenantTransaction(db, user.tenantId, async (tx) => {
-        const created = await registerNoteAttachment(
-          tx,
-          user,
-          {
-            fileId,
-            fileName,
-            declaredMimeType,
-            bytes,
-            actorIp: c.req.header('x-forwarded-for') ?? undefined,
-            correlationId: c.get('correlationId'),
-            auditCapacityPolicy,
-          },
-          boss
-        );
-        if ('denied' in created) {
-          return created;
-        }
-        await noteAttachmentStore.putObject(created.objectKey, bytes, created.mimeType);
-        return created;
-      });
+      const record = await uploadNoteAttachmentWithStore(
+        db,
+        noteAttachmentStore,
+        user,
+        {
+          fileId,
+          fileName,
+          declaredMimeType,
+          bytes,
+          idempotencyKey: parsedIdem.value,
+          requireIdempotencyKey: true,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+          auditCapacityPolicy,
+        },
+        boss
+      );
       if ('denied' in record) {
         return recordNoteDenialAndRespond(c, user, record.denied);
       }
-      return c.json(record, 201);
+      if (record.replayed) {
+        c.header('Idempotency-Replayed', 'true');
+        return c.json({ ...record, replayed: true, currentState: 'active' }, 200);
+      }
+      const { replayed: _replayed, ...dto } = record;
+      return c.json(dto, 201);
     } catch (err) {
       if (err instanceof OltpDomainError) {
         return c.json(

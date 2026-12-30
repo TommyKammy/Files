@@ -36,12 +36,18 @@ import {
   emitSecurityOperationalLog,
   type SecurityOperationalLogSink,
 } from '../security/denial-audit.js';
+import { canonicalIdempotencyPayloadHash } from '../security/idempotency.js';
 import {
   isFolderInTokenScopeInTx,
   resolveTargetAccess,
   type OltpAuthUser,
 } from './authorization-repository.js';
-import { OltpDomainError } from './folder-repository.js';
+import { lockIdempotencyKey, lockTenantFolderHierarchy, OltpDomainError } from './folder-repository.js';
+import {
+  assertIdempotencyRecordMatches,
+  insertIdempotencyRecordInTx,
+  readIdempotencyRecordInTx,
+} from './idempotency-repository.js';
 
 export interface ApiTokenDeps {
   boss?: PgBoss;
@@ -185,24 +191,58 @@ function parseProjectedTokenDto(rawJsonBytes: Uint8Array): ApiTokenDto {
 async function loadLivePrincipalInTx(
   tx: Transaction<OltpDatabase>,
   tenantId: string,
-  userId: string
+  userId: string,
+  options?: { lockUserForShare?: boolean }
 ): Promise<{ user: OltpAuthUser; epoch: string }> {
-  const row = await tx
-    .selectFrom('users as u')
-    .innerJoin('tenants as t', 't.id', 'u.tenant_id')
-    .select([
-      'u.id',
-      'u.tenant_id',
-      'u.email',
-      'u.role',
-      'u.user_type',
-      'u.status',
-      't.authz_epoch',
-      'u.permission_epoch',
-    ])
-    .where('u.tenant_id', '=', tenantId)
-    .where('u.id', '=', userId)
-    .executeTakeFirst();
+  let row:
+    | {
+        id: string;
+        tenant_id: string;
+        email: string;
+        role: OltpAuthUser['role'];
+        user_type: OltpAuthUser['userType'];
+        status: OltpAuthUser['status'];
+        permission_epoch: string;
+        authz_epoch: string;
+      }
+    | undefined;
+  if (options?.lockUserForShare) {
+    // Strict lock order: users (FOR SHARE) -> tenants (read authz_epoch).
+    const userRow = await tx
+      .selectFrom('users')
+      .select(['id', 'tenant_id', 'email', 'role', 'user_type', 'status', 'permission_epoch'])
+      .where('tenant_id', '=', tenantId)
+      .where('id', '=', userId)
+      .forShare()
+      .executeTakeFirst();
+    if (userRow) {
+      const tenantRow = await tx
+        .selectFrom('tenants')
+        .select('authz_epoch')
+        .where('id', '=', tenantId)
+        .executeTakeFirst();
+      if (tenantRow) {
+        row = { ...userRow, authz_epoch: tenantRow.authz_epoch };
+      }
+    }
+  } else {
+    row = await tx
+      .selectFrom('users as u')
+      .innerJoin('tenants as t', 't.id', 'u.tenant_id')
+      .select([
+        'u.id',
+        'u.tenant_id',
+        'u.email',
+        'u.role',
+        'u.user_type',
+        'u.status',
+        't.authz_epoch',
+        'u.permission_epoch',
+      ])
+      .where('u.tenant_id', '=', tenantId)
+      .where('u.id', '=', userId)
+      .executeTakeFirst();
+  }
   if (!row || row.status !== 'active') {
     throw new OltpDomainError('UNAUTHORIZED', 401, 'Active user required');
   }
@@ -231,13 +271,14 @@ async function recordApiTokenAuditAndOutboxInTx(
     actorEmail: string | null;
     actorIp?: string | null;
     correlationId?: string;
+    operationId?: string;
     action: string;
     targetId: string;
     status: 'allowed' | 'blocked' | 'failed';
     metadata: Record<string, unknown>;
   }
 ): Promise<void> {
-  const operationId = `apitok-${crypto.randomUUID()}`;
+  const operationId = input.operationId ?? `apitok-${crypto.randomUUID()}`;
   const scope: AuditScopeSnapshot = {
     tenantId: input.tenantId,
     targetType: 'api_token',
@@ -782,22 +823,81 @@ function assertSessionManagementAllowed(user: OltpAuthUser): void {
   }
 }
 
-export async function createApiToken(
+function projectAuthorizedApiTokenRow(
+  bundle: ReturnType<typeof compileTenantAccessKitBundle>,
+  principal: ReturnType<typeof toPrincipalSnapshot>,
+  epoch: string,
+  row: ApiTokenRowShape
+): ApiTokenDto {
+  const readDecision = authorize(bundle.compiled, {
+    principal,
+    resource: toAccessKitTokenResource(row),
+    action: 'api_token_read',
+    expectedAccessEpoch: epoch,
+  });
+  if (readDecision.outcome !== 'allow') {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      `AccessKit denied token projection: ${readDecision.reasonCode}`
+    );
+  }
+  const protectedRes = protectRead(
+    bundle.apiTokenReadProtection,
+    readDecision,
+    toAccessKitTokenSource(row, Date.now())
+  );
+  if (protectedRes.status !== 'protected') {
+    throw new OltpDomainError('PROJECTION_FAILED', 500, protectedRes.reasonCode);
+  }
+  return parseProjectedTokenDto(protectedRes.response.copyBytes());
+}
+
+export async function createApiTokenIdempotent(
   db: Kysely<OltpDatabase>,
   user: OltpAuthUser,
   rawBody: unknown,
-  meta: { ipAddress?: string | null; correlationId?: string },
+  meta: {
+    ipAddress?: string | null;
+    correlationId?: string;
+    idempotencyKey?: string;
+    requireIdempotencyKey?: boolean;
+  },
   deps: ApiTokenDeps = {}
-): Promise<{ token: string; apiToken: ApiTokenDto }> {
+): Promise<
+  | { token: string; apiToken: ApiTokenDto; replayed: false; currentState: 'active' }
+  | {
+      token: null;
+      apiToken: ApiTokenDto | null;
+      replayed: true;
+      currentState: 'active' | 'revoked' | 'expired' | 'deleted';
+    }
+> {
   assertSessionManagementAllowed(user);
-  const validated = validateCreateApiTokenInput(rawBody);
+  const sanitizedBody =
+    rawBody && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? (() => {
+          const copy = { ...(rawBody as Record<string, unknown>) };
+          delete copy.idempotencyKey;
+          return copy;
+        })()
+      : rawBody;
+  const validated = validateCreateApiTokenInput(sanitizedBody);
   if (!validated.ok) {
     throw new OltpDomainError(validated.code, 400, validated.message);
   }
   const input = validated.value;
+  const idempotencyKey = meta.idempotencyKey?.trim() || undefined;
 
   return withTenantTransaction(db, user.tenantId, async (tx) => {
-    const { user: liveUser, epoch } = await loadLivePrincipalInTx(tx, user.tenantId, user.id);
+    // Global lock order: oltp_idempotency -> oltp_folder_hierarchy -> users (FOR SHARE) -> tenants.
+    if (idempotencyKey) {
+      await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+    }
+    await lockTenantFolderHierarchy(tx, user.tenantId);
+    const { user: liveUser, epoch } = await loadLivePrincipalInTx(tx, user.tenantId, user.id, {
+      lockUserForShare: true,
+    });
     const bundle = compileTenantAccessKitBundle(liveUser.tenantId);
     const principal = toPrincipalSnapshot(liveUser, epoch);
     const draftResource: ResourceSnapshot = {
@@ -835,6 +935,61 @@ export async function createApiToken(
 
     await assertCanIssueForFoldersInTx(tx, liveUser, input.folderIds, input.scopes);
 
+    if (meta.requireIdempotencyKey && !idempotencyKey) {
+      throw new OltpDomainError(
+        'IDEMPOTENCY_KEY_REQUIRED',
+        400,
+        'Idempotency-Key header or idempotencyKey body field is required'
+      );
+    }
+
+    const payloadHash = canonicalIdempotencyPayloadHash({
+      name: input.name,
+      purpose: input.purpose,
+      scopes: [...input.scopes].sort(),
+      folderIds: [...input.folderIds].sort(),
+      includeSubfolders: input.includeSubfolders,
+      expiresInDays: input.expiresInDays,
+    });
+
+    if (idempotencyKey) {
+      const existingIdem = await readIdempotencyRecordInTx(tx, liveUser.tenantId, idempotencyKey);
+      if (existingIdem) {
+        assertIdempotencyRecordMatches(existingIdem, {
+          actorId: liveUser.id,
+          action: 'api_token.create',
+          payloadHash,
+        });
+        const replayTokenId =
+          typeof existingIdem.result_json.tokenId === 'string'
+            ? existingIdem.result_json.tokenId
+            : '';
+        const liveRow = replayTokenId
+          ? await tx
+              .selectFrom('api_tokens')
+              .selectAll()
+              .where('tenant_id', '=', liveUser.tenantId)
+              .where('id', '=', replayTokenId)
+              .executeTakeFirst()
+          : undefined;
+        if (!liveRow) {
+          return {
+            token: null,
+            apiToken: null,
+            replayed: true,
+            currentState: 'deleted',
+          };
+        }
+        const apiToken = projectAuthorizedApiTokenRow(bundle, principal, epoch, liveRow);
+        return {
+          token: null,
+          apiToken,
+          replayed: true,
+          currentState: apiToken.status,
+        };
+      }
+    }
+
     const { rawToken, tokenPrefix, tokenHash } = await mintRawApiToken();
     const id = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + input.expiresInDays * 24 * 60 * 60 * 1000);
@@ -857,12 +1012,14 @@ export async function createApiToken(
       .returningAll()
       .executeTakeFirstOrThrow();
 
+    const operationId = `apitok-${crypto.randomUUID()}`;
     await recordApiTokenAuditAndOutboxInTx(tx, deps, {
       tenantId: liveUser.tenantId,
       actorId: liveUser.id,
       actorEmail: liveUser.email,
       actorIp: meta.ipAddress,
       correlationId: meta.correlationId,
+      operationId,
       action: 'api_token.created',
       targetId: id,
       status: 'allowed',
@@ -876,29 +1033,44 @@ export async function createApiToken(
       },
     });
 
-    const readDecision = authorize(bundle.compiled, {
-      principal,
-      resource: toAccessKitTokenResource(inserted),
-      action: 'api_token_read',
-      expectedAccessEpoch: epoch,
-    });
-    if (readDecision.outcome !== 'allow') {
-      throw new OltpDomainError('FORBIDDEN', 403, `AccessKit denied token projection: ${readDecision.reasonCode}`);
-    }
-    const protectedRes = protectRead(
-      bundle.apiTokenReadProtection,
-      readDecision,
-      toAccessKitTokenSource(inserted, Date.now())
-    );
-    if (protectedRes.status !== 'protected') {
-      throw new OltpDomainError('PROJECTION_FAILED', 500, protectedRes.reasonCode);
+    if (idempotencyKey) {
+      // Never store plaintext secrets or hashes in operation_idempotency.
+      await insertIdempotencyRecordInTx(tx, {
+        tenantId: liveUser.tenantId,
+        idempotencyKey,
+        actorId: liveUser.id,
+        operationId,
+        action: 'api_token.create',
+        payloadHash,
+        resultJson: { tokenId: id },
+      });
     }
 
     return {
       token: rawToken,
-      apiToken: parseProjectedTokenDto(protectedRes.response.copyBytes()),
+      apiToken: projectAuthorizedApiTokenRow(bundle, principal, epoch, inserted),
+      replayed: false,
+      currentState: 'active',
     };
   });
+}
+
+export async function createApiToken(
+  db: Kysely<OltpDatabase>,
+  user: OltpAuthUser,
+  rawBody: unknown,
+  meta: { ipAddress?: string | null; correlationId?: string; idempotencyKey?: string },
+  deps: ApiTokenDeps = {}
+): Promise<{ token: string; apiToken: ApiTokenDto }> {
+  const res = await createApiTokenIdempotent(db, user, rawBody, meta, deps);
+  if (res.token === null || res.apiToken === null) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_CONFLICT',
+      409,
+      'API token creation was already committed for this idempotency key'
+    );
+  }
+  return { token: res.token, apiToken: res.apiToken };
 }
 
 export async function listApiTokens(

@@ -16,6 +16,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClassificationBadge } from '@/components/ClassificationBadge';
 import { DynamicWatermarkOverlay } from '@/components/DynamicWatermarkOverlay';
 import { ApiClientError, registerAuthPurgeHook } from '@/lib/files-api/core';
+import {
+  abortPendingAttachmentUploads,
+  createConcurrentIdempotentIntentRegistry,
+  runFencedAttachmentUpload,
+} from '@/lib/files-api/idempotency-intent';
 import { canAccess } from '@/lib/capabilities';
 import {
   extractNoteConflict,
@@ -51,6 +56,7 @@ export function NobitaNoteEditor({
   const uploadAbortControllersRef = useRef<Set<AbortController>>(new Set());
   const applyingHostDocRef = useRef(false);
   const draftDocRef = useRef<Doc | null>(null);
+  const attachmentIntentRegistryRef = useRef(createConcurrentIdempotentIntentRegistry());
 
   const [snapshot, setSnapshot] = useState<FilesNoteResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -82,10 +88,10 @@ export function NobitaNoteEditor({
     loadAbortRef.current = null;
     saveAbortRef.current?.abort();
     saveAbortRef.current = null;
-    for (const controller of uploadAbortControllersRef.current) {
-      controller.abort();
-    }
-    uploadAbortControllersRef.current.clear();
+    abortPendingAttachmentUploads(
+      uploadAbortControllersRef.current,
+      attachmentIntentRegistryRef.current
+    );
     draftDocRef.current = null;
     setSaveError(null);
     setConflict(null);
@@ -112,6 +118,10 @@ export function NobitaNoteEditor({
     const controller = new AbortController();
     loadAbortRef.current = controller;
     const gen = ++loadGenRef.current;
+    abortPendingAttachmentUploads(
+      uploadAbortControllersRef.current,
+      attachmentIntentRegistryRef.current
+    );
 
     setLoading(true);
     setLoadError(null);
@@ -323,40 +333,41 @@ export function NobitaNoteEditor({
         );
       };
       el.uploadImage = async (file) => {
-        if (!canEditRef.current) {
-          throw new Error('編集権限がないため画像をアップロードできません。');
-        }
         const opLoadGen = loadGenRef.current;
-        const controller = new AbortController();
-        uploadAbortControllersRef.current.add(controller);
-        try {
-          const res = await uploadNoteAttachment(fileId, file, {
-            signal: controller.signal,
-          });
-          if (opLoadGen !== loadGenRef.current || !canEditRef.current) {
-            throw new Error('編集権限または表示対象が変更されたため画像挿入を中断しました。');
-          }
-          return { src: res.url, alt: file.name };
-        } catch (err) {
-          if (
-            !controller.signal.aborted &&
-            opLoadGen === loadGenRef.current &&
-            err instanceof ApiClientError &&
-            (err.status === 401 || err.status === 403 || err.status === 404)
-          ) {
-            resetFencedDrafts();
-            setSnapshot(null);
-            elementRef.current?.setReadonly(true);
-            setRevokedReason(
-              err.status === 404
-                ? 'このノートは削除または移動されました。'
-                : '権限が変更または失効されたため編集を終了しました。'
-            );
-          }
-          throw err;
-        } finally {
-          uploadAbortControllersRef.current.delete(controller);
-        }
+        const { result: res } = await runFencedAttachmentUpload({
+          fileId,
+          file,
+          controllers: uploadAbortControllersRef.current,
+          registry: attachmentIntentRegistryRef.current,
+          getLoadGen: () => loadGenRef.current,
+          canEdit: () => canEditRef.current,
+          upload: async ({ signal, idempotencyKey }) => {
+            try {
+              return await uploadNoteAttachment(fileId, file, {
+                signal,
+                idempotencyKey,
+              });
+            } catch (err) {
+              if (
+                !signal.aborted &&
+                opLoadGen === loadGenRef.current &&
+                err instanceof ApiClientError &&
+                (err.status === 401 || err.status === 403 || err.status === 404)
+              ) {
+                resetFencedDrafts();
+                setSnapshot(null);
+                elementRef.current?.setReadonly(true);
+                setRevokedReason(
+                  err.status === 404
+                    ? 'このノートは削除または移動されました。'
+                    : '権限が変更または失効されたため編集を終了しました。'
+                );
+              }
+              throw err;
+            }
+          },
+        });
+        return { src: res.url, alt: file.name };
       };
 
       const initialReadonly = !initialSnapshot.permissions.canEdit;

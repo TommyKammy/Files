@@ -288,6 +288,7 @@ describe.skipIf(!ADMIN_URL)(
             'X-File-Name': 'diagram.png',
             'X-Oltp-Tenant-Id': tenantA,
             'X-Oltp-User-Id': editorId,
+            'Idempotency-Key': `att-${crypto.randomUUID()}`,
           },
           body: PNG_BYTES,
         })

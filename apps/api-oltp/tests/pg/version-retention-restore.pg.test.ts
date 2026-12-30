@@ -424,6 +424,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-Tenant-Id': tenantA,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
+        'Idempotency-Key': `rp-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({
         name: 'Contracts 10d',
@@ -749,6 +750,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-Tenant-Id': tenantA,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
+        'Idempotency-Key': `rp-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({
         name: 'Mixed Child 5d',
@@ -1235,6 +1237,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-Tenant-Id': tenantA,
         'X-Oltp-User-Id': adminA,
         'content-type': 'application/json',
+        'Idempotency-Key': `rp-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({
         name: 'TriggerTest 7d',
@@ -1436,6 +1439,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-Tenant-Id': tenantC,
         'X-Oltp-User-Id': adminC,
         'content-type': 'application/json',
+        'Idempotency-Key': `rp-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({
         name: 'ExtPolicy',
@@ -2836,6 +2840,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-Tenant-Id': tenantH,
         'X-Oltp-User-Id': adminH,
         'content-type': 'application/json',
+        'Idempotency-Key': `rp-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({
         name: 'CarryForward90d',
@@ -2960,6 +2965,7 @@ describePg('Issue #4: per-version retention snapshots, verified restore, and uni
         'X-Oltp-Tenant-Id': tenantH,
         'X-Oltp-User-Id': adminH,
         'content-type': 'application/json',
+        'Idempotency-Key': `rp-${crypto.randomUUID()}`,
       },
       body: JSON.stringify({
         name: 'RcPolicy90d',
