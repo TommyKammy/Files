@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `bf4d9e6`, `2026-12-29`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `03030ca`, `2026-12-30`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#88 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#89 完了）
 
-### 完了済み（PR #24〜#88）
+### 完了済み（PR #24〜#89）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -278,8 +278,14 @@
   - `apps/web` の `sharing.ts`・`AdminExternalShareExpirySection.tsx`・`use-permissions-modal.ts` で論理操作単位の `Idempotency-Key` 固定・スナップショット削除、`useCallback` ラップ済み下書き setter による `inviteDraftGenRef` 進行、`handleGrant`/`handleRevoke` 成功時の旧下書き・旧クロージャ無効化、単一 `activeNoticesRef`（`confirmedByReload` / `clearableOnAck`）2 フラグ通知管理、未確定 conflict 先行表示抑止、世代検証後 prune、および HTTP 200 owner 別降格破棄を実装（変更 **25 ファイル**・新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` **48 テーブル維持**・`apps/api` 変更 **0 件**）。
   - **検証（PR #88 / `bf4d9e6`）**: CI **4/4 一発 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e` **14/14 PASS**）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R9 **`LGTM`**（`0 P0 / 0 P1 / 0 P2 / 1 P3`、非ブロッキング `R9 (a)(iii)` テスト補強候補のみ見送り）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/web` 単体 **424/424 PASS**・`@files/api-oltp` 単体 **32 ファイル / 324 テスト**・PG 18 統合 **25 ファイル / 155 テスト**・`oltp:verify:entry-writes --summary --check-base` **58/58**（`regressions=0`）・`C-12d` AST **732 件**（`audit: 134 / authz: 426 / worker_cli_guard: 172`、除外 9 件、診断 0）・変更対象 `permission-repository.ts` 隔離ミューテーション **34/34 KILLED**。
 
+- [x] **Issue #63 PR 2/2 — `C-07b` 102 ルート冪等契約台帳・Runbook・残 5 系統 8 ルート `Idempotency-Key` 必須化・`entry-writes 58→55`・Web 4 画面論理操作キー固定（PR #89 / `03030ca`、`Closes #63`・Wave 1 完了）**
+  - 一元冪等契約台帳 `apps/api-oltp/src/security/idempotency-contracts.ts`（102 ルート 1:1 整合: `idempotency_key_required` 13 / `domain_key_required` 6 / `idempotency_key_optional_or_unique` 8 / `cas_version_guarded` 33 / `state_transition_or_unique_guarded` 26 / `read_only_or_stateless_or_reconcile` 16）、契約 Runbook [oltp-idempotency-contract.md](runbooks/oltp-idempotency-contract.md)、および共通ヘルパー `idempotency-repository.ts` を追加し、`docs/Project_Profile.md`（`C-02a`）を同期。
+  - 残 5 系統 8 HTTP ルート（Notes 添付 2・Legal Hold・保持方針・API トークン 2・SCIM トークン 2）へ `Idempotency-Key` 必須化（JSON 4 ルートは body `idempotencyKey` も受理）・`FOR SHARE` ライブ主体再検証・平文秘密非保存（`{ tokenId }` のみ）・曖昧 COMMIT ロック直列化検証（`SET LOCAL lock_timeout = '2000ms'`）・削除済み対象 exact-match リプレイ保護・共有 `operation_id`（idem/audit/outbox）を適用し、`uploadNoteAttachmentWithStore` 抽出により `C-02b` ベースラインの `note_attachments` 3 件を全引退（**`58 → 55`**）。
+  - `apps/web` に `idempotency-intent.ts` / `use-idempotent-intent.ts` を追加し、`NobitaNoteEditor`（中断/世代フェンス）・`AdminLegalHoldsSection`・`AdminScimTokensSection`・`AdminWebhooksTokensSection`（`'expired'` リプレイ通知）で論理操作単位の `Idempotency-Key` 固定を実装（変更 **46 ファイル**・新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` **48 テーブル維持**・`apps/api` 変更 **0 件**）。
+  - **検証（PR #89 / `03030ca`）**: CI **4/4 一発 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e` **14/14 PASS**）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R4 **`LGTM`**（`0 P0 / 0 P1 / 0 P2 / 2 P3` 非ブロッキング見送り）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/web` 単体 **431/431 PASS**・`@files/api-oltp` 単体 **32 ファイル / 325 テスト**・PG 18 統合 **26 ファイル / 166 テスト**（`idempotency-routes.pg.test.ts` 9 件追加）・`oltp:verify:entry-writes --summary --check-base` **55/55**（`58 → 55`、`regressions=0`）・`C-12d` AST **734 件**（`audit: 134 / authz: 428 / worker_cli_guard: 172`、除外 9 件、診断 0、対象 5 リポジトリ **105/105 KILLED**）。
+
 ### 未完了バックログ（残課題）
 
-- [ ] **Composable Core Standard 改善要望 Wave 1〜4 ＆ Issue #69 段階移設（`58 → 0`）**: GitHub Issues にて管理（Wave 1: `#63 PR 2/2`〜）。
+- [ ] **Composable Core Standard 改善要望 Wave 2〜4（`#44`〜）＆ Issue #69 段階移設（`55 → 0`）**: GitHub Issues にて管理（Wave 1 `#49`/`#45`/`#47`/`#46`/`#63` 全完了）。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
