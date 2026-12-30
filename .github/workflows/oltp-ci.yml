@@ -67,6 +67,9 @@ jobs:
             pnpm oltp:verify:entry-writes --summary --check-base "HEAD^1"
           fi
 
+      - name: Verify no storage/external I/O inside DB transactions (C-07a)
+        run: pnpm oltp:verify:no-tx-io --summary
+
       - name: Run @files/api-oltp unit tests
         run: pnpm --filter @files/api-oltp test
 

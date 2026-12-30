@@ -1,7 +1,41 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { CompiledQuery, Kysely, PostgresDialect, type Transaction } from 'kysely';
 import { Pool, type PoolConfig } from 'pg';
 import type { SendOptions } from 'pg-boss';
 import type { OltpDatabase } from './types.js';
+
+interface ActiveTxContext {
+  tenantId: string;
+  active: boolean;
+  parent?: ActiveTxContext;
+}
+
+const txContextStorage = new AsyncLocalStorage<ActiveTxContext>();
+
+export class StorageIoInsideTransactionError extends Error {
+  readonly code = 'STORAGE_IO_INSIDE_TRANSACTION';
+  readonly status = 500;
+  readonly operation: string;
+
+  constructor(operation: string, message?: string) {
+    super(message ?? `Object store I/O "${operation}" is forbidden inside an active PostgreSQL transaction`);
+    this.name = 'StorageIoInsideTransactionError';
+    this.operation = operation;
+  }
+}
+
+export function isInsideDbTransaction(): boolean {
+  for (let ctx = txContextStorage.getStore(); ctx; ctx = ctx.parent) {
+    if (ctx.active) return true;
+  }
+  return false;
+}
+
+export function assertOutsideDbTransaction(operation: string): void {
+  if (isInsideDbTransaction()) {
+    throw new StorageIoInsideTransactionError(operation);
+  }
+}
 
 export type BossDbAdapter = NonNullable<SendOptions['db']>;
 
@@ -68,14 +102,24 @@ export async function withTenantTransaction<T>(
   const builder = options?.isolationLevel
     ? db.transaction().setIsolationLevel(options.isolationLevel)
     : db.transaction();
-  return builder.execute(async (tx) => {
-    await tx.executeQuery(
-      CompiledQuery.raw("SELECT set_config('app.tenant_id', $1, true)", [
-        normalizedTenantId,
-      ])
-    );
-    return fn(tx);
-  });
+  const parentCtx = txContextStorage.getStore();
+  const ctx: ActiveTxContext = {
+    tenantId: normalizedTenantId,
+    active: true,
+    parent: parentCtx,
+  };
+  try {
+    return await builder.execute(async (tx) => {
+      await tx.executeQuery(
+        CompiledQuery.raw("SELECT set_config('app.tenant_id', $1, true)", [
+          normalizedTenantId,
+        ])
+      );
+      return txContextStorage.run(ctx, () => fn(tx));
+    });
+  } finally {
+    ctx.active = false;
+  }
 }
 
 /**

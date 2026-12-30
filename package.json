@@ -29,7 +29,8 @@
     "oltp:drill:pitr": "pnpm --filter @files/api-oltp drill:pitr",
     "oltp:verify:idp": "pnpm --filter @files/api-oltp verify:idp",
     "oltp:verify:mutations": "pnpm --filter @files/api-oltp verify:mutations",
-    "oltp:verify:entry-writes": "pnpm --filter @files/api-oltp verify:entry-writes"
+    "oltp:verify:entry-writes": "pnpm --filter @files/api-oltp verify:entry-writes",
+    "oltp:verify:no-tx-io": "pnpm --filter @files/api-oltp verify:no-tx-io"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

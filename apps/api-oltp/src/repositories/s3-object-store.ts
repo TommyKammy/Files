@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
+import { assertOutsideDbTransaction } from '../db/connection.js';
 import {
   createFsNoteAttachmentStore,
   createFsSyncObjectStore,
@@ -452,7 +453,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     return res;
   };
 
-  const headObject = async (
+  const headObjectInternal = async (
     objectKey: string,
     ifMatch?: string
   ): Promise<S3ObjectMetadata | null> => {
@@ -482,11 +483,20 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     };
   };
 
+  const headObject = async (
+    objectKey: string,
+    ifMatch?: string
+  ): Promise<S3ObjectMetadata | null> => {
+    assertOutsideDbTransaction('s3.headObject');
+    return headObjectInternal(objectKey, ifMatch);
+  };
+
   const putObjectInternal = async (
     objectKey: string,
     bytes: Uint8Array,
     mimeType = 'application/octet-stream'
   ): Promise<void> => {
+    assertOutsideDbTransaction('s3.putObject');
     const safeKey = validateObjectKey(objectKey);
     const res = await execute({
       method: 'PUT',
@@ -506,6 +516,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
   const getObjectInternal = async (
     objectKey: string
   ): Promise<{ bytes: Uint8Array; mimeType: string } | null> => {
+    assertOutsideDbTransaction('s3.getObject');
     const safeKey = validateObjectKey(objectKey);
     const res = await execute({ method: 'GET', objectKey: safeKey });
     if (res.status === 404) {
@@ -524,6 +535,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
   };
 
   const deleteObjectInternal = async (objectKey: string): Promise<void> => {
+    assertOutsideDbTransaction('s3.deleteObject');
     const safeKey = validateObjectKey(objectKey);
     const res = await execute({ method: 'DELETE', objectKey: safeKey });
     await cancelBody(res);
@@ -534,6 +546,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
   };
 
   const listKeysByPrefix = async (prefix: string): Promise<string[]> => {
+    assertOutsideDbTransaction('s3.listKeysByPrefix');
     const keys: string[] = [];
     let continuationToken: string | null = null;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
@@ -563,6 +576,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
 
   const syncObjectStore: SyncObjectStore = {
     async putChunk(sessionKey: string, chunkIndex: number, bytes: Uint8Array): Promise<string> {
+      assertOutsideDbTransaction('s3.sync.putChunk');
       if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0) {
         throw new Error('Invalid chunk index');
       }
@@ -572,11 +586,13 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     },
 
     async getChunk(chunkKey: string): Promise<Uint8Array | null> {
+      assertOutsideDbTransaction('s3.sync.getChunk');
       const obj = await getObjectInternal(chunkKey);
       return obj ? obj.bytes : null;
     },
 
     async deleteSessionChunks(sessionKey: string): Promise<void> {
+      assertOutsideDbTransaction('s3.sync.deleteSessionChunks');
       const prefix = `${validateObjectKey(`_chunks/${validateObjectKey(sessionKey)}`)}/`;
       const keys = await listKeysByPrefix(prefix);
       await runWithConcurrency(keys, DELETE_CONCURRENCY, async (key) => {
@@ -585,10 +601,12 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
     },
 
     async putObject(objectKey: string, bytes: Uint8Array): Promise<void> {
+      assertOutsideDbTransaction('s3.sync.putObject');
       await putObjectInternal(objectKey, bytes, 'application/octet-stream');
     },
 
     async deleteObject(objectKey: string): Promise<void> {
+      assertOutsideDbTransaction('s3.sync.deleteObject');
       await deleteObjectInternal(objectKey);
     },
 
@@ -598,6 +616,7 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       length: number,
       options?: ObjectSliceOptions
     ): Promise<Uint8Array | null> {
+      // TODO(Issue #44 PR 2/2): Add assertOutsideDbTransaction('s3.sync.getObjectSlice') once delivery paths move outside tx.
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -609,7 +628,8 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       const safeKey = validateObjectKey(objectKey);
       const ifMatch = options?.ifMatchEtag?.trim() || undefined;
       if (length === 0) {
-        const meta = await headObject(safeKey, ifMatch);
+        // TODO(Issue #44 PR 2/2): switch back to guarded headObject once delivery paths move outside tx.
+        const meta = await headObjectInternal(safeKey, ifMatch);
         if (!meta || offset > meta.sizeBytes) return null;
         if (ifMatch && !meta.etag) {
           throw new ObjectStorePreconditionError(
@@ -635,7 +655,8 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
       }
       if (res.status === 416) {
         await cancelBody(res);
-        const meta = await headObject(safeKey, ifMatch);
+        // TODO(Issue #44 PR 2/2): switch back to guarded headObject once delivery paths move outside tx.
+        const meta = await headObjectInternal(safeKey, ifMatch);
         if (!meta) {
           return null;
         }
@@ -686,12 +707,15 @@ export function createS3ObjectStore(config: S3ObjectStoreConfig): S3ObjectStoreB
 
   const noteAttachmentStore: NoteAttachmentStore = {
     async putObject(objectKey: string, bytes: Uint8Array, mimeType: string): Promise<void> {
+      assertOutsideDbTransaction('s3.noteAttachment.putObject');
       await putObjectInternal(objectKey, bytes, mimeType);
     },
     async getObject(objectKey: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+      assertOutsideDbTransaction('s3.noteAttachment.getObject');
       return getObjectInternal(objectKey);
     },
     async deleteObject(objectKey: string): Promise<void> {
+      assertOutsideDbTransaction('s3.noteAttachment.deleteObject');
       await deleteObjectInternal(objectKey);
     },
   };

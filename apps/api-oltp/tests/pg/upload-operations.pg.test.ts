@@ -1647,16 +1647,15 @@ describe.skipIf(!ADMIN_URL)(
           },
         },
       });
-      let histInsFileId = '';
+      let histInsFileId = crypto.randomUUID();
       const histInsV1Id = crypto.randomUUID();
+      const pdf = Buffer.from('%PDF-1.4\ninspected-v1');
+      const txt = Buffer.from('v2-bin');
+      const k1 = `${tenantA}/${histInsFileId}/v1.pdf`;
+      const k2 = `${tenantA}/${histInsFileId}/v2.bin`;
+      await syncStore.putObject(k1, pdf);
+      await syncStore.putObject(k2, txt);
       await withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
-        histInsFileId = crypto.randomUUID();
-        const pdf = Buffer.from('%PDF-1.4\ninspected-v1');
-        const txt = Buffer.from('v2-bin');
-        const k1 = `${tenantA}/${histInsFileId}/v1.pdf`;
-        const k2 = `${tenantA}/${histInsFileId}/v2.bin`;
-        await syncStore.putObject(k1, pdf);
-        await syncStore.putObject(k2, txt);
         await tx
           .insertInto('files')
           .values({

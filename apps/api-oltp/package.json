@@ -19,7 +19,8 @@
     "drill:pitr": "node scripts/drill-pg-pitr.mjs",
     "verify:idp": "node scripts/verify-mock-idp.mjs",
     "verify:mutations": "node scripts/verify-security-mutations.mjs",
-    "verify:entry-writes": "node scripts/verify-entry-layer-writes.mjs"
+    "verify:entry-writes": "node scripts/verify-entry-layer-writes.mjs",
+    "verify:no-tx-io": "node scripts/verify-no-tx-io.mjs"
   },
   "dependencies": {
     "@accesskit/core": "file:../../vendor/accesskit/accesskit-core-0.1.0.tgz",
