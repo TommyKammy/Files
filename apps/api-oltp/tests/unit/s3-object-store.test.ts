@@ -8,6 +8,10 @@ import {
   signS3Request,
 } from '../../src/repositories/s3-object-store.js';
 import {
+  StorageIoInsideTransactionError,
+  withTenantTransaction,
+} from '../../src/db/connection.js';
+import {
   createFsNoteAttachmentStore,
   ObjectStorePreconditionError,
 } from '../../src/repositories/sync-object-store.js';
@@ -266,5 +270,63 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('allows transitional S3 getObjectSlice zero-byte and 416 EOF inside TX while keeping public headObject guarded (P2-01)', async () => {
+    const bundle = createS3ObjectStore({
+      endpoint: 'http://127.0.0.1:19000',
+      bucket: 'files-unit',
+      region: 'us-east-1',
+      accessKeyId: 'ak',
+      secretAccessKey: 'sk',
+      forcePathStyle: true,
+      fetchFn: (async (_url, init) => {
+        const method = init?.method ?? 'GET';
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'content-length': '5',
+              'content-type': 'application/octet-stream',
+              etag: '"etag-eof"',
+            },
+          });
+        }
+        return new Response(null, { status: 416 });
+      }) as typeof fetch,
+    });
+
+    const fakeDb = {
+      transaction() {
+        return {
+          setIsolationLevel() {
+            return this;
+          },
+          async execute<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+            return fn({
+              async executeQuery() {
+                return { rows: [] };
+              },
+            });
+          },
+        };
+      },
+    } as unknown as Parameters<typeof withTenantTransaction>[0];
+
+    await withTenantTransaction(fakeDb, 'tenant-s3', async () => {
+      const zero = await bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 0, 0, {
+        ifMatchEtag: '"etag-eof"',
+      });
+      expect(zero).toEqual(new Uint8Array(0));
+
+      const eof = await bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 5, 10, {
+        ifMatchEtag: '"etag-eof"',
+      });
+      expect(eof).toEqual(new Uint8Array(0));
+
+      await expect(bundle.headObject('tenants/t1/files/f.txt')).rejects.toBeInstanceOf(
+        StorageIoInsideTransactionError
+      );
+    });
   });
 });

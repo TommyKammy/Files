@@ -2512,8 +2512,8 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
   {
     id: 'web-bff:uploadCompleteCatch:resolvedSessionId_guard',
     category: 'authz',
-    relPath: 'web-bff-routes.ts',
-    enclosingFn: 'registerWebBffRoutes',
+    relPath: 'repositories/sync-repository.ts',
+    enclosingFn: 'completeWebUploadWithStore',
     fullCondition: '!resolvedSessionId',
     statementText: 'if (!resolvedSessionId) return null;',
     requiredSourceInvariants: [
@@ -2558,6 +2558,128 @@ export const AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS = [
     classification: 'mathematically_equivalent',
     reason:
       'In domain/capabilities.ts only owner holds owner.transfer and folder.delete_root, so the immediately following capabilitiesForRole(role).every(...) check already returns false for all non-owner callers.',
+  },
+  {
+    id: 'sync:handleSyncChunkUploadError:aborted_null_guard',
+    category: 'authz',
+    relPath: 'repositories/sync-repository.ts',
+    enclosingFn: 'handleSyncChunkUploadError',
+    fullCondition: '!aborted',
+    statementText: 'if (!aborted) return null;',
+    requiredSourceInvariants: [
+      {
+        scope: 'following_statement',
+        relPath: 'repositories/sync-repository.ts',
+        snippets: [
+          'const chunkKeys = await enqueueSessionChunksForDeletionInTx( tx, { tenantId: user.tenantId, chunks: Object.values(aborted.uploaded_chunks_json ?? {}), }, boss );',
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/sync-repository.ts',
+        functionName: 'handleSyncChunkUploadError',
+        snippets: [
+          'return { sessionKey: `${user.tenantId}/${sessionId}`, chunkKeys }; }).catch(() => null);',
+        ],
+      },
+    ],
+    classification: 'mathematically_equivalent',
+    reason:
+      'The immediately following statement dereferences aborted.uploaded_chunks_json inside withTenantTransaction(...).catch(() => null), so bypassing this guard throws TypeError which is caught and returns null identically with zero DB writes or GC calls.',
+  },
+  {
+    id: 'sync:handleSyncCommitError:aborted_null_guard',
+    category: 'authz',
+    relPath: 'repositories/sync-repository.ts',
+    enclosingFn: 'handleSyncCommitError',
+    fullCondition: '!aborted',
+    statementText: 'if (!aborted) return null;',
+    requiredSourceInvariants: [
+      {
+        scope: 'following_statement',
+        relPath: 'repositories/sync-repository.ts',
+        snippets: [
+          'const chunkKeys = await enqueueSessionChunksForDeletionInTx( tx, { tenantId: user.tenantId, chunks: Object.values(aborted.uploaded_chunks_json ?? {}), }, boss );',
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/sync-repository.ts',
+        functionName: 'handleSyncCommitError',
+        snippets: [
+          'return { sessionKey: `${user.tenantId}/${sessionId}`, chunkKeys }; }).catch(() => null);',
+        ],
+      },
+    ],
+    classification: 'mathematically_equivalent',
+    reason:
+      'The immediately following statement dereferences aborted.uploaded_chunks_json inside withTenantTransaction(...).catch(() => null), so bypassing this guard throws TypeError which is caught and returns null identically with zero DB writes or GC calls.',
+  },
+  {
+    id: 'sync:completeWebUploadWithStore:aborted_null_guard',
+    category: 'authz',
+    relPath: 'repositories/sync-repository.ts',
+    enclosingFn: 'completeWebUploadWithStore',
+    fullCondition: '!aborted',
+    statementText: 'if (!aborted) return null;',
+    requiredSourceInvariants: [
+      {
+        scope: 'following_statement',
+        relPath: 'repositories/sync-repository.ts',
+        snippets: [
+          'const chunkKeys = await enqueueSessionChunksForDeletionInTx( tx, { tenantId: user.tenantId, chunks: Object.values(aborted.uploaded_chunks_json ?? {}), }, boss );',
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/sync-repository.ts',
+        functionName: 'completeWebUploadWithStore',
+        snippets: [
+          'return { sessionKey: `${user.tenantId}/${resolvedSessionId}`, chunkKeys }; }).catch(() => null)',
+        ],
+      },
+    ],
+    classification: 'mathematically_equivalent',
+    reason:
+      'The immediately following statement dereferences aborted.uploaded_chunks_json inside withTenantTransaction(...).catch(() => null), so bypassing this guard throws TypeError which is caught and returns null identically with zero DB writes or GC calls.',
+  },
+  {
+    id: 'sync:completeWebUploadWithStore:webSnapshot_null_guard',
+    category: 'authz',
+    relPath: 'repositories/sync-repository.ts',
+    enclosingFn: 'completeWebUploadWithStore',
+    fullCondition: '!outcome.webSnapshot',
+    statementText:
+      "if (!outcome.webSnapshot) { throw new Error('commitSyncUpload omitted requested webSnapshot'); }",
+    requiredSourceInvariants: [
+      {
+        scope: 'following_statement',
+        relPath: 'repositories/sync-repository.ts',
+        snippets: [
+          'const { fileRow, fileAccess, operationRow, postCommitEpoch } = outcome.webSnapshot;',
+        ],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/sync-repository.ts',
+        functionName: 'completeWebUploadWithStore',
+        snippets: ['includeWebSnapshot: true,'],
+      },
+      {
+        scope: 'function',
+        relPath: 'repositories/sync-repository.ts',
+        functionName: 'commitSyncUpload',
+        snippets: [
+          'if (input.includeWebSnapshot)',
+          'webSnapshot = { fileRow: snapFileRow,',
+          "status: 'committed',",
+          'aiJobToSchedule, webSnapshot,',
+        ],
+      },
+    ],
+    classification: 'mathematically_equivalent',
+    reason:
+      'The immediately following destructuring throws TypeError if outcome.webSnapshot is undefined (neither Error nor TypeError is OltpDomainError), and commitSyncUpload always populates webSnapshot when includeWebSnapshot is true and status is committed.',
   },
 ];
 

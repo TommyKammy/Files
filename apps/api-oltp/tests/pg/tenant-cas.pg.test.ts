@@ -22,8 +22,9 @@ import {
   isCasBlobCommittedInDb,
   purgeTrashedFileInTx,
   reclaimEligibleCasBlobsInTx,
-  registerOrReuseCasBlobInTx,
+  registerOrReusePrewrittenCasBlobInTx,
   runTenantCasGcCycle,
+  stageAndRegisterCasBlobWithStore,
 } from '../../src/repositories/cas-repository.js';
 import {
   carryForwardFileObjectMappingInTx,
@@ -151,25 +152,15 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     if (init.status !== 'open') {
       throw new Error(`Expected open upload session, got ${init.status}`);
     }
-    await withTenantTransaction(dbHandle.db, user.tenantId, (tx) =>
-      uploadSyncChunk(tx, user, activeStore, {
-        sessionId: init.sessionId,
-        chunkIndex: 0,
-        bytes,
-        chunkSha256: sha,
-      })
-    );
-    const committed = await withTenantTransaction(dbHandle.db, user.tenantId, (tx) =>
-      commitSyncUpload(tx, user, activeStore, boss, {
-        sessionId: init.sessionId,
-      })
-    );
-    if (committed.cleanupSessionKey) {
-      await activeStore.deleteSessionChunks(committed.cleanupSessionKey).catch(() => undefined);
-    }
-    if (committed.orphanObjectKey) {
-      await activeStore.deleteObject(committed.orphanObjectKey).catch(() => undefined);
-    }
+    await uploadSyncChunk(dbHandle.db, user, activeStore, {
+      sessionId: init.sessionId,
+      chunkIndex: 0,
+      bytes,
+      chunkSha256: sha,
+    });
+    const committed = await commitSyncUpload(dbHandle.db, user, activeStore, boss, {
+      sessionId: init.sessionId,
+    });
     if (committed.result.status !== 'committed') {
       throw new Error(`Expected committed upload, got ${committed.result.status}`);
     }
@@ -498,11 +489,13 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const badTxStore = wrapCountingStore(baseStore);
     await expect(
       withTenantTransaction(dbHandle.db, tenantA, async (tx) => {
-        const res = await registerOrReuseCasBlobInTx(tx, badTxStore.store, {
+        const res = await registerOrReusePrewrittenCasBlobInTx(tx, {
           tenantId: tenantA,
           sha256: sha,
-          bytes: payload,
+          sizeBytes: payload.byteLength,
         });
+        expect(res.status).toBe('ok');
+        if (res.status !== 'ok') throw new Error('Expected ok');
         expect(res.deduplicated).toBe(true);
         expect(res.newlyWrittenObjectKey).toBeUndefined();
         throw new Error('simulated post-CAS-hit failure');
@@ -859,20 +852,16 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     const racePayload = Buffer.from('race-cas-' + crypto.randomUUID(), 'utf8');
     const raceSha = sha256Hex(racePayload);
     const [r1, r2] = await Promise.all([
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        registerOrReuseCasBlobInTx(tx, countingStore.store, {
-          tenantId: tenantA,
-          sha256: raceSha,
-          bytes: racePayload,
-        })
-      ),
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        registerOrReuseCasBlobInTx(tx, countingStore.store, {
-          tenantId: tenantA,
-          sha256: raceSha,
-          bytes: racePayload,
-        })
-      ),
+      stageAndRegisterCasBlobWithStore(dbHandle.db, countingStore.store, {
+        tenantId: tenantA,
+        sha256: raceSha,
+        bytes: racePayload,
+      }),
+      stageAndRegisterCasBlobWithStore(dbHandle.db, countingStore.store, {
+        tenantId: tenantA,
+        sha256: raceSha,
+        bytes: racePayload,
+      }),
     ]);
     expect(r1.objectKey).toBe(r2.objectKey);
     const orphans = [r1.orphanObjectKey, r2.orphanObjectKey].filter((k): k is string => Boolean(k));
@@ -880,7 +869,6 @@ describePg('Issue 2.5: Tenant-Scoped CAS (storage_blobs, Legal Hold/Retention, t
     expect(winners).toHaveLength(1);
     expect(orphans.length).toBeLessThanOrEqual(1);
     for (const o of orphans) {
-      await baseStore.deleteObject(o);
       expect(await baseStore.getObjectSlice(o, 0, 1)).toBeNull();
     }
     expect(Buffer.from((await baseStore.getObjectSlice(r1.objectKey, 0, racePayload.byteLength))!)).toEqual(racePayload);

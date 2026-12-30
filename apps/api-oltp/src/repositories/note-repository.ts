@@ -24,6 +24,7 @@ import {
   validateAndNormalizeNoteDoc,
 } from '../domain/nobita-note.js';
 import {
+  assertAuditCapacityAvailable,
   type AuditScopeSnapshot,
   enqueueOutboxEvent,
   type OutboxCapacityPolicy,
@@ -48,6 +49,12 @@ import {
   insertIdempotencyRecordInTx,
   readIdempotencyRecordInTx,
 } from './idempotency-repository.js';
+import {
+  cleanupPrewrittenOrphanObject,
+  releasePrewriteBlobDeletionInTx,
+  reservePrewriteBlobDeletionInTx,
+  verifyPrewriteOrphanAfterAmbiguousCommit,
+} from './cas-repository.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 
 export class NoteVersionConflictError extends Error {
@@ -1300,6 +1307,163 @@ export async function softDeleteFilesNote(
   return { ok: true, fileId: input.fileId, deletedAt: now.toISOString() };
 }
 
+export interface PrewrittenNoteAttachment {
+  attachmentId: string;
+  objectKey: string;
+  prewriteLeaseToken: string;
+}
+
+async function authorizeAndCheckNoteAttachmentInTx(
+  tx: Transaction<OltpDatabase>,
+  user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
+  input: {
+    fileId: string;
+    requireIdempotencyKey?: boolean;
+  },
+  opts: {
+    lockRows: boolean;
+    idempotencyKey?: string;
+    payloadHash: string;
+  }
+): Promise<
+  | { kind: 'denied'; denied: NoteDeniedResult['denied'] }
+  | { kind: 'replayed'; record: NoteAttachmentRecord }
+  | {
+      kind: 'proceed';
+      activeUser: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>;
+      asOfNow: Date;
+      classification: ClassificationLabel;
+    }
+> {
+  // Global lock order: oltp_idempotency -> users (FOR SHARE) -> files/note_documents FOR KEY SHARE.
+  if (opts.idempotencyKey) {
+    await lockIdempotencyKey(tx, user.tenantId, opts.idempotencyKey);
+  }
+  const liveActor = await tx
+    .selectFrom('users')
+    .select(['id', 'tenant_id', 'email', 'status'])
+    .where('tenant_id', '=', user.tenantId)
+    .where('id', '=', user.id)
+    .forShare()
+    .executeTakeFirst();
+  if (!liveActor || liveActor.status !== 'active') {
+    throw new OltpDomainError(
+      'FORBIDDEN',
+      403,
+      'Active user account required to upload note attachment'
+    );
+  }
+  const activeUser = {
+    ...user,
+    email: liveActor.email,
+    status: liveActor.status,
+  };
+
+  if (opts.lockRows) {
+    await tx
+      .selectFrom('files')
+      .select('id')
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('id', '=', input.fileId)
+      .forKeyShare()
+      .executeTakeFirst();
+    await tx
+      .selectFrom('note_documents')
+      .select('file_id')
+      .where('tenant_id', '=', activeUser.tenantId)
+      .where('file_id', '=', input.fileId)
+      .forKeyShare()
+      .executeTakeFirst();
+  }
+
+  const asOfNow = await readDbClockTimestampInTx(tx);
+  const access = await resolveTargetAccess(tx, activeUser, 'file', input.fileId, { asOf: asOfNow });
+  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+  await assertNoteNotQuarantined(tx, user.tenantId, input.fileId);
+  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
+    return {
+      kind: 'denied',
+      denied: {
+        action: 'note.attachment_upload.denied',
+        targetType: 'file',
+        targetId: input.fileId,
+        reason: 'missing item.edit_content capability',
+        message: 'Forbidden: item.edit_content required to upload note attachment',
+      },
+    };
+  }
+
+  const noteDoc = await tx
+    .selectFrom('note_documents')
+    .select('file_id')
+    .where('tenant_id', '=', user.tenantId)
+    .where('file_id', '=', input.fileId)
+    .executeTakeFirst();
+  if (!noteDoc) {
+    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
+  }
+
+  if (input.requireIdempotencyKey && !opts.idempotencyKey) {
+    throw new OltpDomainError(
+      'IDEMPOTENCY_KEY_REQUIRED',
+      400,
+      'Idempotency-Key header is required'
+    );
+  }
+
+  if (opts.idempotencyKey) {
+    const existingIdem = await readIdempotencyRecordInTx(tx, user.tenantId, opts.idempotencyKey);
+    if (existingIdem) {
+      assertIdempotencyRecordMatches(existingIdem, {
+        actorId: user.id,
+        action: 'note.attachment.upload',
+        payloadHash: opts.payloadHash,
+      });
+      const replayAttachmentId =
+        typeof existingIdem.result_json.attachmentId === 'string'
+          ? existingIdem.result_json.attachmentId
+          : '';
+      const liveRow = replayAttachmentId
+        ? await tx
+            .selectFrom('note_attachments')
+            .selectAll()
+            .where('tenant_id', '=', user.tenantId)
+            .where('file_id', '=', input.fileId)
+            .where('id', '=', replayAttachmentId)
+            .where('deleted_at', 'is', null)
+            .executeTakeFirst()
+        : undefined;
+      if (!liveRow) {
+        throw new OltpDomainError('ATTACHMENT_NOT_FOUND', 404, 'Note attachment not found');
+      }
+      return {
+        kind: 'replayed',
+        record: {
+          id: liveRow.id,
+          fileId: liveRow.file_id,
+          fileName: liveRow.file_name,
+          mimeType: liveRow.mime_type,
+          sizeBytes: Number.parseInt(liveRow.size_bytes, 10) || 0,
+          contentSha256: liveRow.content_sha256,
+          objectKey: liveRow.object_key,
+          url: `/v1/oltp/notes/${liveRow.file_id}/attachments/${liveRow.id}`,
+          createdAt: toIso(liveRow.created_at),
+          replayed: true,
+        },
+      };
+    }
+  }
+
+  return {
+    kind: 'proceed',
+    activeUser,
+    asOfNow,
+    classification: access.classification,
+  };
+}
+
 export async function registerNoteAttachment(
   tx: Transaction<OltpDatabase>,
   user: Pick<OltpAuthUser, 'id' | 'tenantId' | 'email' | 'status'>,
@@ -1313,6 +1477,7 @@ export async function registerNoteAttachment(
     actorIp?: string;
     correlationId?: string;
     auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    prewrittenAttachment?: PrewrittenNoteAttachment;
   },
   boss?: PgBoss
 ): Promise<NoteAttachmentRecord | NoteDeniedResult> {
@@ -1342,81 +1507,6 @@ export async function registerNoteAttachment(
   }
 
   const idempotencyKey = input.idempotencyKey?.trim() || undefined;
-  // Global lock order: oltp_idempotency -> users (FOR SHARE) -> files/note_documents FOR KEY SHARE.
-  if (idempotencyKey) {
-    await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
-  }
-  const liveActor = await tx
-    .selectFrom('users')
-    .select(['id', 'tenant_id', 'email', 'status'])
-    .where('tenant_id', '=', user.tenantId)
-    .where('id', '=', user.id)
-    .forShare()
-    .executeTakeFirst();
-  if (!liveActor || liveActor.status !== 'active') {
-    throw new OltpDomainError(
-      'FORBIDDEN',
-      403,
-      'Active user account required to upload note attachment'
-    );
-  }
-  const activeUser = {
-    ...user,
-    email: liveActor.email,
-    status: liveActor.status,
-  };
-
-  await tx
-    .selectFrom('files')
-    .select('id')
-    .where('tenant_id', '=', activeUser.tenantId)
-    .where('id', '=', input.fileId)
-    .forKeyShare()
-    .executeTakeFirst();
-  await tx
-    .selectFrom('note_documents')
-    .select('file_id')
-    .where('tenant_id', '=', activeUser.tenantId)
-    .where('file_id', '=', input.fileId)
-    .forKeyShare()
-    .executeTakeFirst();
-
-  const asOfNow = await readDbClockTimestampInTx(tx);
-  const access = await resolveTargetAccess(tx, activeUser, 'file', input.fileId, { asOf: asOfNow });
-  if (!access || !access.exists || access.deletedAt !== null || access.uploadState !== 'active') {
-    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
-  }
-  await assertNoteNotQuarantined(tx, user.tenantId, input.fileId);
-  if (access.accessMode !== 'full' || !can(access.capabilities, 'item.edit_content')) {
-    return {
-      denied: {
-        action: 'note.attachment_upload.denied',
-        targetType: 'file',
-        targetId: input.fileId,
-        reason: 'missing item.edit_content capability',
-        message: 'Forbidden: item.edit_content required to upload note attachment',
-      },
-    };
-  }
-
-  const noteDoc = await tx
-    .selectFrom('note_documents')
-    .select('file_id')
-    .where('tenant_id', '=', user.tenantId)
-    .where('file_id', '=', input.fileId)
-    .executeTakeFirst();
-  if (!noteDoc) {
-    throw new OltpDomainError('NOTE_NOT_FOUND', 404, 'Files note not found');
-  }
-
-  if (input.requireIdempotencyKey && !idempotencyKey) {
-    throw new OltpDomainError(
-      'IDEMPOTENCY_KEY_REQUIRED',
-      400,
-      'Idempotency-Key header is required'
-    );
-  }
-
   const safeName = normalizeAttachmentFileName(input.fileName);
   const sha256 = crypto.createHash('sha256').update(input.bytes).digest('hex');
   const payloadHash = canonicalIdempotencyPayloadHash({
@@ -1427,49 +1517,39 @@ export async function registerNoteAttachment(
     contentSha256: sha256,
   });
 
-  if (idempotencyKey) {
-    const existingIdem = await readIdempotencyRecordInTx(tx, user.tenantId, idempotencyKey);
-    if (existingIdem) {
-      assertIdempotencyRecordMatches(existingIdem, {
-        actorId: user.id,
-        action: 'note.attachment.upload',
-        payloadHash,
-      });
-      const replayAttachmentId =
-        typeof existingIdem.result_json.attachmentId === 'string'
-          ? existingIdem.result_json.attachmentId
-          : '';
-      const liveRow = replayAttachmentId
-        ? await tx
-            .selectFrom('note_attachments')
-            .selectAll()
-            .where('tenant_id', '=', user.tenantId)
-            .where('file_id', '=', input.fileId)
-            .where('id', '=', replayAttachmentId)
-            .where('deleted_at', 'is', null)
-            .executeTakeFirst()
-        : undefined;
-      if (!liveRow) {
-        throw new OltpDomainError('ATTACHMENT_NOT_FOUND', 404, 'Note attachment not found');
-      }
-      return {
-        id: liveRow.id,
-        fileId: liveRow.file_id,
-        fileName: liveRow.file_name,
-        mimeType: liveRow.mime_type,
-        sizeBytes: Number.parseInt(liveRow.size_bytes, 10) || 0,
-        contentSha256: liveRow.content_sha256,
-        objectKey: liveRow.object_key,
-        url: `/v1/oltp/notes/${liveRow.file_id}/attachments/${liveRow.id}`,
-        createdAt: toIso(liveRow.created_at),
-        replayed: true,
-      };
+  const authz = await authorizeAndCheckNoteAttachmentInTx(tx, user, input, {
+    lockRows: true,
+    idempotencyKey,
+    payloadHash,
+  });
+  if (authz.kind === 'denied') {
+    return { denied: authz.denied };
+  }
+  if (authz.kind === 'replayed') {
+    return authz.record;
+  }
+  const { activeUser, asOfNow, classification } = authz;
+
+  const attachmentId = input.prewrittenAttachment?.attachmentId ?? crypto.randomUUID();
+  const objectKey =
+    input.prewrittenAttachment?.objectKey ??
+    `tenants/${user.tenantId}/note-attachments/${input.fileId}/${attachmentId}`;
+  const now = asOfNow;
+
+  if (input.prewrittenAttachment) {
+    const leaseReleased = await releasePrewriteBlobDeletionInTx(tx, {
+      tenantId: user.tenantId,
+      objectKey,
+      leaseToken: input.prewrittenAttachment.prewriteLeaseToken,
+    });
+    if (!leaseReleased) {
+      throw new OltpDomainError(
+        'ATTACHMENT_PREWRITE_EXPIRED',
+        409,
+        'Pre-written attachment lease expired; retry upload'
+      );
     }
   }
-
-  const attachmentId = crypto.randomUUID();
-  const objectKey = `tenants/${user.tenantId}/note-attachments/${input.fileId}/${attachmentId}`;
-  const now = asOfNow;
 
   await tx
     .insertInto('note_attachments')
@@ -1494,7 +1574,7 @@ export async function registerNoteAttachment(
     targetType: 'file',
     targetId: input.fileId,
     actorId: user.id,
-    classification: access.classification,
+    classification,
     capturedAt: now.toISOString(),
   };
 
@@ -1568,6 +1648,18 @@ export interface NoteAttachmentObjectStore {
   deleteObject?(objectKey: string): Promise<void>;
 }
 
+/**
+ * Three-phase outside-transaction note attachment upload (`C-07a` / Issue #44):
+ * - Phase 1 (short TX): validate actor/access/quarantine/idempotency/audit capacity and
+ *   reserve a crash-safe `storage_blob_deletions` lease (`store_kind = 'note_attachment'`).
+ * - Phase 2 (NO TX): write attachment bytes via `noteAttachmentStore.putObject`.
+ * - Phase 3 (short TX): re-lock, re-verify actor/access/quarantine/idempotency, release lease,
+ *   insert `note_attachments`, audit, outbox, and idempotency record.
+ * - Phase 4 (NO TX): best-effort delete orphan object on replay/denied/rollback (with
+ *   ambiguous-COMMIT lock-serialized verification before deleting).
+ */
+const inFlightNoteAttachmentUploads = new Map<string, Promise<unknown>>();
+
 export async function uploadNoteAttachmentWithStore(
   db: Kysely<OltpDatabase>,
   noteAttachmentStore: NoteAttachmentObjectStore,
@@ -1576,57 +1668,194 @@ export async function uploadNoteAttachmentWithStore(
   boss?: PgBoss
 ): Promise<NoteAttachmentRecord | NoteDeniedResult> {
   const idempotencyKey = input.idempotencyKey?.trim() || undefined;
-  let attemptedObjectKey: string | undefined;
-  let createdAttachmentId: string | undefined;
-  let txCallbackCompleted = false;
-  try {
-    return await withTenantTransaction(db, user.tenantId, async (tx) => {
-      const created = await registerNoteAttachment(tx, user, input, boss);
-      if ('denied' in created) {
-        txCallbackCompleted = true;
-        return created;
-      }
-      if (!created.replayed) {
-        attemptedObjectKey = created.objectKey;
-        createdAttachmentId = created.id;
-        await noteAttachmentStore.putObject(created.objectKey, input.bytes, created.mimeType);
-      }
-      txCallbackCompleted = true;
-      return created;
+  const run = async (): Promise<NoteAttachmentRecord | NoteDeniedResult> => {
+    const normalizedDeclaredMime = input.declaredMimeType.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(normalizedDeclaredMime)) {
+      throw new OltpDomainError(
+        'UNSUPPORTED_MEDIA_TYPE',
+        415,
+        'Unsupported attachment MIME type; only PNG, JPEG, WebP, and GIF images are allowed'
+      );
+    }
+    if (input.bytes.byteLength === 0 || input.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new OltpDomainError(
+        'PAYLOAD_TOO_LARGE',
+        413,
+        `Attachment size must be 1..${MAX_ATTACHMENT_BYTES} bytes`
+      );
+    }
+    const detectedMime = detectImageMagicMime(input.bytes);
+    if (!detectedMime || detectedMime !== normalizedDeclaredMime) {
+      throw new OltpDomainError(
+        'MIME_MISMATCH',
+        415,
+        'Attachment content does not match declared image MIME type'
+      );
+    }
+
+    const safeName = normalizeAttachmentFileName(input.fileName);
+    const sha256 = crypto.createHash('sha256').update(input.bytes).digest('hex');
+    const payloadHash = canonicalIdempotencyPayloadHash({
+      fileId: input.fileId,
+      fileName: safeName,
+      mimeType: detectedMime,
+      sizeBytes: input.bytes.byteLength,
+      contentSha256: sha256,
     });
-  } catch (err) {
-    if (attemptedObjectKey) {
+
+    // Phase 1: short validation & pre-write lease reservation tx (zero store I/O).
+    // Holds `FOR KEY SHARE` on `files`/`note_documents` so concurrent revocation/expiry
+    // serializes cleanly before any object bytes are written.
+    const phase1 = await withTenantTransaction(db, user.tenantId, async (tx) => {
+      const authz = await authorizeAndCheckNoteAttachmentInTx(tx, user, input, {
+        lockRows: true,
+        idempotencyKey,
+        payloadHash,
+      });
+      if (authz.kind === 'denied') {
+        return { kind: 'denied' as const, denied: authz.denied };
+      }
+      if (authz.kind === 'replayed') {
+        return { kind: 'replayed' as const, record: authz.record };
+      }
+
+      await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy);
+
+      const attachmentId = crypto.randomUUID();
+      const objectKey = `tenants/${user.tenantId}/note-attachments/${input.fileId}/${attachmentId}`;
+      const prewriteLeaseToken = crypto.randomUUID();
+      await reservePrewriteBlobDeletionInTx(
+        tx,
+        {
+          tenantId: user.tenantId,
+          storeKind: 'note_attachment',
+          sha256,
+          objectKey,
+          sizeBytes: input.bytes.byteLength,
+          leaseToken: prewriteLeaseToken,
+        },
+        boss
+      );
+
+      return {
+        kind: 'proceed' as const,
+        prewritten: { attachmentId, objectKey, prewriteLeaseToken } satisfies PrewrittenNoteAttachment,
+      };
+    });
+
+    if (phase1.kind === 'denied') {
+      return { denied: phase1.denied };
+    }
+    if (phase1.kind === 'replayed') {
+      return phase1.record;
+    }
+
+    const { prewritten } = phase1;
+
+    // Phase 2: write object strictly OUTSIDE any PostgreSQL transaction.
+    try {
+      await noteAttachmentStore.putObject(prewritten.objectKey, input.bytes, detectedMime);
+    } catch (err) {
+      await cleanupPrewrittenOrphanObject(db, {
+        tenantId: user.tenantId,
+        storeKind: 'note_attachment',
+        objectKey: prewritten.objectKey,
+        leaseToken: prewritten.prewriteLeaseToken,
+        noteAttachmentStore,
+        boss,
+        keepLeasePending: true,
+      });
+      throw err;
+    }
+
+    // Phase 3: short commit TX re-verifying actor/access/quarantine/idempotency & releasing lease.
+    let txCallbackCompleted = false;
+    try {
+      const created = await withTenantTransaction(db, user.tenantId, async (tx) => {
+        const out = await registerNoteAttachment(
+          tx,
+          user,
+          {
+            ...input,
+            prewrittenAttachment: prewritten,
+          },
+          boss
+        );
+        txCallbackCompleted = true;
+        return out;
+      });
+      if ('denied' in created || created.replayed) {
+        await cleanupPrewrittenOrphanObject(db, {
+          tenantId: user.tenantId,
+          storeKind: 'note_attachment',
+          objectKey: prewritten.objectKey,
+          leaseToken: prewritten.prewriteLeaseToken,
+          noteAttachmentStore,
+          boss,
+        });
+      }
+      return created;
+    } catch (err) {
       if (!txCallbackCompleted) {
         // Error occurred inside the transaction callback before PostgreSQL COMMIT.
-        await noteAttachmentStore.deleteObject?.(attemptedObjectKey).catch(() => undefined);
-      } else if (createdAttachmentId && idempotencyKey) {
+        await cleanupPrewrittenOrphanObject(db, {
+          tenantId: user.tenantId,
+          storeKind: 'note_attachment',
+          objectKey: prewritten.objectKey,
+          leaseToken: prewritten.prewriteLeaseToken,
+          noteAttachmentStore,
+          boss,
+        });
+      } else {
         // Transaction callback completed; COMMIT outcome is ambiguous (e.g. lost response).
-        // Serialize on the same idempotency lock with a bounded lock_timeout before checking
-        // persistence so an in-flight COMMIT can never be misclassified as rolled back.
-        let persisted: { id: string } | undefined;
-        let verified = false;
-        try {
-          persisted = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            await sql`SET LOCAL lock_timeout = '2000ms'`.execute(tx);
-            await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
-            return tx
-              .selectFrom('note_attachments')
-              .select('id')
-              .where('tenant_id', '=', user.tenantId)
-              .where('id', '=', createdAttachmentId!)
-              .where('object_key', '=', attemptedObjectKey!)
-              .executeTakeFirst();
+        // Serialize on the idempotency lock (if present) and pre-write lease row (`FOR UPDATE`)
+        // with bounded lock_timeout so an in-flight COMMIT can never be misclassified as rolled back.
+        const safeToDelete = await verifyPrewriteOrphanAfterAmbiguousCommit(db, {
+          tenantId: user.tenantId,
+          storeKind: 'note_attachment',
+          objectKey: prewritten.objectKey,
+          leaseToken: prewritten.prewriteLeaseToken,
+          beforeLock: idempotencyKey
+            ? async (tx) => {
+                await lockIdempotencyKey(tx, user.tenantId, idempotencyKey);
+              }
+            : undefined,
+        });
+        if (safeToDelete) {
+          await cleanupPrewrittenOrphanObject(db, {
+            tenantId: user.tenantId,
+            storeKind: 'note_attachment',
+            objectKey: prewritten.objectKey,
+            leaseToken: prewritten.prewriteLeaseToken,
+            noteAttachmentStore,
+            boss,
           });
-          verified = true;
-        } catch {
-          verified = false;
-        }
-        if (verified && !persisted) {
-          await noteAttachmentStore.deleteObject?.(attemptedObjectKey).catch(() => undefined);
         }
       }
+      throw err;
     }
-    throw err;
+  };
+
+  if (!idempotencyKey) {
+    return run();
+  }
+  // Serialize concurrent in-process requests sharing the same `(tenantId, idempotencyKey)`
+  // without holding a DB transaction open across `putObject`, so duplicate concurrent calls
+  // execute `putObject` at most once and the follower replays/conflicts cleanly in Phase 1.
+  const singleflightKey = `${user.tenantId}:${idempotencyKey}`;
+  while (true) {
+    const existing = inFlightNoteAttachmentUploads.get(singleflightKey);
+    if (!existing) break;
+    await existing.catch(() => undefined);
+  }
+  const current = run();
+  inFlightNoteAttachmentUploads.set(singleflightKey, current);
+  try {
+    return await current;
+  } finally {
+    if (inFlightNoteAttachmentUploads.get(singleflightKey) === current) {
+      inFlightNoteAttachmentUploads.delete(singleflightKey);
+    }
   }
 }
 

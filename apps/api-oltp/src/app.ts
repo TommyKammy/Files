@@ -167,9 +167,9 @@ import {
 import { parseStrictRfc3339 } from './mcp/protocol.js';
 import type { GovernanceApprovalStatus, LegalHoldStatus } from './db/types.js';
 import {
+  cleanupPrewrittenOrphanObject,
   drainStorageBlobDeletions,
   getTenantStorageStatsInTx,
-  isCasBlobCommittedInDb,
   listAuthorizedDuplicateFilesInTx,
   purgeTrashedFileInTx,
   reconcileTenantStorageStatsInTx,
@@ -311,6 +311,8 @@ import {
   downloadSyncChunk,
   getSyncBootstrap,
   getSyncDelta,
+  handleSyncChunkUploadError,
+  handleSyncCommitError,
   initSyncUpload,
   MAX_SYNC_CHUNK_BYTES,
   UploadClassificationRejectedError,
@@ -6487,11 +6489,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       await withTenantTransaction(db, user.tenantId, (tx) =>
         cleanupExpiredUploadOperations(tx, user.tenantId)
       ).catch(() => undefined);
-      const { outcome, expiredSessionKeys } = await withTenantTransaction(
+      const { outcome, expiredSessionKeys, expiredChunkKeys } = await withTenantTransaction(
         db,
         user.tenantId,
         async (tx) => {
-          const expired = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
+          const chunkKeys: string[] = [];
+          const expired = await cleanupExpiredSyncUploadSessions(tx, user.tenantId, 32, undefined, {
+            boss,
+            outChunkKeys: chunkKeys,
+          });
           const initOutcome = await initSyncUpload(
             tx,
             user,
@@ -6512,9 +6518,18 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
             },
             boss
           );
-          return { outcome: initOutcome, expiredSessionKeys: expired };
+          return { outcome: initOutcome, expiredSessionKeys: expired, expiredChunkKeys: chunkKeys };
         }
       );
+      for (const chunkKey of expiredChunkKeys) {
+        await cleanupPrewrittenOrphanObject(db, {
+          tenantId: user.tenantId,
+          storeKind: 'sync',
+          objectKey: chunkKey,
+          syncStore: syncObjectStore,
+          boss,
+        });
+      }
       for (const expiredKey of expiredSessionKeys) {
         await syncObjectStore.deleteSessionChunks(expiredKey).catch(() => undefined);
       }
@@ -6664,52 +6679,22 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
 
     try {
-      const result = await withTenantTransaction(db, user.tenantId, (tx) =>
-        uploadSyncChunk(tx, user, syncObjectStore, {
+      const result = await uploadSyncChunk(
+        db,
+        user,
+        syncObjectStore,
+        {
           sessionId,
           chunkIndex,
           bytes,
           chunkSha256,
-        })
+        },
+        boss
       );
       return c.json(result, 200);
     } catch (err) {
       if (err instanceof OltpDomainError) {
-        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
-            await cleanupExpiredUploadOperations(tx, user.tenantId);
-            return keys;
-          }).catch(() => [] as string[]);
-          for (const key of reclaimed) {
-            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
-          }
-        } else if (
-          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
-          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
-          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
-          err.code === 'TOKEN_INVALID_SCOPE' ||
-          err.code === 'AUTHZ_EPOCH_STALE' ||
-          err.code === 'FORBIDDEN'
-        ) {
-          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            let abortQuery = tx
-              .updateTable('sync_upload_sessions')
-              .set({ status: 'aborted', updated_at: new Date() })
-              .where('tenant_id', '=', user.tenantId)
-              .where('id', '=', sessionId)
-              .where('actor_id', '=', user.id)
-              .where('status', '=', 'open');
-            abortQuery = user.apiToken
-              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
-              : abortQuery.where('api_token_id', 'is', null);
-            const aborted = await abortQuery.returning('id').executeTakeFirst();
-            return aborted ? `${user.tenantId}/${sessionId}` : null;
-          }).catch(() => null);
-          if (abortedKey) {
-            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
-          }
-        }
+        await handleSyncChunkUploadError(db, syncObjectStore, user, sessionId, err, boss);
         return c.json(
           { error: err.message, code: err.code },
           err.status as 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503
@@ -6729,30 +6714,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     }
     const user = c.get('authUser');
     const sessionId = c.req.param('sessionId');
-    let writtenObjectKey: string | undefined;
-    let orphanObjectKey: string | undefined;
-    let aiJobToSchedule: AiClassifyQueuePayload | null = null;
     try {
-      const { result, cleanupSessionKey, writtenObjectKey: savedKey } =
-        await withTenantTransaction(db, user.tenantId, async (tx) => {
-          const out = await commitSyncUpload(tx, user, syncObjectStore, boss, {
-            sessionId,
-            correlationId: c.get('correlationId'),
-            actorIp: c.req.header('x-forwarded-for') ?? undefined,
-            auditCapacityPolicy,
-          });
-          writtenObjectKey = out.writtenObjectKey;
-          orphanObjectKey = out.orphanObjectKey;
-          aiJobToSchedule = out.aiJobToSchedule ?? null;
-          return out;
-        });
-      void savedKey;
-      if (cleanupSessionKey) {
-        await syncObjectStore.deleteSessionChunks(cleanupSessionKey).catch(() => undefined);
-      }
-      if (orphanObjectKey) {
-        await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
-      }
+      const { result, aiJobToSchedule } = await commitSyncUpload(db, user, syncObjectStore, boss, {
+        sessionId,
+        correlationId: c.get('correlationId'),
+        actorIp: c.req.header('x-forwarded-for') ?? undefined,
+        auditCapacityPolicy,
+      });
       if (result.status === 'conflict') {
         return c.json(result, 409);
       }
@@ -6761,107 +6729,15 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       }
       return c.json(result, 200);
     } catch (err) {
-      if (writtenObjectKey) {
-        // Guard against ambiguous COMMIT errors: only delete if DB confirms the blob row is NOT committed (`C-3`).
-        const stillCommitted = await isCasBlobCommittedInDb(
-          db,
-          user.tenantId,
-          writtenObjectKey
-        ).catch(() => true);
-        if (!stillCommitted) {
-          await syncObjectStore.deleteObject(writtenObjectKey).catch(() => undefined);
-        }
-      }
-      if (orphanObjectKey) {
-        await syncObjectStore.deleteObject(orphanObjectKey).catch(() => undefined);
-      }
       if (err instanceof OltpDomainError) {
-        if (err.code === 'UPLOAD_SESSION_EXPIRED') {
-          const reclaimed = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            const keys = await cleanupExpiredSyncUploadSessions(tx, user.tenantId);
-            await cleanupExpiredUploadOperations(tx, user.tenantId);
-            return keys;
-          }).catch(() => [] as string[]);
-          for (const key of reclaimed) {
-            await syncObjectStore.deleteSessionChunks(key).catch(() => undefined);
-          }
-        } else if (
-          err.code === 'CLASSIFICATION_REQUIRED' ||
-          err.code === 'CLASSIFICATION_CHANGE_NOT_ALLOWED_ON_VERSION' ||
-          err.code === 'TOKEN_EXPIRED_OR_REVOKED' ||
-          err.code === 'TOKEN_SCOPE_INSUFFICIENT' ||
-          err.code === 'TOKEN_FOLDER_OUT_OF_SCOPE' ||
-          err.code === 'TOKEN_INVALID_SCOPE' ||
-          err.code === 'AUTHZ_EPOCH_STALE' ||
-          err.code === 'FORBIDDEN'
-        ) {
-          const abortedKey = await withTenantTransaction(db, user.tenantId, async (tx) => {
-            if (err instanceof UploadClassificationRejectedError) {
-              const rejectOpId = `upcls-reject-${crypto.randomUUID()}`;
-              const clsScope: AuditScopeSnapshot = {
-                tenantId: user.tenantId,
-                targetType: 'folder',
-                targetId: err.folderId,
-                actorId: user.id,
-                capturedAt: new Date().toISOString(),
-              };
-              await recordAuditLog(tx, {
-                tenantId: user.tenantId,
-                operationId: rejectOpId,
-                actorId: user.id,
-                actorEmail: user.email,
-                actorIp: c.req.header('x-forwarded-for') ?? undefined,
-                action: 'upload.classification_rejected',
-                targetType: 'folder',
-                targetId: err.folderId,
-                status: 'blocked',
-                scopeSnapshot: clsScope,
-                correlationId: c.get('correlationId'),
-                metadata: {
-                  folderId: err.folderId,
-                  policyVersion: err.policyVersion,
-                  decisionReason: err.decisionReason,
-                  errorCode: err.code,
-                },
-              });
-              await enqueueOutboxEvent(
-                tx,
-                {
-                  tenantId: user.tenantId,
-                  operationId: rejectOpId,
-                  eventType: 'upload.classification_rejected',
-                  sink: 'retraced',
-                  scopeSnapshot: clsScope,
-                  payload: {
-                    actorId: user.id,
-                    folderId: err.folderId,
-                    policyVersion: err.policyVersion,
-                    decisionReason: err.decisionReason,
-                    errorCode: err.code,
-                    status: 'blocked',
-                  },
-                },
-                boss,
-                { capacityPolicy: auditCapacityPolicy }
-              );
-            }
-            let abortQuery = tx
-              .updateTable('sync_upload_sessions')
-              .set({ status: 'aborted', updated_at: new Date() })
-              .where('tenant_id', '=', user.tenantId)
-              .where('id', '=', sessionId)
-              .where('actor_id', '=', user.id)
-              .where('status', '=', 'open');
-            abortQuery = user.apiToken
-              ? abortQuery.where('api_token_id', '=', user.apiToken.id)
-              : abortQuery.where('api_token_id', 'is', null);
-            const aborted = await abortQuery.returning('id').executeTakeFirst();
-            return aborted ? `${user.tenantId}/${sessionId}` : null;
-          }).catch(() => null);
-          if (abortedKey) {
-            await syncObjectStore.deleteSessionChunks(abortedKey).catch(() => undefined);
-          }
-        }
+        await handleSyncCommitError(db, syncObjectStore, boss, {
+          user,
+          sessionId,
+          err,
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          correlationId: c.get('correlationId'),
+          auditCapacityPolicy,
+        });
         if (err instanceof UploadClassificationRejectedError) {
           return c.json(
             {

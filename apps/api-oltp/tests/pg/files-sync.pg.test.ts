@@ -603,8 +603,12 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       body: abandonedBytes,
     });
     expect(putOld.status).toBe(200);
-    const chunkPath = path.join(storeDir, '_chunks', tenantA, oldSid, '0.part');
-    expect(fs.existsSync(chunkPath)).toBe(true);
+    const sessionChunkRoot = path.join(storeDir, '_chunks', tenantA, oldSid);
+    const hasPartFile = fs.existsSync(sessionChunkRoot) &&
+      fs
+        .readdirSync(sessionChunkRoot, { recursive: true })
+        .some((entry) => String(entry).endsWith('0.part'));
+    expect(hasPartFile).toBe(true);
 
     // Backdate expiration and trigger next init.
     await adminPool.query(
@@ -632,7 +636,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       [tenantA, oldSid]
     );
     expect(statusCheck.rows[0]?.status).toBe('aborted');
-    expect(fs.existsSync(chunkPath)).toBe(false);
+    expect(fs.existsSync(sessionChunkRoot)).toBe(false);
 
     // 4. Reusing syncDirA with a different principal must fail closed.
     if (HAS_SYNC_BIN) {
@@ -1981,17 +1985,15 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     );
     expect(initExisting.status).toBe('open');
     if (initExisting.status !== 'open') throw new Error('expected open');
-    await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-      uploadSyncChunk(tx, ownerU, localStore, {
-        sessionId: initExisting.sessionId,
-        chunkIndex: 0,
-        bytes,
-        chunkSha256: sha,
-      })
-    );
-    const committedExisting = await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-      commitSyncUpload(tx, ownerU, localStore, undefined, { sessionId: initExisting.sessionId })
-    );
+    await uploadSyncChunk(dbHandle.db, ownerU, localStore, {
+      sessionId: initExisting.sessionId,
+      chunkIndex: 0,
+      bytes,
+      chunkSha256: sha,
+    });
+    const committedExisting = await commitSyncUpload(dbHandle.db, ownerU, localStore, undefined, {
+      sessionId: initExisting.sessionId,
+    });
     if (committedExisting.result.status !== 'committed') throw new Error('expected committed');
     const existingFileId = committedExisting.result.fileId;
 
@@ -2211,38 +2213,28 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       [ownerU, nonTokSessCommit.sessionId],
       [upTokUser, upTokCollideSess.sessionId],
     ] as const) {
-      await withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        uploadSyncChunk(tx, u, localStore, {
-          sessionId: sid,
-          chunkIndex: 0,
-          bytes,
-          chunkSha256: sha,
-        })
-      );
+      await uploadSyncChunk(dbHandle.db, u, localStore, {
+        sessionId: sid,
+        chunkIndex: 0,
+        bytes,
+        chunkSha256: sha,
+      });
     }
 
     // L1494 & L1693 — wrong user (another editor with valid folder ACL so bypassing L1494/L1693 succeeds)
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        uploadSyncChunk(tx, owner2U, localStore, { sessionId: nonTokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
-      )
+      uploadSyncChunk(dbHandle.db, owner2U, localStore, { sessionId: nonTokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        commitSyncUpload(tx, owner2U, localStore, undefined, { sessionId: nonTokSessCommit.sessionId })
-      )
+      commitSyncUpload(dbHandle.db, owner2U, localStore, undefined, { sessionId: nonTokSessCommit.sessionId })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     // L1497 & L1696 — same user, different apiToken.id
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        uploadSyncChunk(tx, ownTokU2, localStore, { sessionId: tokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
-      )
+      uploadSyncChunk(dbHandle.db, ownTokU2, localStore, { sessionId: tokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        commitSyncUpload(tx, ownTokU2, localStore, undefined, { sessionId: tokSessCommit.sessionId })
-      )
+      commitSyncUpload(dbHandle.db, ownTokU2, localStore, undefined, { sessionId: tokSessCommit.sessionId })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     // L1990 — collide-ver.txt created concurrently while session.file_id is null and uploader lacks item.upload_version on file
@@ -2267,9 +2259,7 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         .execute();
     });
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        commitSyncUpload(tx, upTokUser, localStore, undefined, { sessionId: upTokCollideSess.sessionId })
-      )
+      commitSyncUpload(dbHandle.db, upTokUser, localStore, undefined, { sessionId: upTokCollideSess.sessionId })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     // L1261, L1270, L1511, L1521, L1710, L1720 — directly revoke ownerCreateTok in DB without bumping authz_epoch
@@ -2294,14 +2284,10 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
       )
     ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        uploadSyncChunk(tx, ownTokU, localStore, { sessionId: tokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
-      )
+      uploadSyncChunk(dbHandle.db, ownTokU, localStore, { sessionId: tokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
     ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        commitSyncUpload(tx, ownTokU, localStore, undefined, { sessionId: tokSessCommit.sessionId })
-      )
+      commitSyncUpload(dbHandle.db, ownTokU, localStore, undefined, { sessionId: tokSessCommit.sessionId })
     ).rejects.toMatchObject({ status: 401, code: 'TOKEN_EXPIRED_OR_REVOKED' });
 
     // L1554 — move existingFileId to otherFolder (where ownerU only has viewer) without bumping authz_epoch
@@ -2315,14 +2301,12 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
     );
     const v2Buf = Buffer.from('v2-chunk-data', 'utf8');
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        uploadSyncChunk(tx, ownerU, localStore, {
-          sessionId: updSessChunk.sessionId,
-          chunkIndex: 0,
-          bytes: v2Buf,
-          chunkSha256: sha256Hex(v2Buf),
-        })
-      )
+      uploadSyncChunk(dbHandle.db, ownerU, localStore, {
+        sessionId: updSessChunk.sessionId,
+        chunkIndex: 0,
+        bytes: v2Buf,
+        chunkSha256: sha256Hex(v2Buf),
+      })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     // L1533 & L1744 — downgrade ownerU on rootFolder to viewer directly in DB without bumping authz_epoch
@@ -2337,14 +2321,10 @@ describePg('Phase 4 Issue 4.1: live Rust files-sync ↔ api-oltp ↔ PostgreSQL 
         .execute()
     );
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        uploadSyncChunk(tx, ownerU, localStore, { sessionId: nonTokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
-      )
+      uploadSyncChunk(dbHandle.db, ownerU, localStore, { sessionId: nonTokSessChunk.sessionId, chunkIndex: 0, bytes, chunkSha256: sha })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
     await expect(
-      withTenantTransaction(dbHandle.db, tenantA, (tx) =>
-        commitSyncUpload(tx, ownerU, localStore, undefined, { sessionId: nonTokSessCommit.sessionId })
-      )
+      commitSyncUpload(dbHandle.db, ownerU, localStore, undefined, { sessionId: nonTokSessCommit.sessionId })
     ).rejects.toMatchObject({ status: 403, code: 'FORBIDDEN' });
 
     // Move existingFileId back to rootId for downloadSyncChunk checks

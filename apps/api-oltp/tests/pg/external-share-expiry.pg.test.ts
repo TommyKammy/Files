@@ -4951,60 +4951,65 @@ describe.skipIf(!ADMIN_URL)(
       if (initSyncRes.status !== 'open') {
         throw new Error('Expected open');
       }
-      await withTenantTransaction(dbHandle.db, syncCtx.tenantId, (tx) =>
-        uploadSyncChunk(tx, syncMemberUser, objectStore, {
-          sessionId: initSyncRes.sessionId,
-          chunkIndex: 0,
-          bytes: syncBody,
-          chunkSha256: syncSha,
-        })
-      );
+      await uploadSyncChunk(dbHandle.db, syncMemberUser, objectStore, {
+        sessionId: initSyncRes.sessionId,
+        chunkIndex: 0,
+        bytes: syncBody,
+        chunkSha256: syncSha,
+      });
       let syncWaitErr: unknown;
       let syncWaitPromise: Promise<void> | undefined;
-      await withTenantTransaction(dbHandle.db, syncCtx.tenantId, async (tx) => {
-        const holderPid = (
-          await sql<{ pid: number }>`SELECT pg_backend_pid()::int AS pid`.execute(tx)
-        ).rows[0]!.pid;
-        await tx
-          .selectFrom('files')
-          .select('id')
-          .where('tenant_id', '=', syncCtx.tenantId)
-          .where('id', '=', syncCtx.fileId)
-          .forUpdate()
-          .executeTakeFirstOrThrow();
-        const expSet = await sql<{ now_ts: Date; exp_ts: Date }>`
-          UPDATE permissions
-             SET expires_at = clock_timestamp() + interval '500 milliseconds'
-           WHERE tenant_id = ${syncCtx.tenantId}
-             AND id = ${syncFilePermId}
-          RETURNING clock_timestamp() AS now_ts, expires_at AS exp_ts
-        `.execute(tx);
-        const expTs = new Date(expSet.rows[0]!.exp_ts);
-        expect(new Date(expSet.rows[0]!.now_ts).getTime()).toBeLessThan(expTs.getTime());
-        syncWaitPromise = withTenantTransaction(dbHandle.db, syncCtx.tenantId, (innerTx) =>
-          commitSyncUpload(innerTx, syncMemberUser, objectStore, undefined, {
+      {
+        const holderClient = await dbHandle.pool.connect();
+        try {
+          await holderClient.query('BEGIN');
+          await holderClient.query("SELECT set_config('app.tenant_id', $1, true)", [syncCtx.tenantId]);
+          const holderPid = (
+            await holderClient.query<{ pid: number }>('SELECT pg_backend_pid()::int AS pid')
+          ).rows[0]!.pid;
+          await holderClient.query(
+            'SELECT id FROM files WHERE tenant_id = $1 AND id = $2 FOR UPDATE',
+            [syncCtx.tenantId, syncCtx.fileId]
+          );
+          const expSet = await holderClient.query<{ now_ts: Date; exp_ts: Date }>(
+            `UPDATE permissions
+                SET expires_at = clock_timestamp() + interval '500 milliseconds'
+              WHERE tenant_id = $1
+                AND id = $2
+             RETURNING clock_timestamp() AS now_ts, expires_at AS exp_ts`,
+            [syncCtx.tenantId, syncFilePermId]
+          );
+          const expTs = new Date(expSet.rows[0]!.exp_ts);
+          expect(new Date(expSet.rows[0]!.now_ts).getTime()).toBeLessThan(expTs.getTime());
+          syncWaitPromise = commitSyncUpload(dbHandle.db, syncMemberUser, objectStore, undefined, {
             sessionId: initSyncRes.sessionId,
           })
-        )
-          .then(() => undefined)
-          .catch((e) => {
-            syncWaitErr = e;
-          });
-        await waitForBlockedRowLock(holderPid);
-        const waitStart = await adminPool.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
-        expect(new Date(waitStart.rows[0]!.ts).getTime()).toBeLessThan(expTs.getTime());
-        let crossed = false;
-        const deadline = Date.now() + 3000;
-        while (Date.now() < deadline) {
-          const cur = await adminPool.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
-          if (new Date(cur.rows[0]!.ts).getTime() > expTs.getTime() + 100) {
-            crossed = true;
-            break;
+            .then(() => undefined)
+            .catch((e) => {
+              syncWaitErr = e;
+            });
+          await waitForBlockedRowLock(holderPid);
+          const waitStart = await adminPool.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
+          expect(new Date(waitStart.rows[0]!.ts).getTime()).toBeLessThan(expTs.getTime());
+          let crossed = false;
+          const deadline = Date.now() + 3000;
+          while (Date.now() < deadline) {
+            const cur = await adminPool.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
+            if (new Date(cur.rows[0]!.ts).getTime() > expTs.getTime() + 100) {
+              crossed = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 25));
           }
-          await new Promise((r) => setTimeout(r, 25));
+          expect(crossed).toBe(true);
+          await holderClient.query('COMMIT');
+        } catch (e) {
+          await holderClient.query('ROLLBACK').catch(() => undefined);
+          throw e;
+        } finally {
+          holderClient.release();
         }
-        expect(crossed).toBe(true);
-      });
+      }
       await syncWaitPromise;
       expect(syncWaitErr).toBeDefined();
       expect((syncWaitErr as { code?: string; status?: number }).status).toBe(409);
@@ -5701,48 +5706,54 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(cfInit.status).toBe('open');
       if (cfInit.status !== 'open') throw new Error('Expected open');
-      await withTenantTransaction(dbHandle.db, cfCtx.tenantId, (tx) =>
-        uploadSyncChunk(tx, cfMemberUser, objectStore, {
-          sessionId: cfInit.sessionId,
-          chunkIndex: 0,
-          bytes: cfBody,
-          chunkSha256: cfSha,
-        })
-      );
+      await uploadSyncChunk(dbHandle.db, cfMemberUser, objectStore, {
+        sessionId: cfInit.sessionId,
+        chunkIndex: 0,
+        bytes: cfBody,
+        chunkSha256: cfSha,
+      });
       // Rename target file so commitSyncUpload hits the moved/renamed conflict branch after row lock.
       let cfErr: unknown;
       let cfPromise: Promise<void> | undefined;
-      await withTenantTransaction(dbHandle.db, cfCtx.tenantId, async (tx) => {
-        const holderPid = (
-          await sql<{ pid: number }>`SELECT pg_backend_pid()::int AS pid`.execute(tx)
-        ).rows[0]!.pid;
-        await tx
-          .updateTable('files')
-          .set({ name: 'renamed-target-r8.txt' })
-          .where('tenant_id', '=', cfCtx.tenantId)
-          .where('id', '=', cfCtx.fileId)
-          .execute();
-        const expSet = await sql<{ now_ts: Date; exp_ts: Date }>`
-          UPDATE permissions
-             SET expires_at = clock_timestamp() + interval '500 milliseconds'
-           WHERE tenant_id = ${cfCtx.tenantId}
-             AND id = ${cfPermId}
-          RETURNING clock_timestamp() AS now_ts, expires_at AS exp_ts
-        `.execute(tx);
-        const expTs = new Date(expSet.rows[0]!.exp_ts);
-        expect(new Date(expSet.rows[0]!.now_ts).getTime()).toBeLessThan(expTs.getTime());
-        cfPromise = withTenantTransaction(dbHandle.db, cfCtx.tenantId, (innerTx) =>
-          commitSyncUpload(innerTx, cfMemberUser, objectStore, undefined, {
+      {
+        const holderClient = await dbHandle.pool.connect();
+        try {
+          await holderClient.query('BEGIN');
+          await holderClient.query("SELECT set_config('app.tenant_id', $1, true)", [cfCtx.tenantId]);
+          const holderPid = (
+            await holderClient.query<{ pid: number }>('SELECT pg_backend_pid()::int AS pid')
+          ).rows[0]!.pid;
+          await holderClient.query(
+            `UPDATE files SET name = 'renamed-target-r8.txt' WHERE tenant_id = $1 AND id = $2`,
+            [cfCtx.tenantId, cfCtx.fileId]
+          );
+          const expSet = await holderClient.query<{ now_ts: Date; exp_ts: Date }>(
+            `UPDATE permissions
+                SET expires_at = clock_timestamp() + interval '500 milliseconds'
+              WHERE tenant_id = $1
+                AND id = $2
+             RETURNING clock_timestamp() AS now_ts, expires_at AS exp_ts`,
+            [cfCtx.tenantId, cfPermId]
+          );
+          const expTs = new Date(expSet.rows[0]!.exp_ts);
+          expect(new Date(expSet.rows[0]!.now_ts).getTime()).toBeLessThan(expTs.getTime());
+          cfPromise = commitSyncUpload(dbHandle.db, cfMemberUser, objectStore, undefined, {
             sessionId: cfInit.sessionId,
           })
-        )
-          .then(() => undefined)
-          .catch((e) => {
-            cfErr = e;
-          });
-        await waitForBlockedRow(holderPid);
-        await waitUntilPast(expTs);
-      });
+            .then(() => undefined)
+            .catch((e) => {
+              cfErr = e;
+            });
+          await waitForBlockedRow(holderPid);
+          await waitUntilPast(expTs);
+          await holderClient.query('COMMIT');
+        } catch (e) {
+          await holderClient.query('ROLLBACK').catch(() => undefined);
+          throw e;
+        } finally {
+          holderClient.release();
+        }
+      }
       await cfPromise;
       expect(cfErr).toMatchObject({ status: 409, code: 'AUTHZ_EPOCH_STALE' });
       const cfSessionAfter = await withTenantTransaction(dbHandle.db, cfCtx.tenantId, (tx) =>

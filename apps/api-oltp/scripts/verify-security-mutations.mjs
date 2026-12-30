@@ -245,7 +245,11 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/retraced-otel.pg.test.ts');
   } else if (base === 'outbox/cas-gc-worker.ts' || base === 'repositories/cas-repository.ts') {
     unit.push('tests/unit/worker-guards.test.ts', 'tests/unit/cas.test.ts');
-    pgTests.push('tests/pg/tenant-cas.pg.test.ts', 'tests/pg/tenant-storage-stats.pg.test.ts');
+    pgTests.push(
+      'tests/pg/tenant-cas.pg.test.ts',
+      'tests/pg/tenant-storage-stats.pg.test.ts',
+      'tests/pg/storage-tx-isolation.pg.test.ts'
+    );
   } else if (base === 'outbox/ai-classification-worker.ts' || base === 'repositories/folder-ai-policy-repository.ts') {
     unit.push('tests/unit/worker-guards.test.ts', 'tests/unit/folder-ai-policy.test.ts');
     pgTests.push('tests/pg/folder-ai-policies.pg.test.ts');
@@ -297,14 +301,19 @@ function mapStage1Tests(relPath) {
     pgTests.push('tests/pg/tenant-cas.pg.test.ts', 'tests/pg/idempotency-routes.pg.test.ts');
   } else if (base === 'repositories/note-repository.ts') {
     unit.push('tests/unit/nobita-note.test.ts');
-    pgTests.push('tests/pg/nobita-notes.pg.test.ts', 'tests/pg/idempotency-routes.pg.test.ts');
+    pgTests.push(
+      'tests/pg/nobita-notes.pg.test.ts',
+      'tests/pg/idempotency-routes.pg.test.ts',
+      'tests/pg/storage-tx-isolation.pg.test.ts'
+    );
   } else if (base === 'repositories/sync-repository.ts') {
     unit.push('tests/unit/sync-engine.test.ts');
     pgTests.push(
       'tests/pg/files-sync.pg.test.ts',
       'tests/pg/upload-operations.pg.test.ts',
       'tests/pg/web-bff.pg.test.ts',
-      'tests/pg/folder-ai-policies.pg.test.ts'
+      'tests/pg/folder-ai-policies.pg.test.ts',
+      'tests/pg/storage-tx-isolation.pg.test.ts'
     );
   } else if (base === 'repositories/timeline-repository.ts') {
     pgTests.push('tests/pg/timeline-projection.pg.test.ts');

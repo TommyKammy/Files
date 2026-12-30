@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { assertOutsideDbTransaction } from '../db/connection.js';
 
 export class ObjectStorePreconditionError extends Error {
   constructor(message = 'Stored object ETag did not match inspected version') {
@@ -131,6 +132,7 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
 
   return {
     async putChunk(sessionKey: string, chunkIndex: number, bytes: Uint8Array): Promise<string> {
+      assertOutsideDbTransaction('fs.sync.putChunk');
       if (!Number.isSafeInteger(chunkIndex) || chunkIndex < 0) {
         throw new Error('Invalid chunk index');
       }
@@ -141,6 +143,7 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
     },
 
     async getChunk(chunkKey: string): Promise<Uint8Array | null> {
+      assertOutsideDbTransaction('fs.sync.getChunk');
       const { absPath } = await resolveSafeTarget(chunkKey);
       try {
         const st = await fs.lstat(absPath);
@@ -158,17 +161,20 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
     },
 
     async deleteSessionChunks(sessionKey: string): Promise<void> {
+      assertOutsideDbTransaction('fs.sync.deleteSessionChunks');
       const dirKey = validateObjectKey(`_chunks/${validateObjectKey(sessionKey)}`);
       const { absPath } = await resolveSafeTarget(dirKey);
       await fs.rm(absPath, { recursive: true, force: true }).catch(() => undefined);
     },
 
     async putObject(objectKey: string, bytes: Uint8Array): Promise<void> {
+      assertOutsideDbTransaction('fs.sync.putObject');
       const { rootReal, absPath } = await resolveSafeTarget(objectKey);
       await writeAtomic(absPath, rootReal, bytes);
     },
 
     async deleteObject(objectKey: string): Promise<void> {
+      assertOutsideDbTransaction('fs.sync.deleteObject');
       const { absPath } = await resolveSafeTarget(objectKey);
       try {
         await fs.unlink(absPath);
@@ -185,6 +191,7 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
       length: number,
       options?: ObjectSliceOptions
     ): Promise<Uint8Array | null> {
+      // TODO(Issue #44 PR 2/2): Add assertOutsideDbTransaction('fs.sync.getObjectSlice') once delivery paths move outside tx.
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
@@ -292,6 +299,7 @@ export function createFsNoteAttachmentStore(rootDir: string): NoteAttachmentStor
 
   return {
     async putObject(objectKey: string, bytes: Uint8Array, mimeType: string): Promise<void> {
+      assertOutsideDbTransaction('fs.noteAttachment.putObject');
       const { rootReal, absPath } = await resolveSafeTarget(objectKey);
       const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
       await writeAtomic(absPath, rootReal, bytes);
@@ -305,6 +313,7 @@ export function createFsNoteAttachmentStore(rootDir: string): NoteAttachmentStor
     },
 
     async getObject(objectKey: string): Promise<{ bytes: Uint8Array; mimeType: string } | null> {
+      assertOutsideDbTransaction('fs.noteAttachment.getObject');
       const { absPath } = await resolveSafeTarget(objectKey);
       const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
       try {
@@ -339,6 +348,7 @@ export function createFsNoteAttachmentStore(rootDir: string): NoteAttachmentStor
     },
 
     async deleteObject(objectKey: string): Promise<void> {
+      assertOutsideDbTransaction('fs.noteAttachment.deleteObject');
       const { absPath } = await resolveSafeTarget(objectKey);
       const { absPath: metaPath } = await resolveSafeTarget(`${objectKey}.meta.json`);
       for (const target of [absPath, metaPath]) {

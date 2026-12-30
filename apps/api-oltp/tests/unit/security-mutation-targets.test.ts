@@ -1252,12 +1252,12 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const live = discoverSecurityMutationTargets(SRC_ROOT, { groups: [] });
     const hasAuthz = (rel: string, line: number) =>
       live.some((t) => t.category === 'authz' && t.relPath === rel && t.line === line);
-    expect(hasAuthz('repositories/sync-repository.ts', 1569)).toBe(true);
-    expect(hasAuthz('repositories/sync-repository.ts', 1786)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4203)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4206)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4293)).toBe(true);
-    expect(hasAuthz('web-bff-routes.ts', 4535)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 1616)).toBe(true);
+    expect(hasAuthz('repositories/sync-repository.ts', 2001)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4202)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4205)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4292)).toBe(true);
+    expect(hasAuthz('web-bff-routes.ts', 4534)).toBe(true);
 
     // R5-P1-04 & R6-P1-01: namespace alias & destructuring scoped against same-named locals in other functions
     const nsRes = inspectSecurityMutationTargetsFromFiles([
@@ -1888,10 +1888,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     const lockLine = 'await lockTenantFolderHierarchy(tx, effectiveUser.tenantId);';
     const firstLockIdx = webBffSource.indexOf(lockLine);
     const secondLockIdx = webBffSource.indexOf(lockLine, firstLockIdx + lockLine.length);
-    const thirdLockIdx = webBffSource.indexOf(lockLine, secondLockIdx + lockLine.length);
     expect(firstLockIdx).toBeGreaterThan(0);
     expect(secondLockIdx).toBeGreaterThan(firstLockIdx);
-    expect(thirdLockIdx).toBeGreaterThan(secondLockIdx);
 
     const replayLockEx = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
       (e) => e.id === 'web-bff:uploadInitReplay:replayPolicyRes_ok'
@@ -2236,8 +2234,8 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
   it('Issue #51 PR 3/3: live AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS and sync DOUBLE_DEFENSE_GROUPS uniquely pin all certified sites without swallowing killed siblings', () => {
     const discovered = discoverSecurityMutationTargets(SRC_ROOT);
     expect(discovered.diagnostics ?? []).toEqual([]);
-    expect(AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS).toHaveLength(9);
-    expect(discovered.excludedTargets ?? []).toHaveLength(9);
+    expect(AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS).toHaveLength(13);
+    expect(discovered.excludedTargets ?? []).toHaveLength(13);
 
     const byCat = { audit: 0, authz: 0, worker_cli_guard: 0 };
     for (const t of discovered) {
@@ -2258,7 +2256,12 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
     // Issue #63 PR 1/2 (C-07b): +6 authz targets (replay live-actor check + replay permission.manage / owner / trashed manage guards across grantOrUpdatePermission, updatePermissionById, revokePermissionById; 420 -> 426). Unreachable Branch A revoke replay owner check replaced with fail-closed 409 IDEMPOTENCY_CONFLICT. All 134 audit targets preserved.
     // Issue #63 PR 2/2 R2 (Codex R1 P1-2): +1 authz target (requireActiveTenantAdminInTx FOR SHARE check in legal-hold-repository.ts; 426 -> 427).
     // Issue #63 PR 2/2 R3 (Codex R2 P1-02): +1 authz target (users FOR SHARE liveActor check in registerNoteAttachment in note-repository.ts; 427 -> 428).
-    expect(byCat).toEqual({ audit: 134, authz: 428, worker_cli_guard: 172 });
+    // Issue #44 PR 1/2 (C-07a): extracted verifyRebindApiTokenForOpInTx & buildCompletedUploadReplayInTx
+    // (428 -> 426) and pinned 4 mathematically equivalent null-guards in sync-repository.ts
+    // (3 `if (!aborted) return null;` inside `.catch(() => null)` + 1 `if (!outcome.webSnapshot)`
+    // before destructuring; 429 -> 425 active authz targets; 9 -> 13 audited exclusions; all 134 audit
+    // and 172 worker_cli_guard targets preserved).
+    expect(byCat).toEqual({ audit: 134, authz: 425, worker_cli_guard: 172 });
     const folderPatchAuthz = discovered.filter(
       (t) =>
         t.category === 'authz' &&
@@ -2325,5 +2328,69 @@ describe('security-mutation-targets AST discovery (Issue #51 / C-12d)', () => {
             "effectiveUser . apiToken && ! tokenHasScope ( effectiveUser . apiToken . scopes , 'files:version:create' )"
       )
     ).toHaveLength(1);
+  });
+
+  it('R9-P3-01: C-12d sync exclusions fail closed on TX 2 catch removal, includeWebSnapshot flip, or undefined webSnapshot return', () => {
+    const syncSource = fs.readFileSync(
+      path.join(SRC_ROOT, 'repositories/sync-repository.ts'),
+      'utf8'
+    );
+    const syncExclusions = AUDITED_EQUIVALENT_AUTHZ_EXCLUSIONS.filter(
+      (e) =>
+        e.id === 'sync:completeWebUploadWithStore:aborted_null_guard' ||
+        e.id === 'sync:completeWebUploadWithStore:webSnapshot_null_guard'
+    );
+    expect(syncExclusions).toHaveLength(2);
+
+    const runCheck = (mutatedSrc: string) => {
+      const entries = [{ relPath: 'repositories/sync-repository.ts', sourceText: mutatedSrc }];
+      const targets = discoverSecurityMutationTargetsFromFiles(entries);
+      return applyAuditedEquivalentExclusions(targets, entries, syncExclusions);
+    };
+
+    // Baseline clean
+    expect(runCheck(syncSource).diagnostics).toEqual([]);
+
+    // (a) Remove TX 2's `.catch(() => null)` in completeWebUploadWithStore
+    const tx2Anchor =
+      'return { sessionKey: `${user.tenantId}/${resolvedSessionId}`, chunkKeys };\n              }).catch(() => null)';
+    expect(syncSource).toContain(tx2Anchor);
+    const withoutTx2Catch = syncSource.replace(
+      tx2Anchor,
+      'return { sessionKey: `${user.tenantId}/${resolvedSessionId}`, chunkKeys };\n              })'
+    );
+    expect(
+      runCheck(withoutTx2Catch).diagnostics.some(
+        (d) =>
+          d.kind === 'stale_audited_exclusion' &&
+          d.callee === 'sync:completeWebUploadWithStore:aborted_null_guard'
+      )
+    ).toBe(true);
+
+    // (b) Flip `includeWebSnapshot: true` -> `false`
+    expect(syncSource).toContain('includeWebSnapshot: true,');
+    const falseFlag = syncSource.replace('includeWebSnapshot: true,', 'includeWebSnapshot: false,');
+    expect(
+      runCheck(falseFlag).diagnostics.some(
+        (d) =>
+          d.kind === 'stale_audited_exclusion' &&
+          d.callee === 'sync:completeWebUploadWithStore:webSnapshot_null_guard'
+      )
+    ).toBe(true);
+
+    // (c) Return `webSnapshot: undefined` in commitSyncUpload committed payload
+    const snapRetAnchor = 'aiJobToSchedule,\n            webSnapshot,';
+    expect(syncSource).toContain(snapRetAnchor);
+    const undefSnap = syncSource.replace(
+      snapRetAnchor,
+      'aiJobToSchedule,\n            webSnapshot: undefined,'
+    );
+    expect(
+      runCheck(undefSnap).diagnostics.some(
+        (d) =>
+          d.kind === 'stale_audited_exclusion' &&
+          d.callee === 'sync:completeWebUploadWithStore:webSnapshot_null_guard'
+      )
+    ).toBe(true);
   });
 });

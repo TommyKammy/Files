@@ -1022,7 +1022,7 @@ describe.skipIf(!ADMIN_URL)(
             return () => ({
               execute: async (fn: (tx: unknown) => Promise<unknown>) => {
                 const realResult = await target.transaction().execute(fn as never);
-                if (failNextExecute) {
+                if (failNextExecute && objects.size > 0) {
                   failNextExecute = false;
                   throw new Error('simulated COMMIT response loss');
                 }
@@ -1147,7 +1147,7 @@ describe.skipIf(!ADMIN_URL)(
               return () => ({
                 execute: async (fn: (tx: unknown) => Promise<unknown>) => {
                   const res = await target.transaction().execute(fn as never);
-                  if (firstCall) {
+                  if (firstCall && inflightStore.objects.size > 0) {
                     firstCall = false;
                     // Acquire the same idempotency lock in another tx BEFORE verification runs
                     // to prove verification blocks on lockIdempotencyKey before checking persistence.
@@ -1217,10 +1217,13 @@ describe.skipIf(!ADMIN_URL)(
               return () => ({
                 execute: async (fn: (tx: unknown) => Promise<unknown>) => {
                   txCallCount += 1;
-                  if (txCallCount === 2) {
+                  if (timeoutObjects.size === 0) {
+                    return target.transaction().execute(fn as never);
+                  }
+                  if (txCallCount === 3) {
                     throw new Error('simulated lock_timeout / DB unreachable');
                   }
-                  const res = await target.transaction().execute(fn as never);
+                  await target.transaction().execute(fn as never);
                   throw new Error('simulated ambiguous COMMIT before verify failure');
                 },
               });
@@ -1238,7 +1241,7 @@ describe.skipIf(!ADMIN_URL)(
             requireIdempotencyKey: true,
           })
         ).rejects.toThrow('simulated ambiguous COMMIT before verify failure');
-        expect(txCallCount).toBe(2);
+        expect(txCallCount).toBe(3);
         expect(timeoutDeletes).toBe(0);
         expect(timeoutObjects.size).toBe(1);
       }

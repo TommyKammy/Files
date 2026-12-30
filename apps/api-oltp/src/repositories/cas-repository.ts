@@ -39,6 +39,7 @@ import type { NoteAttachmentStore, SyncObjectStore } from './sync-object-store.j
 
 export const MAX_TOMBSTONE_DELETE_ATTEMPTS = 10;
 export const MAX_DUPLICATE_FILES_PER_GROUP = 50;
+export const DEFAULT_PREWRITE_LEASE_MS = 15 * 60_000;
 const DEFAULT_TOMBSTONE_LEASE_MS = 60_000;
 
 function sha256EqualsConstantTime(a: string, b: string): boolean {
@@ -74,36 +75,503 @@ export interface RegisterCasBlobResult {
   deduplicated: boolean;
   /** Set ONLY when this call newly registered the winning blob row and wrote the object. */
   newlyWrittenObjectKey?: string;
-  /** Set ONLY when a concurrent upload won the race; caller must delete this unreferenced object. */
+  /** Set ONLY when a concurrent upload won the race or a pre-written candidate hit an existing blob. */
   orphanObjectKey?: string;
 }
 
+export type RegisterPrewrittenCasBlobResult =
+  | { status: 'needs_prewrite' }
+  | ({ status: 'ok' } & RegisterCasBlobResult);
+
 /**
- * Registers or reuses a tenant-scoped CAS blob keyed by `(tenant_id, sha256)`.
+ * Reserves a crash-safe deletion lease in `storage_blob_deletions` BEFORE writing an object
+ * outside PostgreSQL transactions (`C-07a` / Issue #44).
+ *
+ * While the upload is in flight, `status = 'processing'` with `lease_expires_at` prevents
+ * `CasGcWorker` from deleting the object prematurely. If the process crashes or abandons the
+ * upload, the expired lease becomes reclaimable by `drainStorageBlobDeletions`.
+ */
+export async function reservePrewriteBlobDeletionInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    storeKind: 'sync' | 'note_attachment';
+    sha256: string;
+    objectKey: string;
+    sizeBytes: number;
+    leaseToken: string;
+    leaseMs?: number;
+  },
+  boss?: PgBoss
+): Promise<string> {
+  const safeSha = normalizeCasSha256(input.sha256);
+  const leaseMs = Math.max(1_000, Math.floor(input.leaseMs ?? DEFAULT_PREWRITE_LEASE_MS));
+  const id = crypto.randomUUID();
+  await sql`
+    INSERT INTO storage_blob_deletions (
+      id, tenant_id, store_kind, sha256, object_key, size_bytes,
+      status, attempts, lease_token, lease_expires_at, last_error, deleted_at
+    )
+    VALUES (
+      ${id},
+      ${input.tenantId},
+      ${input.storeKind},
+      ${safeSha},
+      ${input.objectKey},
+      ${String(input.sizeBytes)},
+      'processing',
+      0,
+      ${input.leaseToken},
+      now() + (${String(leaseMs)} || ' milliseconds')::interval,
+      NULL,
+      NULL
+    )
+  `.execute(tx);
+  if (boss) {
+    // Schedule a durable GC job aligned with lease expiry in the same transaction so
+    // an abrupt process crash between Phase 2 PUT and Phase 3 commit always gets swept.
+    await boss.send(
+      OLTP_CAS_GC_QUEUE,
+      { tenantId: input.tenantId },
+      {
+        db: kyselyTxAsBossDb(tx),
+        startAfter: Math.ceil(leaseMs / 1000) + 5,
+        singletonKey: `cas-gc-prewrite:${input.tenantId}:${id}`,
+        retryLimit: 3,
+        expireInSeconds: 120,
+      }
+    );
+  }
+  return id;
+}
+
+/**
+ * Durably enqueues adopted session chunk keys into `storage_blob_deletions` inside the
+ * transaction that marks a session `committed` or `aborted` (`R4-P2-04`).
+ * Normal Phase 4 immediate cleanup marks rows `deleted` on success; any failed or crashed
+ * chunk delete stays `pending` and is swept by `CasGcWorker`.
+ */
+export async function enqueueSessionChunksForDeletionInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    chunks: Array<{ chunkKey?: string | null; sha256?: string | null; sizeBytes?: number | null }>;
+  },
+  boss?: PgBoss
+): Promise<string[]> {
+  const rows: Array<{
+    id: string;
+    tenant_id: string;
+    store_kind: 'sync';
+    sha256: string;
+    object_key: string;
+    size_bytes: string;
+    status: 'pending';
+    attempts: number;
+    lease_token: null;
+    lease_expires_at: null;
+    last_error: null;
+    deleted_at: null;
+  }> = [];
+  const queuedKeys: string[] = [];
+  let firstId: string | null = null;
+  for (const chunk of input.chunks) {
+    const objectKey = typeof chunk.chunkKey === 'string' ? chunk.chunkKey.trim() : '';
+    const rawSha = typeof chunk.sha256 === 'string' ? chunk.sha256.trim().toLowerCase() : '';
+    if (!objectKey || !/^[0-9a-f]{64}$/.test(rawSha)) {
+      continue;
+    }
+    const sizeBytes =
+      typeof chunk.sizeBytes === 'number' && Number.isSafeInteger(chunk.sizeBytes) && chunk.sizeBytes >= 0
+        ? chunk.sizeBytes
+        : 0;
+    const id = crypto.randomUUID();
+    rows.push({
+      id,
+      tenant_id: input.tenantId,
+      store_kind: 'sync',
+      sha256: rawSha,
+      object_key: objectKey,
+      size_bytes: String(sizeBytes),
+      status: 'pending',
+      attempts: 0,
+      lease_token: null,
+      lease_expires_at: null,
+      last_error: null,
+      deleted_at: null,
+    });
+    firstId ??= id;
+    queuedKeys.push(objectKey);
+  }
+  // Batch multi-row inserts (500 rows/batch) to avoid per-chunk SQL round-trips
+  // under the tenant hierarchy lock (R5-P3-01).
+  const BATCH_SIZE = 500;
+  for (let i = 0; i < rows.length; i += BATCH_SIZE) {
+    await tx
+      .insertInto('storage_blob_deletions')
+      .values(rows.slice(i, i + BATCH_SIZE))
+      .execute();
+  }
+  if (boss && firstId) {
+    // Do NOT swallow enqueue failures inside the transaction (R6-P2-01):
+    // roll back the session state change + pending tombstones together if scheduling fails.
+    const jobId = await boss.send(
+      OLTP_CAS_GC_QUEUE,
+      { tenantId: input.tenantId },
+      {
+        db: kyselyTxAsBossDb(tx),
+        startAfter: 60,
+        singletonKey: `cas-gc-chunks:${input.tenantId}:${firstId}`,
+        retryLimit: 3,
+        expireInSeconds: 120,
+      }
+    );
+    if (jobId === null) {
+      throw new Error('Failed to schedule durable CAS GC job for session chunks');
+    }
+  }
+  return queuedKeys;
+}
+
+/**
+ * Atomically releases a pre-write deletion lease when the object is committed into DB.
+ * Returns `false` if the lease already expired or was reclaimed by GC (`409` fail-closed).
+ */
+export async function releasePrewriteBlobDeletionInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    objectKey: string;
+    leaseToken: string;
+  }
+): Promise<boolean> {
+  const res = await sql<{ id: string }>`
+    DELETE FROM storage_blob_deletions
+     WHERE tenant_id = ${input.tenantId}
+       AND object_key = ${input.objectKey}
+       AND status = 'processing'
+       AND lease_token = ${input.leaseToken}
+       AND lease_expires_at > GREATEST(now(), clock_timestamp())
+    RETURNING id
+  `.execute(tx);
+  return res.rows.length > 0;
+}
+
+/**
+ * Verifies whether a pre-written object is definitely uncommitted and safe to delete
+ * after an ambiguous COMMIT (e.g. lost COMMIT response).
+ *
+ * Serializes against the original Phase 3 transaction by locking the pre-write lease row
+ * in `storage_blob_deletions` (`FOR UPDATE`) with a bounded `lock_timeout`. Because Phase 3
+ * deletes that exact row inside the commit transaction, this lock blocks until Phase 3
+ * either COMMITs (row gone -> returns `false`) or ROLLs BACK (row still `processing` with
+ * matching `lease_token` and no committed DB reference -> returns `true`).
+ */
+export async function verifyPrewriteOrphanAfterAmbiguousCommit(
+  db: Kysely<OltpDatabase>,
+  input: {
+    tenantId: string;
+    objectKey: string;
+    leaseToken: string;
+    storeKind: 'sync' | 'note_attachment';
+    beforeLock?: (tx: Transaction<OltpDatabase>) => Promise<void>;
+  }
+): Promise<boolean> {
+  try {
+    return await withTenantTransaction(db, input.tenantId, async (tx) => {
+      await sql`SET LOCAL lock_timeout = '2000ms'`.execute(tx);
+      if (input.beforeLock) {
+        await input.beforeLock(tx);
+      }
+      const leaseRow = await tx
+        .selectFrom('storage_blob_deletions')
+        .select(['id', 'status', 'lease_token'])
+        .where('tenant_id', '=', input.tenantId)
+        .where('object_key', '=', input.objectKey)
+        .forUpdate()
+        .executeTakeFirst();
+      if (
+        !leaseRow ||
+        leaseRow.status !== 'processing' ||
+        leaseRow.lease_token !== input.leaseToken
+      ) {
+        return false;
+      }
+      if (input.storeKind === 'note_attachment') {
+        const committed = await tx
+          .selectFrom('note_attachments')
+          .select('id')
+          .where('tenant_id', '=', input.tenantId)
+          .where('object_key', '=', input.objectKey)
+          .executeTakeFirst();
+        return !committed;
+      }
+      const committed = await tx
+        .selectFrom('storage_blobs')
+        .select('sha256')
+        .where('tenant_id', '=', input.tenantId)
+        .where('object_key', '=', input.objectKey)
+        .executeTakeFirst();
+      return !committed;
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Marks a pre-write deletion lease immediately `pending` so `CasGcWorker` can sweep it
+ * if best-effort physical deletion outside the transaction fails.
+ *
+ * If the lease already expired and GC marked the row `deleted` before a stalled `putObject`
+ * completed, re-queues that uncommitted row back to `pending` so the resurrected orphan
+ * object is reclaimed on the next GC cycle (`P2-03`).
+ */
+export async function markPrewriteBlobDeletionPendingInTx(
+  tx: Transaction<OltpDatabase>,
+  input: {
+    tenantId: string;
+    objectKey: string;
+    leaseToken: string;
+    storeKind?: 'sync' | 'note_attachment';
+  }
+): Promise<boolean> {
+  // Lock matching row(s) first so a concurrent GC completion UPDATE cannot overwrite
+  // a re-queued `pending` tombstone back to `deleted` (`R2-P2-01`).
+  const lockedRows = await tx
+    .selectFrom('storage_blob_deletions')
+    .select(['id', 'status', 'lease_token'])
+    .where('tenant_id', '=', input.tenantId)
+    .where('object_key', '=', input.objectKey)
+    .forUpdate()
+    .execute();
+
+  const ownRow = lockedRows.find(
+    (r) => r.status === 'processing' && r.lease_token === input.leaseToken
+  );
+  if (ownRow) {
+    await tx
+      .updateTable('storage_blob_deletions')
+      .set({
+        status: 'pending',
+        lease_token: null,
+        lease_expires_at: null,
+      })
+      .where('tenant_id', '=', input.tenantId)
+      .where('id', '=', ownRow.id)
+      .execute();
+    return true;
+  }
+
+  if (!input.storeKind || lockedRows.length === 0) {
+    return false;
+  }
+  const committed =
+    input.storeKind === 'note_attachment'
+      ? await tx
+          .selectFrom('note_attachments')
+          .select('id')
+          .where('tenant_id', '=', input.tenantId)
+          .where('object_key', '=', input.objectKey)
+          .executeTakeFirst()
+      : await tx
+          .selectFrom('storage_blobs')
+          .select('sha256')
+          .where('tenant_id', '=', input.tenantId)
+          .where('object_key', '=', input.objectKey)
+          .executeTakeFirst();
+  if (committed) {
+    return false;
+  }
+  const targetRow = lockedRows[0]!;
+  const requeued = await tx
+    .updateTable('storage_blob_deletions')
+    .set({
+      status: 'pending',
+      attempts: 0,
+      lease_token: null,
+      lease_expires_at: null,
+      deleted_at: null,
+      last_error: 'requeued_after_late_put_delete_failure',
+    })
+    .where('tenant_id', '=', input.tenantId)
+    .where('id', '=', targetRow.id)
+    .executeTakeFirst();
+  return (requeued.numUpdatedRows ?? 0n) > 0n;
+}
+
+/**
+ * Best-effort immediate orphan cleanup executed strictly OUTSIDE DB transactions.
+ * Marks the tombstone `deleted` on success, or reverts a `processing` lease to `pending`
+ * and nudges `CasGcWorker` so failed deletes are guaranteed to be retried.
+ */
+export async function cleanupPrewrittenOrphanObject(
+  db: Kysely<OltpDatabase>,
+  options: {
+    tenantId: string;
+    storeKind: 'sync' | 'note_attachment';
+    objectKey: string;
+    leaseToken?: string;
+    syncStore?: Pick<SyncObjectStore, 'deleteObject'>;
+    noteAttachmentStore?: Pick<NoteAttachmentStore, 'deleteObject'>;
+    boss?: PgBoss;
+    /**
+     * Set when the object-store PUT outcome is unknown (e.g. timeout/network error).
+     * Still attempts best-effort immediate deletion, but leaves the lease in `processing`
+     * until `lease_expires_at` so a late server-side PUT completion is always re-swept (`R3-P2-01`).
+     */
+    keepLeasePending?: boolean;
+  }
+): Promise<boolean> {
+  const deleter =
+    options.storeKind === 'note_attachment'
+      ? options.noteAttachmentStore?.deleteObject?.bind(options.noteAttachmentStore)
+      : options.syncStore?.deleteObject?.bind(options.syncStore);
+
+  let deleted = false;
+  if (deleter) {
+    try {
+      await deleter(options.objectKey);
+      deleted = true;
+    } catch {
+      deleted = false;
+    }
+  }
+
+  if (options.keepLeasePending) {
+    if (options.leaseToken) {
+      await withTenantTransaction(db, options.tenantId, async (tx) => {
+        // Lock matching rows first so a GC claim holding a different lease_token cannot
+        // overwrite the recheck lease back to `deleted` after a late PUT completes (`R4-P2-01`).
+        const lockedRows = await tx
+          .selectFrom('storage_blob_deletions')
+          .select(['id'])
+          .where('tenant_id', '=', options.tenantId)
+          .where('object_key', '=', options.objectKey)
+          .forUpdate()
+          .execute();
+        if (lockedRows.length === 0) {
+          return;
+        }
+        const committed =
+          options.storeKind === 'note_attachment'
+            ? await tx
+                .selectFrom('note_attachments')
+                .select('id')
+                .where('tenant_id', '=', options.tenantId)
+                .where('object_key', '=', options.objectKey)
+                .executeTakeFirst()
+            : await tx
+                .selectFrom('storage_blobs')
+                .select('sha256')
+                .where('tenant_id', '=', options.tenantId)
+                .where('object_key', '=', options.objectKey)
+                .executeTakeFirst();
+        if (committed) {
+          return;
+        }
+        const recheckLeaseToken = crypto.randomUUID();
+        const targetIds = lockedRows.map((r) => r.id);
+        await sql`
+          UPDATE storage_blob_deletions
+             SET status = 'processing',
+                 lease_token = ${recheckLeaseToken},
+                 lease_expires_at = GREATEST(COALESCE(lease_expires_at, now()), now() + interval '60 seconds'),
+                 deleted_at = NULL,
+                 last_error = 'put_outcome_unknown_recheck'
+           WHERE tenant_id = ${options.tenantId}
+             AND id = ANY(${targetIds}::text[])
+        `.execute(tx);
+      }).catch(() => undefined);
+    }
+    if (options.boss) {
+      await options.boss
+        .send(
+          OLTP_CAS_GC_QUEUE,
+          { tenantId: options.tenantId },
+          {
+            startAfter: 65,
+            singletonKey: `cas-gc-unknown:${options.tenantId}:${crypto.randomUUID()}`,
+            retryLimit: 3,
+            expireInSeconds: 120,
+          }
+        )
+        .catch(() => undefined);
+    }
+    return false;
+  }
+
+  if (deleted) {
+    await withTenantTransaction(db, options.tenantId, async (tx) => {
+      let query = tx
+        .updateTable('storage_blob_deletions')
+        .set({
+          status: 'deleted',
+          lease_token: null,
+          lease_expires_at: null,
+          last_error: null,
+          deleted_at: new Date(),
+        })
+        .where('tenant_id', '=', options.tenantId)
+        .where('object_key', '=', options.objectKey);
+      query = options.leaseToken
+        ? query.where((eb) =>
+            eb.or([
+              eb('status', '=', 'pending'),
+              eb.and([
+                eb('status', '=', 'processing'),
+                eb('lease_token', '=', options.leaseToken!),
+              ]),
+            ])
+          )
+        : query.where('status', '=', 'pending');
+      await query.execute();
+    }).catch(() => undefined);
+    return true;
+  }
+
+  if (options.leaseToken) {
+    await withTenantTransaction(db, options.tenantId, (tx) =>
+      markPrewriteBlobDeletionPendingInTx(tx, {
+        tenantId: options.tenantId,
+        objectKey: options.objectKey,
+        leaseToken: options.leaseToken!,
+        storeKind: options.storeKind,
+      })
+    ).catch(() => undefined);
+  }
+  if (options.boss) {
+    await options.boss
+      .send(
+        OLTP_CAS_GC_QUEUE,
+        { tenantId: options.tenantId },
+        { singletonKey: `cas-gc:${options.tenantId}`, retryLimit: 3, expireInSeconds: 120 }
+      )
+      .catch(() => undefined);
+  }
+  return false;
+}
+
+/**
+ * Pure-DB registration/reuse of a tenant-scoped CAS blob keyed by `(tenant_id, sha256)`.
  * Cross-tenant deduplication is strictly forbidden (`SEC-01` / PoO side-channel defense).
+ * Never performs object-store I/O inside the PostgreSQL transaction (`C-07a` / Issue #44).
  *
  * Does NOT increment `ref_count` directly: the caller's subsequent `INSERT INTO file_objects`
  * (with `blob_sha256 = result.blobSha256`) atomically increments `ref_count` and clears
  * `gc_eligible_at` via the `trg_file_objects_sync_blob_ref_count` trigger.
  */
-export async function registerOrReuseCasBlobInTx(
+export async function registerOrReusePrewrittenCasBlobInTx(
   tx: Transaction<OltpDatabase>,
-  store: SyncObjectStore,
   input: {
     tenantId: string;
     sha256: string;
-    bytes: Uint8Array;
+    sizeBytes: number;
+    candidateObjectKey?: string;
+    prewriteLeaseToken?: string;
   }
-): Promise<RegisterCasBlobResult> {
+): Promise<RegisterPrewrittenCasBlobResult> {
   const safeSha = normalizeCasSha256(input.sha256);
-  const actualSha = crypto.createHash('sha256').update(input.bytes).digest('hex');
-  if (!sha256EqualsConstantTime(actualSha, safeSha)) {
-    throw new OltpDomainError(
-      'SHA256_MISMATCH',
-      422,
-      'CAS blob payload SHA-256 did not match expected digest'
-    );
-  }
 
   // Fast path: lock existing blob row in tenant scope so concurrent GC cannot delete it.
   const existing = await tx
@@ -115,7 +583,7 @@ export async function registerOrReuseCasBlobInTx(
     .executeTakeFirst();
 
   if (existing) {
-    if (Number(existing.size_bytes) !== input.bytes.byteLength) {
+    if (Number(existing.size_bytes) !== input.sizeBytes) {
       throw new OltpDomainError(
         'CAS_INTEGRITY_ERROR',
         500,
@@ -132,40 +600,56 @@ export async function registerOrReuseCasBlobInTx(
       .where('sha256', '=', safeSha)
       .execute();
 
+    if (input.candidateObjectKey && input.prewriteLeaseToken) {
+      await markPrewriteBlobDeletionPendingInTx(tx, {
+        tenantId: input.tenantId,
+        objectKey: input.candidateObjectKey,
+        leaseToken: input.prewriteLeaseToken,
+        storeKind: 'sync',
+      });
+    }
+
     return {
+      status: 'ok',
       objectKey: existing.object_key,
       blobSha256: safeSha,
       deduplicated: true,
+      ...(input.candidateObjectKey ? { orphanObjectKey: input.candidateObjectKey } : {}),
     };
   }
 
-  // Miss path: write to a fresh UUID-suffixed CAS object key, then atomically upsert row.
-  const candidateObjectKey = buildCasBlobObjectKey(
-    input.tenantId,
-    safeSha,
-    crypto.randomUUID()
-  );
-  await store.putObject(candidateObjectKey, input.bytes);
-
-  let row: { object_key: string; size_bytes: string };
-  try {
-    const upserted = await sql<{ object_key: string; size_bytes: string }>`
-      INSERT INTO storage_blobs (tenant_id, sha256, size_bytes, object_key, ref_count, gc_eligible_at)
-      VALUES (${input.tenantId}, ${safeSha}, ${String(input.bytes.byteLength)}, ${candidateObjectKey}, 0, NULL)
-      ON CONFLICT (tenant_id, sha256)
-      DO UPDATE SET
-        gc_eligible_at = NULL,
-        updated_at = now()
-      RETURNING object_key, size_bytes::text AS size_bytes
-    `.execute(tx);
-    row = upserted.rows[0]!;
-  } catch (err) {
-    await store.deleteObject(candidateObjectKey).catch(() => undefined);
-    throw err;
+  if (!input.candidateObjectKey || !input.prewriteLeaseToken) {
+    return { status: 'needs_prewrite' };
   }
+
+  const candidateObjectKey = input.candidateObjectKey;
+  const leaseReleased = await releasePrewriteBlobDeletionInTx(tx, {
+    tenantId: input.tenantId,
+    objectKey: candidateObjectKey,
+    leaseToken: input.prewriteLeaseToken,
+  });
+  if (!leaseReleased) {
+    throw new OltpDomainError(
+      'UPLOAD_PREWRITE_EXPIRED',
+      409,
+      'Pre-written upload object lease expired; retry commit'
+    );
+  }
+
+  const upserted = await sql<{ object_key: string; size_bytes: string }>`
+    INSERT INTO storage_blobs (tenant_id, sha256, size_bytes, object_key, ref_count, gc_eligible_at)
+    VALUES (${input.tenantId}, ${safeSha}, ${String(input.sizeBytes)}, ${candidateObjectKey}, 0, NULL)
+    ON CONFLICT (tenant_id, sha256)
+    DO UPDATE SET
+      gc_eligible_at = NULL,
+      updated_at = now()
+    RETURNING object_key, size_bytes::text AS size_bytes
+  `.execute(tx);
+  const row = upserted.rows[0]!;
 
   if (row.object_key === candidateObjectKey) {
     return {
+      status: 'ok',
       objectKey: candidateObjectKey,
       blobSha256: safeSha,
       deduplicated: false,
@@ -173,21 +657,184 @@ export async function registerOrReuseCasBlobInTx(
     };
   }
 
-  // Concurrent upload won the INSERT race; verify size and mark our candidate key for cleanup.
-  if (Number(row.size_bytes) !== input.bytes.byteLength) {
-    await store.deleteObject(candidateObjectKey).catch(() => undefined);
+  // Concurrent upload won the INSERT race; record our losing candidate for GC and return it for immediate cleanup.
+  if (Number(row.size_bytes) !== input.sizeBytes) {
+    await tx
+      .insertInto('storage_blob_deletions')
+      .values({
+        id: crypto.randomUUID(),
+        tenant_id: input.tenantId,
+        store_kind: 'sync',
+        sha256: safeSha,
+        object_key: candidateObjectKey,
+        size_bytes: String(input.sizeBytes),
+        status: 'pending',
+        attempts: 0,
+        lease_token: null,
+        lease_expires_at: null,
+        last_error: null,
+        deleted_at: null,
+      })
+      .onConflict((oc) => oc.column('object_key').doNothing())
+      .execute();
     throw new OltpDomainError(
       'CAS_INTEGRITY_ERROR',
       500,
       'Existing CAS blob size mismatch for matching SHA-256'
     );
   }
+
+  await tx
+    .insertInto('storage_blob_deletions')
+    .values({
+      id: crypto.randomUUID(),
+      tenant_id: input.tenantId,
+      store_kind: 'sync',
+      sha256: safeSha,
+      object_key: candidateObjectKey,
+      size_bytes: String(input.sizeBytes),
+      status: 'pending',
+      attempts: 0,
+      lease_token: null,
+      lease_expires_at: null,
+      last_error: null,
+      deleted_at: null,
+    })
+    .onConflict((oc) => oc.column('object_key').doNothing())
+    .execute();
+
   return {
+    status: 'ok',
     objectKey: row.object_key,
     blobSha256: safeSha,
     deduplicated: true,
     orphanObjectKey: candidateObjectKey,
   };
+}
+
+/**
+ * Three-phase outside-transaction helper for staging and registering a tenant-scoped CAS blob.
+ * Used by standalone callers/tests (`tenant-cas.pg.test.ts`).
+ */
+export async function stageAndRegisterCasBlobWithStore(
+  db: Kysely<OltpDatabase>,
+  store: SyncObjectStore,
+  input: {
+    tenantId: string;
+    sha256: string;
+    bytes: Uint8Array;
+  },
+  boss?: PgBoss
+): Promise<RegisterCasBlobResult> {
+  const safeSha = normalizeCasSha256(input.sha256);
+  const actualSha = crypto.createHash('sha256').update(input.bytes).digest('hex');
+  if (!sha256EqualsConstantTime(actualSha, safeSha)) {
+    throw new OltpDomainError(
+      'SHA256_MISMATCH',
+      422,
+      'CAS blob payload SHA-256 did not match expected digest'
+    );
+  }
+
+  const fastHit = await withTenantTransaction(db, input.tenantId, (tx) =>
+    registerOrReusePrewrittenCasBlobInTx(tx, {
+      tenantId: input.tenantId,
+      sha256: safeSha,
+      sizeBytes: input.bytes.byteLength,
+    })
+  );
+  if (fastHit.status === 'ok') {
+    return fastHit;
+  }
+
+  const candidateObjectKey = buildCasBlobObjectKey(input.tenantId, safeSha, crypto.randomUUID());
+  const leaseToken = crypto.randomUUID();
+  await withTenantTransaction(db, input.tenantId, (tx) =>
+    reservePrewriteBlobDeletionInTx(
+      tx,
+      {
+        tenantId: input.tenantId,
+        storeKind: 'sync',
+        sha256: safeSha,
+        objectKey: candidateObjectKey,
+        sizeBytes: input.bytes.byteLength,
+        leaseToken,
+      },
+      boss
+    )
+  );
+
+  let putSucceeded = false;
+  try {
+    await store.putObject(candidateObjectKey, input.bytes);
+    putSucceeded = true;
+  } catch (err) {
+    await cleanupPrewrittenOrphanObject(db, {
+      tenantId: input.tenantId,
+      storeKind: 'sync',
+      objectKey: candidateObjectKey,
+      leaseToken,
+      syncStore: store,
+      boss,
+      keepLeasePending: true,
+    });
+    throw err;
+  }
+
+  let txCallbackCompleted = false;
+  try {
+    const res = await withTenantTransaction(db, input.tenantId, async (tx) => {
+      const out = await registerOrReusePrewrittenCasBlobInTx(tx, {
+        tenantId: input.tenantId,
+        sha256: safeSha,
+        sizeBytes: input.bytes.byteLength,
+        candidateObjectKey,
+        prewriteLeaseToken: leaseToken,
+      });
+      txCallbackCompleted = true;
+      return out;
+    });
+    if (res.status !== 'ok') {
+      throw new OltpDomainError(
+        'UPLOAD_PREWRITE_EXPIRED',
+        409,
+        'Pre-written upload object lease expired; retry commit'
+      );
+    }
+    if (res.orphanObjectKey) {
+      await cleanupPrewrittenOrphanObject(db, {
+        tenantId: input.tenantId,
+        storeKind: 'sync',
+        objectKey: res.orphanObjectKey,
+        leaseToken: res.orphanObjectKey === candidateObjectKey ? leaseToken : undefined,
+        syncStore: store,
+        boss,
+      });
+    }
+    return res;
+  } catch (err) {
+    if (putSucceeded) {
+      const safeToDelete = txCallbackCompleted
+        ? await verifyPrewriteOrphanAfterAmbiguousCommit(db, {
+            tenantId: input.tenantId,
+            storeKind: 'sync',
+            objectKey: candidateObjectKey,
+            leaseToken,
+          })
+        : true;
+      if (safeToDelete) {
+        await cleanupPrewrittenOrphanObject(db, {
+          tenantId: input.tenantId,
+          storeKind: 'sync',
+          objectKey: candidateObjectKey,
+          leaseToken,
+          syncStore: store,
+          boss,
+        });
+      }
+    }
+    throw err;
+  }
 }
 
 /**
