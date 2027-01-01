@@ -39,6 +39,10 @@ import {
   ContentInspectorIntegrityError,
   ContentInspectorObjectNotFoundError,
 } from './sync-content-inspector.js';
+import {
+  defaultDeliveryIoLimiter,
+  type DeliveryIoLimiter,
+} from '../security/delivery-io-limiter.js';
 import { ingestSourceActivityEvent } from './timeline-repository.js';
 import {
   cleanupPrewrittenOrphanObject,
@@ -420,6 +424,15 @@ function getSyncInspectionBucket(
     byInspector.set(inspector, bucket);
   }
   return bucket;
+}
+
+export function buildDlpPolicyFingerprint(
+  dlpRules: ReadonlyArray<{ id: string; name: string; pattern: string; action: string }>
+): string {
+  const canonicalRules = [...dlpRules]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((r) => [r.id, r.name, r.pattern, r.action]);
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalRules)).digest('hex');
 }
 
 function buildSyncInspectionCacheKey(input: {
@@ -4112,30 +4125,18 @@ export async function completeWebUploadWithStore(
   }
 }
 
-export async function downloadSyncChunk(
+async function authorizeSyncDownloadInTx(
   tx: Transaction<OltpDatabase>,
   caller: OltpAuthUser,
-  store: SyncObjectStore,
   input: {
     fileId: string;
     expectedVersion?: string;
     offset: number;
     length: number;
     contentInspector?: SyncContentInspector;
-    correlationId?: string;
-    actorIp?: string;
-    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
-    requireDownloadCapability?: boolean;
-  },
-  boss?: PgBoss
-): Promise<{
-  bytes: Uint8Array;
-  totalSizeBytes: number;
-  fileVersion: string;
-  fileSha256: string;
-  chunkSha256: string;
-  mimeType: string;
-}> {
+    skipRangeCheck?: boolean;
+  }
+) {
   const user = await ensureActiveUser(tx, caller);
   const fileRow = await tx
     .selectFrom('files')
@@ -4147,9 +4148,8 @@ export async function downloadSyncChunk(
     throw new OltpDomainError('FILE_NOT_FOUND', 404, 'File not found');
   }
 
-  // Re-verify API token live under `FOR SHARE` lock held through the delivery tx
-  // so concurrent `revokeApiToken`/`rotateApiToken` (`FOR UPDATE`) cannot complete
-  // before bytes are authorized, read, inspected, and returned.
+  // Re-verify API token live under `FOR SHARE` lock so concurrent `revokeApiToken`/`rotateApiToken`
+  // (`FOR UPDATE`) cannot complete during Phase 1 or Phase 3 authorization & audit commit.
   let effectiveUser: OltpAuthUser = user;
   if (user.apiToken) {
     const liveToken = await verifyApiTokenLiveInTx(tx, {
@@ -4204,23 +4204,25 @@ export async function downloadSyncChunk(
   }
 
   const totalSizeBytes = Number(objRow.size_bytes);
-  if (
-    !Number.isSafeInteger(input.offset) ||
-    input.offset < 0 ||
-    input.offset > totalSizeBytes
-  ) {
-    throw new OltpDomainError('INVALID_RANGE', 400, 'Chunk offset out of bounds');
-  }
-  if (
-    !Number.isSafeInteger(input.length) ||
-    input.length < 0 ||
-    input.length > MAX_SYNC_CHUNK_BYTES
-  ) {
-    throw new OltpDomainError(
-      'INVALID_RANGE',
-      400,
-      `Chunk length must be 0..${MAX_SYNC_CHUNK_BYTES}`
-    );
+  if (!input.skipRangeCheck) {
+    if (
+      !Number.isSafeInteger(input.offset) ||
+      input.offset < 0 ||
+      input.offset > totalSizeBytes
+    ) {
+      throw new OltpDomainError('INVALID_RANGE', 400, 'Chunk offset out of bounds');
+    }
+    if (
+      !Number.isSafeInteger(input.length) ||
+      input.length < 0 ||
+      input.length > MAX_SYNC_CHUNK_BYTES
+    ) {
+      throw new OltpDomainError(
+        'INVALID_RANGE',
+        400,
+        `Chunk length must be 0..${MAX_SYNC_CHUNK_BYTES}`
+      );
+    }
   }
 
   // Derive required content inspection policy identically to `delivery-repository.ts` (`SEC-10`/`SEC-12`).
@@ -4236,7 +4238,6 @@ export async function downloadSyncChunk(
   );
   const requiresInspection = fileRow.classification === 'confidential' || hasBlockingCustomRule;
 
-  let bytes: Uint8Array;
   if (requiresInspection) {
     for (const rule of activeDlpRows) {
       const isBlocking = rule.action === 'block' || rule.action === 'quarantine';
@@ -4255,14 +4256,86 @@ export async function downloadSyncChunk(
         'Required content inspection is not configured; sync delivery refused fail-closed'
       );
     }
+  }
 
-    const inspector = input.contentInspector;
-    const baseMime = (fileRow.mime_type.split(';')[0] ?? '').trim().toLowerCase();
-    const delegateByObjectKey =
-      Boolean(inspector.prefersObjectKey) &&
-      OBJECT_KEY_EXTRACTOR_MIMES.has(baseMime) &&
-      totalSizeBytes > 0;
-    const bucket = getSyncInspectionBucket(store, inspector);
+  return {
+    user,
+    fileRow,
+    objRow,
+    totalSizeBytes,
+    activeDlpRows,
+    requiresInspection,
+    dlpPolicyFingerprint: buildDlpPolicyFingerprint(activeDlpRows),
+    fileVersion: String(fileRow.version),
+  };
+}
+
+export async function downloadSyncChunk(
+  db: Kysely<OltpDatabase>,
+  caller: OltpAuthUser,
+  store: SyncObjectStore,
+  input: {
+    fileId: string;
+    expectedVersion?: string;
+    offset: number;
+    length: number;
+    contentInspector?: SyncContentInspector;
+    deliveryIoLimiter?: DeliveryIoLimiter;
+    correlationId?: string;
+    actorIp?: string;
+    auditCapacityPolicy?: Partial<OutboxCapacityPolicy>;
+    requireDownloadCapability?: boolean;
+  },
+  boss?: PgBoss
+): Promise<{
+  bytes: Uint8Array;
+  totalSizeBytes: number;
+  fileVersion: string;
+  fileSha256: string;
+  chunkSha256: string;
+  mimeType: string;
+}> {
+  // Phase 1 (short read TX): authorize, snapshot file/object/DLP state, and fail closed on
+  // audit backlog capacity BEFORE any storage read or external content inspection (`C-07a`).
+  const phase1 = await withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const authz = await authorizeSyncDownloadInTx(tx, caller, input);
+    await assertAuditCapacityAvailable(
+      tx,
+      authz.user.tenantId,
+      input.auditCapacityPolicy,
+      'retraced'
+    );
+    return authz;
+  });
+
+  // Phase 2 + Phase 3 guarded by bounded outside-transaction delivery concurrency & byte budget.
+  const { user, fileRow, objRow, totalSizeBytes, activeDlpRows, requiresInspection } = phase1;
+  const baseMime = (fileRow.mime_type.split(';')[0] ?? '').trim().toLowerCase();
+  const delegateByObjectKey =
+    requiresInspection &&
+    Boolean(input.contentInspector?.prefersObjectKey) &&
+    OBJECT_KEY_EXTRACTOR_MIMES.has(baseMime) &&
+    totalSizeBytes > 0;
+  const estimatedBytes =
+    requiresInspection && !delegateByObjectKey
+      ? totalSizeBytes
+      : Math.min(input.length, totalSizeBytes - input.offset);
+  const limiter = input.deliveryIoLimiter ?? defaultDeliveryIoLimiter;
+  const releaseIoPermit = await limiter.acquire(estimatedBytes);
+
+  let bytes: Uint8Array;
+  let phase3Meta: {
+    totalSizeBytes: number;
+    fileVersion: string;
+    fileSha256: string;
+    mimeType: string;
+  };
+  let chunkSha256: string;
+  try {
+    // Phase 2 (outside TX — zero DB connections held): read bytes & run required inspection.
+    if (requiresInspection) {
+      const inspector = input.contentInspector!;
+      const bucket = getSyncInspectionBucket(store, inspector);
     const inspectionKey = buildSyncInspectionCacheKey({
       tenantId: user.tenantId,
       objectKey: objRow.object_key,
@@ -4314,7 +4387,7 @@ export async function downloadSyncChunk(
             result = await inspector.inspect({
               tenantId: user.tenantId,
               fileId: fileRow.id,
-              fileVersion: String(fileRow.version),
+              fileVersion: phase1.fileVersion,
               fileName: fileRow.name,
               mimeType: fileRow.mime_type,
               classification: fileRow.classification,
@@ -4440,83 +4513,130 @@ export async function downloadSyncChunk(
     bytes = slice;
   }
 
-  // Always enforce the tenant's audit backlog capacity policy before exposing sync bytes,
-  // even when chunk-level audit emission is deduplicated within the short window below.
-  await assertAuditCapacityAvailable(tx, user.tenantId, input.auditCapacityPolicy, 'retraced');
+  chunkSha256 = sha256Hex(bytes);
 
-  const fileVersion = String(fileRow.version);
-  const auditDedupKey = `sync-dl-audit:${user.tenantId}:${user.id}:${fileRow.id}:${fileVersion}`;
-  await sql`SELECT pg_advisory_xact_lock(hashtextextended(${auditDedupKey}, 0))`.execute(tx);
-  const existingAudit = await sql<{ id: string }>`
-    SELECT id
-    FROM audit_logs
-    WHERE tenant_id = ${user.tenantId}
-      AND actor_id = ${user.id}
-      AND action = 'sync.download.allowed'
-      AND target_type = 'file'
-      AND target_id = ${fileRow.id}
-      AND metadata_json->>'fileVersion' = ${fileVersion}
-      AND created_at >= now() - interval '60 seconds'
-    LIMIT 1
-  `.execute(tx);
-  if (existingAudit.rows.length === 0) {
-    const operationId = crypto.randomUUID();
-    const scopeSnapshot = scopeForFile(
-      user.tenantId,
-      fileRow.id,
-      user.id,
-      fileRow.classification
-    );
-    await recordAuditLog(tx, {
-      tenantId: user.tenantId,
-      operationId,
-      actorId: user.id,
-      actorEmail: user.email,
-      actorIp: input.actorIp,
-      action: 'sync.download.allowed',
-      targetType: 'file',
-      targetId: fileRow.id,
-      status: 'allowed',
-      scopeSnapshot,
-      correlationId: input.correlationId ?? null,
-      metadata: {
-        fileVersion,
-        totalSizeBytes,
-        offset: input.offset,
-        length: bytes.byteLength,
-        sha256: objRow.content_sha256.toLowerCase(),
-        inspectionRequired: requiresInspection,
-      },
+  // Phase 3 (short final re-authorization + audit/outbox TX — BEFORE returning bytes).
+  phase3Meta = await withTenantTransaction(db, caller.tenantId, async (tx) => {
+    const phase3 = await authorizeSyncDownloadInTx(tx, caller, {
+      ...input,
+      expectedVersion: phase1.fileVersion,
+      skipRangeCheck: true,
     });
-    await enqueueOutboxEvent(
+    if (
+      phase3.objRow.object_key !== phase1.objRow.object_key ||
+      phase3.objRow.content_sha256.toLowerCase() !== phase1.objRow.content_sha256.toLowerCase() ||
+      phase3.totalSizeBytes !== phase1.totalSizeBytes
+    ) {
+      throw new OltpDomainError(
+        'FILE_VERSION_MISMATCH',
+        409,
+        'File object changed during download; retry sync download'
+      );
+    }
+    if (
+      phase3.requiresInspection !== phase1.requiresInspection ||
+      phase3.dlpPolicyFingerprint !== phase1.dlpPolicyFingerprint ||
+      phase3.fileRow.classification !== phase1.fileRow.classification ||
+      phase3.fileRow.name !== phase1.fileRow.name ||
+      phase3.fileRow.mime_type !== phase1.fileRow.mime_type
+    ) {
+      throw new OltpDomainError(
+        'OBJECT_VERSION_CHANGED',
+        409,
+        'Content inspection policy changed during download; retry sync download'
+      );
+    }
+
+    // Always enforce the tenant's audit backlog capacity policy before exposing sync bytes,
+    // even when chunk-level audit emission is deduplicated within the short window below.
+    await assertAuditCapacityAvailable(
       tx,
-      {
-        tenantId: user.tenantId,
-        operationId,
-        eventType: 'sync.file.downloaded',
-        sink: 'retraced',
-        scopeSnapshot,
-        payload: {
-          actorId: user.id,
-          fileId: fileRow.id,
-          fileVersion,
-          totalSizeBytes,
-          status: 'allowed',
-          stage: 'sync_download',
-        },
-      },
-      boss,
-      { capacityPolicy: input.auditCapacityPolicy }
+      phase3.user.tenantId,
+      input.auditCapacityPolicy,
+      'retraced'
     );
+
+    const fileVersion = phase3.fileVersion;
+    const auditDedupKey = `sync-dl-audit:${phase3.user.tenantId}:${phase3.user.id}:${phase3.fileRow.id}:${fileVersion}`;
+    await sql`SELECT pg_advisory_xact_lock(hashtextextended(${auditDedupKey}, 0))`.execute(tx);
+    const existingAudit = await sql<{ id: string }>`
+      SELECT id
+      FROM audit_logs
+      WHERE tenant_id = ${phase3.user.tenantId}
+        AND actor_id = ${phase3.user.id}
+        AND action = 'sync.download.allowed'
+        AND target_type = 'file'
+        AND target_id = ${phase3.fileRow.id}
+        AND metadata_json->>'fileVersion' = ${fileVersion}
+        AND created_at >= now() - interval '60 seconds'
+      LIMIT 1
+    `.execute(tx);
+    if (existingAudit.rows.length === 0) {
+      const operationId = crypto.randomUUID();
+      const scopeSnapshot = scopeForFile(
+        phase3.user.tenantId,
+        phase3.fileRow.id,
+        phase3.user.id,
+        phase3.fileRow.classification
+      );
+      await recordAuditLog(tx, {
+        tenantId: phase3.user.tenantId,
+        operationId,
+        actorId: phase3.user.id,
+        actorEmail: phase3.user.email,
+        actorIp: input.actorIp,
+        action: 'sync.download.allowed',
+        targetType: 'file',
+        targetId: phase3.fileRow.id,
+        status: 'allowed',
+        scopeSnapshot,
+        correlationId: input.correlationId ?? null,
+        metadata: {
+          fileVersion,
+          totalSizeBytes: phase3.totalSizeBytes,
+          offset: input.offset,
+          length: bytes.byteLength,
+          sha256: phase3.objRow.content_sha256.toLowerCase(),
+          inspectionRequired: phase3.requiresInspection,
+        },
+      });
+      await enqueueOutboxEvent(
+        tx,
+        {
+          tenantId: phase3.user.tenantId,
+          operationId,
+          eventType: 'sync.file.downloaded',
+          sink: 'retraced',
+          scopeSnapshot,
+          payload: {
+            actorId: phase3.user.id,
+            fileId: phase3.fileRow.id,
+            fileVersion,
+            totalSizeBytes: phase3.totalSizeBytes,
+            status: 'allowed',
+            stage: 'sync_download',
+          },
+        },
+        boss,
+        { capacityPolicy: input.auditCapacityPolicy }
+      );
+    }
+
+    return {
+      totalSizeBytes: phase3.totalSizeBytes,
+      fileVersion: phase3.fileVersion,
+      fileSha256: phase3.objRow.content_sha256.toLowerCase(),
+      mimeType: phase3.fileRow.mime_type,
+    };
+  });
+  } finally {
+    releaseIoPermit();
   }
 
   return {
     bytes,
-    totalSizeBytes,
-    fileVersion,
-    fileSha256: objRow.content_sha256.toLowerCase(),
-    chunkSha256: sha256Hex(bytes),
-    mimeType: fileRow.mime_type,
+    ...phase3Meta,
+    chunkSha256,
   };
 }
 

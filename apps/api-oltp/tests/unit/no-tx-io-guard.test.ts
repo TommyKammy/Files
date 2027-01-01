@@ -17,14 +17,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(__dirname, '../../src');
 
 describe('C-07a no-tx-io AST guard', () => {
-  it('passes against live apps/api-oltp/src with only the transitional PR 2/2 delivery allowlist', () => {
+  it('passes against live apps/api-oltp/src with zero findings and zero allowlist entries (Issue #44 PR 2/2)', () => {
     const result = scanNoTxIo(SRC_DIR);
     expect(result.violations).toEqual([]);
     expect(result.staleAllowlist).toEqual([]);
     expect(result.malformedAllowlist).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.totalAllowlistedExpected).toBe(6);
-    expect(result.totalFindings).toBe(6);
+    expect(result.totalAllowlistedExpected).toBe(0);
+    expect(result.totalFindings).toBe(0);
   });
 
   it('flags object-store and external calls inside withTenantTransaction callbacks', () => {

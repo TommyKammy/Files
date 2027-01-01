@@ -319,6 +319,7 @@ import {
   uploadSyncChunk,
   type SyncContentInspector,
 } from './repositories/sync-repository.js';
+import type { DeliveryIoLimiter } from './security/delivery-io-limiter.js';
 
 const TRASH_CAPABILITIES = new Set(['trash.restore', 'trash.purge']);
 
@@ -366,6 +367,7 @@ export interface OltpAppOptions {
   };
   syncObjectStore?: SyncObjectStore;
   syncContentInspector?: SyncContentInspector;
+  deliveryIoLimiter?: DeliveryIoLimiter;
   aiRuntime?: AiModelRuntime;
   oidc?: OidcConfig;
   /**
@@ -559,6 +561,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     dataPlane,
     syncObjectStore,
     syncContentInspector,
+    deliveryIoLimiter,
     aiRuntime,
   } = options;
   const oidc = options.oidc ? validateOidcConfig(options.oidc) : undefined;
@@ -656,13 +659,13 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
         activeUser &&
         activeUser.status === 'active' &&
         !c.get('denialAuditRecorded') &&
-        (statusCode === 403 || statusCode === 404)
+        (statusCode === 401 || statusCode === 403 || statusCode === 404)
       ) {
         const effectiveRouteTemplate =
           c.get('matchedRouteTemplate') ?? resolveMatchedRoutePath(c) ?? routeTemplate;
         const denialOp = resolveRouteDenialOperation(c.req.method, effectiveRouteTemplate);
         const actorIp = c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ?? null;
-        if (statusCode === 403) {
+        if (statusCode === 401 || statusCode === 403) {
           const errPayload = (await c.res
             .clone()
             .json()
@@ -670,7 +673,9 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
           const reasonCode =
             typeof errPayload?.code === 'string' && errPayload.code.trim()
               ? errPayload.code.trim()
-              : 'FORBIDDEN';
+              : statusCode === 401
+                ? 'UNAUTHORIZED'
+                : 'FORBIDDEN';
           const targetIds =
             c.get('requestTargetIds') ??
             extractValidatedTargetIds({
@@ -1558,6 +1563,7 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
     auditCapacityPolicy,
     syncObjectStore,
     syncContentInspector,
+    deliveryIoLimiter,
     noteAttachmentStore,
     aiRuntime,
     dataPlane,
@@ -6784,23 +6790,22 @@ export function createOltpApp(options: OltpAppOptions): Hono<{
       return c.json({ error: 'offset/length out of range', code: 'INVALID_REQUEST' }, 400);
     }
     try {
-      const chunk = await withTenantTransaction(db, user.tenantId, (tx) =>
-        downloadSyncChunk(
-          tx,
-          user,
-          syncObjectStore,
-          {
-            fileId,
-            expectedVersion,
-            offset,
-            length,
-            contentInspector: syncContentInspector,
-            correlationId: c.get('correlationId'),
-            actorIp: c.req.header('x-forwarded-for') ?? undefined,
-            auditCapacityPolicy,
-          },
-          boss
-        )
+      const chunk = await downloadSyncChunk(
+        db,
+        user,
+        syncObjectStore,
+        {
+          fileId,
+          expectedVersion,
+          offset,
+          length,
+          contentInspector: syncContentInspector,
+          deliveryIoLimiter,
+          correlationId: c.get('correlationId'),
+          actorIp: c.req.header('x-forwarded-for') ?? undefined,
+          auditCapacityPolicy,
+        },
+        boss
       );
       return new Response(Buffer.from(chunk.bytes), {
         status: 200,

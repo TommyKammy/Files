@@ -272,7 +272,7 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
     }
   });
 
-  it('allows transitional S3 getObjectSlice zero-byte and 416 EOF inside TX while keeping public headObject guarded (P2-01)', async () => {
+  it('rejects S3 getObjectSlice (zero-byte, range, and 416 EOF) and headObject inside TX (Issue #44 PR 2/2)', async () => {
     const bundle = createS3ObjectStore({
       endpoint: 'http://127.0.0.1:19000',
       bucket: 'files-unit',
@@ -314,15 +314,21 @@ describe('Node S3/R2 SigV4 object store adapter', () => {
     } as unknown as Parameters<typeof withTenantTransaction>[0];
 
     await withTenantTransaction(fakeDb, 'tenant-s3', async () => {
-      const zero = await bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 0, 0, {
-        ifMatchEtag: '"etag-eof"',
-      });
-      expect(zero).toEqual(new Uint8Array(0));
+      await expect(
+        bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 0, 0, {
+          ifMatchEtag: '"etag-eof"',
+        })
+      ).rejects.toBeInstanceOf(StorageIoInsideTransactionError);
 
-      const eof = await bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 5, 10, {
-        ifMatchEtag: '"etag-eof"',
-      });
-      expect(eof).toEqual(new Uint8Array(0));
+      await expect(
+        bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 5, 10, {
+          ifMatchEtag: '"etag-eof"',
+        })
+      ).rejects.toBeInstanceOf(StorageIoInsideTransactionError);
+
+      await expect(
+        bundle.syncObjectStore.getObjectSlice('tenants/t1/files/f.txt', 0, 4)
+      ).rejects.toBeInstanceOf(StorageIoInsideTransactionError);
 
       await expect(bundle.headObject('tenants/t1/files/f.txt')).rejects.toBeInstanceOf(
         StorageIoInsideTransactionError

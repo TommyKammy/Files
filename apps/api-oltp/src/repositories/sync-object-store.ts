@@ -191,7 +191,7 @@ export function createFsSyncObjectStore(rootDir: string): SyncObjectStore {
       length: number,
       options?: ObjectSliceOptions
     ): Promise<Uint8Array | null> {
-      // TODO(Issue #44 PR 2/2): Add assertOutsideDbTransaction('fs.sync.getObjectSlice') once delivery paths move outside tx.
+      assertOutsideDbTransaction('fs.sync.getObjectSlice');
       if (
         !Number.isSafeInteger(offset) ||
         offset < 0 ||
