@@ -1,6 +1,6 @@
 # Files 再構築ロードマップ v2（Composable Architecture Standard v0.1 準拠）
 
-本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `dbd5c92`, `2026-12-30`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
+本ロードマップは `1 Issue = 1 delta` の原則に基づき、Phase 0〜5 を検証可能な単位で進行する計画および完了実績記録である（最新基準: `main` @ `22f741f`, `2027-01-01`）。各 Issue は対象受入 ID（`AC-xx`）の負の試験・実環境試験を伴って完了とする。
 
 ---
 
@@ -110,9 +110,9 @@
 
 ---
 
-## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#90 完了）
+## Phase 5: カットオーバー・UI 統合・本番運用準備（進行中: PR #24〜#92 完了）
 
-### 完了済み（PR #24〜#90）
+### 完了済み（PR #24〜#92）
 
 - [x] **Item 2 — 実 S3 互換 / R2 SigV4 アダプタ ＆ Rust Content Engine `objectKey` 直接ストリーミング（PR #24 / `38eb65a`）**
   - 共有 Rust クレート `services/content-engine/crates/object-store`（`files-object-store`、pure-Rust SigV4 + `FsObjectStore`/`S3ObjectStore` + `validate_tenant_object_key`）を新設し、`files-content-engine`（`/v1/zip`, `/v1/extract` `objectKey` 直接ストリーミング）と `files-data-plane-gateway` の S3/FS バックエンドを統一。
@@ -290,8 +290,14 @@
   - OLTP Sync チャンクアップロード・Sync コミット・Web BFF `upload-complete`・Notes 添付アップロードを 3 フェーズ TX 外 I/O へ移行し、`storage_blob_deletions` リース／バッチ tombstone による永続 GC 回収、分類拒否監査 TX と abort/GC TX の分離、Phase 3 `upload_operations` 状態・セッション一致ロック検証（`409 UPLOAD_SESSION_CLOSED`）を実装。`C-02b` ベースラインを **`55 → 28`**（`regressions=0`）へ削減（新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` **48 テーブル維持**・`apps/api` 変更 **0 件**）。
   - **検証（PR #90 / `dbd5c92`）**: CI **4/4 一発 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R11 **`LGTM`**（`0 P0 / 0 P1 / 0 P2 / 3 P3` 非ブロッキング）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **33 ファイル / 345 テスト**・PG 18 統合 **27 ファイル / 190 テスト**（`storage-tx-isolation.pg.test.ts` 23 件追加）・`oltp:verify:no-tx-io --summary` **64/6（違反 0）**・`oltp:verify:entry-writes --summary --check-base` **28/28（`55 → 28`）**・`C-12d` AST **731 件**（`audit: 134 / authz: 425 / worker_cli_guard: 172`、除外 **13 件**、診断 0、`cas` 10/10・`note` 16/16・`sync` 53/53 KILLED）。
 
+- [x] **Issue #44 PR 2/2 — `C-07a` 配送経路のストレージ I/O トランザクション分離・`DeliveryIoLimiter`・認証済み途中 `401` 拒否監査（PR #92 / `22f741f`、`Closes #44`・Wave 2 Step 1 完了）**
+  - FS/S3 `getObjectSlice` の `AsyncLocalStorage` 実行時ガードを有効化（S3 の zero-byte / 416 EOF `headObject` 含む）し、`oltp:verify:no-tx-io` の `TRANSITIONAL_TX_IO_ALLOWLIST` を **6 → 0** 件化（全経路 TX 外分離完了）。
+  - `downloadSyncChunk`（`GET /v1/oltp/sync/files/:fileId/chunks`）および Web BFF `handleFileContent`（`GET /api/files/:fileId/content`・`GET /api/files/:fileId/versions/:versionId/content`）を 3 フェーズ（Phase 1 認可・`FOR SHARE` トークン検証・監査容量検査 → Phase 2 TX 外読取・SHA-256・検査 → Phase 3 再認可・双方向安定性照合・`allowed` 監査/Outbox 確定後に返却、`skipRangeCheck: true` によるサイズ縮小 `409 FILE_VERSION_MISMATCH`・pinned-version リネーム `409 OBJECT_VERSION_CHANGED`）へ移行。PO 合意（案 A）に沿って Issue #44 本文も 3 フェーズ順序へ更新済み。
+  - `app.ts` 集中拒否監査ミドルウェアで認証済み確定後の途中 `401`（`TOKEN_EXPIRED_OR_REVOKED` 等）を独立 TX で拒否監査化（未認証 `401` は対象外のまま）。新規 `security/delivery-io-limiter.ts`（既定: 同時 16 / 合計 256 MiB / キュー 32 / タイムアウト 5,000 ms、厳密 FIFO、単調時計 `deadlineMs` 先行排除・タイムアウト時即 `drainQueue()`、明示 `oversizedActive` 排他、safe-int 検証、`503 DELIVERY_CAPACITY_EXCEEDED`）により TX 外配送の同時実行数・メモリを制限（変更 **15 ファイル**・新規依存 **0 件**・新規マイグレーション **0 本**・`FORCE RLS` **48 テーブル維持**・`apps/api` 変更 **0 件**）。
+  - **検証（PR #92 / `22f741f`）**: CI **4/4 一発 `SUCCESS`**（`rust-content-engine`, `control-plane-adapter`, `oltp-pg-foundation`, `oltp-web-e2e`）、ホストローカル Codex CLI（`gpt-6.3-astra` / `--effort high`）R5 **`LGTM`**（`0 P0 / 0 P1 / 0 P2 / 2 P3` 非ブロッキング見送り: fake timers 化・Phase 3 途中失効直列化の直接同期検証）、GitHub Codex レビュー **`has_any_findings: false`**（リトライ 0 回）、`@files/api-oltp` 単体 **34 ファイル / 355 テスト**・PG 18 統合 **27 ファイル / 198 テスト**（`storage-tx-isolation.pg.test.ts` 32 件）・`oltp:verify:no-tx-io --summary` **65/0（暫定例外 0）**・`oltp:verify:entry-writes --summary --check-base` **28/28（`regressions=0`）**・`C-12d` AST **739 件**（`audit: 134 / authz: 433 / worker_cli_guard: 172`、除外 **13 件**、診断 0、変更対象 `sync-repository.ts` **55/55**・`web-bff-routes.ts` **98/98** 計 **153/153 KILLED**）。
+
 ### 未完了バックログ（残課題）
 
-- [ ] **Composable Core Standard 改善要望 Wave 2〜4（Issue #44 PR 2/2 配送経路分離〜）＆ Issue #69 段階移設（`28 → 0`）**: GitHub Issues にて管理（Wave 1 `#49`/`#45`/`#47`/`#46`/`#63` および `#44` PR 1/2 完了）。
+- [ ] **Composable Core Standard 改善要望 Wave 2〜4（Issue #44 完了・次候補: Issue #91 / Wave 2 残課題）＆ Issue #69 段階移設（`28 → 0`）**: GitHub Issues にて管理（Wave 1 `#49`/`#45`/`#47`/`#46`/`#63` および Wave 2 Step 1 `#44` PR 1/2・PR 2/2 完了。PR #90 から切り出した Web `upload-put` 曖昧 COMMIT チャンク誤削除リスクは Issue #91 で追跡）。
 - [ ] **Issue #3 AC #5（`apps/web` 管理画面 UI）**: フォルダ別 AI ポリシー管理 UI の実装・検証。
 - [ ] **本番同等 Staging 規模 PITR 復元訓練 ＆ 実外部サービス接続検証**: 大規模 DB での物理復元 RTO/帯域再計測、および実リモート HTTPS R2/S3・実 Okta/Entra ID・実 LLM/Ollama 接続確認（必要に応じた API トークン / CAS / Legal Hold Web UI）。
